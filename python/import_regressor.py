@@ -40,8 +40,9 @@ DEFAULT_REGRESSOR_WIDTHS = (256, 256)
 DEFAULT_REGRESSOR_ENSEMBLE = 3
 DEFAULT_REGRESSOR_DROPOUT = 0.25
 DEFAULT_REGRESSOR_LR = 2e-4
-DEFAULT_REGRESSOR_BATCH_SIZE = 256
+DEFAULT_REGRESSOR_BATCH_SIZE = 512
 DEFAULT_REGRESSOR_EPOCHS = 100
+DEFAULT_REGRESSOR_FOLDS = 5
 MIN_REGRESSOR_EPOCHS = 10
 REGRESSOR_PATIENCE = 12
 DEFAULT_PAIRWISE_WEIGHT = 0.25
@@ -349,6 +350,156 @@ def elo_half_span_from_scale(scale):
     return half_span
 
 
+_DEFAULT_FIT_REGRESSOR_MEMBER = fit_regressor_member
+
+
+def _fit_regressor_ensemble_batched(
+    data, feature_dim, widths, epochs, seed, device, lr, series, validation=None, *,
+    member_count=DEFAULT_REGRESSOR_ENSEMBLE, dropout=DEFAULT_REGRESSOR_DROPOUT,
+    weights=None, batch_size=DEFAULT_REGRESSOR_BATCH_SIZE, pair_indices=None,
+    pairwise_weight=DEFAULT_PAIRWISE_WEIGHT, elo_half_span=400.0,
+):
+    """Train all ensemble members simultaneously with batched matrix multiplications."""
+    inputs, ratings, targets = data
+    use_pairs = pairwise_weight > 0 and pair_indices is not None and len(pair_indices[0]) > 0
+    weights = torch.ones(len(inputs), dtype=torch.float64) if weights is None else weights.flatten().cpu().double()
+    if not torch.isfinite(weights).all():
+        raise ValueError("Веса обучающих примеров должны быть конечными.")
+    has_point_weights = bool(weights.sum() > 0)
+    if not has_point_weights:
+        if not use_pairs:
+            raise ValueError("Суммарный вес обучающих примеров равен нулю при отсутствии парных матчей.")
+    else:
+        weights = weights / weights.max()
+        weights = weights / weights.mean()
+    weights = weights.to(device=device, dtype=torch.float32)
+
+    members = []
+    for index in range(member_count):
+        torch.manual_seed(seed + index)
+        members.append(ImportRegressorMember(feature_dim, widths, dropout).to(device))
+    linears = [[layer for layer in member.head if isinstance(layer, nn.Linear)] for member in members]
+    num_layers = len(linears[0])
+    rating_w = nn.Parameter(torch.stack([member.rating.weight.detach().clone() for member in members]))
+    layer_ws = [
+        nn.Parameter(torch.stack([linears[m][i].weight.detach().transpose(0, 1).clone() for m in range(member_count)]))
+        for i in range(num_layers)
+    ]
+    layer_bs = [
+        nn.Parameter(torch.stack([linears[m][i].bias.detach().unsqueeze(0).clone() for m in range(member_count)]))
+        for i in range(num_layers)
+    ]
+    optimizer = torch.optim.AdamW([rating_w, *layer_ws, *layer_bs], lr=lr, weight_decay=1e-4)
+    criterion = nn.SmoothL1Loss(beta=1.5 / (SCORE_MAX - SCORE_MIN), reduction="none")
+    inputs, ratings = inputs.to(device), ratings.to(device)
+    targets = normalize(targets.flatten().float()).to(device)
+    generator = torch.Generator().manual_seed(seed)
+    if use_pairs:
+        left, right, outcomes = (tensor.to(device) for tensor in pair_indices)
+        pair_total = len(left)
+    adaptive = epochs is None and validation is not None
+    if adaptive:
+        valid_inputs, valid_ratings, valid_targets = (tensor.to(device) for tensor in validation)
+        valid_targets = valid_targets.flatten().float()
+    if isinstance(epochs, (list, tuple)):
+        target_epochs = [int(value) for value in epochs]
+        planned_epochs = max(target_epochs)
+    else:
+        planned = DEFAULT_REGRESSOR_EPOCHS if epochs is None else int(epochs)
+        target_epochs = [planned] * member_count
+        planned_epochs = planned
+
+    def forward_batch(xb, rb, *, training):
+        codes = F.one_hot(rb, len(RATINGS)).to(xb.dtype)
+        base = torch.cat((xb, codes), dim=1).unsqueeze(0).expand(member_count, -1, -1)
+        h = torch.cat((base, rating_w[:, rb, :]), dim=2)
+        h = F.layer_norm(h, (h.shape[-1],))
+        for i in range(num_layers - 1):
+            h = F.gelu(torch.bmm(h, layer_ws[i]) + layer_bs[i])
+            if dropout > 0:
+                h = F.dropout(h, p=dropout, training=training)
+        return torch.sigmoid(torch.bmm(h, layer_ws[-1]) + layer_bs[-1]).squeeze(-1)
+
+    def snapshot_member(m):
+        return (
+            rating_w.detach()[m].clone(),
+            [w.detach()[m].clone() for w in layer_ws],
+            [b.detach()[m].clone() for b in layer_bs],
+        )
+
+    best_mae = [math.inf] * member_count
+    best_epoch = [0] * member_count
+    best_states = [None] * member_count
+    for epoch in range(1, planned_epochs + 1):
+        loss_sum = torch.zeros((), device=device) if REPORT_TRAINING_LOSS and series is not None else None
+        batches = torch.randperm(len(inputs), generator=generator).to(device).split(batch_size)
+        num_batches = len(batches)
+        pair_order = torch.randperm(pair_total, generator=generator).to(device) if use_pairs else None
+        for batch_index, batch in enumerate(batches):
+            selected = None
+            if use_pairs:
+                start = (batch_index * pair_total) // num_batches
+                end = ((batch_index + 1) * pair_total) // num_batches
+                if end > start:
+                    selected = pair_order[start:end]
+            if not has_point_weights and selected is None:
+                continue
+            optimizer.zero_grad(set_to_none=True)
+            indices = batch if selected is None else torch.cat((batch, left[selected], right[selected]))
+            predictions = forward_batch(inputs[indices], ratings[indices], training=True)
+            b_len = len(batch)
+            member_losses = (criterion(predictions[:, :b_len], targets[batch].unsqueeze(0).expand(member_count, -1))
+                             * weights[batch].unsqueeze(0)).mean(dim=1)
+            if selected is not None:
+                count = len(selected)
+                pred_pairs = predictions[:, b_len:]
+                delta_elo = (pred_pairs[:, :count] - pred_pairs[:, count:]) * (2.0 * elo_half_span)
+                bt_targets = outcomes[selected].unsqueeze(0).expand(member_count, -1).to(delta_elo.dtype)
+                bt_losses = F.binary_cross_entropy_with_logits(
+                    delta_elo / ELO_LOGIT_SCALE, bt_targets, reduction="none",
+                ).mean(dim=1)
+                pair_scale = min(1.0, count / b_len) if has_point_weights else 1.0
+                member_losses = member_losses + (pairwise_weight * pair_scale) * bt_losses
+            loss = member_losses.sum()
+            loss.backward()
+            optimizer.step()
+            if loss_sum is not None:
+                loss_sum.add_(member_losses.detach().mean(), alpha=b_len)
+        if loss_sum is not None:
+            report_training_loss(series, "Smooth L1", epoch, loss_sum.item() / len(inputs), planned_epochs)
+        if adaptive:
+            if epoch >= MIN_REGRESSOR_EPOCHS:
+                with torch.inference_mode():
+                    scores = denormalize(forward_batch(valid_inputs, valid_ratings, training=False))
+                    maes = (scores - valid_targets.unsqueeze(0)).abs().mean(dim=1).tolist()
+                for m, mae in enumerate(maes):
+                    if not math.isfinite(mae):
+                        raise ValueError(f"{series}: не удалось получить конечную MAE на валидации.")
+                    if mae < best_mae[m]:
+                        best_mae[m], best_epoch[m] = mae, epoch
+                        best_states[m] = snapshot_member(m)
+                if all(epoch - best_epoch[m] >= REGRESSOR_PATIENCE for m in range(member_count)):
+                    break
+        else:
+            for m in range(member_count):
+                if epoch == target_epochs[m]:
+                    best_states[m] = snapshot_member(m)
+
+    unknown_missing = not (ratings == len(RATINGS) - 1).any()
+    with torch.no_grad():
+        for m, member in enumerate(members):
+            state = best_states[m] if best_states[m] is not None else snapshot_member(m)
+            rw, ws, bs = state
+            member.rating.weight.copy_(rw)
+            for i, linear in enumerate(linears[m]):
+                linear.weight.copy_(ws[i].transpose(0, 1))
+                linear.bias.copy_(bs[i].squeeze(0))
+            if unknown_missing:
+                member.rating.weight[-1].zero_()
+            member.eval()
+    return members, best_epoch if adaptive else target_epochs
+
+
 def fit_regressor_ensemble(
     inputs, ratings, targets, feature_dim, widths=DEFAULT_REGRESSOR_WIDTHS, epochs=None,
     seed=42, device="cpu", lr=DEFAULT_REGRESSOR_LR, *, stage="Итоговая модель",
@@ -373,6 +524,24 @@ def fit_regressor_ensemble(
             train_half_span = elo_half_span_from_scale(train_scale)
         train_data = inputs[train], ratings[train], train_targets
         train_pairs = subset_pairs(pair_indices, train, len(inputs))
+    if fit_regressor_member is _DEFAULT_FIT_REGRESSOR_MEMBER and member_count > 1:
+        batched_options = dict(
+            feature_dim=feature_dim, widths=widths, seed=seed, device=device, lr=lr,
+            member_count=member_count, dropout=dropout, batch_size=batch_size, pairwise_weight=pairwise_weight,
+        )
+        chosen = epochs
+        if tuning:
+            _, chosen = _fit_regressor_ensemble_batched(
+                train_data, epochs=None, series=f"{stage} · подбор эпох", validation=validation,
+                weights=train_weights, pair_indices=train_pairs, elo_half_span=train_half_span, **batched_options,
+            )
+        members, member_epochs = _fit_regressor_ensemble_batched(
+            data, epochs=chosen, series=stage, weights=weights, pair_indices=pair_indices,
+            elo_half_span=elo_half_span, **batched_options,
+        )
+        for index, member in enumerate(members):
+            model.members[index] = member
+        return model.eval(), member_epochs
     member_epochs = []
     for index in range(member_count):
         series = f"{stage} · MLP {index + 1}/{member_count}"
@@ -600,22 +769,23 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
 
     pairs = training_pairs(rows, matches) if pairwise_weight > 0 else None
     groups = rating_groups(rows)
-    folds = grouped_folds(groups, args.seed)
+    folds = grouped_folds(groups, args.seed, fold_count=DEFAULT_REGRESSOR_FOLDS)
     fold_numbers = [None] * len(all_rows)
     oof_scores, oof_tag = torch.empty(n), torch.empty(n)
+    tuned_epochs = epochs
 
-    def fit(groups, stage):
+    def fit(groups, stage, *, target_epochs=None):
         indices = list(chain.from_iterable(groups))
         local_groups = []
         offset = 0
-        if epochs is None:
+        if target_epochs is None:
             for group in groups:
                 local_groups.append(list(range(offset, offset + len(group))))
                 offset += len(group)
         import_progress(f"{stage} · обучение {len(indices)} изображений · {member_count} MLP · {device}")
         local_targets, weights, scale = partition(indices)
         model, member_epochs = fit_regressor_ensemble(
-            inputs[indices], ratings[indices], local_targets, inputs.shape[1] - 2, widths, epochs, args.seed,
+            inputs[indices], ratings[indices], local_targets, inputs.shape[1] - 2, widths, target_epochs, args.seed,
             device, lr, stage=stage, member_count=member_count, dropout=dropout, weights=weights,
             batch_size=batch_size, pair_indices=subset_pairs(pairs, indices, n), pairwise_weight=pairwise_weight,
             elo_half_span=elo_half_span_from_scale(scale), groups=local_groups,
@@ -633,13 +803,15 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
         train = list(chain.from_iterable(folds[:number] + folds[number + 1:]))
         valid = list(chain.from_iterable(fold))
         stage = f"OOF, фолд {number + 1}/{len(folds)}"
-        model, _, _ = fit(train, stage)
+        model, fold_epochs, _ = fit(train, stage, target_epochs=tuned_epochs)
+        if tuned_epochs is None:
+            tuned_epochs = fold_epochs
         oof_scores[valid], oof_tag[valid] = predict(model, valid)
         for i in valid:
             fold_numbers[i] = number + 1
         import_progress(f"✓ {stage} · MAE {float((oof_scores[valid] - targets[valid]).abs().mean()):.3f}")
     # The caller's full-arena scale cannot describe the final training partition.
-    model, member_epochs, elo_scale = fit(groups, "Итоговая модель")
+    model, member_epochs, elo_scale = fit(groups, "Итоговая модель", target_epochs=tuned_epochs)
     final_scores, final_tag = predict(model, slice(None))
     if not torch.isfinite(final_scores).all() or (folds and not torch.isfinite(oof_scores).all()):
         raise ValueError("Не удалось получить конечные прогнозы регрессора импорта.")

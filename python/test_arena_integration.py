@@ -199,7 +199,7 @@ class ArenaIntegrationTest(unittest.TestCase):
                 args = train.call_args.args[0]
                 expected = (None, .0002, (256, 256)) if architecture == "regressor" else (40, .00015, (32, 32))
                 self.assertEqual((args.epochs, args.lr, args.hidden_widths), expected)
-                self.assertEqual(args.batch_size, 256 if architecture == "regressor" else 32)
+                self.assertEqual(args.batch_size, 512 if architecture == "regressor" else 32)
                 if architecture == "regressor":
                     self.assertEqual((args.played_weight, args.unplayed_weight), (4., 1.))
 
@@ -233,7 +233,7 @@ class ArenaIntegrationTest(unittest.TestCase):
                 self.assertEqual((saved["train_images"], saved["validation_images"]), (4, 0) if offline else (3, 1))
                 self.assertEqual((saved["ensemble_epochs"], saved["learning_rate"], saved["hidden_widths"]), ([1, 1], .001, [5]))
                 self.assertEqual((saved["dropout"], saved["pairwise_weight"], saved["match_weight_alpha"]), (.05, .4, .75))
-                self.assertEqual((saved["batch_size"], saved["played_weight"], saved["unplayed_weight"]), (256, 4., 1.))
+                self.assertEqual((saved["batch_size"], saved["played_weight"], saved["unplayed_weight"]), (512, 4., 1.))
                 self.assertEqual(saved["xy_checkpoint_sha256"], hashlib.sha256(self.xy.read_bytes()).hexdigest())
                 self.assertEqual(saved["import_architecture"], IMPORT_REGRESSOR_ARCH)
                 expected, _ = recompute_arena_ratings(items, matches)

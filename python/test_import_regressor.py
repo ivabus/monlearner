@@ -338,7 +338,7 @@ class ArenaTrainingTest(unittest.TestCase):
         self.assertEqual(saved["ensemble_seeds"], [4, 5])
         self.assertEqual(saved["train_images"], 8)
         self.assertEqual(saved["validation_images"], 2)
-        self.assertEqual(saved["evaluation"]["oof_folds"], 7)
+        self.assertEqual(saved["evaluation"]["oof_folds"], 5)
         self.assertEqual(saved["xy_checkpoint_sha256"], "xy-test")
         self.assertEqual(saved["score_model"], {"encoder": "test"})
         oof = saved["oof_predictions"]
@@ -360,8 +360,8 @@ class ArenaTrainingTest(unittest.TestCase):
         self.assertEqual(set(report), training | {1, 4})
         self.assertEqual(report[5]["oof_fold"], report[6]["oof_fold"])
         self.assertEqual(report[7]["label"], "")
-        self.assertEqual(len(fits), 16)
-        for fold in range(1, 8):
+        self.assertEqual(len(fits), 12)
+        for fold in range(1, 6):
             valid = {i for i in training if report[i]["oof_fold"] == str(fold)}
             self.assertTrue(valid)
             self.assertEqual(fits[2 * fold - 2:2 * fold], [training - valid] * 2)
@@ -426,9 +426,9 @@ class ArenaTrainingTest(unittest.TestCase):
                 train_import_regressor(self.args, self.encoder, {}, object(), items=items, matches=matches,
                                        elo_scale=scale)
             saved = torch.load(self.args.output, weights_only=True)
-            self.assertEqual(len(fits), 2 * (saved["evaluation"]["oof_folds"] + 1))
+            self.assertEqual(len(fits), saved["evaluation"]["oof_folds"] + 2)
             self.assertEqual(saved["rating_mode"], "gallery_only")
-            self.assertEqual(saved["batch_size"], 256)
+            self.assertEqual(saved["batch_size"], 512)
             self.assertEqual((saved["played_weight"], saved["unplayed_weight"], saved["match_weight_alpha"]),
                              (6., .25, 2.))
             return items[0].score, fits, saved
@@ -604,3 +604,26 @@ class ArenaTrainingTest(unittest.TestCase):
             )
         # 10 pairs across 3 epochs = 30 total pair evaluations (not 8 batches * 10 * 3 = 240).
         self.assertEqual(sum(seen_counts), 30)
+
+    def test_batched_ensemble_matches_unpacked_members_and_converges(self):
+        rng = torch.Generator().manual_seed(99)
+        inputs = torch.randn(128, 10, generator=rng)
+        ratings = torch.randint(4, (128,), generator=rng)
+        targets = 6.0 * torch.tanh(0.7 * inputs[:, 0] - 0.5 * inputs[:, 1])
+        left, right = torch.randint(96, (2, 40), generator=rng)
+        pairs = (left, right, (targets[left] > targets[right]).float())
+        model, epochs = fit_regressor_ensemble(
+            inputs[:96], ratings[:96], targets[:96], 8, (32, 16), [8, 12, 10], 42, "cpu", 0.005,
+            member_count=3, dropout=0.0, batch_size=32, pair_indices=pairs, pairwise_weight=0.25,
+            elo_half_span=400.0,
+        )
+        self.assertEqual(epochs, [8, 12, 10])
+        self.assertEqual(len(model.members), 3)
+        for member in model.members:
+            self.assertFalse(member.training)
+            torch.testing.assert_close(member.rating.weight[-1], torch.zeros(4))
+        self.assertFalse(torch.equal(model.members[0].head[1].weight, model.members[1].head[1].weight))
+        preds = model(inputs[96:], ratings[96:])
+        metrics = regression_metrics(preds, targets[96:])
+        self.assertGreater(metrics["spearman"], 0.85)
+        self.assertLess(metrics["mae"], 2.0)

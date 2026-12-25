@@ -390,12 +390,12 @@ def split_groups(groups, fraction, seed):
     return [index for group in partitions for index in group], valid
 
 
-def grouped_folds(groups, seed):
+def grouped_folds(groups, seed, fold_count=OOF_FOLD_COUNT):
     if len(groups) < 2:
         return []
     shuffled = groups.copy()
     random.Random(seed).shuffle(shuffled)
-    folds = [[] for _ in range(min(OOF_FOLD_COUNT, len(groups)))]
+    folds = [[] for _ in range(min(fold_count, len(groups)))]
     sizes = [0] * len(folds)
     for group in sorted(shuffled, key=len, reverse=True):
         fold = min(range(len(folds)), key=sizes.__getitem__)

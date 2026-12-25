@@ -55,7 +55,7 @@ function TrainingJob({kind, title, action, href, review}) {
           <label className="training-epochs" htmlFor="import-batch-size">
             Размер батча
             <Field id="import-batch-size" type="number" min="1" max={Number.MAX_SAFE_INTEGER} step="1"
-              data-batch-size="" placeholder="256" disabled />
+              data-batch-size="" placeholder="512" disabled />
           </label>
         </>}
         {kind === 'import' && <label className="inline-checkbox"><input type="checkbox" data-offline="" disabled /> Офлайн-режим</label>}
