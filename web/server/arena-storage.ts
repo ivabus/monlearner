@@ -1,0 +1,926 @@
+import { statSync } from "node:fs";
+import { basename, join } from "node:path";
+import { checksum, HttpError, identity, PHASH } from "./http.ts";
+import { csv, overwrite, ratingTime } from "./storage.ts";
+
+export const ELO_CENTER = 1500;
+export const ELO_BOOTSTRAP_SCALE = 150;
+export const MIN_ELO_STD = 1e-3;
+export const ELO_LOGIT_SCALE = 400 / Math.LN10;
+export const BT_AUTO_FLUSH_INTERVAL = 25;
+export const BT_PRIOR_STD = 200;
+export const NORM_SIGMA_SPAN = 3;
+export const ARENA_ITEMS_COLUMNS =
+  "md5,image_id,gallery,sha256,phash,rating,label,source,init_elo,elo,score,matches,wins,losses,draws,updated_at";
+export const ARENA_MATCHES_COLUMNS =
+  "match_id,timestamp,left_md5,right_md5,left_image_id,right_image_id,left_gallery,right_gallery,outcome,left_elo_before,right_elo_before,left_elo_after,right_elo_after,k_factor,mode,undone";
+
+export const GALLERIES = ["default", "streaming"] as const;
+export const RATINGS = ["general", "sensitive", "questionable", "explicit", "unknown"] as const;
+export const SOURCES = ["import_dataset", "inbox", "manual"] as const;
+export const OUTCOMES = ["left", "right", "draw"] as const;
+export const RATING_MODES = ["bt-map", "elo-replay"] as const;
+export const MATCH_MODES = ["mixed", "balanced", "random", "explore", "inbox"] as const;
+
+export type ArenaGallery = typeof GALLERIES[number];
+export type ArenaRating = typeof RATINGS[number];
+export type ArenaSource = typeof SOURCES[number];
+export type ArenaOutcome = typeof OUTCOMES[number];
+export type ArenaRatingMode = typeof RATING_MODES[number];
+export type ArenaMatchMode = typeof MATCH_MODES[number];
+export interface EloScale {
+  center: number;
+  std: number;
+  sigma_span: number;
+}
+export interface ArenaItem {
+  md5: string;
+  image_id: string;
+  gallery: ArenaGallery;
+  sha256: string;
+  phash: string;
+  rating: ArenaRating;
+  label: 0 | 1 | null;
+  source: ArenaSource;
+  init_elo: number;
+  elo: number;
+  score: number;
+  matches: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  updated_at: string;
+}
+
+export type ArenaInput =
+  & Omit<
+    ArenaItem,
+    "elo" | "score" | "matches" | "wins" | "losses" | "draws" | "updated_at"
+  >
+  & Partial<Pick<ArenaItem, "elo">>;
+
+export interface ArenaMatch {
+  match_id: string;
+  timestamp: string;
+  left_md5: string;
+  right_md5: string;
+  left_image_id: string;
+  right_image_id: string;
+  left_gallery: ArenaGallery;
+  right_gallery: ArenaGallery;
+  outcome: ArenaOutcome;
+  left_elo_before: number;
+  right_elo_before: number;
+  left_elo_after: number;
+  right_elo_after: number;
+  k_factor: number;
+  mode: ArenaMatchMode;
+  undone: boolean;
+}
+
+export function adaptiveKFactor(matches: number) {
+  return Math.max(16, 48 / Math.sqrt(1 + Math.max(0, matches) / 4));
+}
+
+export function eloExpected(left: number, right: number) {
+  const d = (left - right) / ELO_LOGIT_SCALE;
+  const e = Math.exp(-Math.abs(d));
+  return (d >= 0 ? 1 : e) / (1 + e);
+}
+
+export function outcomeValue(outcome: ArenaOutcome) {
+  return outcome === "left" ? 1 : outcome === "right" ? 0 : 0.5;
+}
+
+function distribution(values: number[]) {
+  const n = values.length;
+  if (!n) return { min: 0, max: 0, median: 0, mean: 0, std: 0 };
+  values.sort((a, b) => a - b);
+  const mean = values.reduce((sum, v) => sum + v, 0) / n;
+  const std = Math.sqrt(values.reduce((sum, v) => sum + (v - mean) ** 2, 0) / n);
+  const median = (values[Math.floor((n - 1) / 2)] + values[Math.floor(n / 2)]) / 2;
+  return { min: values[0], max: values[n - 1], median, mean, std };
+}
+
+function scoreFor(elo: number, scale: EloScale) {
+  return Math.max(-10, Math.min(10, 10 * (elo - scale.center) / (scale.sigma_span * scale.std)));
+}
+
+function eloScale(items: ArenaItem[], sigmaSpan = NORM_SIGMA_SPAN) {
+  if (!Number.isFinite(sigmaSpan) || sigmaSpan <= 0) {
+    throw new HttpError(400, "Проверьте диапазон нормализации Elo.");
+  }
+  const stats = distribution(items.map((item) => item.elo));
+  const center = items.length ? stats.median : ELO_CENTER;
+  const flat = stats.std < MIN_ELO_STD;
+  const std = flat ? ELO_BOOTSTRAP_SCALE : stats.std;
+  return { scale: { center, std, sigma_span: sigmaSpan }, flat };
+}
+
+export function normalizeEloScores(items: ArenaItem[], sigmaSpan = NORM_SIGMA_SPAN): EloScale {
+  const { scale, flat } = eloScale(items, sigmaSpan);
+  for (const item of items) item.score = flat ? 0 : scoreFor(item.elo, scale);
+  return scale;
+}
+
+type Edge = { left: number; right: number; value: number };
+
+function fitBradleyTerry(nodes: ArenaItem[], edges: Edge[], priorStd: number) {
+  const scale = ELO_LOGIT_SCALE, lambda = (scale / priorStd) ** 2;
+  const prior = Float64Array.from(nodes, (item) => item.init_elo / scale);
+  const u = Float64Array.from(nodes, (item) => item.elo / scale);
+  const gradient = new Float64Array(nodes.length), diagonal = new Float64Array(nodes.length);
+  const trial = new Float64Array(nodes.length);
+
+  // The likelihood only sees differences within a component. The Gaussian
+  // prior fixes its mean exactly, even when thousands of edges dominate it.
+  const parent = Int32Array.from(nodes, (_, i) => i);
+  const size = new Int32Array(nodes.length).fill(1);
+  function root(i: number) {
+    while (parent[i] !== i) i = parent[i] = parent[parent[i]];
+    return i;
+  }
+  for (const edge of edges) {
+    let a = root(edge.left), b = root(edge.right);
+    if (a === b) continue;
+    if (size[a] < size[b]) [a, b] = [b, a];
+    parent[b] = a;
+    size[a] += size[b];
+  }
+  for (let i = 0; i < parent.length; i++) parent[i] = root(i);
+  const offsets = new Float64Array(nodes.length);
+  function recenter(x: Float64Array) {
+    offsets.fill(0);
+    for (let i = 0; i < x.length; i++) offsets[parent[i]] += x[i] - prior[i];
+    for (let i = 0; i < x.length; i++) x[i] -= offsets[parent[i]] / size[parent[i]];
+  }
+  recenter(u);
+
+  // Stable negative log likelihood plus the Gaussian prior in logit units.
+  function objective(x: Float64Array, derivatives: boolean) {
+    let loss = 0;
+    for (let i = 0; i < x.length; i++) {
+      const delta = x[i] - prior[i];
+      loss += 0.5 * lambda * delta ** 2;
+      if (derivatives) {
+        gradient[i] = lambda * delta;
+        diagonal[i] = lambda;
+      }
+    }
+    for (const { left, right, value } of edges) {
+      const d = x[left] - x[right];
+      const exp = Math.exp(-Math.abs(d));
+      loss += Math.max(d, 0) - value * d + Math.log1p(exp);
+      if (derivatives) {
+        const p = (d >= 0 ? 1 : exp) / (1 + exp);
+        gradient[left] += p - value;
+        gradient[right] -= p - value;
+        // Bound each edge Hessian by twice its diagonal, as in arena_data.py.
+        const curvature = 2 * p * (1 - p);
+        diagonal[left] += curvature;
+        diagonal[right] += curvature;
+      }
+    }
+    return loss;
+  }
+
+  for (let iteration = 0; iteration < 1000; iteration++) {
+    const loss = objective(u, true);
+    let maxGrad = 0;
+    for (let i = 0; i < u.length; i++) {
+      maxGrad = Math.max(maxGrad, Math.abs(gradient[i]));
+      gradient[i] /= diagonal[i];
+    }
+    let rate = 1;
+    while (rate > 1e-12) {
+      for (let i = 0; i < u.length; i++) trial[i] = u[i] - rate * gradient[i];
+      recenter(trial);
+      if (objective(trial, false) <= loss + 1e-12) break;
+      rate /= 2;
+    }
+    if (rate <= 1e-12) break;
+    let change = 0;
+    for (let i = 0; i < u.length; i++) change = Math.max(change, Math.abs(trial[i] - u[i]));
+    u.set(trial);
+    if (change < 1e-7 && maxGrad < 1e-5) break;
+  }
+  nodes.forEach((item, i) => item.elo = u[i] * scale);
+}
+
+function countOutcome(left: ArenaItem, right: ArenaItem, value: number) {
+  left.matches++;
+  right.matches++;
+  if (value === 0.5) {
+    left.draws++;
+    right.draws++;
+  } else {
+    (value ? left : right).wins++;
+    (value ? right : left).losses++;
+  }
+}
+
+export function validatePrior(priorStd: unknown): asserts priorStd is number {
+  if (
+    typeof priorStd !== "number" || !Number.isFinite(priorStd) || priorStd <= 0 ||
+    !Number.isFinite((ELO_LOGIT_SCALE / priorStd) ** 2)
+  ) {
+    throw new HttpError(400, "Укажите положительное стандартное отклонение априорного рейтинга.");
+  }
+}
+
+export function recomputeArenaRatings(
+  items: ArenaItem[],
+  matches: ArenaMatch[],
+  mode: ArenaRatingMode = "bt-map",
+  priorStd = BT_PRIOR_STD,
+) {
+  validatePrior(priorStd);
+  const byMd5 = new Map<string, ArenaItem>();
+  for (const item of items) {
+    item.matches =
+      item.wins =
+      item.losses =
+      item.draws =
+        0;
+    if (mode === "elo-replay") item.elo = item.init_elo;
+    byMd5.set(item.md5, item);
+  }
+  const nodes: ArenaItem[] = [], edges: Edge[] = [];
+  const indices = new Map<ArenaItem, number>();
+  function index(item: ArenaItem) {
+    if (!indices.has(item)) indices.set(item, nodes.push(item) - 1);
+    return indices.get(item)!;
+  }
+  // Imported journals can be out of order. Equal timestamps retain CSV order.
+  const ordered = mode === "elo-replay"
+    ? matches.toSorted((a, b) => ratingTime(a.timestamp) - ratingTime(b.timestamp))
+    : matches;
+  let activeMatches = 0;
+  for (const match of ordered) {
+    if (match.undone) continue;
+    const left = byMd5.get(match.left_md5), right = byMd5.get(match.right_md5);
+    if (!left || !right) continue;
+    if (left === right) throw new HttpError(409, "В журнале Арены некорректная пара.");
+    const value = outcomeValue(match.outcome);
+    if (mode === "elo-replay") {
+      const delta = value - eloExpected(left.elo, right.elo);
+      left.elo += adaptiveKFactor(left.matches) * delta;
+      right.elo -= adaptiveKFactor(right.matches) * delta;
+    } else {
+      edges.push({ left: index(left), right: index(right), value });
+    }
+    activeMatches++;
+    countOutcome(left, right, value);
+  }
+  if (edges.length) fitBradleyTerry(nodes, edges, priorStd);
+  let activeItems = 0;
+  for (const item of items) {
+    if (item.matches) activeItems++;
+    else item.elo = item.init_elo;
+  }
+  return { scale: normalizeEloScores(items), activeItems, activeMatches };
+}
+
+export function choice<const T extends string>(value: unknown, allowed: readonly T[], field: string): T {
+  if (typeof value !== "string" || !allowed.includes(value as T)) {
+    throw new HttpError(400, `Проверьте поле ${field}.`);
+  }
+  return value as T;
+}
+
+export function arenaMetadata(row: Record<string, unknown>): Omit<ArenaInput, "elo" | "init_elo"> {
+  const sha256 = row.sha256 ?? "", phash = row.phash ?? "";
+  if (
+    typeof sha256 !== "string" || (sha256 && !/^[a-f0-9]{64}$/i.test(sha256)) ||
+    typeof phash !== "string" || (phash && !PHASH.test(phash))
+  ) {
+    throw new HttpError(400, "Проверьте SHA-256 и pHash изображения.");
+  }
+  let label = row.label ?? null;
+  if (label === "") label = null;
+  if (label === "1" || label === "0") label = Number(label);
+  if (label !== null && label !== 0 && label !== 1) throw new HttpError(400, "Проверьте метку импорта.");
+  return {
+    ...identity(row.image_id, row.md5),
+    gallery: choice(row.gallery, GALLERIES, "gallery"),
+    sha256: sha256.toLowerCase(),
+    phash: phash.toLowerCase(),
+    rating: choice(row.rating ?? "unknown", RATINGS, "rating"),
+    label,
+    source: choice(row.source ?? "manual", SOURCES, "source"),
+  };
+}
+
+function numeric(value: string, count = false) {
+  const n = Number(value);
+  if (!value.trim() || !Number.isFinite(n) || (count && (!Number.isSafeInteger(n) || n < 0))) {
+    throw new Error();
+  }
+  return n;
+}
+
+function parseItem(row: Record<string, string>): ArenaItem {
+  return {
+    ...arenaMetadata(row),
+    init_elo: numeric(row.init_elo),
+    elo: numeric(row.elo),
+    score: numeric(row.score),
+    matches: numeric(row.matches, true),
+    wins: numeric(row.wins, true),
+    losses: numeric(row.losses, true),
+    draws: numeric(row.draws, true),
+    updated_at: row.updated_at,
+  };
+}
+
+function parseMatch(row: Record<string, string>): ArenaMatch {
+  const left = identity(row.left_image_id, row.left_md5), right = identity(row.right_image_id, row.right_md5);
+  const undone = row.undone.toLowerCase();
+  if (!row.match_id || left.md5 === right.md5 || !["", "0", "1", "true", "false"].includes(undone)) {
+    throw new Error();
+  }
+  return {
+    match_id: row.match_id,
+    timestamp: row.timestamp,
+    left_md5: left.md5,
+    right_md5: right.md5,
+    left_image_id: left.image_id,
+    right_image_id: right.image_id,
+    left_gallery: choice(row.left_gallery, GALLERIES, "left_gallery"),
+    right_gallery: choice(row.right_gallery, GALLERIES, "right_gallery"),
+    outcome: choice(row.outcome, OUTCOMES, "outcome"),
+    left_elo_before: numeric(row.left_elo_before),
+    right_elo_before: numeric(row.right_elo_before),
+    left_elo_after: numeric(row.left_elo_after),
+    right_elo_after: numeric(row.right_elo_after),
+    k_factor: numeric(row.k_factor),
+    mode: choice(row.mode, MATCH_MODES, "mode"),
+    undone: undone === "1" || undone === "true",
+  };
+}
+
+function revision(path: string) {
+  const s = statSync(path, { bigint: true, throwIfNoEntry: false });
+  return {
+    key: s ? `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}` : "",
+    mtime: s?.mtimeNs ?? 0n,
+    empty: !s?.size,
+  };
+}
+
+class ArenaCsv<T extends object> {
+  private fields: (keyof T)[];
+  private needsSeparator = false;
+  private truncatedTail = false;
+
+  constructor(
+    readonly path: string,
+    private columns: string,
+    private parse: (row: Record<string, string>) => T,
+  ) {
+    this.fields = columns.split(",") as (keyof T)[];
+  }
+
+  read(journal = false): T[] {
+    this.truncatedTail = false;
+    let text = Deno.readTextFileSync(this.path).replace(/^\uFEFF/, "");
+    this.needsSeparator = !/[\r\n]$/.test(text);
+    if (journal && this.needsSeparator) {
+      // Appended records contain no quoted newlines. A process killed in a
+      // short write may leave a prefix of the final record. Keep complete
+      // unterminated CSV records from external writers.
+      const end = Math.max(text.lastIndexOf("\n"), text.lastIndexOf("\r")) + 1;
+      const tail = text.slice(end);
+      if (end && tail.split(",").length < this.fields.length) {
+        text = text.slice(0, end);
+        this.truncatedTail = true;
+        this.needsSeparator = false;
+      }
+    }
+    const [header, ...rows] = csv(text);
+    if (header?.join(",") !== this.columns) {
+      throw new HttpError(500, `Не удалось прочитать заголовок ${basename(this.path)}.`);
+    }
+    return rows.map((cells, i) => {
+      try {
+        if (cells.length !== header.length) throw new Error();
+        return this.parse(Object.fromEntries(header.map((name, j) => [name, cells[j]])));
+      } catch {
+        throw new HttpError(500, `Некорректная строка ${i + 2} в ${basename(this.path)}.`);
+      }
+    });
+  }
+
+  repairTail(rows: T[]) {
+    if (this.truncatedTail) this.write(rows);
+  }
+
+  private line(row: T) {
+    return this.fields.map((key) => {
+      const value = row[key];
+      const field = typeof value === "boolean" ? String(Number(value)) : String(value ?? "");
+      return /[",\r\n]/.test(field) ? `"${field.replaceAll('"', '""')}"` : field;
+    }).join(",");
+  }
+
+  write(rows: T[]) {
+    overwrite(this.path, [this.columns, ...rows.map((row) => this.line(row)), ""].join("\r\n"));
+    this.needsSeparator = this.truncatedTail = false;
+  }
+
+  append(row: T, empty: boolean) {
+    if (empty) return this.write([row]);
+    const line = (this.needsSeparator ? "\r\n" : "") + this.line(row) + "\r\n";
+    const bytes = new TextEncoder().encode(line);
+    using file = Deno.openSync(this.path, { write: true, create: true, append: true });
+    for (let offset = 0; offset < bytes.length;) offset += file.writeSync(bytes.subarray(offset));
+    file.syncSync();
+    this.needsSeparator = false;
+  }
+}
+
+export interface ArenaFilters {
+  source?: ArenaSource | "all";
+  gallery?: ArenaGallery | "all";
+  rating?: ArenaRating | "all";
+  label?: "all" | "1" | "0" | "unlabelled" | 0 | 1;
+}
+
+export function filterItems(items: ArenaItem[], opts: ArenaFilters) {
+  return items.filter((item) =>
+    (!opts.source || opts.source === "all" || item.source === opts.source) &&
+    (!opts.gallery || opts.gallery === "all" || item.gallery === opts.gallery) &&
+    (!opts.rating || opts.rating === "all" || item.rating === opts.rating) &&
+    (opts.label === undefined || opts.label === "all" ||
+      (opts.label === "unlabelled" ? item.label === null : item.label === Number(opts.label)))
+  );
+}
+
+export const SORT_FIELDS = [
+  "elo",
+  "score",
+  "matches",
+  "wins",
+  "losses",
+  "draws",
+  "init_elo",
+  "updated_at",
+] as const;
+
+interface LeaderboardOptions extends ArenaFilters {
+  sort?: typeof SORT_FIELDS[number];
+  order?: "asc" | "desc";
+  offset?: number;
+  limit?: number;
+  page?: number;
+  q?: string;
+}
+
+function changes(item: ArenaItem) {
+  const { md5, elo: elo_before, score: score_before } = item;
+  return () => ({
+    md5,
+    elo_before,
+    elo_after: item.elo,
+    delta_elo: item.elo - elo_before,
+    score_before,
+    score_after: item.score,
+    delta_score: item.score - score_before,
+    matches: item.matches,
+  });
+}
+
+interface Vote {
+  matchId?: string;
+  leftMd5: string;
+  rightMd5: string;
+  outcome: ArenaOutcome;
+  mode: ArenaMatchMode;
+  ratingMode?: ArenaRatingMode;
+  priorStd?: number;
+}
+
+interface ArenaMeta {
+  rating_mode: ArenaRatingMode;
+  prior_std: number;
+  pending_bt_matches: number;
+  last_recomputed_match_id: string | null;
+  updated_at: string;
+}
+
+function readMeta(path: string) {
+  const text = Deno.readTextFileSync(path);
+  try {
+    // Older Web checkpoints recorded the mode but omitted the prior.
+    const meta: Omit<ArenaMeta, "prior_std"> & { prior_std?: number } = JSON.parse(text);
+    if (
+      !meta || !RATING_MODES.includes(meta.rating_mode) ||
+      !Number.isSafeInteger(meta.pending_bt_matches) || meta.pending_bt_matches < 0 ||
+      (meta.last_recomputed_match_id !== null &&
+        (typeof meta.last_recomputed_match_id !== "string" || !meta.last_recomputed_match_id.trim())) ||
+      typeof meta.updated_at !== "string" || !meta.updated_at.trim()
+    ) throw new Error("Некорректная структура файла.");
+    if (meta.prior_std !== undefined) validatePrior(meta.prior_std);
+    else console.warn("В arena-meta.json нет prior_std. Пересчитываю рейтинги со стандартным значением.");
+    return meta;
+  } catch {
+    console.warn("Не удалось прочитать arena-meta.json. Восстанавливаю рейтинги из CSV.");
+    return undefined;
+  }
+}
+
+function localDay(date: Date) {
+  return date.getFullYear() * 10000 + (date.getMonth() + 1) * 100 + date.getDate();
+}
+
+function checkUndo(match: ArenaMatch | undefined, expected?: string) {
+  if (expected !== undefined && match?.match_id !== expected) {
+    throw new HttpError(409, "Последний бой изменился в другой вкладке. Обновите состояние.");
+  }
+}
+
+type Change = ReturnType<ReturnType<typeof changes>>;
+type Recorded = { match: ArenaMatch; left?: Change; right?: Change };
+
+export class ArenaStore {
+  private readonly items: ArenaCsv<ArenaItem>;
+  private readonly matches: ArenaCsv<ArenaMatch>;
+  private readonly lockPath: string;
+  private readonly metaPath: string;
+  private cachedRevision?: ReturnType<ArenaStore["revisions"]>;
+  private itemsCache: ArenaItem[] = [];
+  private matchesCache: ArenaMatch[] = [];
+  private byMd5 = new Map<string, ArenaItem>();
+  private byId = new Map<string, Recorded>();
+  private eloScale = eloScale([]).scale;
+  private pendingBtMatches = 0;
+  private dirtyItems = false;
+  private ratingMode: ArenaRatingMode = "bt-map";
+  private priorStd = BT_PRIOR_STD;
+  private lastRecomputedMatchId: string | null = null;
+  private lastMatch?: ArenaMatch;
+  private activeMatches = 0;
+  private comparedItems = 0;
+  private bySource = { import_dataset: 0, inbox: 0, manual: 0 };
+  private daily = new Map<number, number>();
+
+  constructor(directory: string, readonly autoFlushInterval = BT_AUTO_FLUSH_INTERVAL) {
+    if (!Number.isSafeInteger(autoFlushInterval) || autoFlushInterval < 1) {
+      throw new RangeError("Некорректный интервал пересчёта Арены.");
+    }
+    Deno.mkdirSync(directory, { recursive: true });
+    this.items = new ArenaCsv(join(directory, "arena-items.csv"), ARENA_ITEMS_COLUMNS, parseItem);
+    this.matches = new ArenaCsv(join(directory, "arena-matches.csv"), ARENA_MATCHES_COLUMNS, parseMatch);
+    this.lockPath = join(directory, "arena.lock");
+    this.metaPath = join(directory, "arena-meta.json");
+    using _lock = this.lock();
+  }
+
+  private revisions() {
+    const items = revision(this.items.path), matches = revision(this.matches.path);
+    const meta = revision(this.metaPath);
+    return { items, matches, meta, key: [items.key, matches.key, meta.key].join("|") };
+  }
+
+  // Reads may have to repair a stale checkpoint. Hold one exclusive lock from
+  // revision check through recovery and any subsequent mutation or snapshot.
+  private lock(expectedMatchId?: string) {
+    const file = Deno.openSync(this.lockPath, { create: true, write: true, mode: 0o600 });
+    try {
+      file.lockSync(true);
+      const rev = this.revisions();
+      if (this.cachedRevision?.key !== rev.key) this.reload(rev, expectedMatchId);
+      else checkUndo(this.lastMatch, expectedMatchId);
+      return file;
+    } catch (error) {
+      file.close();
+      throw error;
+    }
+  }
+
+  private reload(rev: ReturnType<ArenaStore["revisions"]>, expectedMatchId?: string) {
+    const matches = rev.matches.empty ? [] : this.matches.read(true);
+    checkUndo(matches.findLast((m) => !m.undone), expectedMatchId);
+    const items = rev.items.key ? this.items.read() : [];
+    const meta = rev.meta.key ? readMeta(this.metaPath) : undefined;
+    const itemsChanged = this.cachedRevision && this.cachedRevision.items.key !== rev.items.key;
+    this.cachedRevision = undefined;
+    this.ratingMode = meta?.rating_mode ?? "bt-map";
+    this.priorStd = meta?.prior_std ?? BT_PRIOR_STD;
+    if (!rev.matches.empty) this.matches.repairTail(matches);
+    this.itemsCache = items;
+    this.matchesCache = matches;
+    this.byMd5 = new Map(items.map((item) => [item.md5, item]));
+    this.byId = new Map(matches.map((match) => [match.match_id, { match }]));
+    this.indexCounters();
+    this.lastRecomputedMatchId = meta?.last_recomputed_match_id ?? null;
+    this.pendingBtMatches = meta?.pending_bt_matches ?? 0;
+    const recorded = items.reduce((n, item) => n + item.matches, 0) / 2;
+    // A Python checkpoint may replace the items while the journal has a newer
+    // mtime. Still detect edits to the journal alone, even with unchanged IDs.
+    const newerJournal = rev.matches.mtime > rev.items.mtime &&
+      !(meta && (itemsChanged || rev.meta.mtime >= rev.matches.mtime));
+    this.dirtyItems = (!!rev.meta.key && meta?.prior_std === undefined) || this.pendingBtMatches > 0 ||
+      newerJournal ||
+      recorded !== this.activeMatches ||
+      (!!meta && this.lastRecomputedMatchId !== (this.lastMatch?.match_id ?? null));
+    if (this.dirtyItems) {
+      // The journal is durable before the sidecar. Its tail or counts
+      // can reveal an interrupted vote even if the sidecar is still clean.
+      for (const item of items) item.elo = item.init_elo;
+      for (const match of matches) {
+        if (match.undone) continue;
+        for (const md5 of [match.left_md5, match.right_md5]) {
+          const item = this.byMd5.get(md5);
+          if (item && ratingTime(match.timestamp) > ratingTime(item.updated_at)) {
+            item.updated_at = match.timestamp;
+          }
+        }
+      }
+      this.rebuild();
+    } else {
+      this.eloScale = eloScale(items).scale;
+      this.lastRecomputedMatchId = this.lastMatch?.match_id ?? null;
+      this.cachedRevision = this.revisions();
+    }
+  }
+
+  private countMatch(match: ArenaMatch) {
+    this.lastMatch = match;
+    this.activeMatches++;
+    const day = localDay(new Date(ratingTime(match.timestamp)));
+    this.daily.set(day, (this.daily.get(day) ?? 0) + 1);
+  }
+
+  private indexCounters() {
+    this.lastMatch = undefined;
+    this.activeMatches = this.comparedItems = 0;
+    this.bySource = { import_dataset: 0, inbox: 0, manual: 0 };
+    this.daily.clear();
+    for (const item of this.itemsCache) {
+      this.bySource[item.source]++;
+      if (item.matches) this.comparedItems++;
+    }
+    for (const match of this.matchesCache) if (!match.undone) this.countMatch(match);
+  }
+
+  private counters() {
+    return {
+      items_count: this.itemsCache.length,
+      active_matches: this.activeMatches,
+      total_matches: this.matchesCache.length,
+      compared_items: this.comparedItems,
+      by_source: { ...this.bySource },
+      can_undo: !!this.lastMatch,
+      last_match: this.lastMatch ? { ...this.lastMatch } : null,
+      rating_mode: this.ratingMode,
+      prior_std: this.priorStd,
+      today_matches: this.daily.get(localDay(new Date())) ?? 0,
+      daily_goal: 100,
+      pending_bt_matches: this.pendingBtMatches,
+    };
+  }
+
+  private saveMeta() {
+    const meta: ArenaMeta = {
+      rating_mode: this.ratingMode,
+      prior_std: this.priorStd,
+      pending_bt_matches: this.pendingBtMatches,
+      last_recomputed_match_id: this.lastRecomputedMatchId,
+      updated_at: new Date().toISOString(),
+    };
+    overwrite(this.metaPath, JSON.stringify(meta));
+    this.cachedRevision = this.revisions();
+  }
+
+  private rebuild(mode = this.ratingMode, priorStd = this.priorStd) {
+    this.cachedRevision = undefined;
+    const result = recomputeArenaRatings(this.itemsCache, this.matchesCache, mode, priorStd);
+    this.items.write(this.itemsCache);
+    this.eloScale = result.scale;
+    this.ratingMode = mode;
+    this.priorStd = priorStd;
+    this.indexCounters();
+    this.lastRecomputedMatchId = this.lastMatch?.match_id ?? null;
+    this.pendingBtMatches = 0;
+    this.dirtyItems = false;
+    this.saveMeta();
+    return result;
+  }
+
+  flush(ratingMode?: ArenaRatingMode, priorStd?: number) {
+    using _lock = this.lock();
+    if (this.dirtyItems || this.pendingBtMatches) this.rebuild(ratingMode, priorStd);
+  }
+
+  readSnapshot() {
+    using _lock = this.lock();
+    return {
+      items: this.itemsCache.map((item) => ({ ...item })),
+      matches: this.matchesCache.map((match) => ({ ...match })),
+    };
+  }
+
+  readItems() {
+    using _lock = this.lock();
+    return this.itemsCache.map((item) => ({ ...item }));
+  }
+  readMatches() {
+    using _lock = this.lock();
+    return this.matchesCache.map((match) => ({ ...match }));
+  }
+
+  private voteResult({ match, left, right }: Recorded) {
+    // Older CSV rows only store Elo. Project those historical endpoints onto
+    // the current scale on a retry after a restart.
+    const change = (md5: string, before: number, after: number) => {
+      const score_before = scoreFor(before, this.eloScale), score_after = scoreFor(after, this.eloScale);
+      return {
+        md5,
+        elo_before: before,
+        elo_after: after,
+        delta_elo: after - before,
+        score_before,
+        score_after,
+        delta_score: score_after - score_before,
+        matches: this.byMd5.get(md5)?.matches ?? 0,
+      };
+    };
+    return {
+      match: { ...match },
+      left: left ? { ...left } : change(match.left_md5, match.left_elo_before, match.left_elo_after),
+      right: right ? { ...right } : change(match.right_md5, match.right_elo_before, match.right_elo_after),
+      state: this.counters(),
+    };
+  }
+
+  recordVote({ leftMd5, rightMd5, outcome, mode, ratingMode, priorStd, matchId }: Vote) {
+    using _lock = this.lock();
+    leftMd5 = checksum(leftMd5);
+    rightMd5 = checksum(rightMd5);
+    if (matchId !== undefined) {
+      if (!/^[a-zA-Z0-9_-]{1,64}$/.test(matchId)) throw new HttpError(400, "Проверьте поле match_id.");
+      const existing = this.byId.get(matchId);
+      if (existing) {
+        const { match } = existing;
+        if (match.left_md5 !== leftMd5 || match.right_md5 !== rightMd5 || match.outcome !== outcome) {
+          throw new HttpError(
+            409,
+            "Конфликт идемпотентности: этот match_id уже использован для другого боя.",
+          );
+        }
+        return this.voteResult(existing);
+      }
+    }
+    priorStd ??= this.priorStd;
+    validatePrior(priorStd);
+    if (leftMd5 === rightMd5) throw new HttpError(400, "Нельзя сравнивать изображение с самим собой.");
+    const left = this.byMd5.get(leftMd5), right = this.byMd5.get(rightMd5);
+    if (!left || !right) throw new HttpError(404, "Изображение не найдено в Арене.");
+    const leftChange = changes(left), rightChange = changes(right);
+    const kLeft = adaptiveKFactor(left.matches), kRight = adaptiveKFactor(right.matches);
+    const value = outcomeValue(outcome), delta = value - eloExpected(left.elo, right.elo);
+    const match: ArenaMatch = {
+      match_id: matchId ?? crypto.randomUUID(),
+      timestamp: new Date().toISOString(),
+      left_md5: leftMd5,
+      right_md5: rightMd5,
+      left_image_id: left.image_id,
+      right_image_id: right.image_id,
+      left_gallery: left.gallery,
+      right_gallery: right.gallery,
+      outcome,
+      left_elo_before: left.elo,
+      right_elo_before: right.elo,
+      left_elo_after: left.elo + kLeft * delta,
+      right_elo_after: right.elo - kRight * delta,
+      k_factor: (kLeft + kRight) / 2,
+      mode,
+      undone: false,
+    };
+    // Invalidate first so any I/O failure forces a reload before the next operation.
+    this.cachedRevision = undefined;
+    this.matches.append(match, revision(this.matches.path).empty);
+    this.matchesCache.push(match);
+    this.countMatch(match);
+    this.comparedItems += Number(!left.matches) + Number(!right.matches);
+    countOutcome(left, right, value);
+    left.elo = match.left_elo_after;
+    right.elo = match.right_elo_after;
+    left.score = scoreFor(left.elo, this.eloScale);
+    right.score = scoreFor(right.elo, this.eloScale);
+    left.updated_at = right.updated_at = match.timestamp;
+    const recorded = { match, left: leftChange(), right: rightChange() };
+    this.byId.set(match.match_id, recorded);
+    this.ratingMode = ratingMode ?? this.ratingMode;
+    this.priorStd = priorStd;
+    this.dirtyItems = true;
+    this.pendingBtMatches++;
+    if (this.pendingBtMatches >= this.autoFlushInterval) this.rebuild();
+    else this.saveMeta();
+    return this.voteResult(recorded);
+  }
+
+  undoLastVote(ratingMode?: ArenaRatingMode, priorStd?: number, expectedMatchId?: string) {
+    using _lock = this.lock(expectedMatchId);
+    const match = this.lastMatch;
+    if (!match) throw new HttpError(409, "Нет сравнений для отмены.");
+    validatePrior(priorStd ?? this.priorStd);
+    const left = this.byMd5.get(match.left_md5), right = this.byMd5.get(match.right_md5);
+    if (!left || !right) throw new HttpError(409, "Изображение из сравнения отсутствует в Арене.");
+    const leftChange = changes(left), rightChange = changes(right);
+    this.cachedRevision = undefined;
+    match.undone = true;
+    left.updated_at = right.updated_at = new Date().toISOString();
+    this.matches.write(this.matchesCache);
+    this.rebuild(ratingMode, priorStd);
+    return {
+      undone_match_id: match.match_id,
+      left: leftChange(),
+      right: rightChange(),
+      state: this.counters(),
+    };
+  }
+
+  recompute(mode?: ArenaRatingMode, priorStd?: number) {
+    using _lock = this.lock();
+    const start = performance.now();
+    const result = this.rebuild(mode, priorStd);
+    return {
+      ...result,
+      mode: this.ratingMode,
+      elapsed_ms: performance.now() - start,
+      state: this.counters(),
+    };
+  }
+
+  upsertItems(
+    incoming: ArenaInput[],
+    ratingMode?: ArenaRatingMode,
+    options: boolean | { insertOnly?: boolean; overwrite?: boolean; priorStd?: number } = {},
+  ) {
+    using _lock = this.lock();
+    const { insertOnly, overwrite, priorStd } = typeof options === "boolean"
+      ? { insertOnly: options }
+      : options;
+    const updated_at = new Date().toISOString();
+    let added = 0, updated = 0, skipped = 0;
+    for (const row of incoming) {
+      const { init_elo, elo = init_elo } = row;
+      if (!Number.isFinite(init_elo) || !Number.isFinite(elo)) {
+        throw new HttpError(400, "Некорректный рейтинг Elo.");
+      }
+      const metadata = { ...arenaMetadata(row), init_elo };
+      const previous = this.byMd5.get(metadata.md5);
+      if (previous) {
+        // Import review can rediscover a labelled image under a different
+        // gallery/ID. Only fill a missing pHash unless replacement was requested.
+        const patch = metadata.source === "inbox" && !overwrite
+          ? { phash: previous.phash || metadata.phash }
+          : metadata;
+        if (
+          insertOnly ||
+          Object.entries(patch).every(([key, value]) => previous[key as keyof ArenaItem] === value)
+        ) {
+          skipped++;
+          continue;
+        }
+        this.cachedRevision = undefined;
+        Object.assign(previous, patch, { updated_at });
+        updated++;
+      } else {
+        this.cachedRevision = undefined;
+        const item = { ...metadata, elo, score: 0, matches: 0, wins: 0, losses: 0, draws: 0, updated_at };
+        this.itemsCache.push(item);
+        this.byMd5.set(item.md5, item);
+        added++;
+      }
+    }
+    if (added || updated) this.rebuild(ratingMode, priorStd);
+    return { added, updated, skipped, items: this.itemsCache.length };
+  }
+
+  stats() {
+    using _lock = this.lock();
+    return {
+      ...this.counters(),
+      elo_stats: distribution(this.itemsCache.map((item) => item.elo)),
+      score_stats: distribution(this.itemsCache.map((item) => item.score)),
+    };
+  }
+
+  leaderboard(opts: LeaderboardOptions = {}) {
+    const q = opts.q?.trim().toLowerCase();
+    const rows = filterItems(this.readItems(), opts).filter((item) =>
+      !q || item.image_id.includes(q) || item.md5.includes(q)
+    );
+    const sort = opts.sort ?? "elo", direction = opts.order === "asc" ? 1 : -1;
+    rows.sort((a, b) => {
+      const x = a[sort], y = b[sort];
+      return x === y ? a.md5.localeCompare(b.md5) : direction * (x < y ? -1 : 1);
+    });
+    const limit = Math.max(1, Math.min(200, Math.trunc(opts.limit ?? 50)));
+    const offset = Math.max(0, Math.trunc(opts.offset ?? ((opts.page ?? 1) - 1) * limit));
+    return { total: rows.length, limit, offset, items: rows.slice(offset, offset + limit) };
+  }
+}

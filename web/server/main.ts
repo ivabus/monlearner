@@ -1,0 +1,284 @@
+import { extname, join } from "node:path";
+import { Annotation } from "./annotation.ts";
+import { ArenaStore } from "./arena-storage.ts";
+import { registerArena } from "./arena.ts";
+import { HttpError, json, Router } from "./http.ts";
+import { base64, Inference } from "./inference.ts";
+import { registerMaps } from "./maps.ts";
+import { registerModels } from "./model-routes.ts";
+import { Monbooru } from "./monbooru.ts";
+import { type Options, options, ROOT, STATIC } from "./options.ts";
+import { Predictions } from "./predict.ts";
+import { Recommendations } from "./recommendations.ts";
+import { registerRuntime, RUNTIME_HOST } from "./runtime.ts";
+import { registerSimilar } from "./similar.ts";
+import { DEFAULT_SOURCE, exists, ImportReviews, Ratings, readConfig } from "./storage.ts";
+
+const PAGES = [
+  "index",
+  "similar",
+  "outliers",
+  "import-outliers",
+  "import-review",
+  "arena",
+  "training",
+  "inference",
+];
+const MIME: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+};
+
+async function staticFile(path: string) {
+  try {
+    const filename = join(STATIC, path);
+    const stat = await Deno.stat(filename);
+    const file = await Deno.open(filename, { read: true });
+    return new Response(file.readable, {
+      headers: {
+        "Content-Type": MIME[extname(path)] ?? "application/octet-stream",
+        "Content-Length": String(stat.size),
+        "Cache-Control": "no-cache",
+      },
+    });
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) {
+      throw new HttpError(
+        404,
+        "Файл не найден. Соберите интерфейс командами npm --prefix web ci и deno task --config web/deno.json build.",
+      );
+    }
+    throw error;
+  }
+}
+
+export function resolveMonEmbedDB(
+  settings: Pick<Options, "monembeddbUrl" | "monembeddbSsh" | "noMonembeddb">,
+  sourceUrl: string,
+  envUrl?: string,
+): { url?: string; ssh?: string } {
+  if (settings.noMonembeddb) return {};
+  if (settings.monembeddbUrl) return { url: settings.monembeddbUrl };
+  if (settings.monembeddbSsh) return { ssh: settings.monembeddbSsh };
+  if (envUrl) return { url: envUrl };
+  try {
+    const parsed = new URL(sourceUrl);
+    if (parsed.hostname === RUNTIME_HOST) return { ssh: RUNTIME_HOST };
+    if (
+      (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost") &&
+      parsed.port === "8455"
+    ) {
+      return { url: "http://127.0.0.1:18458" };
+    }
+  } catch { /* Ignore an unparseable URL and leave MonEmbedDB disabled. */ }
+  return {};
+}
+
+export function createApp(settings: Options) {
+  const store = new Ratings(settings.store);
+  store.recoverLegacyEdit();
+  const reviews = new ImportReviews(settings.reviews);
+  const config = readConfig(settings.config);
+  const env = Deno.env.get("MONBOORU_TOKEN");
+  let envMonEmbedDB: string | undefined;
+  try {
+    envMonEmbedDB = Deno.env.get("MONEMBEDDB_URL");
+  } catch { /* Optional when running under restricted --allow-env. */ }
+  const explicit = settings.config || settings.url || env
+    ? {
+      ...DEFAULT_SOURCE,
+      ...config,
+      url: settings.url ?? config.url ?? DEFAULT_SOURCE.url,
+      token: env || config.token || "",
+    }
+    : undefined;
+  const source = () =>
+    (settings.url || settings.forward) && explicit?.token
+      ? explicit
+      : store.config.token
+      ? store.config
+      : explicit?.token
+      ? explicit
+      : store.config;
+  const getMonbooru = () => new Monbooru(source(), settings.galleries, settings.forward);
+  const initialMonEmbedDB = resolveMonEmbedDB(settings, source().url, envMonEmbedDB);
+  const worker = new Inference(ROOT, [
+    "--checkpoint",
+    settings.checkpoint,
+    "--import-checkpoint",
+    settings.importCheckpoint,
+    "--arena-bootstrap",
+    settings.arenaBootstrap,
+    "--cache",
+    settings.cache,
+    "--device",
+    settings.device,
+    ...(settings.weights ? ["--weights", settings.weights] : []),
+    ...(initialMonEmbedDB.url ? ["--monembeddb-url", initialMonEmbedDB.url] : []),
+    ...(initialMonEmbedDB.ssh ? ["--monembeddb-ssh", initialMonEmbedDB.ssh] : []),
+  ]);
+  const annotation = new Annotation(
+    store,
+    settings.galleries,
+    async (md5, sha256, bytes) => {
+      const { xy } = await worker.info();
+      if (xy) {
+        const cached = await worker.predictXY([{ md5, sha256 }], xy.revision, { background: true });
+        if (!cached.values[md5]) {
+          await worker.predictXY(
+            [{ md5, sha256, data: base64(bytes) }],
+            xy.revision,
+            { background: true },
+          );
+        }
+      }
+    },
+    reviews,
+    source,
+    settings.forward,
+    (url) => {
+      void worker.configureMonEmbedDB(resolveMonEmbedDB(settings, url, envMonEmbedDB));
+    },
+  );
+  const predictions = new Predictions(
+    worker,
+    getMonbooru,
+    () => annotation.source(),
+  );
+  const recommendations = new Recommendations(
+    getMonbooru,
+    predictions,
+    reviews,
+    settings.report,
+    settings.importCheckpoint,
+    settings.importReportOverride,
+  );
+  recommendations.startOperations();
+  const router = new Router();
+  annotation.register(router);
+  recommendations.register(router);
+  const arenaStore = new ArenaStore(settings.arenaDir);
+  const stopArena = registerArena(router, {
+    store: arenaStore,
+    arenaDir: settings.arenaDir,
+    getMonbooru,
+    scoreBootstrap: async (items, signal) =>
+      (await worker.predictArenaInit(items, settings.arenaBootstrap, { signal })).values,
+    bootstrapCheckpointPath: settings.arenaBootstrap,
+    checkpointPath: settings.checkpoint,
+    cacheDir: settings.cache,
+    device: settings.device,
+    weights: settings.weights,
+    monembeddb: () => resolveMonEmbedDB(settings, source().url, envMonEmbedDB),
+    monbooruForward: settings.forward,
+    reportPath: settings.report,
+    importDataset: settings.importDataset,
+  });
+  registerMaps(router, annotation, recommendations, predictions);
+  registerSimilar(router, annotation, recommendations, worker);
+  registerModels(router, worker, getMonbooru, () => annotation.source());
+  const stopRuntime = registerRuntime(router, settings, store, worker, source, envMonEmbedDB);
+  for (const page of PAGES) {
+    router.get(
+      page === "index" ? "/" : `/${page}`,
+      () => staticFile(`${page}.html`),
+    );
+  }
+  router.get("/static/:file+", ({ params }) => {
+    if (
+      !/^(?:gravity\/(?:fonts\/)?)?[a-z0-9._-]+\.(?:css|js|woff2?)$/.test(
+        params.file,
+      )
+    ) throw new HttpError(404, "Файл не найден.");
+    return staticFile(params.file);
+  });
+  return {
+    async fetch(request: Request) {
+      let response: Response;
+      const url = new URL(request.url);
+      try {
+        const host = request.headers.get("host") ?? url.host;
+        if (!/^(?:127\.0\.0\.1|localhost)(?::\d+)?$/i.test(host)) {
+          throw new HttpError(400, "Недопустимый адрес сервера.");
+        }
+        const fetchSite = request.headers.get("sec-fetch-site");
+        if (
+          fetchSite && fetchSite !== "same-origin" && fetchSite !== "none" &&
+          (url.pathname.startsWith("/api/") ||
+            (request.method !== "GET" && request.method !== "HEAD"))
+        ) {
+          throw new HttpError(403, "Запрос с другого сайта отклонён.");
+        }
+        const origin = request.headers.get("origin");
+        if (
+          origin && request.method !== "GET" && request.method !== "HEAD" &&
+          origin !== `http://${host}`
+        ) {
+          throw new HttpError(403, "Запрос с другого сайта отклонён.");
+        }
+        response = await router.respond(request);
+      } catch (error) {
+        if (request.signal.aborted) {
+          response = new Response(null, { status: 499 });
+        } else if (error instanceof HttpError) {
+          response = json(
+            { error: error.message, code: error.code },
+            error.status,
+          );
+        } else {
+          console.error(error);
+          response = json({ error: "Не удалось выполнить запрос." }, 500);
+        }
+      }
+      const headers = response.headers;
+      headers.set("X-Content-Type-Options", "nosniff");
+      headers.set("X-Frame-Options", "DENY");
+      headers.set("Cross-Origin-Resource-Policy", "same-origin");
+      if (url.pathname.startsWith("/api/") && !headers.has("Cache-Control")) {
+        headers.set("Cache-Control", "no-store");
+      }
+      return response;
+    },
+    async close() {
+      await stopArena();
+      await stopRuntime();
+      await recommendations.close();
+      worker.close();
+      reviews.close();
+    },
+  };
+}
+
+if (import.meta.main) {
+  if (Deno.args.includes("--help")) {
+    console.log(
+      "deno task serve [--port 8766] [--checkpoint PATH] [--device auto|cpu|mps|cuda] [--monbooru-config PATH] [--monbooru-url URL --monbooru-forward-port PORT] [--import-dataset PATH] [--arena-dir PATH]",
+    );
+  } else {
+    const settings = options(Deno.args);
+    if (!exists(join(STATIC, "index.html"))) {
+      console.error(
+        "Соберите интерфейс из web/ командами npm --prefix web ci и deno task --config web/deno.json build.",
+      );
+      Deno.exit(1);
+    }
+    const app = createApp(settings);
+    const server = Deno.serve(
+      { hostname: "127.0.0.1", port: settings.port },
+      app.fetch,
+    );
+    for (const signal of ["SIGINT", "SIGTERM"] as const) {
+      Deno.addSignalListener(signal, () => {
+        void server.shutdown();
+      });
+    }
+    try {
+      await server.finished;
+    } finally {
+      await app.close();
+    }
+  }
+}

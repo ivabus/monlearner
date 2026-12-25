@@ -1,0 +1,32 @@
+[package]
+name = "monlearner-infer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+legacy = []
+v02 = ["legacy"]
+v05 = []
+v06 = []
+metal = ["candle-core/metal", "candle-nn/metal", "dep:objc2-metal"]
+
+[dependencies]
+anyhow = "1"
+candle-core = { version = "0.11.1", features = ["accelerate"] }
+candle-nn = "0.11.1"
+hex = "0.4"
+md-5 = "0.10"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
+jxl-oxide = { version = "0.12.6", default-features = false, features = ["image"] }
+objc2-metal = { version = "0.3.2", optional = true, default-features = false, features = ["MTLDevice"] }
+safetensors = "0.8.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+soundkit-avif = { version = "0.14", default-features = false, features = ["decode"] }
+tiny_http = "0.12"
+ureq = { version = "2.12.1", default-features = false, features = ["json"] }
+
+[profile.release]
+strip = "debuginfo"

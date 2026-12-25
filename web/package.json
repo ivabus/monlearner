@@ -1,0 +1,23 @@
+{
+  "name": "monlearner-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "npm run check && node build.mjs",
+    "check": "tsc -p client/tsconfig.json"
+  },
+  "dependencies": {
+    "@bem-react/classname": "^1.8.0",
+    "@fontsource/inter": "^5.3.0",
+    "@gravity-ui/icons": "^2.24.1",
+    "@gravity-ui/navigation": "^8.0.4",
+    "@gravity-ui/uikit": "^8.3.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.4",
+    "esbuild": "^0.28.2",
+    "typescript": "^6.0.3"
+  }
+}

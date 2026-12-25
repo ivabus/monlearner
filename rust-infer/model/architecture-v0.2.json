@@ -1,0 +1,12 @@
+{
+  "version": "0.2",
+  "head_format": "monlearner.separate-mlp-head.v1",
+  "encoder_signature": "fusion-v1-v1-1.0.31-1f9ed8a2378d65e24bb710ba522ac9fa7be4e036d7aefb4384ce022833926332-9106b0d8d9d02ea90fc3571fffd1557cf444736f695ee40b1e57c856bc3d9494",
+  "backbone": "fusion",
+  "image_size": 224,
+  "blocks": [12],
+  "head_kind": "separate-mlp",
+  "head_inputs": 1536,
+  "head_outputs": 2,
+  "head_hidden": 1024
+}

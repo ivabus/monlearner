@@ -1,0 +1,180 @@
+"""Inference data flow for the checkpoint's encoders and prediction heads."""
+
+import torch
+from torch import nn
+
+from import_model import (
+    CalibratedVisualImportMoE, EmbeddingRatingImportHead, KernelRidgeImportHead, RatingImportHead,
+    StackedVisualImportMoE, VisualImportMoE, build_image_rating, build_import_regressor,
+)
+from import_regressor import ImportRegressorEnsemble
+from model import BACKBONES, FUSION_PRESETS, LEGACY_BLOCKS, SeparateMLPHead, build_score_head
+
+
+def graph_layer(label, detail="", name=None, width=None, sources=()):
+    return {"label": label, "detail": detail, "name": name, "width": width, "sources": sources}
+
+
+def module_layers(head, prefix="", *, shared_score=False, skip_sigmoid=False):
+    width = None
+    result = []
+    for name, module in head.named_children():
+        if isinstance(module, nn.Dropout) or (skip_sigmoid and isinstance(module, nn.Sigmoid)):
+            continue
+        detail = ""
+        if isinstance(module, nn.LayerNorm):
+            width = module.normalized_shape[0]
+        elif isinstance(module, nn.Linear):
+            width = 1 if shared_score and module.out_features == 2 else module.out_features
+            detail = f"{module.in_features} → {width}"
+        shared = "shared." if shared_score and score_layer_shared(False, module) else ""
+        result.append(graph_layer(type(module).__name__, detail, f"{prefix}{shared}{name}", width))
+    return result
+
+
+def score_layers(head, axis, prefix=""):
+    separate = isinstance(head, SeparateMLPHead)
+    if separate:
+        head = getattr(head, axis)
+    return module_layers(head, prefix, shared_score=not separate)
+
+
+def score_layer_shared(separate, module):
+    return not separate and (
+        isinstance(module, nn.LayerNorm) or isinstance(module, nn.GELU)
+        or isinstance(module, nn.Linear) and module.out_features != 2
+    )
+
+
+def regressor_layers(head, prefix=""):
+    return module_layers(head, prefix, skip_sigmoid=True)
+
+
+class ModelGraph:
+    def __init__(self, backbone, size, blocks):
+        self.nodes = []
+        self.add("image", "Изображение", tone="io", detail=f"{size} × {size}")
+        preset = FUSION_PRESETS.get(backbone)
+        dino = BACKBONES[preset.dino_backbone if preset else backbone]
+        dimension = (len(blocks) if blocks else len(LEGACY_BLOCKS) * 2) * dino.token_dim
+        self.add("dino", dino.label, "image", tone="encoder", detail=f"Эмбеддинг · {dimension}")
+        self.features, self.dimension = "dino", dimension
+        if preset:
+            self.add("siglip", preset.label.split(" + ")[1], "image", tone="encoder",
+                     detail=f"Эмбеддинг · {preset.siglip_dim}")
+            self.dimension += preset.siglip_dim
+            self.features = self.add("features", "Объединение", "dino", "siglip", tone="encoder",
+                                     layers=[graph_layer("LayerNorm + Concat", str(self.dimension))])
+
+    def add(self, id, label, *inputs, tone="layer", detail="", layers=()):
+        self.nodes.append({"id": id, "label": label, "inputs": inputs, "tone": tone, "detail": detail, "layers": layers})
+        return id
+
+    def axis(self, head, axis, label):
+        source = self.features
+        group = []
+        stages = []
+        for layer in score_layers(head, axis):
+            if layer["label"] == "Linear" and any(item["label"] == "Linear" for item in group):
+                stages.append(group)
+                group = []
+            group.append(layer)
+        stages.append(group)
+        for index, stage in enumerate(stages):
+            title = "Выходной слой" if index == len(stages) - 1 else f"Скрытый слой {index + 1}"
+            source = self.add(f"axis.{index}", title, source, layers=stage)
+        self.add("output", f"Оценка {axis.upper()}", source, tone="io", detail=label, layers=[
+            graph_layer("Шкала оценки", "−10…+10"),
+        ])
+        return self.nodes
+
+    def import_model(self, head, saved):
+        features, context = self.features, self.features
+        if not isinstance(head, EmbeddingRatingImportHead):
+            scores = [
+                self.add(f"score.{axis}", f"Модель {axis.upper()}", features, tone="encoder",
+                         detail=f"Оценка {axis.upper()}")
+                for axis in ("x", "y")
+            ]
+            context = self.add("context", "Признаки импорта", features, *scores, tone="merge",
+                               layers=[graph_layer("Эмбеддинг + X/Y", name="context", width=self.dimension + 2)])
+
+        if isinstance(head, RatingImportHead):
+            if classifier := saved.get("image_rating"):
+                with torch.device("meta"):
+                    rating_head = build_image_rating(classifier["widths"], self.dimension)
+                rating = self.add("rating", "Классификатор rating", features,
+                                  layers=[*regressor_layers(rating_head, "image_rating."), graph_layer("Argmax")])
+            else:
+                rating = self.add("rating", "Rating", tone="io", detail="Неизвестный класс")
+
+        output_layers = []
+        if isinstance(head, EmbeddingRatingImportHead):
+            source = self.add("classifier", "Классификатор импорта", features, rating,
+                              layers=[graph_layer("Concat + one-hot"), *regressor_layers(head.head, "head.")])
+        elif isinstance(head, KernelRidgeImportHead):
+            source = self.add("kernel", "Ядерная ridge-регрессия", context, rating, layers=[
+                graph_layer("L2-нормализация эмбеддингов + X/Y и one-hot rating"),
+                graph_layer("RBF", f"γ={head.gamma:g} · {len(head.alpha)} опорных примеров"),
+                graph_layer("Взвешенная сумма"),
+            ])
+            output_layers.append(graph_layer("Калибровка Platt"))
+        elif isinstance(head, RatingImportHead):
+            mixture = isinstance(head, VisualImportMoE)
+            members = []
+            for index, member in enumerate(head.members):
+                prefix = f"members.{index}."
+                members.append(self.add(
+                    prefix.rstrip("."), f"{'Эксперт' if mixture else 'Участник'} {index + 1}", context, rating,
+                    layers=[graph_layer("Эмбеддинг rating", "4", f"{prefix}rating", 4, (rating,)),
+                            graph_layer("Concat + one-hot", sources=(context, rating)),
+                            *regressor_layers(member.head, f"{prefix}head.")],
+                ))
+            if isinstance(head, ImportRegressorEnsemble):
+                source = self.add("aggregate", "Ансамбль регрессора", *members, tone="merge",
+                                  layers=[graph_layer("Среднее выходов", str(len(members)))])
+                self.add("output", "Оценка импорта", source, tone="io",
+                         layers=[graph_layer("Шкала оценки", "−10…+10", "output", 1)])
+                return self.nodes
+            if mixture:
+                route = self.add("route", "Маршрутизация", features, tone="merge", layers=[
+                    graph_layer("Сходство с центроидами", str(len(members))),
+                    graph_layer("Top-k", str(head.neighbors)),
+                ])
+                stack_experts = isinstance(head, StackedVisualImportMoE) and head.stack.signal_source == "experts"
+                if stack_experts:
+                    layers = [graph_layer("Сортировка по сходству"), graph_layer("Sigmoid по экспертам")]
+                elif isinstance(head, CalibratedVisualImportMoE):
+                    layers = [graph_layer("Среднее Top-k логитов")]
+                    output_layers.append(graph_layer("Калибровка Platt"))
+                else:
+                    layers = [graph_layer("Взвешенная сумма Top-k")]
+                    if isinstance(head, StackedVisualImportMoE):
+                        layers.append(graph_layer("Sigmoid"))
+                source = self.add("aggregate", "Выходы экспертов", *members, route, tone="merge", layers=layers)
+                if isinstance(head, StackedVisualImportMoE):
+                    inputs = (source, features, rating) if head.stack.use_context else (source,)
+                    source = self.add("stack", "Итоговая MLP", *inputs,
+                                      layers=[graph_layer("Сигналы в −1…+1"),
+                                              *regressor_layers(head.stack.head, "stack.head.")])
+            else:
+                source = self.add("aggregate", "Ансамбль", *members, tone="merge",
+                                  layers=[graph_layer("Среднее логитов", str(len(members)))])
+                if head.platt is not None:
+                    output_layers.append(graph_layer("Калибровка Platt"))
+        else:
+            source = self.add("classifier", "Классификатор импорта", context, layers=regressor_layers(head))
+        self.add("output", "Вероятность импорта", source, tone="io",
+                 layers=[*output_layers, graph_layer("Sigmoid", "0…1", "output", 1)])
+        return self.nodes
+
+
+def model_graphs(kind, saved, backbone, size):
+    score = saved if kind == "xy" else saved["score_model"]
+    with torch.device("meta"):
+        scorer, blocks = build_score_head(score, backbone, size)
+        if kind == "import":
+            regressor = build_import_regressor(saved, BACKBONES[backbone].token_dim)
+    if kind == "xy":
+        return {axis: ModelGraph(backbone, size, blocks).axis(scorer, axis, score["axes"][axis]) for axis in ("x", "y")}
+    return {"import": ModelGraph(backbone, size, blocks).import_model(regressor, saved)}

@@ -1,0 +1,1269 @@
+"""Import Danbooru posts into monbooru's streaming gallery."""
+
+import argparse
+import asyncio
+import base64
+from collections import Counter
+from contextlib import aclosing, closing, contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+import fcntl
+import hashlib
+from http.client import IncompleteRead
+import json
+import logging
+from math import isfinite
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+from ssl import SSLError
+import tempfile
+import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from uuid import uuid4
+
+ROOT = Path(__file__).resolve().parent.parent
+DANBOORU = "https://danbooru.donmai.us"
+GALLERY = "streaming"
+REJECTED_RETENTION = timedelta(days=2)
+RECOMMENDED_RETENTION = timedelta(days=5)
+STREAMING_TAG = "meta:streaming"
+RETENTION_TAGS = {"train", "import", "no_import", "train_import", "validation"}
+MODEL_ARCHITECTURE = "0.3"  # X/Y weights and rescore history are shared across import heads.
+SCORER_MODES = {MODEL_ARCHITECTURE: "classification", "0.5": "classification", "0.6": "regression"}
+VIA = f"monlearner-v{MODEL_ARCHITECTURE}"
+MAX_POSTS = 200
+MONBOORU_PAGE_LIMIT = 200
+MAX_CACHE_BATCH = 512
+IMPORT_INTERVAL = 15 * 60
+MAX_FILE = 64 * 1024 * 1024
+MAX_RETRY_ATTEMPTS = 12
+TERMINAL_CDN_STATUSES = frozenset({403, 404, 410, 451})
+IMAGE_EXTENSIONS = {"avif", "bmp", "gif", "jpeg", "jpg", "jxl", "png", "tiff", "webp"}
+VIDEO_EXTENSIONS = {"mp4", "webm"}
+CATEGORIES = ("general", "artist", "copyright", "character", "meta")
+MODEL_CATEGORIES = ("style", "quality")
+RATINGS = {"g": "general", "s": "sensitive", "q": "questionable", "e": "explicit"}
+LOG = logging.getLogger("monbooru-streaming")
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+HTTP = build_opener(NoRedirect())
+SCORER_HTTP = build_opener(ProxyHandler({}), NoRedirect())
+
+
+class SkipPost(Exception):
+    """The post has no original this importer can evaluate."""
+
+
+class RetryPost(Exception):
+    """A per-post failure that can be retried in a later cycle."""
+
+
+def get_json(request, *, timeout=30, opener=HTTP):
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            data = response.read(16 * 1024 * 1024 + 1)
+            if len(data) > 16 * 1024 * 1024:
+                raise ValueError("JSON response exceeds 16 MiB")
+            if response.status == 204:
+                return response.status, None
+            return response.status, json.loads(data)
+    except HTTPError as error:
+        code = None
+        with error:
+            try:
+                payload = json.loads(error.read(4096))
+                message, code = payload.get("error", error.reason), payload.get("code")
+            except (ValueError, AttributeError, OSError, IncompleteRead):
+                message = error.reason
+        failure = HTTPError(error.url, error.code, message, error.headers, None)
+        failure.api_code = code
+        raise failure from None
+
+
+def retry_read(read, *args):
+    for delay in (0.5, 2, None):
+        try:
+            return read(*args)
+        except (URLError, TimeoutError, ConnectionError, SSLError, IncompleteRead) as error:
+            if isinstance(error, HTTPError):
+                error.close()
+                if error.code not in (408, 500, 502, 503, 504):
+                    raise
+            if delay is None:
+                raise
+            time.sleep(delay)
+
+
+def danbooru_posts(cursor, limit, headers):
+    params = {"limit": limit}
+    if cursor:
+        params["tags"] = f"id:>{cursor} order:id_asc"
+    _, posts = retry_read(get_json, Request(f"{DANBOORU}/posts.json?{urlencode(params)}", headers=headers))
+    if not isinstance(posts, list) or len(posts) > limit:
+        raise ValueError("unexpected Danbooru posts.json response")
+    ids = [post["id"] for post in posts]
+    if any(type(post_id) is not int or post_id <= cursor for post_id in ids):
+        raise ValueError("Danbooru returned a post outside the requested ID range")
+    if len(set(ids)) != len(ids) or (cursor and ids != sorted(ids)):
+        raise ValueError("Danbooru did not return unique IDs in ascending order")
+    return sorted(posts, key=lambda post: post["id"])
+
+
+class State:
+    def __init__(self, db, scope):
+        self.db = db
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS cursor (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                scope TEXT NOT NULL,
+                last_id INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS retention_cursor (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                after_id INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS pending (
+                id INTEGER PRIMARY KEY,
+                post TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                retry_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS rescore_pending (
+                id INTEGER PRIMARY KEY,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                retry_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS rescore_progress (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                revision TEXT NOT NULL,
+                after_id INTEGER NOT NULL,
+                through_id INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS model_assets (
+                path TEXT PRIMARY KEY,
+                stamp TEXT NOT NULL,
+                sha256 TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS scorer_revisions (
+                device TEXT NOT NULL,
+                rating_digest TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                PRIMARY KEY (device, rating_digest)
+            );
+        """)
+        with db:
+            db.execute("INSERT OR IGNORE INTO cursor VALUES (1, ?, 0)", (scope,))
+            saved_scope, = db.execute("SELECT scope FROM cursor").fetchone()
+            if saved_scope != scope:
+                raise ValueError("state belongs to a different monbooru URL; choose another --state path")
+
+    @property
+    def last_id(self):
+        return self.db.execute("SELECT last_id FROM cursor").fetchone()[0]
+
+    def retention_after(self):
+        row = self.db.execute("SELECT after_id FROM retention_cursor").fetchone()
+        return row[0] if row else 0
+
+    def save_retention_after(self, after):
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO retention_cursor VALUES (1, ?)", (after,))
+
+    def enqueue(self, posts):
+        if posts:
+            with self.db:
+                self.db.executemany("INSERT INTO pending (id, post) VALUES (?, ?)", (
+                    (post["id"], json.dumps(post)) for post in posts
+                ))
+                self.db.execute("UPDATE cursor SET last_id = ?", (posts[-1]["id"],))
+
+    def due(self, now, limit):
+        return [(json.loads(post), attempts) for post, attempts in self.db.execute(
+            "SELECT post, attempts FROM pending WHERE retry_at <= ? ORDER BY id LIMIT ?", (now, limit),
+        )]
+
+    def complete(self, job):
+        table = "rescore_pending" if job.rescore else "pending"
+        with self.db:
+            self.db.execute(f"DELETE FROM {table} WHERE id = ?", (job.id,))
+
+    def retry(self, job):
+        table = "rescore_pending" if job.rescore else "pending"
+        delay = min(300 * 2 ** min(job.attempts, 7), 6 * 3600)
+        with self.db:
+            self.db.execute(f"UPDATE {table} SET attempts = ?, retry_at = ? WHERE id = ?", (
+                job.attempts + 1, int(time.time()) + delay, job.id,
+            ))
+
+    def rescore_progress(self):
+        return self.db.execute("SELECT revision, after_id, through_id FROM rescore_progress").fetchone()
+
+    def start_rescore(self, revision, through_id):
+        with self.db:
+            self.db.execute("DELETE FROM rescore_pending")
+            self.db.execute("INSERT OR REPLACE INTO rescore_progress VALUES (1, ?, 0, ?)", (revision, through_id))
+
+    def enqueue_rescore(self, ids, after_id):
+        with self.db:
+            self.db.executemany("INSERT INTO rescore_pending (id) VALUES (?)", ((item,) for item in ids))
+            self.db.execute("UPDATE rescore_progress SET after_id = ?", (after_id,))
+
+    def due_rescore(self, now, limit):
+        return list(self.db.execute(
+            "SELECT id, attempts FROM rescore_pending WHERE retry_at <= ? ORDER BY id LIMIT ?", (now, limit),
+        ))
+
+    def asset_hash(self, path, stamp):
+        key = str(path.absolute())
+        cached = self.db.execute("SELECT sha256 FROM model_assets WHERE path = ? AND stamp = ?", (key, stamp)).fetchone()
+        if cached:
+            return cached[0]
+        with path.open("rb") as asset:
+            digest = hashlib.file_digest(asset, "sha256").hexdigest()
+        if asset_stamp(path) != stamp:
+            raise RetryPost(f"model asset changed while hashing: {path}")
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO model_assets VALUES (?, ?, ?)", (key, stamp, digest))
+        return digest
+
+    def scorer_fingerprint(self, device, rating):
+        stored = self.db.execute("SELECT fingerprint FROM scorer_revisions WHERE device = ? AND rating_digest = ?",
+                                 (device, rating)).fetchone()
+        return stored[0] if stored else None
+
+    def record_scorer_fingerprint(self, device, rating, fingerprint):
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO scorer_revisions VALUES (?, ?, ?)", (device, rating, fingerprint))
+
+
+def asset_stamp(path):
+    info = path.stat()
+    return json.dumps((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+
+
+@dataclass(frozen=True)
+class ModelRevision:
+    fingerprint: str
+    assets: tuple[tuple[Path, str], ...]
+    scorer_revision: str | None = None
+    batch_limit: int = 1
+    cache_batch_limit: int = 1
+    import_score_mode: str | None = None
+
+    def check(self):
+        for path, stamp in self.assets:
+            if asset_stamp(path) != stamp:
+                raise RuntimeError(f"model asset changed during the cycle: {path}")
+
+
+def local_model_revision(args, state):
+    assets = tuple((path, asset_stamp(path)) for path in (args.binary, args.head))
+    hashes = [state.asset_hash(path, stamp) for path, stamp in assets]
+    digest = hashlib.sha256(":".join(hashes).encode()).hexdigest()
+    return ModelRevision(f"{MODEL_ARCHITECTURE}:{digest}", assets)
+
+
+def scorer_request(args, path, payload=None):
+    headers = {"Authorization": f"Bearer {args.scorer_token}"}
+    body = None
+    if payload is not None:
+        body = json.dumps(payload).encode()
+        headers["Content-Type"] = "application/json"
+    return get_json(Request(args.scorer_url + path, data=body, headers=headers), timeout=80, opener=SCORER_HTTP)[1]
+
+
+def read_head_header(stream):
+    length = int.from_bytes(stream.read(8), "little")
+    if not 0 < length <= 1024 * 1024:
+        raise ValueError(f"Invalid Rust head metadata: {stream.name}")
+    return json.loads(stream.read(length))
+
+
+def rating_signature(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        header = read_head_header(stream)
+        data_start = stream.tell()
+        names = sorted(name for name in header if name.startswith(("x.", "y.", "head.")))
+        if not names:
+            raise ValueError(f"No X/Y tensors in Rust head: {path}")
+        for name in names:
+            start, end = header[name]["data_offsets"]
+            stream.seek(data_start + start)
+            data = stream.read(end - start)
+            if len(data) != end - start:
+                raise ValueError(f"Incomplete X/Y tensor in Rust head: {path}")
+            digest.update(name.encode() + b"\0")
+            digest.update(data)
+    return digest.hexdigest()
+
+
+def model_revision(args, state):
+    if not args.scorer_url:
+        return local_model_revision(args, state)
+    service = scorer_request(args, "/health")
+    architecture = service["architecture"]
+    if architecture not in SCORER_MODES or service["device"] != args.device:
+        raise ValueError("Rust HTTP scorer architecture or device does not match monstream")
+    if architecture == "0.5" and service.get("kernel_ridge") is not True:
+        raise ValueError("Rust HTTP scorer v0.5 has no RBF import head")
+    mode = SCORER_MODES[architecture]
+    if service.get("import_score_mode", "classification") != mode:
+        raise ValueError(f"Rust HTTP scorer v{architecture} requires import_score_mode={mode}")
+    rating = service.get("rating_revision")
+    if not isinstance(rating, str) or not rating:
+        raise ValueError("Rust HTTP scorer did not report a valid rating_revision (import head required)")
+    fingerprint = state.scorer_fingerprint(args.device, rating)
+    if fingerprint is None:
+        if args.binary.is_file() and args.head.is_file() and rating_signature(args.head) == rating:
+            # Switching transport with the same X/Y tensors should not rescore the gallery.
+            fingerprint = local_model_revision(args, state).fingerprint
+        else:
+            digest = hashlib.sha256(f"rating:{args.device}:{rating}".encode()).hexdigest()
+            fingerprint = f"{MODEL_ARCHITECTURE}:{digest}"
+        state.record_scorer_fingerprint(args.device, rating, fingerprint)
+    batch_limit = service.get("batch_limit", 1)
+    if type(batch_limit) is not int or not 1 <= batch_limit <= 8:
+        raise ValueError("invalid Rust HTTP scorer batch limit")
+    cache_batch_limit = service.get("cache_batch_limit", batch_limit)
+    if type(cache_batch_limit) is not int or not batch_limit <= cache_batch_limit <= MAX_CACHE_BATCH:
+        raise ValueError("invalid Rust HTTP scorer cache batch limit")
+    return ModelRevision(fingerprint, (), service["revision"], batch_limit, cache_batch_limit, mode)
+
+
+@contextmanager
+def state_db(path):
+    if path is None:
+        with closing(sqlite3.connect(":memory:")) as db:
+            yield db
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix(path.suffix + ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("PRAGMA journal_mode = WAL")
+            db.execute("PRAGMA synchronous = NORMAL")
+            db.execute("PRAGMA busy_timeout = 5000")
+            yield db
+
+
+def danbooru_tags(post):
+    tags, categorized = [], set()
+    for category in CATEGORIES:
+        for name in post.get(f"tag_string_{category}", "").split():
+            tags.append(f"{category}:{name}")
+            categorized.add(name)
+    tags.extend(f"general:{name}" for name in post.get("tag_string", "").split() if name not in categorized)
+    if rating := RATINGS.get(post.get("rating")):
+        tags.append(f"rating:{rating}")
+    return list(dict.fromkeys(tags))
+
+
+def score_value(value):
+    if not value:
+        return "0"
+    if round(value, 2):
+        return f"{value:.2f}".rstrip("0").rstrip(".")
+    return format(Decimal(str(value)), "f")
+
+
+def model_tags(scores):
+    return [f"{category}:{score_value(value)}" for category, value in zip(MODEL_CATEGORIES, scores, strict=True)]
+
+
+def multipart(fields, path):
+    boundary = uuid4().hex
+    prefix = b"".join(
+        (f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n'
+         f"{value}\r\n").encode()
+        for key, value in fields.items()
+    )
+    prefix += (
+        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{path.name}"\r\n'
+        "Content-Type: application/octet-stream\r\n\r\n"
+    ).encode()
+    suffix = f"\r\n--{boundary}--\r\n".encode()
+
+    def body():
+        yield prefix
+        with path.open("rb") as file:
+            while chunk := file.read(256 * 1024):
+                yield chunk
+        yield suffix
+
+    return body(), {
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+        "Content-Length": str(len(prefix) + path.stat().st_size + len(suffix)),
+    }
+
+
+class Monbooru:
+    def __init__(self, config):
+        settings = json.loads(config.read_text())
+        self.url = settings["url"].rstrip("/")
+        self.headers = {"Authorization": f"Bearer {settings['token']}", "X-Monbooru-Gallery": GALLERY}
+
+    def request(self, path, *, data=None, headers=None, timeout=30, method=None):
+        return get_json(Request(f"{self.url}/api/v1/{path}", data, self.headers | (headers or {}), method=method),
+                        timeout=timeout)
+
+    def write_json(self, path, payload, *, method="POST"):
+        return self.request(path, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"},
+                            method=method)
+
+    def search_images(self, **params):
+        _, response = self.request(f"images/search?{urlencode(params)}")
+        return response["results"]
+
+    def ensure_categories(self):
+        _, categories = self.request("categories")
+        names = {category["name"] for category in categories}
+        for name in (*MODEL_CATEGORIES, "meta"):
+            if name not in names:
+                try:
+                    self.write_json("categories", {"name": name})
+                except HTTPError as error:
+                    if error.code != 409:
+                        raise
+
+    def image_ids(self, *, limit, after=0, through=None):
+        params = {"sort": "id", "order": "desc" if through is None else "asc", "limit": limit}
+        if through is not None:
+            params["q"] = f"id:>{after} id:<={through}"
+        ids = [image["id"] for image in self.search_images(**params)]
+        if (len(ids) > limit or any(type(image_id) is not int or image_id <= after for image_id in ids)
+                or through is not None and (ids != sorted(set(ids)) or any(image_id > through for image_id in ids))):
+            raise ValueError("unexpected image IDs from monbooru")
+        return ids
+
+    def guarded_delete(self, image_id, sha256, *, rejected_before, recommended_before):
+        guard = {
+            "sha256": sha256, "tag_category": "meta", "tag_name": "train",
+            "protected_tag_names": sorted(RETENTION_TAGS - {"train"}),
+            "retention_rejected_before": rejected_before.isoformat(),
+            "retention_recommended_before": recommended_before.isoformat(),
+        }
+        try:
+            self.write_json(f"images/{image_id}/guarded", guard, method="DELETE")
+        except HTTPError as error:
+            code = error.api_code
+            if error.code == 412 and code == "image_protected":
+                return "protected"
+            if error.code == 412 and code == "image_changed":
+                raise RetryPost("image changed since it was checked") from error
+            if error.code == 404 and code == "not_found":
+                return "gone"
+            raise
+        return "deleted"
+
+    def check_retention_api(self):
+        _, spec = self.request("openapi.json")
+        operation = spec.get("paths", {}).get("/images/{id}/guarded", {}).get("delete", {})
+        schema = operation.get("requestBody", {}).get("content", {}).get("application/json", {}).get("schema", {})
+        required = {"protected_tag_names", "retention_rejected_before", "retention_recommended_before"}
+        if not required <= schema.get("properties", {}).keys():
+            raise RetryPost("retention skipped: Monbooru cannot atomically guard tags, age and recommendation")
+
+    def rescore_original(self, job):
+        try:
+            _, image = self.request(f"images/{job.id}")
+            extension = image["file_type"]
+            if image.get("is_missing") or extension not in IMAGE_EXTENSIONS | VIDEO_EXTENSIONS:
+                raise SkipPost("original unavailable or unsupported format")
+            if image["file_size"] > MAX_FILE:
+                raise SkipPost("original exceeds 64 MiB")
+        except HTTPError as error:
+            if error.code == 404:
+                error.close()
+                raise SkipPost("original unavailable") from error
+            raise
+        job.path = job.path.with_suffix(f".{extension}")
+        job.sha256 = image["sha256"]
+        job.md5 = image.get("md5")
+
+    def download_for_rescore(self, job):
+        if job.sha256 is None:
+            self.rescore_original(job)
+        endpoint = f"images/{job.id}"
+        try:
+            request = Request(f"{self.url}/api/v1/{endpoint}/file", headers=self.headers)
+            size, digest = download_file(request, job.path, hashlib.sha256(), terminal_statuses=())
+        except HTTPError as error:
+            if error.code == 404:
+                error.close()
+                raise SkipPost("original unavailable") from error
+            raise
+        if not size or digest != job.sha256:
+            raise RetryPost("original SHA-256 differs from monbooru metadata")
+
+    def rescore(self, job):
+        endpoint = f"images/{job.id}"
+        try:
+            _, current = self.request(endpoint)
+        except HTTPError as error:
+            if error.code == 404:
+                return "gone"
+            raise
+        if current.get("sha256") != job.sha256:
+            raise RetryPost("image changed since inference")
+
+        # X/Y rescoring only updates tags; the import decision governs TTL.
+        wanted = set(model_tags(job.scores))
+        existing = score_forms(current["tags"])
+        if wanted - existing:
+            _, tags = self.write_json(f"{endpoint}/tags", {"tags": sorted(wanted), "via": VIA})
+            existing = score_forms(tags)
+        if wanted - existing:
+            raise RetryPost("monbooru did not accept both new scores")
+        if obsolete := existing - wanted:
+            _, tags = self.write_json(f"{endpoint}/tags", {"tags": sorted(obsolete)}, method="DELETE")
+            if score_forms(tags) != wanted:
+                raise RetryPost("monbooru did not replace the previous scores")
+        return "rescored"
+
+    def upload(self, job):
+        post = job.post
+        fields = {
+            "source": "danbooru",
+            "url": f"{DANBOORU}/posts/{job.id}",
+            "post_id": job.id,
+            "via": VIA,
+            "tags": json.dumps(danbooru_tags(post)),
+            "client_tags": json.dumps([*model_tags(job.scores), STREAMING_TAG]),
+        }
+        for key, target in (("md5", "md5"), ("file_ext", "post_ext"), ("file_size", "post_size"),
+                            ("image_width", "post_width"), ("image_height", "post_height")):
+            if value := post.get(key):
+                fields[target] = value
+        if original := post.get("source"):
+            fields["original"] = original[:2048]
+        if parent := post.get("parent_id"):
+            fields["parent_url"] = f"{DANBOORU}/posts/{parent}"
+        body, headers = multipart(fields, job.path)
+        try:
+            status, response = self.request("images", data=body, headers=headers, timeout=120)
+        except HTTPError as error:
+            if error.code in (413, 415):
+                raise SkipPost(f"monbooru HTTP {error.code}: {error.reason}") from error
+            raise
+        image = response.get("image", response)
+        image_id = image.get("id")
+        if status not in (200, 201) or not image_id:
+            raise RetryPost("monbooru did not confirm the image ID")
+        if warnings := response.get("tag_warnings"):
+            LOG.warning("Post %s, monbooru image %s, tag warnings %s", job.id, image_id, warnings)
+        if rejected := response.get("rejected_tags"):
+            LOG.warning("Post %s, monbooru image %s, rejected tags %s", job.id, image_id, rejected)
+        if not any(
+            tag.get("category") == "meta" and tag.get("name") == "streaming"
+            for tag in image.get("tags", ())
+        ):
+            raise RetryPost(f"monbooru did not confirm {STREAMING_TAG} for image {image_id}")
+        if status == 200:
+            wanted = set(model_tags(job.scores))
+            obsolete = score_forms(image.get("tags", ())) - wanted
+            if obsolete:
+                self.write_json(f"images/{image_id}/tags", {"tags": sorted(obsolete)}, method="DELETE")
+        return image_id, "imported" if status == 201 else "merged"
+
+
+@dataclass
+class Job:
+    post: dict
+    attempts: int
+    path: Path
+    scores: tuple[float, float] | None = None
+    rescore: bool = False
+    sha256: str | None = None
+    md5: str | None = None
+
+    @property
+    def id(self):
+        return self.post["id"]
+
+
+def score_forms(tags):
+    if isinstance(tags, dict):
+        tags = tags["tags"]
+    return {f"{tag['category']}:{tag['name']}" for tag in tags if tag["category"] in MODEL_CATEGORIES}
+
+
+def download_file(request, path, digest, *, terminal_statuses=TERMINAL_CDN_STATUSES):
+    size = 0
+    try:
+        with HTTP.open(request, timeout=30) as response, path.open("wb") as file:
+            while chunk := response.read(256 * 1024):
+                size += len(chunk)
+                if size > MAX_FILE:
+                    raise SkipPost("original exceeds 64 MiB")
+                digest.update(chunk)
+                file.write(chunk)
+    except HTTPError as error:
+        if error.code in terminal_statuses:
+            error.close()
+            raise SkipPost(f"CDN HTTP {error.code}") from None
+        raise
+    return size, digest.hexdigest()
+
+
+def download(job, user_agent):
+    post = job.post
+    if post.get("is_deleted") or not (url := post.get("file_url")):
+        raise SkipPost("original unavailable")
+    extension = post.get("file_ext")
+    if extension not in IMAGE_EXTENSIONS | VIDEO_EXTENSIONS:
+        raise SkipPost(f"unsupported original format {extension!r}")
+    if post.get("file_size", 0) > MAX_FILE:
+        raise SkipPost("original exceeds 64 MiB")
+    host = urlsplit(url)
+    if host.scheme != "https" or not (host.hostname or "").endswith((".donmai.us", ".donmai.moe")):
+        raise RetryPost("unexpected Danbooru original URL")
+
+    job.path = job.path.with_suffix(f".{extension}")
+    request = Request(url, headers={"User-Agent": user_agent, "Referer": f"{DANBOORU}/posts/{job.id}"})
+    size, digest = download_file(request, job.path, hashlib.md5(usedforsecurity=False))
+    if not size or (post.get("file_size") and size != post["file_size"]):
+        raise RetryPost("original size mismatch")
+    if post.get("md5") and digest != post["md5"]:
+        raise RetryPost("original MD5 mismatch")
+
+
+async def video_frame(job, ffmpeg):
+    if not ffmpeg:
+        raise RetryPost("ffmpeg is required to score the first frame of a video")
+    output = job.path.with_suffix(".frame.png")
+    process = await asyncio.create_subprocess_exec(
+        ffmpeg, "-nostdin", "-loglevel", "error", "-i", str(job.path), "-map", "0:v:0",
+        "-frames:v", "1", str(output), stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        _, error = await asyncio.wait_for(process.communicate(), 60)
+    except TimeoutError:
+        if job.attempts >= 2:
+            raise SkipPost("ffmpeg timed out repeatedly") from None
+        raise RetryPost("ffmpeg timed out") from None
+    finally:
+        await stop_process(process)
+    if process.returncode or not output.is_file():
+        raise SkipPost(f"could not decode the first video frame: {error.decode(errors='replace').strip()}")
+    return output
+
+
+async def stop_process(process):
+    if process.returncode is None:
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+        await process.wait()
+
+
+class Predictor:
+    def __init__(self, args, revision):
+        self.args = args
+        self.import_score_mode = revision.import_score_mode if revision else None
+        if not args.scorer_url:
+            self.command = [str(args.binary), "--architecture", args.architecture, "--device", args.device,
+                            "--head", str(args.head), "--stream"]
+            self.import_score_mode = SCORER_MODES[args.architecture]
+        self.ffmpeg = args.ffmpeg
+        self.revision = revision
+        self.batch_limit = revision.batch_limit if args.scorer_url and revision else 1
+        self.cache_batch_limit = revision.cache_batch_limit if args.scorer_url and revision else 1
+        self.process = None
+        self.lock = asyncio.Lock()
+
+    async def predict(self, job):
+        path = job.path
+        frame = None
+        try:
+            if job.path.suffix[1:] in VIDEO_EXTENSIONS:
+                frame = await video_frame(job, self.ffmpeg)
+                path = frame
+            if self.args.scorer_url:
+                digest = job.sha256 if job.rescore and frame is None else None
+                return await self.score_file(path, digest)
+            async with self.lock:
+                return await self.score_file(path)
+        finally:
+            if frame:
+                frame.unlink(missing_ok=True)
+
+    async def score_file(self, path, digest=None):
+        if self.args.scorer_url:
+            try:
+                # HTTP accepts an absolute path on this host.
+                payload = {"file": str(path.absolute())}
+                if digest is not None:
+                    payload["sha256"] = digest
+                answer = await asyncio.to_thread(scorer_request, self.args, "/score", payload)
+            except HTTPError as error:
+                if error.code == 422 and getattr(error, "api_code", None) == "invalid_image":
+                    raise SkipPost(f"Rust inference: {error.reason}") from None
+                raise RetryPost(f"Rust HTTP scorer returned {error.code}") from error
+            except (OSError, IncompleteRead) as error:
+                raise RetryPost("Rust HTTP scorer unavailable") from error
+            if self.revision and answer.get("revision") != self.revision.scorer_revision:
+                raise RetryPost("Rust HTTP scorer model changed during the cycle")
+            if digest is not None and answer.get("sha256") != digest:
+                raise RetryPost("Rust HTTP scorer returned another image digest")
+            return self.read_scores(answer, path.absolute(), self.import_score_mode)
+        starting = self.process is None
+        if starting:
+            if self.revision:
+                self.revision.check()
+            self.process = await asyncio.create_subprocess_exec(
+                *self.command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            )
+        self.process.stdin.write((json.dumps(str(path)) + "\n").encode())
+        try:
+            await self.process.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError) as error:
+            raise RuntimeError("Rust inference closed its input stream") from error
+        try:
+            line = await asyncio.wait_for(self.process.stdout.readline(), 120)
+        except TimeoutError:
+            await self.close()
+            raise RetryPost("Rust inference timed out") from None
+        if not line:
+            raise RuntimeError(f"Rust inference process exited with status {await self.process.wait()}")
+        if starting and self.revision:
+            self.revision.check()
+        return self.read_scores(json.loads(line), path, self.import_score_mode)
+
+    async def request_batch(self, payloads):
+        try:
+            response = await asyncio.to_thread(scorer_request, self.args, "/score-batch", payloads)
+        except HTTPError as error:
+            raise RetryPost(f"Rust HTTP scorer returned {error.code}") from error
+        except (OSError, IncompleteRead) as error:
+            raise RetryPost("Rust HTTP scorer unavailable") from error
+        if self.revision and response.get("revision") != self.revision.scorer_revision:
+            raise RetryPost("Rust HTTP scorer model changed during the cycle")
+        results = response.get("results")
+        if not isinstance(results, list) or len(results) != len(payloads) or not all(isinstance(item, dict) for item in results):
+            raise RetryPost("Rust HTTP scorer returned an invalid batch")
+        return results
+
+    async def predict_batches(self, jobs, monbooru):
+        cache_jobs = [job for job in jobs if job.rescore and job.path.suffix[1:] not in VIDEO_EXTENSIONS]
+        remaining = [job for job in jobs if not job.rescore or job.path.suffix[1:] in VIDEO_EXTENSIONS]
+        if cache_jobs:
+            try:
+                hits = await self.request_batch([
+                    {"sha256": job.sha256, **({"md5": job.md5} if job.md5 else {})}
+                    for job in cache_jobs
+                ])
+            except RetryPost as error:
+                for job in cache_jobs:
+                    yield job, error
+            else:
+                for job, answer in zip(cache_jobs, hits, strict=True):
+                    if answer.get("error"):
+                        yield job, self.batch_scores(answer, None, self.import_score_mode)
+                    elif answer.get("sha256") != job.sha256:
+                        yield job, RetryPost("Rust HTTP scorer returned another image digest")
+                    elif answer.get("cache_miss"):
+                        remaining.append(job)
+                    else:
+                        yield job, self.batch_scores(answer, None, self.import_score_mode)
+
+        # Bound downloads and video-frame extraction even for a large cache lookup.
+        for offset in range(0, len(remaining), self.batch_limit):
+            group = remaining[offset:offset + self.batch_limit]
+            async with aclosing(self.predict_files(group, monbooru)) as results:
+                async for result in results:
+                    yield result
+
+    async def predict_files(self, jobs, monbooru):
+        frames = []
+        try:
+            async def prepare(job):
+                if job.rescore:
+                    await asyncio.to_thread(retry_read, monbooru.download_for_rescore, job)
+                path = job.path
+                if path.suffix[1:] in VIDEO_EXTENSIONS:
+                    path = await video_frame(job, self.ffmpeg)
+                    frames.append(path)
+                payload = {"file": str(path.absolute())}
+                if job.rescore and path == job.path:
+                    payload["sha256"] = job.sha256
+                    if job.md5:
+                        payload["md5"] = job.md5
+                return payload
+
+            prepared = await asyncio.gather(*(prepare(job) for job in jobs), return_exceptions=True)
+            ready = []
+            for job, item in zip(jobs, prepared, strict=True):
+                if isinstance(item, Exception):
+                    yield job, item
+                else:
+                    ready.append((job, item))
+            if ready:
+                try:
+                    scores = await self.request_batch([item for _, item in ready])
+                except RetryPost as error:
+                    for job, _ in ready:
+                        yield job, error
+                else:
+                    for (job, item), answer in zip(ready, scores, strict=True):
+                        if not answer.get("error") and "sha256" in item and item["sha256"] != answer.get("sha256"):
+                            yield job, RetryPost("Rust HTTP scorer returned another image digest")
+                        else:
+                            yield job, self.batch_scores(answer, item["file"], self.import_score_mode)
+        finally:
+            for frame in frames:
+                frame.unlink(missing_ok=True)
+
+    @classmethod
+    def batch_scores(cls, answer, path, expected_mode=None):
+        try:
+            return cls.read_scores(answer, path, expected_mode)
+        except (SkipPost, RetryPost) as error:
+            return error
+        except (RuntimeError, ValueError, KeyError, TypeError) as error:
+            return RetryPost(f"Invalid Rust HTTP scorer response: {error}")
+
+    @staticmethod
+    def read_scores(answer, path, expected_mode=None):
+        if answer.get("file") != (str(path) if path is not None else None):
+            raise RuntimeError("Rust inference returned a result for a different file")
+        if error := answer.get("error"):
+            failure = SkipPost if answer.get("code") == "invalid_image" else RetryPost
+            raise failure(f"Rust inference: {error}")
+        scores = float(answer["x"]), float(answer["y"])
+        if any(not isfinite(value) or not -10 <= value <= 10 for value in scores):
+            raise RuntimeError("Rust inference returned an invalid score")
+        if "import_score" in answer or expected_mode == "regression":
+            mode = answer.get("import_score_mode", expected_mode or "classification")
+            if mode not in ("classification", "regression") or (expected_mode and mode != expected_mode):
+                raise RetryPost("Rust inference returned an unexpected import_score_mode")
+            low, high = (-10, 10) if mode == "regression" else (0, 1)
+            value = answer.get("import_score")
+            if type(value) not in (int, float) or not low <= value <= high:
+                raise RetryPost("Rust inference returned an invalid import_score")
+        return scores
+
+    async def close(self):
+        if self.process:
+            self.process.stdin.close()
+            try:
+                await asyncio.wait_for(self.process.wait(), 2)
+            except TimeoutError:
+                await stop_process(self.process)
+            self.process = None
+
+
+async def pipeline(args, monbooru, state, pending, directory, user_agent, predictor):
+    downloads = asyncio.Queue(maxsize=8)
+    predictions = asyncio.Queue(maxsize=4)
+    uploads = asyncio.Queue(maxsize=4)
+    downloader_count, uploader_count = 4, 2
+    counts = Counter()
+
+    def finish(job, result):
+        job.path.unlink(missing_ok=True)
+        counts[result] += 1
+        state.complete(job)
+
+    async def handle_job(name, job, handle):
+        try:
+            await handle(job)
+        except SkipPost as error:
+            LOG.info("%s %s skipped at %s: %s", "Image" if job.rescore else "Post", job.id, name, error)
+            finish(job, "skipped")
+        except (OSError, IncompleteRead, RetryPost) as error:
+            if job.attempts + 1 >= MAX_RETRY_ATTEMPTS:
+                LOG.warning(
+                    "%s %s exceeded %s retry attempts at %s; skipping: %s",
+                    "Image" if job.rescore else "Post", job.id, MAX_RETRY_ATTEMPTS, name, error,
+                )
+                finish(job, "skipped")
+            else:
+                LOG.warning("%s %s will retry %s: %s", "Image" if job.rescore else "Post", job.id, name, error)
+                job.path.unlink(missing_ok=True)
+                counts["retry"] += 1
+                state.retry(job)
+
+    async def worker(name, queue, handle):
+        while (job := await queue.get()) is not None:
+            await handle_job(name, job, handle)
+
+    async def feed():
+        for item, attempts, rescore in pending:
+            prefix = "monbooru" if rescore else "danbooru"
+            await downloads.put(Job(item, attempts, directory / f"{prefix}-{item['id']}", rescore=rescore))
+        for _ in range(downloader_count):
+            await downloads.put(None)
+
+    async def fetch(job):
+        if job.rescore:
+            read = monbooru.rescore_original if predictor.batch_limit > 1 else monbooru.download_for_rescore
+            await asyncio.to_thread(retry_read, read, job)
+        else:
+            await asyncio.to_thread(retry_read, download, job, user_agent)
+        await predictions.put(job)
+
+    async def fetch_all():
+        async with asyncio.TaskGroup() as group:
+            for _ in range(downloader_count):
+                group.create_task(worker("download", downloads, fetch))
+        await predictions.put(None)
+
+    async def scored(job, result):
+        if isinstance(result, BaseException):
+            raise result
+        job.scores = result
+        await uploads.put(job)
+
+    async def score(job):
+        await scored(job, await predictor.predict(job))
+
+    async def score_batches():
+        ended = False
+        while not ended and (first := await predictions.get()) is not None:
+            jobs = [first]
+            bulk_rescore = first.rescore and predictor.cache_batch_limit > predictor.batch_limit
+            limit = predictor.cache_batch_limit if bulk_rescore else predictor.batch_limit
+            deadline = None if bulk_rescore else asyncio.get_running_loop().time() + 0.02
+            while len(jobs) < limit:
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        job = await predictions.get()
+                except TimeoutError:
+                    break
+                if job is None:
+                    ended = True
+                    break
+                jobs.append(job)
+            async with aclosing(predictor.predict_batches(jobs, monbooru)) as results:
+                async for job, result in results:
+                    await handle_job("predict", job, lambda current: scored(current, result))
+
+    async def score_all():
+        if predictor.batch_limit > 1:
+            await score_batches()
+        else:
+            await worker("predict", predictions, score)
+        for _ in range(uploader_count):
+            await uploads.put(None)
+
+    async def push(job):
+        if job.rescore:
+            result = await asyncio.to_thread(monbooru.rescore, job)
+            LOG.info("Image %s %s, %s", job.id, result, " ".join(model_tags(job.scores)))
+            finish(job, result)
+            return
+        if args.dry_run:
+            LOG.info("Post %s would import with %s and %s source tags", job.id,
+                     " ".join(model_tags(job.scores)), len(danbooru_tags(job.post)))
+            finish(job, "would_import")
+            return
+        image_id, result = await asyncio.to_thread(monbooru.upload, job)
+        LOG.info("Post %s %s as monbooru image %s, %s", job.id, result, image_id,
+                 " ".join(model_tags(job.scores)))
+        finish(job, result)
+
+    async with asyncio.TaskGroup() as group:
+        group.create_task(feed())
+        group.create_task(fetch_all())
+        group.create_task(score_all())
+        for _ in range(uploader_count):
+            group.create_task(worker("upload", uploads, push))
+    return counts
+
+
+async def prepare_rescore(monbooru, state, revision, now, *, force=False):
+    progress = state.rescore_progress()
+    if not force and (progress is None or not progress[0].startswith(f"{MODEL_ARCHITECTURE}:")):
+        state.start_rescore(revision.fingerprint, 0)
+        LOG.info("Recorded architecture %s model %s for new posts", MODEL_ARCHITECTURE, revision.fingerprint[:16])
+        return False
+    if force or progress[0] != revision.fingerprint:
+        newest = await asyncio.to_thread(monbooru.image_ids, limit=1)
+        state.start_rescore(revision.fingerprint, newest[0] if newest else 0)
+        if newest:
+            LOG.info("Model %s, queued rescore through image ID %s", revision.fingerprint[:12], newest[0])
+        return bool(newest)
+    if progress[1] < progress[2] or state.due_rescore(now, 1):
+        return True
+    return False
+
+
+async def queue_rescore(monbooru, state, now, limit):
+    _, after, through = state.rescore_progress()
+    due = state.due_rescore(now, limit)
+    remaining = limit - len(due)
+    if remaining and after < through:
+        new = []
+        while len(new) < remaining and after < through:
+            page_limit = min(MONBOORU_PAGE_LIMIT, remaining - len(new))
+            page = await asyncio.to_thread(monbooru.image_ids, limit=page_limit, after=after, through=through)
+            new.extend(page)
+            after = page[-1] if len(page) == page_limit else through
+        state.enqueue_rescore(new, after)
+        due = state.due_rescore(now, limit)
+    return [({"id": image_id}, attempts, True) for image_id, attempts in due]
+
+
+def cleanup_streaming(monbooru, now):
+    return retention_pass(monbooru, now)[0]
+
+
+def retention_pass(monbooru, now, *, after=0, budget=None):
+    monbooru.check_retention_api()
+    now = datetime.fromtimestamp(now, timezone.utc)
+    rejected_before = now - REJECTED_RETENTION
+    recommended_before = now - RECOMMENDED_RETENTION
+    # Search dates include the whole cutoff day; deletion rechecks the
+    # actual recommendation and exact timestamps inside the transaction.
+    exclude_protected = " ".join(f"-meta:{tag}" for tag in sorted(RETENTION_TAGS))
+
+    def query(after):
+        return " OR ".join(
+            f"id:>{after} recommended:{value} date:<={cutoff.date()} {exclude_protected}"
+            for value, cutoff in (("false", rejected_before), ("true", recommended_before),
+                                  ("maybe", recommended_before))
+        )
+
+    counts = Counter()
+    deadline = None if budget is None else time.monotonic() + budget
+    while images := monbooru.search_images(q=query(after), sort="id", order="asc", limit=50, include_total="false"):
+        ids = [image["id"] for image in images]
+        if len(ids) > 50 or ids != sorted(set(ids)) or ids[0] <= after:
+            raise ValueError("unexpected image IDs from monbooru")
+        candidates = [
+            image for image in images
+            if not any(tag["category"] == "meta" and tag["name"] in RETENTION_TAGS for tag in image["tags"])
+        ]
+        for image in candidates:
+            if deadline is not None and time.monotonic() >= deadline:
+                return counts, after
+            added = datetime.fromisoformat(image["ingested_at"])
+            if added.tzinfo is None:
+                raise ValueError("streaming ingestion time needs a timezone")
+            digest = image["sha256"]
+            if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+                raise ValueError("invalid SHA-256 from the streaming gallery")
+            if added <= rejected_before:
+                result = monbooru.guarded_delete(image["id"], digest, rejected_before=rejected_before,
+                                                 recommended_before=recommended_before)
+                counts[result] += 1
+                if result == "deleted":
+                    LOG.info("Streaming cleanup removed expired image %s", image["id"])
+            after = image["id"]
+        after = ids[-1]
+        if deadline is not None and time.monotonic() >= deadline:
+            return counts, after
+    return counts, 0
+
+
+def danbooru_headers(args):
+    headers = {"User-Agent": f"MonLearner/{MODEL_ARCHITECTURE} (monbooru streaming importer)"}
+    if args.danbooru_config:
+        config = json.loads(args.danbooru_config.read_text())
+        if user_id := config.get("user_id"):
+            headers["User-Agent"] = f"MonLearner/{MODEL_ARCHITECTURE} (user #{int(user_id)})"
+        if key := config.get("api_key"):
+            credentials = f"{config['login']}:{key}".encode()
+            headers["Authorization"] = f"Basic {base64.b64encode(credentials).decode()}"
+    return headers
+
+
+async def process_batch(args, monbooru, state, jobs, user_agent, predictor):
+    with tempfile.TemporaryDirectory(prefix="monbooru-streaming-") as temp:
+        return await pipeline(args, monbooru, state, jobs, Path(temp), user_agent, predictor)
+
+
+async def import_batch(args, monbooru, state, headers, predictor):
+    now = int(time.time())
+    failed = False
+    limit = args.limit if args.limit is not None else MAX_POSTS
+    due = state.due(now, limit)
+    if remaining := limit - len(due):
+        try:
+            posts = await asyncio.to_thread(danbooru_posts, state.last_id, remaining, headers)
+        except (OSError, IncompleteRead, ValueError) as error:
+            LOG.error("Danbooru posts.json failed: %s", error)
+            failed = True
+        else:
+            state.enqueue(posts)
+            LOG.info("Discovered %s posts, last ID %s", len(posts), state.last_id)
+            due = state.due(now, limit)
+    if not due:
+        return Counter(), failed
+    if monbooru:
+        try:
+            await asyncio.to_thread(monbooru.ensure_categories)
+        except (OSError, IncompleteRead, ValueError, KeyError) as error:
+            LOG.error("Import setup failed: %s", error)
+            return Counter(), True
+    jobs = [(post, attempts, False) for post, attempts in due]
+    LOG.info("Queued %d new posts", len(jobs))
+    return await process_batch(args, monbooru, state, jobs, headers["User-Agent"], predictor), failed
+
+
+async def poll_imports(args, monbooru, state, predictor, rescore_done):
+    counts = Counter()
+    failed = False
+    try:
+        headers = danbooru_headers(args)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        LOG.error("Danbooru configuration failed: %s", error)
+        return counts, True
+    while True:
+        next_poll = time.monotonic() + IMPORT_INTERVAL
+        batch, batch_failed = await import_batch(args, monbooru, state, headers, predictor)
+        counts.update(batch)
+        failed |= batch_failed
+        if rescore_done.is_set():
+            return counts, failed
+        try:
+            await asyncio.wait_for(rescore_done.wait(), max(0, next_poll - time.monotonic()))
+        except TimeoutError:
+            continue
+        return counts, failed
+
+
+async def drain_rescore(args, monbooru, state, revision, predictor, rescore_done):
+    counts = Counter()
+    try:
+        if monbooru is None or not await prepare_rescore(
+            monbooru, state, revision, int(time.time()), force=args.rescore,
+        ):
+            return counts, False
+        await asyncio.to_thread(monbooru.ensure_categories)
+        limit = args.limit if args.limit is not None else max(MAX_POSTS, predictor.cache_batch_limit)
+        while jobs := await queue_rescore(monbooru, state, int(time.time()), limit):
+            LOG.info("Queued %d existing images for rescore", len(jobs))
+            counts.update(await process_batch(args, monbooru, state, jobs, "", predictor))
+            _, after, through = state.rescore_progress()
+            LOG.info("Rescore batch completed, cursor %d/%d", after, through)
+        return counts, False
+    except (OSError, IncompleteRead, RetryPost, ValueError, KeyError) as error:
+        LOG.error("Rescore failed: %s", error)
+        return counts, True
+    finally:
+        rescore_done.set()
+
+
+async def run_retention(monbooru, state):
+    if monbooru is None:
+        return False
+    try:
+        cleanup, after = await asyncio.to_thread(
+            retention_pass, monbooru, int(time.time()), after=state.retention_after(), budget=60,
+        )
+        state.save_retention_after(after)
+        LOG.info("Streaming cleanup cursor %d: %s", after, dict(cleanup))
+        return False
+    except (OSError, IncompleteRead, RetryPost, ValueError, KeyError) as error:
+        LOG.error("Streaming cleanup failed: %s", error)
+        return True
+
+
+async def run_streaming(args, monbooru, state, revision):
+    predictor = Predictor(args, revision)
+    rescore_done = asyncio.Event()
+    try:
+        async with asyncio.TaskGroup() as group:
+            rescore = group.create_task(drain_rescore(args, monbooru, state, revision, predictor, rescore_done))
+            imports = group.create_task(poll_imports(args, monbooru, state, predictor, rescore_done))
+            retention = group.create_task(run_retention(monbooru, state))
+    finally:
+        await predictor.close()
+    imports_done, imports_failed = imports.result()
+    rescored, rescore_failed = rescore.result()
+    counts = imports_done + rescored
+    if counts:
+        LOG.info("Cycle completed, %s", ", ".join(f"{key}={value}" for key, value in sorted(counts.items())))
+    return int(imports_failed or rescore_failed or retention.result() or counts["retry"] > 0)
+
+
+def run(args):
+    monbooru = None if args.dry_run else Monbooru(args.monbooru_config)
+    with state_db(None if args.dry_run else args.state) as db:
+        state = State(db, f"{monbooru.url}/{GALLERY}" if monbooru else "dry-run")
+        revision = model_revision(args, state) if monbooru else None
+        LOG.info("Monstream ready; state and scorer revision verified")
+        return asyncio.run(run_streaming(args, monbooru, state, revision))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    dist = ROOT / "rust-infer/dist"
+    parser.add_argument("--monbooru-config", type=Path, default=ROOT.parent / "monscorer/config.json",
+                        help="JSON file with monbooru URL and read/write token")
+    parser.add_argument("--danbooru-config", type=Path, help="JSON with user_id and optional login/api_key")
+    parser.add_argument("--state", type=Path, default=ROOT / ".monlearner/monbooru-streaming.sqlite3")
+    parser.add_argument("--limit", type=int, help="cap import and rescore batches (defaults depend on scorer capability)")
+    parser.add_argument("--binary", type=Path)
+    parser.add_argument("--head", type=Path, default=dist / f"monlearner-head-v{MODEL_ARCHITECTURE}.safetensors")
+    parser.add_argument("--scorer-url", help="Loopback URL of the shared Rust scorer")
+    parser.add_argument("--scorer-token-file", type=Path, help="Bearer token file for the shared Rust scorer")
+    parser.add_argument("--device", choices=("cpu", "metal"), default="cpu")
+    parser.add_argument("--ffmpeg", default=shutil.which("ffmpeg"))
+    parser.add_argument("--dry-run", action="store_true", help="score posts without writing to monbooru or disk state")
+    parser.add_argument("--rescore", action="store_true", help="queue existing streaming images for a one-time rescore")
+    parser.add_argument("--verbose", action="store_true")
+    args = parser.parse_args()
+    if args.limit is not None and not 1 <= args.limit <= MAX_POSTS:
+        parser.error(f"--limit must be between 1 and {MAX_POSTS}")
+    if args.dry_run and args.rescore:
+        parser.error("--dry-run is for new Danbooru posts and cannot be combined with --rescore")
+    try:
+        settings = json.loads(args.monbooru_config.read_text()) if args.monbooru_config.is_file() else {}
+        args.scorer_url = args.scorer_url or settings.get("scorer_url")
+        args.head = args.head.absolute()
+        args.architecture = MODEL_ARCHITECTURE
+        if not args.scorer_url and args.head.is_file():
+            with args.head.open("rb") as stream:
+                args.architecture = read_head_header(stream).get("__metadata__", {}).get("architecture")
+            if args.architecture not in SCORER_MODES:
+                parser.error(f"unsupported Rust head architecture: {args.architecture}")
+        if args.binary is None:
+            suffix = "-metal" if args.device == "metal" else ""
+            args.binary = dist / f"monlearner-v{args.architecture}{suffix}"
+        args.binary = args.binary.absolute()
+        token_path = args.scorer_token_file or settings.get("scorer_token_file")
+        if args.scorer_url:
+            parsed = urlsplit(args.scorer_url)
+            if (parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "::1") or not parsed.port
+                    or parsed.username is not None or parsed.path not in ("", "/") or parsed.query or parsed.fragment):
+                parser.error("--scorer-url must be a loopback HTTP address with a port")
+            if not token_path:
+                parser.error("provide --scorer-token-file with --scorer-url")
+            args.scorer_url = args.scorer_url.rstrip("/")
+            args.scorer_token = Path(token_path).read_text().strip()
+            if len(args.scorer_token) < 32 or not args.scorer_token.isascii() or not args.scorer_token.isalnum():
+                parser.error("invalid shared scorer token")
+        else:
+            for path in (args.binary, args.head):
+                if not path.is_file():
+                    parser.error(f"required Rust inference asset is missing: {path}")
+    except (OSError, ValueError, TypeError) as error:
+        parser.error(str(error))
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")
+    try:
+        return run(args)
+    except BlockingIOError:
+        LOG.info("A previous streaming import is still running")
+        return 0
+    except (OSError, RetryPost, ValueError, KeyError) as error:
+        LOG.error("Streaming import failed: %s", error)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

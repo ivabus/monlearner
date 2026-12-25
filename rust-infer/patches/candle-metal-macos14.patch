@@ -1,0 +1,13 @@
+diff --git a/src/metal/residency_set.rs b/src/metal/residency_set.rs
+--- a/src/metal/residency_set.rs
++++ b/src/metal/residency_set.rs
+@@ -15,6 +15,9 @@ unsafe impl Sync for ResidencySet {}
+ 
+ impl ResidencySet {
+     pub fn new(device: &Device) -> Self {
++        if !objc2::available!(macos = 15, ios = 18) {
++            return ResidencySet { raw: None };
++        }
+         let descriptor = MTLResidencySetDescriptor::new();
+         let raw = device
+             .as_ref()

@@ -1,0 +1,114 @@
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { DEFAULT_GALLERIES } from "./http.ts";
+import { exists } from "./storage.ts";
+
+export const ROOT = fileURLToPath(new URL("../../", import.meta.url));
+export const STATIC = join(ROOT, "web/dist");
+const DEFAULT_CHECKPOINT = join(ROOT, "head.pt");
+const STATE = join(ROOT, ".monlearner");
+const DEFAULT_IMPORT = join(STATE, "import-model.pt");
+const DEFAULT_STORE = exists(join(ROOT, "../monscorer")) ? join(ROOT, "../monscorer") : STATE;
+
+export function options(args: string[]) {
+  const values = new Map<string, string>();
+  const galleries: string[] = [];
+  const allowed = new Set([
+    "--port",
+    "--device",
+    "--weights",
+    "--monbooru-config",
+    "--monbooru-url",
+    "--monbooru-forward-port",
+    "--monembeddb-url",
+    "--monembeddb-ssh",
+    "--gallery",
+    "--cache",
+    "--checkpoint",
+    "--import-checkpoint",
+    "--import-report",
+    "--import-dataset",
+    "--arena-dir",
+    "--ratings-dir",
+    "--reviews-db",
+  ]);
+  let noMonembeddb = false;
+  for (let i = 0; i < args.length;) {
+    const name = args[i];
+    if (name === "--no-monembeddb") {
+      if (noMonembeddb) throw new Error(`Аргумент ${name} указан несколько раз.`);
+      noMonembeddb = true;
+      i += 1;
+      continue;
+    }
+    const value = args[i + 1];
+    if (!allowed.has(name) || !value || value.startsWith("--")) {
+      throw new Error(`Проверьте аргумент ${name}.`);
+    }
+    if (name === "--gallery") galleries.push(value.trim());
+    else if (values.has(name)) {
+      throw new Error(`Аргумент ${name} указан несколько раз.`);
+    } else values.set(name, value);
+    i += 2;
+  }
+  const embedModes = [values.has("--monembeddb-url"), values.has("--monembeddb-ssh"), noMonembeddb].filter(Boolean).length;
+  if (embedModes > 1) {
+    throw new Error("Укажите не более одного флага: --monembeddb-url, --monembeddb-ssh или --no-monembeddb.");
+  }
+  const port = Number(values.get("--port") ?? 8766);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error("Укажите порт от 1 до 65535.");
+  }
+  const device = values.get("--device") ?? "auto";
+  if (!["auto", "mps", "cuda", "cpu"].includes(device)) {
+    throw new Error("Укажите --device auto, mps, cuda или cpu.");
+  }
+  if (galleries.some((gallery) => !gallery || gallery.length > 256)) {
+    throw new Error("Укажите непустое имя каждой галереи.");
+  }
+  let initCwd: string | undefined;
+  try {
+    initCwd = Deno.env.get("INIT_CWD");
+  } catch { /* Optional under restricted --allow-env. */ }
+  const cwd = initCwd ?? Deno.cwd();
+  const path = (flag: string, fallback: string) => resolve(cwd, values.get(flag) ?? fallback);
+  const optionalPath = (flag: string) => values.has(flag) ? resolve(cwd, values.get(flag)!) : undefined;
+  const importCheckpoint = path("--import-checkpoint", DEFAULT_IMPORT);
+  const arenaDir = path("--arena-dir", STATE);
+  const url = values.get("--monbooru-url");
+  const forwardPort = Number(values.get("--monbooru-forward-port"));
+  if (values.has("--monbooru-forward-port") &&
+    (!url || !Number.isInteger(forwardPort) || forwardPort < 1 || forwardPort > 65535 || forwardPort === port)) {
+    throw new Error("Для туннеля укажите --monbooru-url и отдельный --monbooru-forward-port от 1 до 65535.");
+  }
+  return {
+    port,
+    device,
+    galleries: galleries.length ? [...new Set(galleries)] : DEFAULT_GALLERIES,
+    checkpoint: path("--checkpoint", DEFAULT_CHECKPOINT),
+    defaultCheckpoint: DEFAULT_CHECKPOINT,
+    importCheckpoint,
+    arenaDir,
+    arenaBootstrap: join(arenaDir, "arena-bootstrap.pt"),
+    importDataset: optionalPath("--import-dataset"),
+    importReportOverride: values.has("--import-report"),
+    report: path(
+      "--import-report",
+      importCheckpoint === DEFAULT_IMPORT ? join(STATE, "import-validation.csv") : join(
+        dirname(importCheckpoint),
+        basename(importCheckpoint).replace(/\.pt$/, "") + "-validation.csv",
+      ),
+    ),
+    cache: path("--cache", join(STATE, "embeddings")),
+    store: path("--ratings-dir", DEFAULT_STORE),
+    reviews: path("--reviews-db", join(STATE, "dataset.sqlite3")),
+    weights: optionalPath("--weights"),
+    config: optionalPath("--monbooru-config"),
+    url,
+    forward: url && forwardPort ? { source: url.replace(/\/+$/, ""), port: forwardPort } : undefined,
+    monembeddbUrl: values.get("--monembeddb-url"),
+    monembeddbSsh: values.get("--monembeddb-ssh"),
+    noMonembeddb,
+  };
+}
+export type Options = ReturnType<typeof options>;

@@ -1,0 +1,39 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.ruff_cache/
+.pytest_cache/
+
+# Local runtime state, datasets, checkpoints, and exports
+.monlearner/
+.trained/
+/export/
+*.pt
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+*.db
+*.db-wal
+*.db-shm
+
+# Secrets / local env
+.env
+.env.*
+
+# Build outputs
+/dist/
+rust-infer/target/
+rust-infer/dist/
+node_modules/
+web/.build-*/
+/web/dist/
+monembeddb/data/
+monembeddb/target/
+
+# OS / editor junk
+.DS_Store
+._*
+*.swp
+*.swo

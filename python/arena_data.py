@@ -1,0 +1,534 @@
+import csv
+import fcntl
+import json
+import math
+import os
+import re
+import sys
+import tempfile
+import threading
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from pathlib import Path
+from statistics import median
+
+import numpy as np
+
+from import_model import RATINGS
+from train import rating_time
+
+ELO_CENTER = 1500.0
+ELO_BOOTSTRAP_SCALE = 150.0
+ELO_LOGIT_SCALE = 400.0 / math.log(10.0)
+_MAX_LOG_ODDS = math.log(sys.float_info.max)
+BT_PRIOR_STD = 200.0
+BT_MAX_ITER = 1000
+BT_TOL = 1e-7
+MIN_ELO_STD = 1e-3
+NORM_SIGMA_SPAN = 3.0
+ARENA_ITEMS_FILENAME = "arena-items.csv"
+ARENA_MATCHES_FILENAME = "arena-matches.csv"
+ARENA_META_FILENAME = "arena-meta.json"
+ARENA_VALIDATION_FILENAME = "arena-validation.json"
+ARENA_BOOTSTRAP_FILENAME = "arena-bootstrap.pt"
+GALLERIES = ("default", "streaming")
+MATCH_MODES = ("mixed", "balanced", "random", "explore", "inbox")
+ITEM_FIELDS = (
+    "md5", "image_id", "gallery", "sha256", "phash", "rating", "label", "source",
+    "init_elo", "elo", "score", "matches", "wins", "losses", "draws", "updated_at",
+)
+MATCH_FIELDS = (
+    "match_id", "timestamp", "left_md5", "right_md5", "left_image_id", "right_image_id",
+    "left_gallery", "right_gallery", "outcome", "left_elo_before", "right_elo_before",
+    "left_elo_after", "right_elo_after", "k_factor", "mode", "undone",
+)
+
+
+@dataclass(frozen=True)
+class ArenaItem:
+    md5: str
+    image_id: int
+    gallery: str
+    sha256: str = ""
+    phash: str = ""
+    rating: str = "unknown"
+    label: int | None = None
+    source: str = "import_dataset"
+    init_elo: float = ELO_CENTER
+    elo: float = ELO_CENTER
+    score: float = 0.0
+    matches: int = 0
+    wins: int = 0
+    losses: int = 0
+    draws: int = 0
+    updated_at: str = ""
+
+
+@dataclass(frozen=True)
+class ArenaMatch:
+    match_id: str
+    timestamp: str
+    left_md5: str
+    right_md5: str
+    left_image_id: int
+    right_image_id: int
+    left_gallery: str
+    right_gallery: str
+    outcome: str
+    left_elo_before: float = ELO_CENTER
+    right_elo_before: float = ELO_CENTER
+    left_elo_after: float = ELO_CENTER
+    right_elo_after: float = ELO_CENTER
+    k_factor: float = 48.0
+    mode: str = "mixed"
+    undone: bool = False
+
+
+_locks = threading.local()
+
+
+@contextmanager
+def arena_lock(path, *, shared=False):
+    # The sidecar keeps its inode when the CSV is replaced. Closing releases the lock.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    sidecar = path.with_name(path.name + ".lock")
+    key = (os.getpid(), sidecar.resolve())
+    exclusive = getattr(_locks, "exclusive", ())
+    # A recompute can already own arena.lock when reading or publishing a checkpoint.
+    if key in exclusive:
+        yield
+        return
+    with sidecar.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+        if shared:
+            yield
+        else:
+            _locks.exclusive = (*exclusive, key)
+            try:
+                yield
+            finally:
+                _locks.exclusive = exclusive
+
+
+def _identity(row, prefix=""):
+    md5 = row[prefix + "md5"].lower()
+    image_id = row[prefix + "image_id"]
+    gallery = row[prefix + "gallery"]
+    if (not re.fullmatch(r"[0-9a-f]{32}", md5) or not re.fullmatch(r"[0-9]{1,20}", image_id)
+            or not 0 < int(image_id) < 2**63 or gallery not in GALLERIES):
+        raise ValueError
+    return md5, int(image_id), gallery
+
+
+def arena_image_metadata(row):
+    md5, image_id, gallery = _identity(row)
+    sha256, phash = row["sha256"].lower(), row["phash"].lower()
+    if ((sha256 and not re.fullmatch(r"[0-9a-f]{64}", sha256))
+            or (phash and not re.fullmatch(r"[0-9a-f]{16}", phash))
+            or row["label"] not in ("", "0", "1") or row["rating"] not in RATINGS):
+        raise ValueError
+    return dict(md5=md5, image_id=image_id, gallery=gallery, sha256=sha256, phash=phash,
+                rating=row["rating"], label=int(row["label"]) if row["label"] else None)
+
+
+def _item_from_row(row):
+    counts = {name: int(row[name]) for name in ("matches", "wins", "losses", "draws")}
+    if (row["source"] not in ("import_dataset", "inbox", "manual")
+            or any(not 0 <= count < 2**53 for count in counts.values())):
+        raise ValueError
+    return ArenaItem(
+        **arena_image_metadata(row), source=row["source"], init_elo=float(row["init_elo"]), elo=float(row["elo"]),
+        score=float(row["score"]), **counts, updated_at=row["updated_at"],
+    )
+
+
+def _match_from_row(row):
+    left_md5, left_id, left_gallery = _identity(row, "left_")
+    right_md5, right_id, right_gallery = _identity(row, "right_")
+    undone = row["undone"].lower()
+    if (not row["match_id"].strip() or left_md5 == right_md5 or row["mode"] not in MATCH_MODES
+            or undone not in ("0", "1", "false", "true", "")):
+        raise ValueError
+    outcome_value(row["outcome"])
+    return ArenaMatch(
+        row["match_id"], row["timestamp"], left_md5, right_md5, left_id, right_id, left_gallery, right_gallery,
+        row["outcome"], float(row["left_elo_before"]), float(row["right_elo_before"]),
+        float(row["left_elo_after"]), float(row["right_elo_after"]), float(row["k_factor"]),
+        row["mode"], undone in ("1", "true"),
+    )
+
+
+def _read_csv(path, fields, parse):
+    if not path.is_file():
+        return []
+    journal = fields == MATCH_FIELDS
+    rows = []
+    seen = set()
+    with path.open(encoding="utf-8-sig", errors="surrogateescape", newline="") as stream:
+        incomplete_line = None
+
+        def lines():
+            nonlocal incomplete_line
+            for number, line in enumerate(stream, 1):
+                if not line.endswith(("\r", "\n")):
+                    incomplete_line = number
+                # Validate UTF-8 here so a torn multibyte character only fails its own line.
+                if not line.isascii():
+                    line.encode("utf-8")
+                yield line
+
+        reader = csv.reader(lines(), strict=True)
+        try:
+            header = next(reader, None)
+            if journal and header is None:
+                return []
+            if tuple(header or ()) != fields:
+                raise ValueError
+        except (csv.Error, ValueError) as error:
+            raise ValueError(f"Некорректный заголовок CSV {path}.") from error
+        while True:
+            start = reader.line_num + 1
+            try:
+                cells = next(reader, None)
+                if cells is None:
+                    break
+                if not cells:
+                    continue
+                record = parse(dict(zip(fields, cells, strict=True)))
+                if isinstance(record, ArenaItem):
+                    if record.md5 in seen:
+                        raise ValueError
+                    seen.add(record.md5)
+                if any(isinstance(value, float) and not math.isfinite(value) for value in vars(record).values()):
+                    raise ValueError
+            except (csv.Error, TypeError, ValueError) as error:
+                # Never discard a broken earlier record that consumed the tail via an open quote.
+                if journal and start == incomplete_line:
+                    break
+                raise ValueError(f"Некорректная строка {start} в {path}.") from error
+            rows.append(record)
+    return rows
+
+
+@contextmanager
+def _atomic_writer(path):
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            yield stream
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _write_csv(path, fields, rows):
+    with _atomic_writer(path) as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields)
+        writer.writeheader()
+        for row in rows:
+            values = vars(row)
+            if isinstance(row, ArenaMatch):
+                values = dict(values, undone=int(row.undone))
+            writer.writerow(values)
+
+
+def _write_sidecar(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _atomic_writer(path) as stream:
+        data["updated_at"] = datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        json.dump(data, stream, allow_nan=False)
+
+
+def read_arena_meta(path) -> dict | None:
+    try:
+        meta = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(meta, dict) or not meta:
+            return None
+        pending = meta.get("pending_bt_matches", 0)
+        last_id = meta.get("last_recomputed_match_id")
+        if (meta.get("rating_mode", "bt-map") not in ("bt-map", "elo-replay")
+                or type(pending) is not int or not 0 <= pending < 2**53
+                or (last_id is not None and (not isinstance(last_id, str) or not last_id.strip()))):
+            return None
+        _bt_precision(meta.get("prior_std", BT_PRIOR_STD))
+        return meta
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+        return None
+
+
+def write_arena_meta(path, *, rating_mode, prior_std, pending_bt_matches, last_recomputed_match_id):
+    _write_sidecar(path, {
+        "rating_mode": rating_mode,
+        "prior_std": prior_std,
+        "pending_bt_matches": pending_bt_matches,
+        "last_recomputed_match_id": last_recomputed_match_id,
+    })
+
+
+def read_arena_validation(path) -> list[tuple[str, str]]:
+    if not path.is_file():
+        return []
+    data = json.loads(path.read_text(encoding="utf-8"))
+    samples = [(md5, phash) for md5, phash in data.get("validation_samples", [])]
+    covered = {md5 for md5, _ in samples}
+    samples.extend((md5, "") for md5 in data.get("validation_md5s", []) if md5 not in covered)
+    return samples
+
+
+def write_arena_validation(path, samples: list[tuple[str, str]]):
+    _write_sidecar(path, {
+        "validation_md5s": list(dict.fromkeys(md5 for md5, _ in samples)),
+        "validation_samples": list(dict.fromkeys(samples)),
+    })
+
+
+def read_arena_items(path) -> list[ArenaItem]:
+    with arena_lock(path.parent / "arena", shared=True), arena_lock(path, shared=True):
+        return _read_csv(path, ITEM_FIELDS, _item_from_row)
+
+
+def write_arena_items(path, items):
+    with arena_lock(path.parent / "arena"), arena_lock(path):
+        _write_csv(path, ITEM_FIELDS, items)
+
+
+def read_arena_matches(path) -> list[ArenaMatch]:
+    with arena_lock(path.parent / "arena", shared=True), arena_lock(path, shared=True):
+        return _read_csv(path, MATCH_FIELDS, _match_from_row)
+
+
+def _last_active_id(matches):
+    return next((match.match_id for match in reversed(matches) if not match.undone), None)
+
+
+def read_arena_snapshot(items_path, matches_path) -> tuple[list[ArenaItem], list[ArenaMatch]]:
+    with (arena_lock(items_path.parent / "arena", shared=True), arena_lock(items_path, shared=True),
+          arena_lock(matches_path, shared=True)):
+        items = _read_csv(items_path, ITEM_FIELDS, _item_from_row)
+        matches = _read_csv(matches_path, MATCH_FIELDS, _match_from_row)
+        meta = read_arena_meta(items_path.parent / ARENA_META_FILENAME)
+    # A vote reaches the journal before the sidecar and can precede the next CSV flush.
+    settings = meta or {}
+    if (settings.get("pending_bt_matches", 0) > 0
+            or sum(item.matches for item in items) != 2 * sum(not m.undone for m in matches)
+            or (meta is not None and meta.get("last_recomputed_match_id") != _last_active_id(matches))):
+        items, _ = recompute_arena_ratings(
+            items, matches, mode=settings.get("rating_mode", "bt-map"), prior_std=settings.get("prior_std", BT_PRIOR_STD),
+        )
+    return items, matches
+
+
+def _write_checkpoint_locked(items_path, items, matches, mode, prior_std):
+    if mode not in ("bt-map", "elo-replay"):
+        raise ValueError(f"Неизвестный режим пересчёта Elo: {mode}.")
+    _bt_precision(prior_std)
+    _write_csv(items_path, ITEM_FIELDS, items)
+    write_arena_meta(items_path.parent / ARENA_META_FILENAME, rating_mode=mode, prior_std=prior_std,
+                     pending_bt_matches=0, last_recomputed_match_id=_last_active_id(matches))
+
+
+def write_arena_checkpoint(items_path, matches_path, items, matches, *, mode="bt-map", prior_std=BT_PRIOR_STD):
+    with arena_lock(items_path.parent / "arena"), arena_lock(items_path), arena_lock(matches_path, shared=True):
+        _write_checkpoint_locked(items_path, items, matches, mode, prior_std)
+
+
+def write_arena_matches(path, matches):
+    with arena_lock(path.parent / "arena"), arena_lock(path):
+        _write_csv(path, MATCH_FIELDS, matches)
+
+
+def adaptive_k_factor(matches: int) -> float:
+    return max(16.0, 48.0 / math.sqrt(1.0 + max(0, matches) / 4.0))
+
+
+def elo_expected(left_elo: float, right_elo: float) -> float:
+    d = (left_elo - right_elo) / ELO_LOGIT_SCALE
+    # Preserve exact zero when the odds against the left side exceed float64 range.
+    if d < -_MAX_LOG_ODDS:
+        return 0.0
+    e = math.exp(-abs(d))
+    return (1.0 if d >= 0 else e) / (1.0 + e)
+
+
+def outcome_value(outcome: str) -> float:
+    if outcome == "left":
+        return 1.0
+    if outcome == "right":
+        return 0.0
+    if outcome == "draw":
+        return 0.5
+    raise ValueError(f"Неизвестный исход матча: {outcome}.")
+
+
+def normalize_elo_scores(
+    items: list[ArenaItem], *, sigma_span: float = NORM_SIGMA_SPAN,
+) -> tuple[list[ArenaItem], dict[str, float]]:
+    if not math.isfinite(sigma_span) or sigma_span <= 0:
+        raise ValueError("Для нормализации Elo нужен положительный конечный диапазон.")
+    elos = [item.elo for item in items]
+    center = median(elos) if elos else ELO_CENTER
+    mean = math.fsum(elos) / len(elos) if elos else ELO_CENTER
+    centered = [elo - mean for elo in elos]
+    scale = max(map(abs, centered), default=0.0)
+    std = scale * math.sqrt(math.fsum((x / scale) ** 2 for x in centered) / len(elos)) if scale else 0.0
+    if std < MIN_ELO_STD:
+        std = ELO_BOOTSTRAP_SCALE
+        updated = [replace(item, score=0.0) for item in items]
+    else:
+        half_span = sigma_span * std
+        updated = [replace(item, score=max(-10.0, min(10.0, 10.0 * (item.elo - center) / half_span))) for item in items]
+    return updated, {"center": center, "std": std, "sigma_span": sigma_span}
+
+
+def _match_components(n, left, right):
+    parents = list(range(n))
+    sizes = [1] * n
+
+    def root(i):
+        while parents[i] != i:
+            parents[i] = parents[parents[i]]
+            i = parents[i]
+        return i
+
+    for i, j in zip(left, right, strict=True):
+        a, b = root(i), root(j)
+        if a != b:
+            if sizes[a] < sizes[b]:
+                a, b = b, a
+            parents[b] = a
+            sizes[a] += sizes[b]
+    return np.array([root(i) for i in range(n)])
+
+
+def _bt_precision(prior_std):
+    if isinstance(prior_std, bool) or not math.isfinite(prior_std) or prior_std <= 0:
+        raise ValueError("Для BT-MAP требуется конечное стандартное отклонение больше нуля.")
+    ratio = ELO_LOGIT_SCALE / prior_std
+    precision = ratio * ratio
+    if not math.isfinite(precision):
+        raise ValueError("Слишком малое стандартное отклонение для BT-MAP.")
+    return precision
+
+
+def _bt_map(items, matches, prior_std, max_iter=BT_MAX_ITER, tol=BT_TOL):
+    precision = _bt_precision(prior_std)
+    if not matches:
+        return {}
+    active = [item for item in items if item.matches]
+    index = {item.md5: i for i, item in enumerate(active)}
+    left = np.array([index[m.left_md5] for m in matches])
+    right = np.array([index[m.right_md5] for m in matches])
+    targets = np.array([outcome_value(m.outcome) for m in matches])
+    initial = np.array([item.init_elo for item in active]) / ELO_LOGIT_SCALE
+    u = np.array([item.elo for item in active]) / ELO_LOGIT_SCALE
+    component = _match_components(len(u), left, right)
+    sizes = np.bincount(component)[component]
+
+    def recenter(values):
+        # A component-wide shift leaves all pairwise differences unchanged.
+        # Its prior penalty is minimal at zero mean displacement.
+        offsets = np.bincount(component, weights=values - initial)
+        values -= offsets[component] / sizes
+
+    def objective(values):
+        delta = values[left] - values[right]
+        loss = np.logaddexp(0.0, -delta) + (1.0 - targets) * delta
+        return loss.sum() + 0.5 * precision * np.square(values - initial).sum()
+
+    recenter(u)
+    loss = objective(u)
+    for _ in range(max_iter):
+        delta = u[left] - u[right]
+        p = np.exp(-np.logaddexp(0.0, -delta))
+        residual = p - targets
+        weight = 2.0 * p * (1.0 - p)
+        gradient = precision * (u - initial)
+        gradient += np.bincount(left, residual, len(u)) - np.bincount(right, residual, len(u))
+        curvature = precision + np.bincount(left, weight, len(u)) + np.bincount(right, weight, len(u))
+        step = gradient / curvature
+        alpha = 1.0
+        while alpha > 1e-12:
+            candidate = u - alpha * step
+            recenter(candidate)
+            next_loss = objective(candidate)
+            if next_loss <= loss + 1e-12:
+                break
+            alpha *= 0.5
+        else:
+            break
+        change = np.abs(candidate - u).max()
+        u, loss = candidate, next_loss
+        if change < tol and np.abs(gradient).max() < tol * 100:
+            break
+    return dict(zip(index, (u * ELO_LOGIT_SCALE).tolist(), strict=True))
+
+
+def recompute_arena_ratings(
+    items: list[ArenaItem], matches: list[ArenaMatch], *, mode: str = "bt-map", prior_std: float = BT_PRIOR_STD,
+    max_iter: int = BT_MAX_ITER, tol: float = BT_TOL,
+) -> tuple[list[ArenaItem], dict[str, float]]:
+    if mode not in ("bt-map", "elo-replay"):
+        raise ValueError(f"Неизвестный режим пересчёта Elo: {mode}.")
+    by_md5 = {
+        item.md5: replace(item, matches=0, wins=0, losses=0, draws=0,
+                          elo=item.init_elo if mode == "elo-replay" else item.elo)
+        for item in items
+    }
+    active = [m for m in matches if not m.undone and m.left_md5 in by_md5 and m.right_md5 in by_md5]
+    if mode == "elo-replay":
+        active.sort(key=lambda match: rating_time(match.timestamp))
+    for match in active:
+        if match.left_md5 == match.right_md5:
+            raise ValueError(f"В матче {match.match_id} изображение сравнивается с самим собой.")
+        left, right = by_md5[match.left_md5], by_md5[match.right_md5]
+        y = outcome_value(match.outcome)
+        left_elo, right_elo = left.elo, right.elo
+        if mode == "elo-replay":
+            residual = y - elo_expected(left_elo, right_elo)
+            left_elo += adaptive_k_factor(left.matches) * residual
+            right_elo -= adaptive_k_factor(right.matches) * residual
+        for item, elo, value in ((left, left_elo, y), (right, right_elo, 1.0 - y)):
+            by_md5[item.md5] = replace(
+                item, elo=elo, matches=item.matches + 1, wins=item.wins + (value == 1),
+                losses=item.losses + (value == 0), draws=item.draws + (value == 0.5),
+            )
+
+    updated = list(by_md5.values())
+    if mode == "bt-map":
+        ratings = _bt_map(updated, active, prior_std, max_iter, tol)
+        updated = [replace(item, elo=ratings.get(item.md5, item.init_elo)) for item in updated]
+    return normalize_elo_scores(updated)
+
+
+def merge_bootstrap_items(existing_items, new_items, matches, *, mode="bt-map", prior_std=BT_PRIOR_STD):
+    merged = {item.md5: item for item in existing_items}
+    for item in new_items:
+        previous = merged.get(item.md5)
+        merged[item.md5] = replace(item, elo=previous.elo) if previous is not None else item
+    return recompute_arena_ratings(list(merged.values()), matches, mode=mode, prior_std=prior_std)
+
+
+@contextmanager
+def bootstrap_publication(items_path, matches_path, new_items, *, mode=None, prior_std=None):
+    # The web store holds arena.lock across votes and undo. Take it before the CSV sidecars.
+    with arena_lock(items_path.parent / "arena"), arena_lock(items_path), arena_lock(matches_path, shared=True):
+        existing = _read_csv(items_path, ITEM_FIELDS, _item_from_row)
+        matches = _read_csv(matches_path, MATCH_FIELDS, _match_from_row)
+        meta = read_arena_meta(items_path.parent / ARENA_META_FILENAME) or {}
+        if mode is None:
+            mode = meta.get("rating_mode", "bt-map")
+        if prior_std is None:
+            prior_std = meta.get("prior_std", BT_PRIOR_STD)
+        items, scale = merge_bootstrap_items(existing, new_items, matches, mode=mode, prior_std=prior_std)
+        _write_checkpoint_locked(items_path, items, matches, mode, prior_std)
+        yield items, scale
+
+
+def merge_bootstrap_files(items_path, matches_path, new_items, *, mode=None, prior_std=None):
+    with bootstrap_publication(items_path, matches_path, new_items, mode=mode, prior_std=prior_std) as result:
+        return result

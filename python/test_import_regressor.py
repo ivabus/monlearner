@@ -1,0 +1,585 @@
+import csv
+import fcntl
+import hashlib
+import json
+import math
+import sys
+import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+from itertools import combinations
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import perf_counter
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import torch
+
+# Also support running this file as python.test_import_regressor from the project root.
+if __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import arena_data
+from arena_data import ArenaItem, ArenaMatch, recompute_arena_ratings, write_arena_items, write_arena_matches
+from import_model import KIND, RATINGS, ImportImage, build_image_rating, image_rating_model, import_scores
+from import_regressor import (
+    ELO_LOGIT_SCALE,
+    IMPORT_REGRESSOR_ARCH,
+    MIN_REGRESSOR_EPOCHS,
+    REGRESSOR_PATIENCE,
+    ImportRegressorEnsemble,
+    arena_sample_weights,
+    choose_regression_threshold,
+    fit_regressor_ensemble,
+    fit_regressor_member,
+    kendall_tau_b,
+    pairwise_bt_loss,
+    pairwise_match_accuracy,
+    regression_metrics,
+    spearman_rank_correlation,
+    train_import_regressor,
+    training_pairs,
+)
+from import_training import train_import
+from model import denormalize
+
+
+def setUpModule():
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    unittest.addModuleCleanup(torch.set_num_threads, threads)
+
+
+def match(left, right, outcome, undone=False):
+    return SimpleNamespace(left_md5=left, right_md5=right, outcome=outcome, undone=undone)
+
+
+class ImportRegressorTest(unittest.TestCase):
+    def test_ensemble_scores_ratings_and_uncertainty(self):
+        torch.manual_seed(32)
+        model = ImportRegressorEnsemble(6, (16, 8), 3, dropout=.2).eval()
+        inputs = torch.randn(12, 8)
+        unknown = torch.full((12,), len(RATINGS) - 1)
+        torch.testing.assert_close(model(inputs), model(inputs, unknown))
+        model.image_rating = torch.nn.Linear(6, 4)
+        codes = model.image_rating(inputs[:, :-2]).argmax(1)
+        members = torch.stack([member(inputs, codes) for member in model.members])
+        self.assertEqual(members.shape, (3, 12, 1))
+        scores = model(inputs)
+        self.assertEqual(scores.shape, (12, 1))
+        self.assertTrue(((scores > -10) & (scores < 10)).all())
+        normalized = model.normalized_scores(inputs)
+        self.assertTrue(((normalized >= 0) & (normalized <= 1)).all())
+        torch.testing.assert_close(normalized, members.mean(0))
+        torch.testing.assert_close(scores, denormalize(normalized))
+        torch.testing.assert_close(scores, model(inputs, codes))
+        torch.testing.assert_close(model.member_std(inputs), denormalize(members).std(0, unbiased=False))
+        self.assertFalse(torch.equal(scores, model(inputs, unknown)))
+        single = ImportRegressorEnsemble(6, (4,), 1).eval()
+        torch.testing.assert_close(single.member_std(inputs), torch.zeros(12, 1))
+        self.assertFalse(model.members[0].head[0].elementwise_affine)
+        self.assertEqual(model.members[0].head[1].in_features, 8 + len(RATINGS) + 4)
+
+    def test_played_and_unplayed_weights(self):
+        counts = torch.tensor([-1, 0, 1, 10])
+        expected = torch.tensor([1., 1., 4 + 2 * math.log(2), 4 + 2 * math.log(11)], dtype=torch.float64)
+        torch.testing.assert_close(arena_sample_weights(counts), expected)
+        torch.testing.assert_close(arena_sample_weights(counts, alpha=2., played_weight=4., unplayed_weight=1.),
+                                   expected)
+        torch.testing.assert_close(arena_sample_weights(counts, alpha=0., played_weight=3., unplayed_weight=.5),
+                                   torch.tensor([.5, .5, 3., 3.], dtype=torch.float64))
+
+    def test_large_weights_normalize_before_float32_conversion(self):
+        data = torch.randn(4, 5), torch.zeros(4, dtype=torch.long), torch.arange(4.)
+
+        def fit(weights):
+            model, _ = fit_regressor_member(data, 3, (4,), 2, 42, "cpu", .002, None, weights=weights)
+            return model.state_dict()
+
+        counts = torch.tensor([1, 1, 0, 0])
+        huge = arena_sample_weights(counts, alpha=0, played_weight=1e308, unplayed_weight=5e307)
+        torch.testing.assert_close(fit(huge), fit(torch.tensor([2., 2., 1., 1.])), rtol=0, atol=0)
+        for value in (float("inf"), float("nan")):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "конечными"):
+                fit(torch.tensor([value, 1., 1., 1.]))
+        with self.assertRaisesRegex(ValueError, "Суммарный вес"):
+            fit(torch.zeros(4))
+
+    def test_empty_pairs_have_zero_loss_and_gradient(self):
+        scores = torch.tensor([.75, .25], requires_grad=True)
+        empty = torch.empty(0, dtype=torch.long)
+        loss = pairwise_bt_loss(scores, empty, empty, torch.empty(0), elo_half_span=400)
+        self.assertEqual(loss.item(), 0.)
+        loss.backward()
+        torch.testing.assert_close(scores.grad, torch.zeros_like(scores))
+
+    def test_pair_only_fit_with_zero_played_weight(self):
+        data = torch.randn(2, 5), torch.zeros(2, dtype=torch.long), torch.zeros(2)
+        weights = arena_sample_weights(torch.ones(2), alpha=0., played_weight=0.)
+        pairs = torch.tensor([0]), torch.tensor([1]), torch.ones(1)
+        member, _ = fit_regressor_member(data, 3, (4,), 1, 42, "cpu", .002, None,
+                                         weights=weights, pair_indices=pairs)
+        self.assertTrue(torch.isfinite(member(*data[:2])).all())
+
+    def test_pairwise_gradients(self):
+        left, right = torch.tensor([0]), torch.tensor([1])
+        scores = torch.tensor([[.75], [.25]], requires_grad=True)
+        loss = pairwise_bt_loss(scores, left, right, torch.ones(1), elo_half_span=400)
+        self.assertAlmostEqual(float(loss.detach()), math.log1p(math.exp(-400 / ELO_LOGIT_SCALE)), places=6)
+        loss.backward()
+        self.assertLess(scores.grad[0], 0)
+        self.assertGreater(scores.grad[1], 0)
+        reverse = pairwise_bt_loss(scores, left, right, torch.zeros(1), elo_half_span=400)
+        self.assertLess(loss, reverse)
+
+    def test_fits_nonlinear_scores_with_and_without_matches(self):
+        rng = torch.Generator().manual_seed(77)
+        inputs = torch.randn(256, 10, generator=rng)
+        ratings = torch.randint(4, (256,), generator=rng)
+        targets = 7 * torch.tanh(.8 * inputs[:, 0] - .45 * inputs[:, 1] + .3 * inputs[:, 2].square() - .2)
+        left, right = torch.randint(192, (2, 1000), generator=rng)
+        pairs = left, right, (targets[left] > targets[right]).float()
+        for weight in (0., .5):
+            with self.subTest(pairwise_weight=weight):
+                model, epochs = fit_regressor_ensemble(
+                    inputs[:192], ratings[:192], targets[:192], 8, (48, 24), 40, 42, "cpu", .005,
+                    member_count=2, dropout=0, batch_size=64, pair_indices=pairs, pairwise_weight=weight,
+                    elo_half_span=450, weights=arena_sample_weights(torch.arange(192) % 10),
+                )
+                self.assertEqual(epochs, [40, 40])
+                self.assertFalse(model.training)
+                for member in model.members:
+                    torch.testing.assert_close(member.rating.weight[-1], torch.zeros(4))
+                self.assertFalse(torch.equal(model.members[0].head[1].weight, model.members[1].head[1].weight))
+                metrics = regression_metrics(model(inputs[192:], ratings[192:]), targets[192:])
+                self.assertGreater(metrics["spearman"], .9)
+                self.assertLess(metrics["mae"], 1.5)
+
+    def test_adaptive_patience_and_fixed_epochs(self):
+        inputs = torch.randn(10, 5)
+        data = inputs, torch.zeros(10, dtype=torch.long), torch.zeros(10)
+        with patch("import_regressor.REPORT_TRAINING_LOSS", True), redirect_stdout(StringIO()) as log:
+            _, best = fit_regressor_member(data, 3, (4,), None, 42, "cpu", 0., "Подбор", validation=data)
+            _, fixed = fit_regressor_member(data, 3, (4,), 2, 42, "cpu", 0., "Обучение", validation=data)
+        self.assertEqual(best, MIN_REGRESSOR_EPOCHS)
+        self.assertEqual(fixed, 2)
+        self.assertEqual(log.getvalue().count("MONLEARNER_LOSS\t"), MIN_REGRESSOR_EPOCHS + REGRESSOR_PATIENCE + 2)
+        last = json.loads(log.getvalue().splitlines()[-1].split("\t")[1])
+        self.assertEqual(last[:3], ["Обучение", "Smooth L1", 2])
+        self.assertEqual(last[-1], 2)
+
+    def test_adaptive_split_remaps_pairs_before_full_refit(self):
+        inputs = torch.arange(10.).unsqueeze(1).repeat(1, 5)
+        groups = [[i, i + 1] for i in range(0, 10, 2)]
+        left, right = torch.triu_indices(10, 10, offset=1)
+        pairs = left, right, torch.zeros_like(left, dtype=torch.float32)
+        with patch("import_regressor.fit_regressor_member", wraps=fit_regressor_member) as fit:
+            _, epochs = fit_regressor_ensemble(
+                inputs, torch.zeros(10, dtype=torch.long), inputs[:, 0], 3, (4,), epochs=None,
+                lr=0., member_count=1, groups=groups, pair_indices=pairs, weights=torch.arange(1., 11.),
+            )
+        self.assertEqual(epochs, [MIN_REGRESSOR_EPOCHS])
+        tune, refit = fit.call_args_list
+        valid_ids = tune.kwargs["validation"][0][:, 0].long().tolist()
+        self.assertIn(valid_ids, groups)
+        self.assertEqual(refit.kwargs["epochs"], MIN_REGRESSOR_EPOCHS)
+        for call, expected in ((tune, set(range(10)) - set(valid_ids)), (refit, set(range(10)))):
+            ids = call.args[0][0][:, 0].long()
+            self.assertEqual(set(ids.tolist()), expected)
+            torch.testing.assert_close(call.kwargs["weights"], ids.float() + 1)
+            a, b, _ = call.kwargs["pair_indices"]
+            self.assertCountEqual(zip(ids[a].tolist(), ids[b].tolist(), strict=True), combinations(sorted(expected), 2))
+
+
+class RegressionMetricsTest(unittest.TestCase):
+    def test_ranks_and_ties(self):
+        x = torch.tensor([1, 1, 2, 3])
+        y = torch.tensor([1, 2, 2, 3])
+        for measure in (spearman_rank_correlation, kendall_tau_b):
+            self.assertAlmostEqual(measure(x, x), 1)
+            self.assertAlmostEqual(measure(x, -x), -1)
+            self.assertIsNone(measure(x, torch.ones_like(x)))
+            self.assertIsNone(measure(x[:0], y[:0]))
+        self.assertAlmostEqual(spearman_rank_correlation(x[:, None], y), 5 / 6)
+        self.assertAlmostEqual(kendall_tau_b(x, y), 4 / 5)
+
+    def test_kendall_matches_direct_pair_counts(self):
+        rng = torch.Generator().manual_seed(77)
+        for n in (5, 12, 30, 80):
+            x, y = torch.randint(5, (2, n), generator=rng)
+            pairs = list(combinations(range(n), 2))
+            dx = [(int(x[i]) - int(x[j])) for i, j in pairs]
+            dy = [(int(y[i]) - int(y[j])) for i, j in pairs]
+            numerator = sum((a * b > 0) - (a * b < 0) for a, b in zip(dx, dy, strict=True))
+            scale = math.sqrt(sum(a != 0 for a in dx) * sum(b != 0 for b in dy))
+            self.assertAlmostEqual(kendall_tau_b(x, y), numerator / scale)
+
+    def test_rank_metrics_on_5000_items(self):
+        x = torch.arange(5000)
+        y = torch.randperm(5000, generator=torch.Generator().manual_seed(3))
+        start = perf_counter()
+        for measure in (spearman_rank_correlation, kendall_tau_b):
+            self.assertTrue(math.isfinite(measure(x, y)))
+        self.assertLess(perf_counter() - start, .2)
+
+    def test_pairwise_accuracy_excludes_unknown_undone_and_drawn_matches(self):
+        matches = [
+            match("a", "b", "right"), match("c", "a", "left"), match("a", "c", "left"),
+            match("c", "b", "right"), match("a", "b", "left", True), match("a", "b", "draw"),
+            match("c", "d", "left"),
+        ]
+        self.assertEqual(pairwise_match_accuracy({"a": -3., "b": 2., "c": 2.}, matches),
+                         {"matches": 4, "accuracy": .5, "correct": 2, "ties": 1})
+        self.assertIsNone(pairwise_match_accuracy({}, matches)["accuracy"])
+        _, _, outcomes = training_pairs([SimpleNamespace(md5=key) for key in "abc"], matches)
+        self.assertEqual(outcomes.tolist(), [0., 1., 1., 0., .5])
+
+    def test_signed_threshold_uncertainty_and_missing_labels(self):
+        scores = torch.tensor([-9., -6., -6., -5., 1., 9.])
+        labels = torch.tensor([0, 0, 1, 1, 1, -1])
+        threshold, band = choose_regression_threshold(scores, labels)
+        self.assertEqual(threshold, -5.5)
+        self.assertEqual(band, [-6., -5.5])
+        metrics = regression_metrics(scores, scores + 1, matches_counts=torch.tensor([1, 2, 0, 0, 0, 0]),
+                                     binary_labels=labels, threshold=threshold)
+        self.assertEqual((metrics["images"], metrics["mae"], metrics["rmse"]), (6, 1, 1))
+        self.assertEqual((metrics["compared_images"], metrics["compared_mae"], metrics["compared_spearman"]), (2, 1, 1))
+        self.assertAlmostEqual(metrics["roc_auc"], 11 / 12)
+        self.assertAlmostEqual(metrics["average_precision"], (2 + 3 / 4) / 3)
+        self.assertAlmostEqual(metrics["balanced_accuracy"], 5 / 6)
+        self.assertEqual([metrics[key] for key in ("tp", "fp", "tn", "fn")], [2, 0, 2, 1])
+        self.assertEqual((metrics["precision"], metrics["recall"], metrics["accuracy"]), (1, 2 / 3, .8))
+        for single in (-1, 0, 1):
+            missing = torch.full_like(labels, single)
+            self.assertEqual(choose_regression_threshold(scores, missing), (0., None))
+            self.assertNotIn("roc_auc", regression_metrics(scores, scores, binary_labels=missing))
+
+
+class ArenaTrainingTest(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.args = SimpleNamespace(
+            output=self.root / "import.pt", report=self.root / "report.csv", arena_dir=self.root,
+            hidden_widths=(12, 8), ensemble_size=2, epochs=3, lr=.002, seed=4, batch_size=4, dropout=.1,
+            pairwise_weight=.25, match_weight_alpha=.5, xy_checkpoint_sha256="xy-test",
+            rating_checkpoint=self.root / "rating.pt",
+        )
+        self.encoder = SimpleNamespace(device=torch.device("cpu"), signature="test", spec=SimpleNamespace(token_dim=6))
+        torch.manual_seed(9)
+        torch.save({
+            "kind": "monbooru-image-rating-v1", "encoder_signature": "test", "feature_dim": 6,
+            "classes": RATINGS[:-1], "widths": [4], "model": build_image_rating([4], 6).state_dict(),
+        }, self.args.rating_checkpoint)
+        self.features = torch.randn(16, 8)
+        self.features[:, 0] = torch.arange(len(self.features))
+
+    def inputs(self, args, rows, encoder, score_model, source, *, use_oof_xy=False):
+        self.assertTrue(use_oof_xy)
+        return rows, self.features[[row.image_id for row in rows]], torch.zeros(len(rows), 2)
+
+    def test_matching_folds_validation_report_and_reload(self):
+        # A tagged copy holds out 1, plus 2 and 3 through a transitive pHash bridge.
+        # Items 5 and 6 must be assigned to the same OOF fold.
+        hashes = {1: 0, 2: 0xff, 3: 0xffff, 5: 0xaaaaaaaaaaaaaaaa, 6: 0xaaaaaaaaaaaaaaab}
+        items = [
+            SimpleNamespace(
+                image_id=i, md5=f"{i:032x}", gallery="default", sha256=f"{i:064x}",
+                phash=f"{hashes[i]:016x}" if i in hashes else "", rating=RATINGS[i % 4],
+                label=i % 2 if i != 7 else None, init_elo=1500, elo=1500 + 45 * (i - 7), score=i - 7.,
+                matches=11, has_validation_tag=i == 4,
+            ) for i in range(1, 13)
+        ]
+        tagged = ImportImage(101, "streaming", items[0].md5, items[0].sha256, "", None, has_validation_tag=True)
+        matches = [match(a.md5, b.md5, "right") for a, b in combinations(items, 2)]
+        matches.append(match(items[4].md5, items[5].md5, "left", True))
+        scale = {"center": 1500., "std": 150., "sigma_span": 3.}
+        training = set(range(5, 13))
+        fits = []
+
+        def observe(data, **options):
+            inputs, ratings, targets = data
+            ids = inputs[:, 0].long()
+            self.assertTrue(set(ids.tolist()) <= training)
+            priors = [ArenaItem(f"{i:032x}", i, "default") for i in ids.tolist()]
+            expected, local_scale = recompute_arena_ratings(priors, matches)
+            torch.testing.assert_close(targets, torch.tensor([item.score for item in expected]))
+            torch.testing.assert_close(options["weights"], torch.full_like(targets, 4 + .5 * math.log(len(ids)),
+                                                                           dtype=torch.float64))
+            torch.testing.assert_close(ratings, ids % 4)
+            self.assertEqual(options["elo_half_span"], local_scale["std"] * local_scale["sigma_span"])
+            left, right, outcomes = options["pair_indices"]
+            actual = list(zip(ids[left].tolist(), ids[right].tolist(), strict=True))
+            self.assertCountEqual(actual, combinations(sorted(ids.tolist()), 2))
+            self.assertTrue((outcomes == 0).all())
+            fits.append(set(ids.tolist()))
+            return fit_regressor_member(data, **options)
+
+        with (patch("import_regressor.import_inputs", side_effect=self.inputs),
+              patch("import_regressor.tagged_validation_images", return_value=[tagged]),
+              patch("import_regressor.fit_regressor_member", side_effect=observe),
+              redirect_stdout(StringIO())):
+            train_import_regressor(self.args, self.encoder, {"encoder": "test"}, object(),
+                                   items=items, matches=matches, elo_scale=scale)
+        saved = torch.load(self.args.output, map_location="cpu", weights_only=True)
+        self.assertEqual(saved["kind"], KIND)
+        self.assertEqual(saved["score_mode"], "regression")
+        self.assertEqual(saved["score_range"], [-10., 10.])
+        _, final_scale = recompute_arena_ratings([ArenaItem(f"{i:032x}", i, "default") for i in sorted(training)],
+                                                 matches)
+        self.assertEqual(saved["elo_scale"], final_scale)
+        self.assertNotEqual(saved["elo_scale"], scale)
+        self.assertEqual(saved["rating_mode"], "visual")
+        self.assertEqual((saved["played_weight"], saved["unplayed_weight"]), (4., 1.))
+        self.assertEqual(saved["import_architecture"], IMPORT_REGRESSOR_ARCH)
+        self.assertEqual(saved["ensemble_epochs"], [3, 3])
+        self.assertEqual(saved["ensemble_seeds"], [4, 5])
+        self.assertEqual(saved["train_images"], 8)
+        self.assertEqual(saved["validation_images"], 2)
+        self.assertEqual(saved["evaluation"]["oof_folds"], 7)
+        self.assertEqual(saved["xy_checkpoint_sha256"], "xy-test")
+        self.assertEqual(saved["score_model"], {"encoder": "test"})
+        oof = saved["oof_predictions"]
+        self.assertEqual(set(oof), {f"{i:032x}" for i in training})
+        self.assertEqual(set(dict(saved["training_samples"])), set(oof))
+        self.assertTrue(all(-10 < value < 10 for value in oof.values()))
+        for name in ("train", "oof", "validation"):
+            metrics = saved["metrics"][name]
+            for key in ("mae", "rmse", "spearman", "kendall", "roc_auc", "average_precision"):
+                self.assertTrue(math.isfinite(metrics[key]))
+        self.assertEqual(saved["metrics"]["oof"]["pairwise_accuracy"], pairwise_match_accuracy(oof, matches))
+        self.assertEqual(saved["metrics"]["oof"]["pairwise_accuracy"]["matches"], 28)
+        self.assertEqual(saved["metrics"]["validation"]["pairwise_accuracy"]["matches"], 1)
+        digest = hashlib.sha256(self.args.report.read_bytes()).hexdigest()
+        self.assertEqual(saved["validation_report_sha256"], digest)
+        self.assertEqual((self.root / ".import-reports" / f"{digest}.csv").read_bytes(), self.args.report.read_bytes())
+        with self.args.report.open(newline="") as stream:
+            report = {int(row["image_id"]): row for row in csv.DictReader(stream)}
+        self.assertEqual(set(report), training | {1, 4})
+        self.assertEqual(report[5]["oof_fold"], report[6]["oof_fold"])
+        self.assertEqual(report[7]["label"], "")
+        self.assertEqual(len(fits), 16)
+        for fold in range(1, 8):
+            valid = {i for i in training if report[i]["oof_fold"] == str(fold)}
+            self.assertTrue(valid)
+            self.assertEqual(fits[2 * fold - 2:2 * fold], [training - valid] * 2)
+        self.assertEqual(fits[-2:], [training, training])
+        for i, row in report.items():
+            self.assertEqual(row["score_mode"], "regression")
+            self.assertEqual(int(row["meta_validation"]), int(i in (1, 4)))
+            self.assertEqual(float(row["target_score"]), i - 7.)
+            self.assertEqual(float(row["elo"]), items[i - 1].elo)
+            self.assertEqual(int(row["matches"]), 11)
+            if i in training:
+                self.assertEqual(float(row["import_score"]), oof[row["md5"]])
+            else:
+                self.assertEqual(row["oof_fold"], "")
+        model = ImportRegressorEnsemble(6, saved["hidden_widths"], saved["ensemble_size"], saved["dropout"])
+        model.load_state_dict(saved["model"])
+        model.image_rating = image_rating_model(saved["image_rating"], self.encoder.signature, 6)
+        ids = [*sorted(training), 1, 4]
+        predictions = import_scores(model.eval(), self.features[ids], self.encoder.device)
+        self.assertEqual(predictions.tolist(), [float(report[i]["train_import_score"]) for i in ids])
+
+    def test_validation_match_cannot_change_any_fit(self):
+        priors = [ArenaItem(f"{i:032x}", i, "default", init_elo=1420. + 17 * i, elo=1420. + 17 * i)
+                  for i in range(1, 8)]
+        tagged = ImportImage(7, "default", priors[-1].md5, "", "", None, has_validation_tag=True)
+        self.args.epochs = None
+        self.args.recompute_arena = "none"
+        self.args.ensemble_size = 1
+        self.args.rating_checkpoint = None
+        self.args.batch_size = None
+        self.args.played_weight = 6.
+        self.args.unplayed_weight = .25
+        del self.args.match_weight_alpha
+
+        def run(outcome):
+            matches = [match(a.md5, b.md5, "right") for a, b in combinations(priors[:5], 2)]
+            matches.extend([match(priors[0].md5, tagged.md5, outcome), match(priors[5].md5, tagged.md5, "left")])
+            # Change the stored full-arena Elo, labels and scale as a real vote would.
+            items, scale = recompute_arena_ratings(priors, matches)
+            fits = []
+
+            def observe(data, **options):
+                features, _, targets = data
+                local = [priors[i - 1] for i in features[:, 0].long().tolist()]
+                self.assertNotIn(priors[-1], local)
+                expected, local_scale = recompute_arena_ratings(local, matches)
+                weights = torch.tensor([6 + 2 * math.log1p(i.matches) if i.matches else .25 for i in expected],
+                                       dtype=torch.float64)
+                torch.testing.assert_close(targets, torch.tensor([i.score for i in expected]), rtol=0, atol=0)
+                torch.testing.assert_close(options["weights"], weights)
+                self.assertEqual(options["elo_half_span"], local_scale["std"] * local_scale["sigma_span"])
+                member, epochs = fit_regressor_member(data, **options)
+                fits.append((targets, options["weights"], options["elo_half_span"], member.state_dict()))
+                return member, epochs
+
+            with (patch("import_regressor.import_inputs", side_effect=self.inputs),
+                  patch("import_regressor.tagged_validation_images", return_value=[tagged]),
+                  patch("import_regressor.DEFAULT_REGRESSOR_EPOCHS", 2),
+                  patch("import_regressor.MIN_REGRESSOR_EPOCHS", 1),
+                  patch("import_regressor.fit_regressor_member", side_effect=observe),
+                  redirect_stdout(StringIO())):
+                train_import_regressor(self.args, self.encoder, {}, object(), items=items, matches=matches,
+                                       elo_scale=scale)
+            saved = torch.load(self.args.output, weights_only=True)
+            self.assertEqual(len(fits), 2 * (saved["evaluation"]["oof_folds"] + 1))
+            self.assertEqual(saved["rating_mode"], "gallery_only")
+            self.assertEqual(saved["batch_size"], 256)
+            self.assertEqual((saved["played_weight"], saved["unplayed_weight"], saved["match_weight_alpha"]),
+                             (6., .25, 2.))
+            return items[0].score, fits, saved
+
+        first_score, first_fits, first = run("left")
+        second_score, second_fits, second = run("right")
+        self.assertNotEqual(first_score, second_score)
+        torch.testing.assert_close(first_fits, second_fits, rtol=0, atol=0)
+        torch.testing.assert_close(first["model"], second["model"], rtol=0, atol=0)
+        self.assertEqual(first["elo_scale"], second["elo_scale"])
+        self.assertEqual(first["oof_predictions"], second["oof_predictions"])
+
+    def test_invalid_options_and_missing_rating_checkpoint(self):
+        for name, value, error in (("played_weight", -1., "неотрицательными"),
+                                   ("unplayed_weight", 0., "положительным"),
+                                   ("dropout", -.1, "Dropout"), ("dropout", 1., "Dropout")):
+            with self.subTest(name=name, value=value), patch.object(self.args, name, value, create=True):
+                with self.assertRaisesRegex(ValueError, error):
+                    train_import_regressor(self.args, self.encoder, {}, None, items=[], matches=[])
+        self.args.rating_checkpoint = self.root / "missing.pt"
+        with self.assertRaisesRegex(ValueError, "Файл визуального классификатора rating не найден: .*missing.pt"):
+            train_import_regressor(self.args, self.encoder, {}, None)
+
+    def test_shared_snapshot_and_elo_replay(self):
+        items = [ArenaItem(f"{i:032x}", i, "default") for i in range(1, 4)]
+        matches = [ArenaMatch("match", "", items[0].md5, items[1].md5, 1, 2, "default", "default", "right")]
+        self.args.recompute_arena = "elo-replay"
+        with (patch("arena_data.read_arena_snapshot", create=True, return_value=(items, matches)) as read,
+              patch("import_regressor.import_inputs", side_effect=self.inputs), redirect_stdout(StringIO())):
+            train_import_regressor(self.args, self.encoder, {}, None)
+        read.assert_called_once_with(self.root / "arena-items.csv", self.root / "arena-matches.csv")
+        saved = torch.load(self.args.output, weights_only=True)
+        self.assertEqual(saved["elo_scale"], recompute_arena_ratings(items, matches, mode="elo-replay")[1])
+
+    def test_offline_arena_validation_without_dataset(self):
+        items = [ArenaItem(f"{i:032x}", i, "default", phash="0000000000000001" if i == 2 else "")
+                 for i in range(1, 6)]
+        write_arena_items(self.root / "arena-items.csv", items)
+        (self.root / "arena-validation.json").write_text(json.dumps({
+            "validation_samples": [(items[0].md5, ""), ("f" * 32, "0000000000000000")],
+        }))
+        self.args.architecture = "regressor"
+        self.args.recompute_arena = "none"
+        with patch("import_regressor.import_inputs", side_effect=self.inputs), redirect_stdout(StringIO()):
+            train_import(self.args, self.encoder, {}, None)
+        saved = torch.load(self.args.output, weights_only=True)
+        self.assertEqual(saved["validation_samples"], [(items[0].md5, "")])
+        self.assertEqual(set(saved["oof_predictions"]), {row.md5 for row in items[2:]})
+        self.assertEqual(saved["train_images"], 3)
+
+    def test_sidecar_combines_with_unlabelled_report_or_online_tags(self):
+        items = [ArenaItem(f"{i:032x}", i, "default") for i in range(1, 6)]
+        arena_data.write_arena_validation(self.root / "arena-validation.json", [(items[0].md5, "")])
+        (self.root / "import-validation.csv").write_text(
+            "image_id,gallery,md5,sha256,phash,label,rating,score_mode,meta_validation\n"
+            f"2,default,{items[1].md5},,,,unknown,regression,1\n"
+        )
+        online = ImportImage(3, "default", items[2].md5, "", "", None, has_validation_tag=True)
+        for source, other in ((None, items[1]), (object(), items[2])):
+            with (self.subTest(online=source is not None), redirect_stdout(StringIO()),
+                  patch("import_regressor.tagged_validation_images", return_value=[online]),
+                  patch("import_regressor.import_inputs", side_effect=self.inputs)):
+                train_import_regressor(self.args, self.encoder, {}, source, items=items, matches=[])
+                saved = torch.load(self.args.output, weights_only=True)
+                self.assertEqual(saved["validation_samples"], [(items[0].md5, ""), (other.md5, "")])
+
+    def test_all_played_without_pointwise_or_pairwise_loss(self):
+        items = [ArenaItem(f"{i:032x}", i, "default") for i in range(1, 5)]
+        matches = [match(a.md5, b.md5, "left") for a, b in combinations(items, 2)]
+        self.args.played_weight = self.args.match_weight_alpha = self.args.pairwise_weight = 0.
+        with (patch("import_regressor.import_inputs", side_effect=self.inputs), redirect_stdout(StringIO()),
+              self.assertRaisesRegex(ValueError, "Суммарный вес обучающих примеров равен нулю при отсутствии парных матчей")):
+            train_import_regressor(self.args, self.encoder, {}, None, items=items, matches=matches)
+        self.assertFalse(self.args.output.exists())
+
+    def test_recompute_and_read_only_training_pass_one_snapshot(self):
+        self.args.architecture = "regressor"
+        items = [ArenaItem(f"{i:032x}", i, "default") for i in range(1, 4)]
+        matches = [ArenaMatch("vote", "", items[0].md5, items[1].md5, 1, 2, "default", "default", "left")]
+        items_path = self.root / "arena-items.csv"
+        meta_path = self.root / "arena-meta.json"
+        write_arena_matches(self.root / "arena-matches.csv", matches)
+        expected, scale = recompute_arena_ratings(items, matches, mode="elo-replay")
+
+        def check_lock(shared):
+            with (self.root / "arena.lock").open("a") as probe:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if shared:
+                    fcntl.flock(probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                else:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
+
+        def recompute(*args, **kwargs):
+            check_lock(self.args.recompute_arena == "none")
+            return recompute_arena_ratings(*args, **kwargs)
+
+        def check_released(*args, **kwargs):
+            with (self.root / "arena.lock").open("a") as probe:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        for mode in ("none", "elo-replay"):
+            self.args.recompute_arena = mode
+            write_arena_items(items_path, items)
+            meta_path.write_text(json.dumps({"rating_mode": "elo-replay", "pending_bt_matches": 1}))
+            before = items_path.read_bytes(), meta_path.read_bytes()
+            with (self.subTest(mode=mode), patch("arena_data.recompute_arena_ratings", side_effect=recompute),
+                  patch("import_regressor.train_import_regressor", side_effect=check_released) as train):
+                train_import(self.args, self.encoder, {}, None)
+                self.assertEqual(train.call_args.kwargs["items"], expected)
+                self.assertEqual(train.call_args.kwargs["matches"], matches)
+                self.assertEqual(train.call_args.kwargs["elo_scale"], scale)
+                if mode == "none":
+                    self.assertEqual((items_path.read_bytes(), meta_path.read_bytes()), before)
+                else:
+                    self.assertNotEqual(items_path.read_bytes(), before[0])
+                    meta = json.loads(meta_path.read_text())
+                    self.assertEqual(meta["last_recomputed_match_id"], "vote")
+                    self.assertEqual(meta["pending_bt_matches"], 0)
+
+    def test_invalid_weights_cannot_rewrite_arena(self):
+        self.args.architecture = "regressor"
+        self.args.recompute_arena = "bt-map"
+        items_path = self.root / "arena-items.csv"
+        write_arena_items(items_path, [ArenaItem("a" * 32, 1, "default", score=5)])
+        before = items_path.read_bytes()
+        for name in ("pairwise_weight", "match_weight_alpha"):
+            with (self.subTest(name=name), patch.object(self.args, name, -1),
+                  self.assertRaisesRegex(ValueError, "неотрицательными")):
+                train_import(self.args, self.encoder, {}, None)
+            self.assertEqual(items_path.read_bytes(), before)
+            self.assertFalse((self.root / "arena-meta.json").exists())
+
+    def test_offline_arena_csv_with_no_binary_labels(self):
+        items = [ArenaItem(f"{i:032x}", i, "default", sha256=f"{i:064x}", score=i - 3., elo=1400 + i * 25)
+                 for i in range(1, 6)]
+        write_arena_items(self.root / "arena-items.csv", items)
+        write_arena_matches(self.root / "arena-matches.csv", [
+            ArenaMatch("match", "", items[0].md5, items[1].md5, 1, 2, "default", "default", "right"),
+        ])
+        self.args.dataset = self.root / "tags.csv"
+        self.args.dataset.write_text("image_id,gallery,md5,sha256,phash,meta_validation\n"
+                                     f"5,default,{items[-1].md5},{items[-1].sha256},,1\n")
+        with patch("import_regressor.import_inputs", side_effect=self.inputs), redirect_stdout(StringIO()):
+            train_import_regressor(self.args, self.encoder, {}, None)
+        saved = torch.load(self.args.output, weights_only=True)
+        self.assertEqual(saved["threshold"], 0.)
+        self.assertIsNone(saved["uncertainty_band"])
+        self.assertEqual(saved["train_images"], 4)
+        self.assertEqual(saved["validation_images"], 1)
+        self.assertNotIn(items[-1].md5, saved["oof_predictions"])
+        self.assertNotIn("roc_auc", saved["metrics"]["oof"])
+        self.assertEqual(saved["metrics"]["oof"]["pairwise_accuracy"]["matches"], 1)

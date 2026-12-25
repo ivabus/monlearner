@@ -1,0 +1,656 @@
+import { HttpError, json, request } from "./api.js";
+import type { ImageKey } from "./contracts.js";
+import { errorMessage, get } from "./dom.js";
+
+type Side = "left" | "right";
+type Outcome = Side | "draw";
+type RatingMode = "bt-map" | "elo-replay";
+
+interface Item extends ImageKey {
+  gallery: "default" | "streaming";
+  rating: string;
+  source: "import_dataset" | "inbox" | "manual";
+  label: 0 | 1 | null;
+  preview_url: string;
+  page: string;
+  init_elo: number;
+  elo: number;
+  score: number;
+  matches: number;
+  wins: number;
+  losses: number;
+  draws: number;
+}
+
+interface Pair {
+  pair_id: string;
+  mode: "mixed" | "balanced" | "random" | "explore" | "inbox";
+  left: Item;
+  right: Item;
+}
+interface Prepared extends Pair {
+  images: Record<Side, HTMLImageElement>;
+  pendingVote: { match_id: string; left_md5: string; right_md5: string; outcome: Outcome } | null;
+}
+interface Job {
+  status: "idle" | "running" | "failed" | "succeeded";
+  message: string;
+  log: string[];
+}
+interface Stats {
+  items_count: number;
+  active_matches: number;
+  compared_items: number;
+  rating_mode: RatingMode;
+  can_undo: boolean;
+  last_match: { match_id: string } | null;
+  today_matches: number;
+  daily_goal: number;
+}
+interface ArenaState extends Stats {
+  bootstrap_job: Job;
+}
+interface Change {
+  md5: string;
+  elo_after: number;
+  score_after: number;
+  delta_elo: number;
+  delta_score: number;
+}
+interface VoteResult {
+  match?: { match_id: string; outcome: Outcome; undone: boolean };
+  left: Change;
+  right: Change;
+  state: Stats;
+}
+type RankedItem = Item & { rank: number };
+interface Leaderboard {
+  items: RankedItem[];
+  total: number;
+}
+
+const endpoint = "/api/arena";
+const sides = ["left", "right"] as const;
+const outcomes = [...sides, "draw"] as const;
+const root = document.querySelector<HTMLElement>(".arena-shell")!;
+const find = <T extends HTMLElement = HTMLElement>(selector: string, parent: ParentNode = root) =>
+  parent.querySelector<T>(selector)!;
+const button = (name: string) => find<HTMLButtonElement>(`[data-${name}]`);
+const select = (name: string) => find<HTMLSelectElement>(`[data-${name}]`);
+const stage = get("arena-stage");
+const board = get("arena-leaderboard");
+const status = find("[data-arena-status]");
+const reload = button("reload-state");
+const filters = {
+  source: select("filter-source"), gallery: select("filter-gallery"),
+  rating: select("filter-rating"), label: select("filter-label"),
+};
+const matchMode = select("match-mode");
+const ratingMode = select("rating-mode");
+const showScores = find<HTMLInputElement>("[data-show-scores]");
+const offline = find<HTMLInputElement>("[data-bootstrap-offline]");
+const bootstrap = button("bootstrap");
+const ingest = button("ingest-inbox");
+const recompute = button("recompute");
+const skip = button("skip");
+const undo = button("undo");
+const quickUndo = button("quick-undo");
+const result = find("[data-last-result]");
+const cards = { left: find('[data-card="left"]'), right: find('[data-card="right"]') };
+const voteButtons = Array.from(stage.querySelectorAll<HTMLButtonElement>("[data-vote]"));
+const numbers = new Intl.NumberFormat("ru");
+const nameOf = (item: Item) => `${item.gallery} #${item.image_id}`;
+const sources = { import_dataset: "Датасет", inbox: "Из ленты", manual: "Вручную" };
+const signed = (value: number, digits = 2) => (value > 0 ? "+" : "") + value.toFixed(digits);
+
+let stats: Stats | undefined;
+let busy = false;
+let running = false;
+let current: Prepared | undefined;
+let lastVote: Prepared | undefined;
+let lastMatchId: string | undefined;
+const failedMd5s = new Set<string>();
+let queue: Prepared[] = [];
+let pendingPairs: AbortController | undefined;
+let pollTimer: number | undefined;
+
+function parameters() {
+  const params = new URLSearchParams();
+  for (const [name, field] of Object.entries(filters)) params.set(name, field.value);
+  return params;
+}
+
+function message(text: string, error = false) {
+  status.textContent = text;
+  status.dataset.error = String(error);
+}
+
+function loaded(image: HTMLImageElement) {
+  return image.complete && image.naturalWidth > 0;
+}
+
+function canVote() {
+  const pair = current;
+  return !busy && !running && !!pair && sides.every(side => loaded(pair.images[side]));
+}
+
+function controls() {
+  const locked = busy || running || !stats;
+  const disabled = !canVote();
+  for (const vote of voteButtons) vote.disabled = disabled;
+  for (const side of sides) find<HTMLButtonElement>("button", cards[side]).disabled = disabled;
+  skip.disabled = locked || !current;
+  showScores.disabled = busy;
+  undo.disabled = quickUndo.disabled = locked || !stats?.can_undo;
+  bootstrap.disabled = offline.disabled = ingest.disabled = locked;
+  recompute.disabled = locked || !stats?.items_count;
+  for (const field of [...Object.values(filters), matchMode, ratingMode]) field.disabled = busy;
+  for (const tab of root.querySelectorAll<HTMLButtonElement>("[data-arena-tab]")) tab.disabled = busy;
+}
+
+function renderStats(data: Stats) {
+  stats = data;
+  lastMatchId = data.last_match?.match_id;
+  const daily = find("[data-daily]");
+  const reached = data.today_matches >= data.daily_goal;
+  daily.textContent = `Сегодня: ${numbers.format(data.today_matches)} / ${numbers.format(data.daily_goal)}`;
+  daily.dataset.reached = String(reached);
+  daily.title = reached ? "Дневная цель достигнута — можно сделать перерыв" : "Бои за сегодня";
+  daily.hidden = false;
+  const { items_count, active_matches, compared_items, rating_mode } = data;
+  const coverage = items_count ? Math.round(100 * compared_items / items_count) : 0;
+  find("[data-counts]").textContent = [
+    `Пул · ${numbers.format(items_count)}`,
+    `Бои · ${numbers.format(active_matches)}`,
+    `Сравнено · ${numbers.format(compared_items)} (${coverage}%)`,
+  ].join(" / ");
+  const badge = find("[data-mode-badge]");
+  badge.textContent = rating_mode === "elo-replay" ? "Elo" : "Bradley-Terry MAP";
+  badge.hidden = false;
+}
+
+function renderJob(job: Job) {
+  clearTimeout(pollTimer);
+  running = job.status === "running";
+  const failed = job.status === "failed";
+  const panel = find("[data-bootstrap-panel]");
+  panel.hidden = !!stats?.items_count && !running && !failed;
+  const output = find("[data-bootstrap-status]");
+  output.dataset.error = String(failed);
+  output.textContent = running ? job.message || "Инициализирую Tiny MLP…"
+    : failed ? job.message || "Не удалось инициализировать Tiny MLP."
+    : "Пул пуст. Инициализируйте Tiny MLP или подтяните изображения из ленты.";
+  const log = find("[data-bootstrap-log]");
+  const text = job.log.join("\n");
+  log.hidden = !text;
+  if (log.textContent !== text) {
+    const atEnd = log.scrollHeight - log.scrollTop <= log.clientHeight + 4;
+    log.textContent = text;
+    if (atEnd) log.scrollTop = log.scrollHeight;
+  }
+  if (running) pollTimer = window.setTimeout(pollJob, 1500);
+  controls();
+}
+
+async function pollJob() {
+  try {
+    const job = await json<Job>(`${endpoint}/bootstrap`);
+    if (job.status === "running") renderJob(job);
+    else await refresh();
+  } catch (error) {
+    find("[data-bootstrap-status]").textContent = errorMessage(error);
+    pollTimer = window.setTimeout(pollJob, 1500);
+  }
+}
+
+function cancelPrefetch() {
+  pendingPairs?.abort();
+  pendingPairs = undefined;
+}
+
+function failedPreview(item: Item, image: HTMLImageElement) {
+  const usesImage = (pair: Prepared) => sides.some(side => pair.images[side] === image);
+  if (!(current && usesImage(current)) && !queue.some(usesImage)) return;
+  failedMd5s.add(item.md5);
+  queue = queue.filter(pair => !sides.some(side => failedMd5s.has(pair[side].md5)));
+  cancelPrefetch();
+  void fillQueue();
+}
+
+function prepare(pair: Pair): Prepared {
+  function preview(item: Item) {
+    const image = new Image();
+    image.alt = nameOf(item);
+    image.onerror = () => failedPreview(item, image);
+    image.src = item.preview_url;
+    return image;
+  }
+  return { ...pair, pendingVote: null, images: { left: preview(pair.left), right: preview(pair.right) } };
+}
+
+function renderScores() {
+  for (const side of sides) {
+    const pill = find("[data-score-badge]", cards[side]);
+    pill.hidden = !showScores.checked || !current;
+    pill.textContent = current && !pill.hidden ? `${signed(current[side].score)} · ${Math.round(current[side].elo)} Elo` : "";
+  }
+}
+
+function display(pair?: Prepared) {
+  current = pair;
+  find("[data-pair]").hidden = !pair;
+  find("[data-pair-placeholder]").hidden = !!pair;
+  find("[data-pair-status]").textContent = "Подбираю пару…";
+  button("retry-pairs").hidden = true;
+  if (pair) {
+    for (const side of sides) {
+      const card = cards[side];
+      const item = pair[side];
+      const link = find<HTMLAnchorElement>("[data-original]", card);
+      link.href = item.page;
+      link.textContent = nameOf(item);
+      find("[data-image-rating]", card).textContent = item.rating;
+      find("[data-source-badge]", card).textContent = sources[item.source];
+      const image = pair.images[side];
+      const prompt = find("[data-preview-status]", card);
+      function showImage() {
+        if (current !== pair) return;
+        image.hidden = !loaded(image);
+        prompt.hidden = !image.hidden;
+        prompt.textContent = image.complete ? "Изображение недоступно. Пропустите пару." : "Загружаю изображение…";
+      }
+      image.onload = image.onerror = event => {
+        if (event instanceof Event && event.type === "error") failedPreview(item, image);
+        showImage();
+        if (current === pair) controls();
+      };
+      find("img", card).replaceWith(image);
+      showImage();
+    }
+  }
+  renderScores();
+  controls();
+}
+
+async function fillQueue() {
+  if (pendingPairs || queue.length >= 4 || !stats || running || stage.hidden) return;
+  if (stats.items_count < 2) {
+    find("[data-pair-status]").textContent = "Для боя нужны хотя бы два изображения.";
+    return;
+  }
+  const controller = pendingPairs = new AbortController();
+  const params = parameters();
+  params.set("mode", matchMode.value);
+  params.set("count", "6");
+  const reserved = (current ? [current, ...queue] : queue).map(pair => pair.pair_id);
+  params.set("exclude", reserved.join(","));
+  if (failedMd5s.size) params.set("exclude_md5", [...failedMd5s].join(","));
+  try {
+    const response = await request(`${endpoint}/pairs?${params}`, { signal: controller.signal });
+    const { pairs }: { pairs: Pair[] } = await response.json();
+    if (controller.signal.aborted) return;
+    for (const pair of pairs) {
+      queue.push(prepare(pair));
+      if (queue.length === 6) break;
+    }
+    if (!current) {
+      if (queue.length) display(queue.shift());
+      else if (!reserved.length) {
+        find("[data-pair-status]").textContent = "Нет пары для выбранных фильтров.";
+        button("retry-pairs").hidden = false;
+      }
+    }
+  } catch (error) {
+    if (!controller.signal.aborted && !current) {
+      find("[data-pair-status]").textContent = errorMessage(error);
+      button("retry-pairs").hidden = false;
+    }
+    return;
+  } finally {
+    if (pendingPairs === controller) pendingPairs = undefined;
+  }
+  // The last queued pair may have been used while the request was in flight.
+  if (!current && reserved.length) void fillQueue();
+}
+
+function resetPairs(pair?: Prepared) {
+  cancelPrefetch();
+  queue = [];
+  display(pair);
+  if (running) find("[data-pair-status]").textContent = "Ожидаю завершения инициализации…";
+  else void fillQueue();
+}
+
+function advance() {
+  display(queue.shift());
+  void fillQueue();
+}
+
+async function perform(task: () => Promise<void>) {
+  if (busy) return;
+  busy = true;
+  controls();
+  message("");
+  try {
+    await task();
+  } catch (error) {
+    message(errorMessage(error), true);
+  } finally {
+    busy = false;
+    controls();
+  }
+}
+
+async function loadState() {
+  reload.hidden = true;
+  try {
+    const data = await json<ArenaState>(`${endpoint}/state`);
+    ratingMode.value = data.rating_mode;
+    lastVote = undefined;
+    result.hidden = true;
+    renderStats(data);
+    renderJob(data.bootstrap_job);
+    resetPairs();
+    if (!board.hidden) void loadBoard();
+  } catch (error) {
+    reload.hidden = false;
+    if (!stats) find("[data-pair-status]").textContent = "Арена недоступна.";
+    throw error;
+  }
+}
+
+function refresh() {
+  return perform(loadState);
+}
+
+document.addEventListener("visibilitychange", async () => {
+  if (document.visibilityState !== "visible" || busy || !stats) return;
+  const previous = stats;
+  const data = await json<ArenaState>(`${endpoint}/state`).catch(() => null);
+  // A vote or another refresh may have completed while the tab was resuming.
+  if (!data || busy || stats !== previous) return;
+  if (lastMatchId !== data.last_match?.match_id) {
+    lastVote = undefined;
+    result.hidden = true;
+  }
+  if (ratingMode.value === previous.rating_mode) ratingMode.value = data.rating_mode;
+  renderStats(data);
+  controls();
+});
+
+const outcomeText = { left: "Левая победила", right: "Правая победила", draw: "Ничья" };
+
+function updateRatings(pair: Pair, data: VoteResult) {
+  for (const item of [pair.left, pair.right]) {
+    const change = item.md5 === data.left.md5 ? data.left : item.md5 === data.right.md5 ? data.right : null;
+    if (!change) continue;
+    item.elo = change.elo_after;
+    item.score = change.score_after;
+  }
+}
+
+function vote(outcome: Outcome) {
+  const pair = current;
+  if (!pair || !canVote()) return;
+  void perform(async () => {
+    const left_md5 = pair.left.md5, right_md5 = pair.right.md5;
+    const pending = pair.pendingVote;
+    const payload = pending && pending.left_md5 === left_md5 && pending.right_md5 === right_md5 && pending.outcome === outcome
+      ? pending
+      : { match_id: crypto.randomUUID(), left_md5, right_md5, outcome };
+    pair.pendingVote = payload;
+    cancelPrefetch();
+    // In blind mode the next image pair can paint while the journal syncs.
+    // Keep this pair (including its retry ID) until the server confirms.
+    const next = !showScores.checked ? queue.shift() : undefined;
+    if (next) display(next);
+    else {
+      for (const side of sides) {
+        if (outcome === side || outcome === "draw") cards[side].classList.add("arena-voted");
+      }
+    }
+    let data: VoteResult;
+    try {
+      data = await json<VoteResult>(`${endpoint}/vote`, {
+        ...payload,
+        mode: pair.mode, rating_mode: ratingMode.value,
+      });
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 409) {
+        pair.pendingVote = null;
+        await loadState();
+      } else if (next) {
+        if (!sides.some(side => failedMd5s.has(next[side].md5))) queue.unshift(next);
+        display(pair);
+      }
+      throw error;
+    } finally {
+      for (const side of sides) cards[side].classList.remove("arena-voted");
+    }
+    pair.pendingVote = null;
+    cancelPrefetch();
+    renderStats(data.state);
+    if (data.match?.undone) {
+      await loadState();
+      message("Этот бой уже отменён.", true);
+      return;
+    }
+    lastVote = pair;
+    lastMatchId = data.match?.match_id ?? payload.match_id;
+    const deltas = (key: "delta_elo" | "delta_score", digits: number) =>
+      sides.map(side => signed(data[side][key], digits).replace("-", "−")).join(" / ");
+    find("[data-result-text]").textContent = outcomeText[data.match?.outcome ?? outcome];
+    find("[data-result-elo]").textContent = `${deltas("delta_elo", 0)} Elo`;
+    const scores = find("[data-result-score]");
+    scores.textContent = `Δ оценки · ${deltas("delta_score", 2)}`;
+    scores.title = `Оценки после боя [−10, +10] · ${signed(data.left.score_after)} / ${signed(data.right.score_after)}`;
+    result.hidden = false;
+    if (showScores.checked) resetPairs();
+    else if (next) void fillQueue();
+    else advance();
+  });
+}
+
+function undoVote() {
+  if (undo.disabled || !lastMatchId) return;
+  void perform(async () => {
+    let data: VoteResult;
+    try {
+      data = await json<VoteResult>(`${endpoint}/undo`, {
+        rating_mode: ratingMode.value, expected_match_id: lastMatchId,
+      });
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 409) await loadState();
+      throw error;
+    }
+    renderStats(data.state);
+    const pair = lastVote;
+    lastVote = undefined;
+    result.hidden = true;
+    if (pair && pair.left.md5 === data.left.md5 && pair.right.md5 === data.right.md5) {
+      updateRatings(pair, data);
+      resetPairs(pair);
+    } else {
+      resetPairs();
+    }
+    message("Последний бой отменён.");
+  });
+}
+
+bootstrap.addEventListener("click", () => perform(async () => {
+  let job: Job;
+  try {
+    job = await json<Job>(`${endpoint}/bootstrap`, { offline: offline.checked, external_embeddings: true });
+  } catch (error) {
+    // A concurrent launch or a failed process start may have changed the job.
+    const latest = await json<Job>(`${endpoint}/bootstrap`).catch(() => null);
+    if (latest) renderJob(latest);
+    if (running) resetPairs();
+    throw error;
+  }
+  if (job.status === "running") {
+    renderJob(job);
+    resetPairs();
+  } else await loadState();
+}));
+
+ingest.addEventListener("click", () => perform(async () => {
+  message("Загружаю изображения из ленты…");
+  const data = await json<{ added: number }>(`${endpoint}/ingest`, { from: "inbox", limit: 20, rating_mode: ratingMode.value });
+  await loadState();
+  message(`Добавлено изображений из ленты · ${data.added}`);
+}));
+
+recompute.addEventListener("click", () => perform(async () => {
+  message("Пересчитываю рейтинг…");
+  await json(`${endpoint}/recompute`, { mode: "bt-map" });
+  ratingMode.value = "bt-map";
+  await loadState();
+  message("Рейтинг Bradley-Terry пересчитан.");
+}));
+
+const pageSize = 40;
+const sort = select("sort");
+const query = get("arena-query", "input");
+const entries = find("[data-board-items]");
+const template = get("arena-entry", "template");
+const previous = button("prev");
+const next = button("next");
+let offset = 0;
+let boardRequest: AbortController | undefined;
+let searchTimer: number | undefined;
+
+function entry(item: RankedItem) {
+  const card = template.content.cloneNode(true) as DocumentFragment;
+  const link = find<HTMLAnchorElement>("a", card);
+  link.href = item.page;
+  link.title = `Открыть в Monbooru · ${item.md5}`;
+  const image = find<HTMLImageElement>("img", card);
+  image.src = item.preview_url;
+  image.onerror = () => { image.alt = "Миниатюра недоступна"; };
+  find("[data-name]", card).textContent = nameOf(item);
+  find("[data-rank]", card).textContent = `№ ${item.rank}`;
+  find("[data-score]", card).textContent = signed(item.score);
+  find("[data-elo]", card).textContent = `${Math.round(item.init_elo)} → ${Math.round(item.elo)} Elo`;
+  find("[data-matches]", card).textContent = `Боёв · ${item.matches} (В ${item.wins} / П ${item.losses} / Н ${item.draws})`;
+  const label = item.label === 1 ? "meta:import" : item.label === 0 ? "meta:no_import" : "Без метки";
+  find("[data-origin]", card).textContent = `${label} · ${sources[item.source]}`;
+  return card;
+}
+
+async function loadBoard(start = 0) {
+  clearTimeout(searchTimer);
+  boardRequest?.abort();
+  if (board.hidden) return;
+  const controller = boardRequest = new AbortController();
+  const params = parameters();
+  params.set("sort", sort.value);
+  params.set("query", query.value.trim());
+  params.set("limit", String(pageSize));
+  params.set("offset", String(start));
+  const output = find("[data-board-status]");
+  output.textContent = "Загружаю рейтинг…";
+  output.dataset.error = "false";
+  entries.setAttribute("aria-busy", "true");
+  previous.disabled = next.disabled = true;
+  button("retry-board").hidden = true;
+  try {
+    const response = await request(`${endpoint}/leaderboard?${params}`, { signal: controller.signal });
+    const { items, total }: Leaderboard = await response.json();
+    if (controller.signal.aborted) return;
+    offset = start;
+    entries.replaceChildren(...items.map(entry));
+    output.textContent = total ? `Изображений · ${numbers.format(total)}` : "Ничего не найдено.";
+    find("[data-pagination]").hidden = total <= pageSize;
+    find("[data-page]").textContent = `${start + 1}–${start + items.length} из ${numbers.format(total)}`;
+    previous.disabled = !start;
+    next.disabled = start + items.length >= total;
+  } catch (error) {
+    if (controller.signal.aborted) return;
+    entries.replaceChildren();
+    find("[data-pagination]").hidden = true;
+    output.textContent = errorMessage(error);
+    output.dataset.error = "true";
+    button("retry-board").hidden = false;
+  } finally {
+    if (boardRequest === controller) entries.setAttribute("aria-busy", "false");
+  }
+}
+
+const tabs = root.querySelectorAll<HTMLButtonElement>("[data-arena-tab]");
+for (const tab of tabs) {
+  tab.addEventListener("click", () => {
+    if (tab.getAttribute("aria-pressed") === "true") return;
+    for (const other of tabs) {
+      other.setAttribute("aria-pressed", String(other === tab));
+      other.classList.toggle("g-button_selected", other === tab);
+    }
+    stage.hidden = find("[data-battle-controls]").hidden = tab.dataset.arenaTab === "leaderboard";
+    board.hidden = !stage.hidden;
+    if (board.hidden) {
+      boardRequest?.abort();
+      void fillQueue();
+    } else void loadBoard();
+  });
+}
+
+function retryPairs() {
+  failedMd5s.clear();
+  resetPairs();
+}
+
+for (const filter of Object.values(filters)) {
+  filter.addEventListener("change", () => {
+    failedMd5s.clear();
+    lastVote = undefined;
+    resetPairs();
+    if (!board.hidden) void loadBoard();
+  });
+}
+matchMode.addEventListener("change", retryPairs);
+showScores.addEventListener("change", () => {
+  if (showScores.checked && !current?.pendingVote) resetPairs();
+  else renderScores();
+});
+sort.addEventListener("change", () => loadBoard());
+query.addEventListener("input", () => {
+  boardRequest?.abort();
+  clearTimeout(searchTimer);
+  previous.disabled = next.disabled = true;
+  searchTimer = window.setTimeout(() => loadBoard(), 250);
+});
+previous.addEventListener("click", () => loadBoard(Math.max(0, offset - pageSize)));
+next.addEventListener("click", () => loadBoard(offset + pageSize));
+button("retry-board").addEventListener("click", () => loadBoard());
+button("retry-pairs").addEventListener("click", retryPairs);
+reload.addEventListener("click", refresh);
+skip.addEventListener("click", advance);
+undo.addEventListener("click", undoVote);
+quickUndo.addEventListener("click", undoVote);
+for (const side of sides) {
+  cards[side].addEventListener("click", event => {
+    if (event.target instanceof Element && !event.target.closest("a")) vote(side);
+  });
+}
+for (const outcome of outcomes) {
+  find(`[data-vote="${outcome}"]`).addEventListener("click", () => vote(outcome));
+}
+
+const shortcuts = new Map<string, () => void>([
+  ["ArrowLeft", () => vote("left")], ["KeyA", () => vote("left")],
+  ["ArrowRight", () => vote("right")], ["KeyD", () => vote("right")],
+  ["ArrowDown", () => vote("draw")], ["KeyS", () => vote("draw")],
+  ["Space", () => skip.click()], ["KeyN", () => skip.click()],
+  ["KeyZ", undoVote], ["Backspace", undoVote],
+]);
+document.addEventListener("keydown", event => {
+  if (event.defaultPrevented || document.querySelector("dialog[open]") ||
+      stage.hidden || event.ctrlKey || event.metaKey || event.altKey || event.isComposing ||
+      (event.target instanceof Element && event.target.closest('input, textarea, select, button, a, [role="button"], [contenteditable="true"]'))) return;
+  const action = shortcuts.get(event.code);
+  if (!action) return;
+  event.preventDefault();
+  if (!event.repeat && !busy) action();
+});
+
+void refresh();

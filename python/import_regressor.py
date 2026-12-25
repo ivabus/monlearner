@@ -1,0 +1,711 @@
+import csv
+import hashlib
+import math
+import tempfile
+from collections import Counter
+from datetime import UTC, datetime
+from itertools import chain, groupby
+from operator import itemgetter
+from pathlib import Path
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+import arena_data
+from import_model import (
+    KIND,
+    RATINGS,
+    ImportImage,
+    RatingImportHead,
+    default_import_dataset,
+    image_rating_model,
+    import_inputs,
+    import_scores,
+    tagged_validation_images,
+    uncertainty_band,
+)
+from model import SCORE_MAX, SCORE_MIN, atomic_save, denormalize, mlp_axis, normalize
+from train import (
+    REPORT_TRAINING_LOSS,
+    TRAINING_PHASH_MAX_BITS,
+    grouped_folds,
+    rating_groups,
+    report_training_loss,
+    split_groups,
+)
+
+IMPORT_REGRESSOR_ARCH = "xy-style-import-regressor-v1"
+DEFAULT_REGRESSOR_WIDTHS = (256, 256)
+DEFAULT_REGRESSOR_ENSEMBLE = 3
+DEFAULT_REGRESSOR_DROPOUT = 0.1
+DEFAULT_REGRESSOR_LR = 2e-4
+DEFAULT_REGRESSOR_BATCH_SIZE = 256
+DEFAULT_REGRESSOR_EPOCHS = 100
+MIN_REGRESSOR_EPOCHS = 40
+REGRESSOR_PATIENCE = 12
+DEFAULT_PAIRWISE_WEIGHT = 0.25
+DEFAULT_PLAYED_WEIGHT = 4.0
+DEFAULT_UNPLAYED_WEIGHT = 1.0
+DEFAULT_MATCH_WEIGHT_ALPHA = 2.0
+ELO_LOGIT_SCALE = 400.0 / math.log(10.0)
+
+
+class ImportRegressorMember(nn.Module):
+    def __init__(self, feature_dim, widths, dropout=DEFAULT_REGRESSOR_DROPOUT):
+        super().__init__()
+        self.rating = nn.Embedding(len(RATINGS), 4)
+        self.head = mlp_axis(feature_dim + 2 + len(RATINGS) + 4, widths, dropout)
+
+    def forward(self, inputs, ratings):
+        codes = F.one_hot(ratings, len(RATINGS)).to(inputs.dtype)
+        return self.head(torch.cat((inputs, codes, self.rating(ratings)), dim=1))
+
+
+class ImportRegressorEnsemble(RatingImportHead):
+    def __init__(self, feature_dim, widths=DEFAULT_REGRESSOR_WIDTHS, member_count=DEFAULT_REGRESSOR_ENSEMBLE,
+                 dropout=DEFAULT_REGRESSOR_DROPOUT):
+        super().__init__()
+        self.members = nn.ModuleList(ImportRegressorMember(feature_dim, widths, dropout) for _ in range(member_count))
+
+    def member_scores(self, inputs, ratings=None):
+        ratings = self.rating_codes(inputs, ratings)
+        return torch.stack([member(inputs, ratings) for member in self.members])
+
+    def normalized_scores(self, inputs, ratings=None):
+        return self.member_scores(inputs, ratings).mean(dim=0)
+
+    def forward(self, inputs, ratings=None):
+        return denormalize(self.normalized_scores(inputs, ratings))
+
+    def member_std(self, inputs, ratings=None):
+        return denormalize(self.member_scores(inputs, ratings)).std(dim=0, unbiased=False)
+
+
+def average_ranks(values):
+    ordered, indices = values.detach().flatten().cpu().sort()
+    counts = torch.unique_consecutive(ordered, return_counts=True)[1]
+    ranks = counts.cumsum(0) - (counts.double() - 1) / 2
+    return ranks.new_empty(len(indices)).scatter_(0, indices, ranks.repeat_interleave(counts))
+
+
+def spearman_rank_correlation(preds: torch.Tensor, targets: torch.Tensor) -> float | None:
+    x, y = average_ranks(preds), average_ranks(targets)
+    x, y = x - x.mean(), y - y.mean()
+    scale = math.sqrt(float(x.dot(x)) * float(y.dot(y)))
+    return float(x.dot(y)) / scale if scale else None
+
+
+def kendall_tau_b(preds: torch.Tensor, targets: torch.Tensor) -> float | None:
+    x, y = preds.flatten().tolist(), targets.flatten().tolist()
+    counts = Counter(y)
+    ranks = {value: i for i, value in enumerate(sorted(counts), 1)}
+    pairs = len(x) * (len(x) - 1) // 2
+    untied_x = pairs
+    untied_y = pairs - sum(n * (n - 1) // 2 for n in counts.values())
+    tree = [0] * (len(ranks) + 1)
+    frequencies = [0] * len(tree)
+    difference = seen = 0
+    # Query the Fenwick tree before inserting a whole prediction tie group.
+    for _, group in groupby(sorted(zip(x, y, strict=True)), key=itemgetter(0)):
+        batch = [ranks[value] for _, value in group]
+        untied_x -= len(batch) * (len(batch) - 1) // 2
+        for rank in batch:
+            smaller = 0
+            i = rank - 1
+            while i:
+                smaller += tree[i]
+                i -= i & -i
+            larger = seen - smaller - frequencies[rank]
+            difference += smaller - larger
+        for rank in batch:
+            frequencies[rank] += 1
+            i = rank
+            while i < len(tree):
+                tree[i] += 1
+                i += i & -i
+        seen += len(batch)
+    return difference / math.sqrt(untied_x * untied_y) if untied_x and untied_y else None
+
+
+def matched_pairs(matches, lookup, *, include_draws=False):
+    for match in matches:
+        if match.undone or match.left_md5 not in lookup or match.right_md5 not in lookup:
+            continue
+        if match.outcome in ("left", "right"):
+            yield lookup[match.left_md5], lookup[match.right_md5], match.outcome == "left"
+        elif include_draws and match.outcome == "draw":
+            yield lookup[match.left_md5], lookup[match.right_md5], .5
+
+
+def pairwise_match_accuracy(scores_by_md5: dict[str, float], matches: list) -> dict:
+    count = correct = ties = 0
+    for left, right, left_won in matched_pairs(matches, scores_by_md5):
+        count += 1
+        if left == right:
+            ties += 1
+        elif (left > right) == left_won:
+            correct += 1
+    return {"matches": count, "accuracy": correct / count if count else None, "correct": correct, "ties": ties}
+
+
+def labelled_scores(scores, labels):
+    labels = labels.flatten().cpu()
+    known = labels >= 0
+    return scores.flatten().cpu()[known].double(), labels[known].double()
+
+
+def choose_regression_threshold(scores_10: torch.Tensor, binary_labels: torch.Tensor) -> tuple[float, list[float] | None]:
+    from import_training import choose_import_threshold
+
+    scores, targets = labelled_scores(scores_10, binary_labels)
+    if not 0 < targets.sum() < len(targets):
+        return 0.0, None
+    threshold = choose_import_threshold(scores, targets, default_cutoff=0.0, fallback_bounds=(10.0, -10.0))
+    return threshold, uncertainty_band(scores, targets, threshold)
+
+
+def regression_metrics(preds_10: torch.Tensor, targets_10: torch.Tensor, *, matches_counts=None,
+                       binary_labels=None, threshold=None) -> dict:
+    scores, targets = (tensor.detach().flatten().cpu().double() for tensor in (preds_10, targets_10))
+    errors = scores - targets
+    metrics = {
+        "images": len(scores),
+        "mae": float(errors.abs().mean()) if len(scores) else None,
+        "rmse": float(errors.square().mean().sqrt()) if len(scores) else None,
+        "spearman": spearman_rank_correlation(scores, targets),
+        "kendall": kendall_tau_b(scores, targets),
+    }
+    if matches_counts is not None:
+        compared = matches_counts.flatten().cpu() > 0
+        if compared.any():
+            metrics.update(compared_images=int(compared.sum()), compared_mae=float(errors[compared].abs().mean()),
+                           compared_spearman=spearman_rank_correlation(scores[compared], targets[compared]))
+    if binary_labels is None:
+        return metrics
+    scores, labels = labelled_scores(scores, binary_labels)
+    positives = int(labels.sum())
+    negatives = len(labels) - positives
+    if not positives or not negatives:
+        return metrics
+
+    # Integrate at distinct scores so ties share a single operating point.
+    ordered, order = scores.sort(descending=True)
+    ends = torch.unique_consecutive(ordered, return_counts=True)[1].cumsum(0)
+    tp = labels[order].cumsum(0)[ends - 1]
+    fp = ends - tp
+    zero = tp.new_zeros(1)
+    metrics["roc_auc"] = float(torch.trapezoid(torch.cat((zero, tp)), torch.cat((zero, fp))) / (positives * negatives))
+    metrics["average_precision"] = float((tp / ends * tp.diff(prepend=zero)).sum() / positives)
+    if threshold is not None:
+        predicted = scores >= threshold
+        tp = int(labels[predicted].sum())
+        fp = int(predicted.sum()) - tp
+        tn = negatives - fp
+        metrics.update(
+            balanced_accuracy=(tp / positives + tn / negatives) / 2, precision=tp / (tp + fp) if tp + fp else 0,
+            recall=tp / positives, accuracy=(tp + tn) / len(labels), tp=tp, fp=fp, tn=tn, fn=positives - tp,
+        )
+    return metrics
+
+
+def arena_sample_weights(match_counts: torch.Tensor, alpha: float = DEFAULT_MATCH_WEIGHT_ALPHA, *,
+                         played_weight: float = DEFAULT_PLAYED_WEIGHT,
+                         unplayed_weight: float = DEFAULT_UNPLAYED_WEIGHT) -> torch.Tensor:
+    played = played_weight + alpha * torch.log1p(match_counts.clamp_min(0).double())
+    weights = torch.where(match_counts > 0, played, unplayed_weight)
+    if not torch.isfinite(weights).all():
+        raise ValueError("Веса обучающих примеров должны быть конечными.")
+    return weights
+
+
+def pairwise_bt_loss(pred_01: torch.Tensor, pair_left: torch.Tensor, pair_right: torch.Tensor,
+                     pair_targets: torch.Tensor, *, elo_half_span: float) -> torch.Tensor:
+    scores = pred_01.flatten()
+    if len(pair_left) == 0:
+        return scores.sum() * 0.0
+    pair_left = pair_left.to(scores.device)
+    pair_right = pair_right.to(scores.device)
+    pair_targets = pair_targets.flatten().to(device=scores.device, dtype=scores.dtype)
+    delta_elo = (scores[pair_left] - scores[pair_right]) * (2.0 * elo_half_span)
+    return F.binary_cross_entropy_with_logits(delta_elo / ELO_LOGIT_SCALE, pair_targets)
+
+
+def training_pairs(rows, matches):
+    indices = {row.md5: i for i, row in enumerate(rows)}
+    pairs = list(matched_pairs(matches, indices, include_draws=True))
+    if not pairs:
+        return None
+    left, right, targets = zip(*pairs, strict=True)
+    return torch.tensor(left), torch.tensor(right), torch.tensor(targets, dtype=torch.float32)
+
+
+def subset_pairs(pair_indices, indices, size):
+    if pair_indices is None:
+        return None
+    # Both endpoints must survive the split. Remap only after selecting the training rows.
+    local = torch.full((size,), -1, dtype=torch.long)
+    local[indices] = torch.arange(len(indices))
+    left, right, targets = pair_indices
+    left, right = local[left], local[right]
+    keep = (left >= 0) & (right >= 0)
+    return (left[keep], right[keep], targets[keep]) if keep.any() else None
+
+
+def fit_regressor_member(
+    data, feature_dim, widths, epochs, seed, device, lr, series, validation=None, *,
+    dropout=DEFAULT_REGRESSOR_DROPOUT, weights=None, batch_size=DEFAULT_REGRESSOR_BATCH_SIZE,
+    pair_indices=None, pairwise_weight=DEFAULT_PAIRWISE_WEIGHT, elo_half_span=400.0,
+):
+    """Fit on signed Arena scores. Pair indices refer to rows in data only."""
+    inputs, ratings, targets = data
+    use_pairs = pairwise_weight > 0 and pair_indices is not None and len(pair_indices[0]) > 0
+    # Normalize on CPU (MPS has no float64), scaling first to avoid overflow in the mean.
+    weights = torch.ones(len(inputs), dtype=torch.float64) if weights is None else weights.flatten().cpu().double()
+    if not torch.isfinite(weights).all():
+        raise ValueError("Веса обучающих примеров должны быть конечными.")
+    if weights.sum() <= 0:
+        if not use_pairs:
+            raise ValueError("Суммарный вес обучающих примеров равен нулю при отсутствии парных матчей.")
+    else:
+        weights = weights / weights.max()
+        weights = weights / weights.mean()
+    weights = weights.to(device=device, dtype=torch.float32)
+    torch.manual_seed(seed)
+    member = ImportRegressorMember(feature_dim, widths, dropout).to(device)
+    optimizer = torch.optim.AdamW(member.parameters(), lr=lr, weight_decay=1e-4)
+    criterion = nn.SmoothL1Loss(beta=1.5 / (SCORE_MAX - SCORE_MIN), reduction="none")
+    inputs, ratings = inputs.to(device), ratings.to(device)
+    targets = normalize(targets.flatten().float()).to(device)
+    generator = torch.Generator().manual_seed(seed)
+    if use_pairs:
+        left, right, outcomes = (tensor.to(device) for tensor in pair_indices)
+        pair_count = min(len(left), max(batch_size, 64))
+        pair_left = torch.arange(pair_count, device=device)
+        pair_right = pair_left + pair_count
+    adaptive = epochs is None and validation is not None
+    if adaptive:
+        valid_inputs, valid_ratings, valid_targets = (tensor.to(device) for tensor in validation)
+    planned_epochs = DEFAULT_REGRESSOR_EPOCHS if epochs is None else epochs
+    best_mae, best_epoch, best_state = math.inf, 0, None
+    for epoch in range(1, planned_epochs + 1):
+        member.train()
+        loss_sum = torch.zeros((), device=device) if REPORT_TRAINING_LOSS and series is not None else None
+        for batch in torch.randperm(len(inputs), generator=generator).to(device).split(batch_size):
+            optimizer.zero_grad(set_to_none=True)
+            indices = batch
+            if use_pairs:
+                selected = torch.randint(len(left), (pair_count,), generator=generator).to(device)
+                indices = torch.cat((batch, left[selected], right[selected]))
+            predictions = member(inputs[indices], ratings[indices]).squeeze(1)
+            loss = (criterion(predictions[:len(batch)], targets[batch]) * weights[batch]).mean()
+            if use_pairs:
+                loss = loss + pairwise_weight * pairwise_bt_loss(
+                    predictions[len(batch):], pair_left, pair_right, outcomes[selected], elo_half_span=elo_half_span,
+                )
+            loss.backward()
+            optimizer.step()
+            if loss_sum is not None:
+                loss_sum.add_(loss.detach(), alpha=len(batch))
+        if loss_sum is not None:
+            report_training_loss(series, "Smooth L1", epoch, loss_sum.item() / len(inputs), planned_epochs)
+        if adaptive and epoch >= MIN_REGRESSOR_EPOCHS:
+            member.eval()
+            with torch.inference_mode():
+                scores = denormalize(member(valid_inputs, valid_ratings)).flatten()
+                mae = F.l1_loss(scores, valid_targets.flatten()).item()
+            if not math.isfinite(mae):
+                raise ValueError(f"{series}: не удалось получить конечную MAE на валидации.")
+            if mae < best_mae:
+                best_mae, best_epoch = mae, epoch
+                best_state = {key: value.detach().clone() for key, value in member.state_dict().items()}
+            elif epoch - best_epoch >= REGRESSOR_PATIENCE:
+                break
+    if best_state is not None:
+        member.load_state_dict(best_state)
+    if not (ratings == len(RATINGS) - 1).any():
+        with torch.no_grad():
+            member.rating.weight[-1].zero_()
+    return member.eval(), best_epoch if adaptive else planned_epochs
+
+
+def elo_half_span_from_scale(scale):
+    half_span = scale["std"] * scale["sigma_span"]
+    if not math.isfinite(half_span) or half_span <= 0:
+        raise ValueError("Для обучения нужен положительный конечный диапазон Elo.")
+    return half_span
+
+
+def fit_regressor_ensemble(
+    inputs, ratings, targets, feature_dim, widths=DEFAULT_REGRESSOR_WIDTHS, epochs=None,
+    seed=42, device="cpu", lr=DEFAULT_REGRESSOR_LR, *, stage="Итоговая модель",
+    member_count=DEFAULT_REGRESSOR_ENSEMBLE, dropout=DEFAULT_REGRESSOR_DROPOUT,
+    weights=None, batch_size=DEFAULT_REGRESSOR_BATCH_SIZE, pair_indices=None, pairwise_weight=DEFAULT_PAIRWISE_WEIGHT,
+    elo_half_span=400.0, groups=None, tuning_partition=None,
+):
+    """Choose epochs on an inner pHash split, then refit each member on the complete outer training set."""
+    model = ImportRegressorEnsemble(feature_dim, widths, member_count, dropout)
+    data = (inputs, ratings, targets)
+    tuning = epochs is None and groups is not None and len(groups) > 1
+    if tuning:
+        train, valid = split_groups(groups, .2, seed)
+        validation = tuple(tensor[valid] for tensor in data)
+        if tuning_partition is None:
+            train_targets = targets[train]
+            train_weights = weights[train] if weights is not None else None
+            train_half_span = elo_half_span
+        else:
+            # The validation labels use the outer ratings. Refit only the inner training labels.
+            train_targets, train_weights, train_scale = tuning_partition(train)
+            train_half_span = elo_half_span_from_scale(train_scale)
+        train_data = inputs[train], ratings[train], train_targets
+        train_pairs = subset_pairs(pair_indices, train, len(inputs))
+    member_epochs = []
+    for index in range(member_count):
+        series = f"{stage} · MLP {index + 1}/{member_count}"
+        options = dict(feature_dim=feature_dim, widths=widths, seed=seed + index, device=device, lr=lr,
+                       dropout=dropout, batch_size=batch_size, pairwise_weight=pairwise_weight)
+        count = epochs[index] if isinstance(epochs, (list, tuple)) else epochs
+        if tuning:
+            _, count = fit_regressor_member(
+                train_data, epochs=None, series=f"{series} · подбор эпох", validation=validation,
+                weights=train_weights, pair_indices=train_pairs, elo_half_span=train_half_span, **options,
+            )
+        member, count = fit_regressor_member(
+            data, epochs=count, series=series, weights=weights, pair_indices=pair_indices,
+            elo_half_span=elo_half_span, **options,
+        )
+        model.members[index] = member
+        member_epochs.append(count)
+    return model.eval(), member_epochs
+
+
+def write_regression_report(path, rows, scores, coordinates, threshold, *, train_scores=None, fold_numbers=None,
+                            band=None, tag_scores=None, target_scores=None, elos=None, match_counts=None):
+    fields = [
+        "gallery", "image_id", "md5", "x", "y", "import_score", "recommend_import", "label", "label_source",
+        "train_import_score", "oof_fold", "sha256", "phash", "rating", "threshold", "uncertain_low", "uncertain_high",
+        "tag_import_score", "ingested_at", "meta_train", "meta_train_import", "meta_validation",
+        "score_mode", "target_score", "elo", "matches",
+    ]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            writer = csv.writer(stream)
+            writer.writerow(fields)
+            for i in scores.flatten().argsort(descending=True, stable=True).tolist():
+                row = rows[i]
+                x, y = coordinates[i].tolist()
+                score = float(scores[i])
+                rating = row.rating if isinstance(row.rating, str) else RATINGS[row.rating]
+                ingested = getattr(row, "ingested_at", None)
+                tags = [getattr(row, key, None) for key in ("has_train_tag", "has_train_import_tag")]
+                label = row.label if row.label in (0, 1) else None
+                writer.writerow([
+                    row.gallery, row.image_id, row.md5, f"{x:.4f}", f"{y:.4f}", score, int(score >= threshold),
+                    label, "tags" if label is not None else "",
+                    float(train_scores[i]) if train_scores is not None else "",
+                    fold_numbers[i] if fold_numbers is not None else "",
+                    row.sha256, row.phash, rating, threshold, *(band or ("", "")),
+                    float(tag_scores[i]) if tag_scores is not None else "", ingested.isoformat() if ingested else "",
+                    *(int(tag) if tag is not None else "" for tag in tags), int(getattr(row, "has_validation_tag", False)),
+                    "regression", float(target_scores[i]) if target_scores is not None else getattr(row, "score", ""),
+                    float(elos[i]) if elos is not None else getattr(row, "elo", ""),
+                    int(match_counts[i]) if match_counts is not None else getattr(row, "matches", ""),
+                ])
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    print(f"CSV · {len(rows)} изображений · {path}", flush=True)
+
+
+def regression_artifact(args, *data, **options):
+    directory = args.output.parent / ".import-reports"
+    directory.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=directory) as work:
+        staged = Path(work) / "validation.csv"
+        write_regression_report(staged, *data, **options)
+        contents = staged.read_bytes()
+        revision = hashlib.sha256(contents).hexdigest()
+        artifact = directory / f"{revision}.csv"
+        staged.replace(artifact)
+        if args.report.resolve() != artifact.resolve():
+            args.report.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=args.report.parent) as destination:
+                copy = Path(destination) / "validation.csv"
+                copy.write_bytes(contents)
+                copy.replace(args.report)
+    print(f"Отчёт ревизии · {revision} · {args.report}", flush=True)
+    return revision
+
+
+def arena_import_row(item):
+    rating = RATINGS.index(item.rating) if isinstance(item.rating, str) else item.rating
+    return ImportImage(
+        item.image_id, item.gallery, item.md5, item.sha256, item.phash, item.label, rating,
+        ingested_at=getattr(item, "ingested_at", None), has_train_tag=getattr(item, "has_train_tag", None),
+        has_train_import_tag=getattr(item, "has_train_import_tag", None),
+        has_validation_tag=getattr(item, "has_validation_tag", False),
+    )
+
+
+def arena_validation_images(directory, dataset=None, source=None, *, samples=None):
+    # An anchor need not be an Arena item. Its pHash can still exclude a whole component.
+    if samples is None:
+        samples = arena_data.read_arena_validation(directory / arena_data.ARENA_VALIDATION_FILENAME)
+    tagged = [
+        ImportImage(0, "default", md5.lower(), "", phash.lower(), None, has_validation_tag=True)
+        for md5, phash in samples
+    ]
+    if source is not None:
+        tagged.extend(tagged_validation_images(source))
+    elif dataset is None:
+        candidate = default_import_dataset(
+            directory / "import-validation.csv", directory / "import-training.csv", require_binary_labels=False,
+        )
+        if candidate.is_file():
+            dataset = candidate
+        elif not tagged:
+            print("Нет офлайн-разметки для проверки тега meta:validation.", flush=True)
+    if dataset is not None:
+        # Regression reports may contain unlabelled images.
+        with dataset.open(encoding="utf-8-sig", newline="") as stream:
+            tagged.extend(
+                ImportImage(int(row["image_id"]), row["gallery"], row["md5"].lower(), row["sha256"],
+                            row["phash"].lower(), None, has_validation_tag=True)
+                for row in csv.DictReader(stream) if row.get("meta_validation") == "1"
+            )
+    return tagged
+
+
+def regressor_weights(args):
+    pairwise_weight = getattr(args, "pairwise_weight", DEFAULT_PAIRWISE_WEIGHT)
+    alpha = getattr(args, "match_weight_alpha", DEFAULT_MATCH_WEIGHT_ALPHA)
+    played_weight = getattr(args, "played_weight", DEFAULT_PLAYED_WEIGHT)
+    unplayed_weight = getattr(args, "unplayed_weight", DEFAULT_UNPLAYED_WEIGHT)
+    if not all(math.isfinite(value) and value >= 0 for value in (pairwise_weight, alpha, played_weight)):
+        raise ValueError("Веса матчей и парной функции потерь должны быть конечными и неотрицательными.")
+    if not math.isfinite(unplayed_weight) or unplayed_weight <= 0:
+        raise ValueError("Вес изображений без матчей должен быть конечным и положительным.")
+    return pairwise_weight, alpha, played_weight, unplayed_weight
+
+
+def train_import_regressor(args, encoder, score_model, source, *, items=None, matches=None, elo_scale=None,
+                           rating_mode=None, prior_std=arena_data.BT_PRIOR_STD, validation_samples=None):
+    from import_training import import_progress, split_import_datasets
+
+    rating_checkpoint = getattr(args, "rating_checkpoint", None)
+    if rating_checkpoint is not None and not Path(rating_checkpoint).is_file():
+        raise ValueError(f"Файл визуального классификатора rating не найден: {rating_checkpoint}")
+    widths = getattr(args, "hidden_widths", None) or DEFAULT_REGRESSOR_WIDTHS
+    member_count = getattr(args, "ensemble_size", DEFAULT_REGRESSOR_ENSEMBLE)
+    dropout = getattr(args, "dropout", DEFAULT_REGRESSOR_DROPOUT)
+    lr = getattr(args, "lr", DEFAULT_REGRESSOR_LR)
+    batch_size = getattr(args, "batch_size", DEFAULT_REGRESSOR_BATCH_SIZE)
+    if batch_size is None:
+        batch_size = DEFAULT_REGRESSOR_BATCH_SIZE
+    epochs = getattr(args, "epochs", None)
+    pairwise_weight, alpha, played_weight, unplayed_weight = regressor_weights(args)
+    if not 0 <= dropout < 1:
+        raise ValueError("Dropout должен быть в диапазоне [0, 1).")
+    if member_count < 1 or batch_size < 1 or (epochs is not None and epochs < 1):
+        raise ValueError("Размер ансамбля, размер батча и число эпох должны быть положительными.")
+    recompute_mode = rating_mode or getattr(args, "recompute_arena", "bt-map")
+    if recompute_mode == "none":
+        # Skipping the on-disk refresh must not disable partition-local ratings.
+        recompute_mode = "bt-map"
+
+    import_progress("Чтение оценок и матчей Арены")
+    directory = getattr(args, "arena_dir", None) or Path(__file__).resolve().parent.parent / ".monlearner"
+    items_path = getattr(args, "arena_items", None) or directory / arena_data.ARENA_ITEMS_FILENAME
+    if items is None or matches is None:
+        matches_path = getattr(args, "arena_matches", None) or items_path.parent / arena_data.ARENA_MATCHES_FILENAME
+        snapshot_items, snapshot_matches = arena_data.read_arena_snapshot(items_path, matches_path)
+        if items is None:
+            items = snapshot_items
+        if matches is None:
+            matches = snapshot_matches
+    by_md5 = {item.md5: item for item in items}
+    if not by_md5 or len(by_md5) != len(items):
+        raise ValueError("Для обучения нужны изображения Арены с уникальными MD5.")
+    rows = [arena_import_row(item) for item in items]
+    tagged = arena_validation_images(items_path.parent, getattr(args, "dataset", None), source, samples=validation_samples)
+    rows, _, validation_rows = split_import_datasets(rows, [], tagged)
+    if not rows:
+        raise ValueError("Вне групп meta:validation не осталось изображений Арены.")
+    import_progress(f"Арена · обучение {len(rows)} · отложенная выборка meta:validation {len(validation_rows)}")
+    rows, inputs, coordinates = import_inputs(args, rows, encoder, score_model, source, use_oof_xy=True)
+    if validation_rows:
+        covered, validation_inputs, validation_xy = import_inputs(
+            args, validation_rows, encoder, score_model, source, use_oof_xy=True,
+        )
+        if len(covered) != len(validation_rows):
+            raise ValueError(f"Эмбеддинги для meta:validation доступны у {len(covered)} из {len(validation_rows)} картинок.")
+        validation_rows = covered
+        inputs = torch.cat((inputs, validation_inputs))
+        coordinates = torch.cat((coordinates, validation_xy))
+    all_rows = [*rows, *validation_rows]
+    available = [by_md5[row.md5] for row in all_rows]
+    # Full-arena ratings are evaluation and report data only.
+    targets = torch.tensor([item.score for item in available], dtype=torch.float32)
+    if not ((targets >= SCORE_MIN) & (targets <= SCORE_MAX)).all():
+        raise ValueError("Оценки Арены должны быть в диапазоне от −10 до +10.")
+    counts = torch.tensor([item.matches for item in available])
+    labels = torch.tensor([row.label if row.label is not None else -1 for row in all_rows])
+    ratings = torch.tensor([row.rating for row in all_rows])
+    device = encoder.device
+    classifier = None
+    visual = ratings
+    if rating_checkpoint is not None:
+        classifier = torch.load(rating_checkpoint, map_location="cpu", weights_only=True)
+        head = image_rating_model(classifier, encoder.signature, encoder.spec.token_dim).to(device)
+        with torch.inference_mode():
+            visual = torch.cat([head(batch[:, :-2].to(device)).argmax(1).cpu() for batch in inputs.split(256)])
+        del head
+
+    n = len(rows)
+    # BT-MAP warm-starts from elo. Even that initial value must be independent of held-out votes.
+    priors = []
+    for item in available[:n]:
+        initial = getattr(item, "init_elo", arena_data.ELO_CENTER)
+        priors.append(arena_data.ArenaItem(item.md5, item.image_id, item.gallery, init_elo=initial, elo=initial))
+
+    def partition(indices):
+        local_items = [priors[i] for i in indices]
+        keys = {item.md5 for item in local_items}
+        local_matches = [m for m in matches if not m.undone and m.left_md5 in keys and m.right_md5 in keys]
+        rated, scale = arena_data.recompute_arena_ratings(local_items, local_matches, mode=recompute_mode,
+                                                        prior_std=prior_std)
+        local_targets = torch.tensor([item.score for item in rated], dtype=torch.float32)
+        local_counts = torch.tensor([item.matches for item in rated])
+        local_weights = arena_sample_weights(local_counts, alpha, played_weight=played_weight,
+                                            unplayed_weight=unplayed_weight)
+        return local_targets, local_weights, scale
+
+    pairs = training_pairs(rows, matches) if pairwise_weight > 0 else None
+    groups = rating_groups(rows)
+    folds = grouped_folds(groups, args.seed)
+    fold_numbers = [None] * len(all_rows)
+    oof_scores, oof_tag = torch.empty(n), torch.empty(n)
+
+    def fit(groups, stage):
+        indices = list(chain.from_iterable(groups))
+        local_groups = []
+        offset = 0
+        if epochs is None:
+            for group in groups:
+                local_groups.append(list(range(offset, offset + len(group))))
+                offset += len(group)
+        import_progress(f"{stage} · обучение {len(indices)} изображений · {member_count} MLP · {device}")
+        local_targets, weights, scale = partition(indices)
+        model, member_epochs = fit_regressor_ensemble(
+            inputs[indices], ratings[indices], local_targets, inputs.shape[1] - 2, widths, epochs, args.seed,
+            device, lr, stage=stage, member_count=member_count, dropout=dropout, weights=weights,
+            batch_size=batch_size, pair_indices=subset_pairs(pairs, indices, n), pairwise_weight=pairwise_weight,
+            elo_half_span=elo_half_span_from_scale(scale), groups=local_groups,
+            tuning_partition=lambda train: partition([indices[i] for i in train]),
+        )
+        return model, member_epochs, scale
+
+    def predict(model, indices):
+        features = inputs[indices]
+        scores = import_scores(model, features, device, visual[indices])
+        tag = import_scores(model, features, device, ratings[indices]) if classifier is not None else scores
+        return scores, tag
+
+    for number, fold in enumerate(folds):
+        train = list(chain.from_iterable(folds[:number] + folds[number + 1:]))
+        valid = list(chain.from_iterable(fold))
+        stage = f"OOF, фолд {number + 1}/{len(folds)}"
+        model, _, _ = fit(train, stage)
+        oof_scores[valid], oof_tag[valid] = predict(model, valid)
+        for i in valid:
+            fold_numbers[i] = number + 1
+        import_progress(f"✓ {stage} · MAE {float((oof_scores[valid] - targets[valid]).abs().mean()):.3f}")
+    # The caller's full-arena scale cannot describe the final training partition.
+    model, member_epochs, elo_scale = fit(groups, "Итоговая модель")
+    final_scores, final_tag = predict(model, slice(None))
+    if not torch.isfinite(final_scores).all() or (folds and not torch.isfinite(oof_scores).all()):
+        raise ValueError("Не удалось получить конечные прогнозы регрессора импорта.")
+    threshold, band = choose_regression_threshold(oof_scores, labels[:n]) if folds else (0.0, None)
+    tuned = bool(folds and (labels[:n] == 0).any() and (labels[:n] == 1).any())
+
+    def evaluate(scores, partition):
+        result = regression_metrics(scores, targets[partition], matches_counts=counts[partition],
+                                    binary_labels=labels[partition], threshold=threshold)
+        lookup = dict(zip((row.md5 for row in all_rows[partition]), scores.tolist(), strict=True))
+        result["pairwise_accuracy"] = pairwise_match_accuracy(lookup, matches)
+        return result
+
+    metrics = {
+        "train": evaluate(final_scores[:n], slice(n)),
+        "oof": evaluate(oof_scores, slice(n)) if folds else None,
+        "tag_train": evaluate(final_tag[:n], slice(n)),
+        "tag_oof": evaluate(oof_tag, slice(n)) if folds else None,
+    }
+    if validation_rows:
+        metrics["validation"] = evaluate(final_scores[n:], slice(n, None))
+        metrics["tag_validation"] = evaluate(final_tag[n:], slice(n, None))
+    import_progress("Запись чекпойнта и отчёта")
+    revision = regression_artifact(
+        args, all_rows, torch.cat((oof_scores, final_scores[n:])) if folds else final_scores, coordinates, threshold,
+        train_scores=final_scores, fold_numbers=fold_numbers, band=band,
+        tag_scores=torch.cat((oof_tag, final_tag[n:])) if folds else final_tag, target_scores=targets,
+        elos=[item.elo for item in available], match_counts=counts,
+    )
+    model_fields = (
+        "head", "encoder", "backbone", "image_size", "axes", "blocks", "head_kind", "architecture_version",
+        "hidden_width", "hidden_depth", "hidden_widths", "dropout",
+    )
+    atomic_save({
+        "kind": KIND,
+        "import_architecture": IMPORT_REGRESSOR_ARCH,
+        "score_mode": "regression",
+        "score_range": [float(SCORE_MIN), float(SCORE_MAX)],
+        "elo_scale": elo_scale,
+        "model": model.cpu().state_dict(),
+        "hidden_widths": list(widths),
+        "ensemble_size": member_count,
+        "epochs": epochs,
+        "ensemble_epochs": member_epochs,
+        "ensemble_seeds": list(range(args.seed, args.seed + member_count)),
+        "dropout": dropout,
+        "learning_rate": lr,
+        "batch_size": batch_size,
+        "pairwise_weight": pairwise_weight,
+        "match_weight_alpha": alpha,
+        "played_weight": played_weight,
+        "unplayed_weight": unplayed_weight,
+        "rating_mode": "visual" if classifier is not None else "gallery_only",
+        "image_rating": classifier,
+        "score_model": {key: score_model[key] for key in model_fields if key in score_model},
+        "threshold": threshold,
+        "threshold_selection": {"kind": "oof_balanced_accuracy" if tuned else "fixed"},
+        "uncertainty_band": band,
+        "validation_report_sha256": revision,
+        "xy_checkpoint_sha256": args.xy_checkpoint_sha256,
+        "trained_at": datetime.now(UTC).isoformat(),
+        "training_samples": [(row.md5, row.phash) for row in rows],
+        "validation_samples": [(row.md5, row.phash) for row in validation_rows],
+        "xy_training_md5s": list(score_model.get("oof_predictions") or {}),
+        "xy_training_samples": score_model.get("xy_training_samples") or [
+            (md5, "") for md5 in (score_model.get("oof_predictions") or {})
+        ],
+        "oof_predictions": dict(zip((row.md5 for row in rows), oof_scores.tolist(), strict=True)) if folds else {},
+        "metrics": metrics,
+        "train_images": n,
+        "validation_images": len(validation_rows),
+        "evaluation": {
+            "oof_images": n if folds else 0, "oof_folds": len(folds), "oof_workers": 1 if folds else 0,
+            "training_workers": 1, "oof_epochs": epochs if folds else None, "oof_metrics_scale": "regression",
+            "oof_threshold_tuned_on_same_predictions": tuned, "phash_max_bits": TRAINING_PHASH_MAX_BITS,
+        },
+    }, args.output)
+    for name, result in metrics.items():
+        if result is not None and not name.startswith("tag_"):
+            print(f"{name} · MAE {result['mae']:.4f} · RMSE {result['rmse']:.4f} · "
+                  f"{result['images']} изображений", flush=True)
+    print(f"Чекпойнт регрессора импорта · {args.output} · порог {threshold:.6g}", flush=True)

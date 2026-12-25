@@ -1,0 +1,179 @@
+import csv
+import hashlib
+import io
+import json
+import os
+import random
+import re
+import tempfile
+from dataclasses import replace
+from datetime import datetime, timezone
+from itertools import islice
+from pathlib import Path
+
+import torch
+
+from import_model import (
+    RATINGS, RatingImportHead, gallery_images, import_inputs, import_scores,
+    is_regression_checkpoint, load_import_regressor, ranking_metrics, validation_metrics,
+)
+from train import TRAINING_PHASH_MAX_BITS
+
+SAMPLE_FIELDS = ("image_id", "md5", "sha256", "label", "preview", "source", "checkpoint", "sampled_at")
+
+
+def sample_import(args, saved, source, revision):
+    if args.report.exists():
+        raise ValueError("Выборка уже зафиксирована. Укажите новый --report.")
+    if args.limit > args.window:
+        raise ValueError("--limit должен быть не больше --window.")
+    stat = args.checkpoint.stat()
+    cutoff = datetime.fromisoformat(saved["trained_at"]) if "trained_at" in saved else (
+        datetime.fromtimestamp(stat.st_mtime, timezone.utc)
+    )
+    training = dict(saved.get("training_samples", ()))
+    training.update(saved.get("calibration_samples", ()))
+    training.update(saved.get("validation_samples", ()))
+    for md5, phash in saved.get("xy_training_samples", ()):
+        if phash or md5 not in training:
+            training[md5] = phash
+    images_seen = set(training) | set(saved.get("oof_predictions") or {}) | set(saved.get("xy_training_md5s", []))
+    phashes_seen = [int(value, 16) for value in set(training.values()) if value]
+    pages = gallery_images(source, "streaming", "inbox:true -meta:import -meta:no_import -meta:validation",
+                           order="desc", inbox_after=cutoff, read_coordinates=True)
+
+    def eligible():
+        seen = images_seen.copy()
+        for row in pages:
+            if row.md5 in seen or row.original_limit:
+                continue
+            seen.add(row.md5)
+            if row.phash:
+                phash = int(row.phash, 16)
+                if any((phash ^ other).bit_count() <= TRAINING_PHASH_MAX_BITS for other in phashes_seen):
+                    continue
+            yield row
+
+    pool = list(islice(eligible(), args.window))
+    if not pool:
+        raise ValueError("После обучения этого чекпойнта нет новых подходящих входящих.")
+    selected = random.Random(args.seed).sample(pool, min(args.limit, len(pool)))
+    sampled_at = datetime.now(timezone.utc).isoformat()
+    args.report.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=args.report.parent) as work:
+        staged = Path(work) / "sample.csv"
+        with staged.open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(SAMPLE_FIELDS)
+            for row in selected:
+                preview = f"/api/import-outliers/image/{row.image_id}/{row.md5}?gallery=streaming"
+                writer.writerow((row.image_id, row.md5, row.sha256, "", preview, source.url, revision, sampled_at))
+        os.link(staged, args.report)
+    print(f"Зафиксировано {len(selected)} из {len(pool)} новых входящих · {args.report}", flush=True)
+
+
+def _signed_score_metrics(scores, targets, threshold):
+    # The blind sample has binary labels, not continuous arena targets.
+    predicted = scores.double() >= threshold
+    positives = int(targets.sum())
+    negatives = len(targets) - positives
+    tp = int(targets[predicted].sum())
+    fp = int(predicted.sum()) - tp
+    tn = negatives - fp
+    recall = tp / positives if positives else None
+    auc = average_precision = balanced_accuracy = None
+    if positives:
+        # Include all tied scores at the same operating point.
+        ordered, order = scores.sort(descending=True)
+        ends = torch.unique_consecutive(ordered, return_counts=True)[1].cumsum(0)
+        hits = targets[order].double().cumsum(0)[ends - 1]
+        zero = hits.new_zeros(1)
+        average_precision = float((hits / ends * hits.diff(prepend=zero)).sum() / positives)
+        if negatives:
+            area = torch.trapezoid(torch.cat((zero, hits)), torch.cat((zero, ends - hits)))
+            auc = float(area / (positives * negatives))
+            balanced_accuracy = (recall + tn / negatives) / 2
+    return {
+        "roc_auc": auc, "average_precision": average_precision,
+        "accuracy": (tp + tn) / len(targets), "balanced_accuracy": balanced_accuracy,
+        "precision": tp / (tp + fp) if tp + fp else 0, "recall": recall,
+        "tp": tp, "fp": fp, "tn": tn, "fn": positives - tp,
+    }
+
+
+def evaluate_import(args, encoder, saved, source, revision):
+    sample = args.sample.read_bytes()
+    reader = csv.DictReader(io.StringIO(sample.decode("utf-8-sig"), newline=""))
+    if not set(SAMPLE_FIELDS).issubset(reader.fieldnames or ()):
+        raise ValueError("Нужен CSV, зафиксированный командой sample-import.")
+    expected = {}
+    sampled_at = set()
+    for item in reader:
+        if (
+            item.get("source") != source.url or item.get("checkpoint") != revision
+            or not re.fullmatch(r"[1-9][0-9]{0,18}", item.get("image_id") or "")
+            or not re.fullmatch(r"[a-f0-9]{32}", item.get("md5") or "")
+            or not re.fullmatch(r"[a-f0-9]{64}", item.get("sha256") or "")
+            or item.get("label") not in {"0", "1"}
+        ):
+            raise ValueError(f"Строка {reader.line_num}: проверьте снимок, чекпойнт и слепую метку 0 или 1.")
+        image_id = int(item["image_id"])
+        if image_id in expected:
+            raise ValueError(f"Повтор изображения в строке {reader.line_num}.")
+        expected[image_id] = item
+        sampled_at.add(item.get("sampled_at"))
+    if not expected or len(sampled_at) != 1 or not next(iter(sampled_at)):
+        raise ValueError("Нужна одна непустая контрольная выборка.")
+
+    catalog = {}
+    ids = list(expected)
+    for start in range(0, len(ids), 40):
+        query = " OR ".join(f"id:{image_id}" for image_id in ids[start:start + 40])
+        catalog.update((row.image_id, row) for row in gallery_images(source, "streaming", filter_query=query))
+    rows = []
+    for image_id, metadata in expected.items():
+        row = catalog.get(image_id)
+        if row is None or (row.md5, row.sha256) != (metadata["md5"], metadata["sha256"]):
+            raise ValueError(f"Оригинал {image_id} в контрольной выборке изменился или недоступен.")
+        rows.append(replace(row, label=int(metadata["label"])))
+
+    covered, inputs, _ = import_inputs(args, rows, encoder, saved["score_model"], source)
+    if len(covered) != len(rows):
+        raise ValueError(f"Пригодны только {len(covered)} из {len(rows)} изображений. Метрики не рассчитаны.")
+    targets = torch.tensor([row.label for row in rows], dtype=torch.float32)
+    ratings = torch.tensor([row.rating for row in rows])
+    model = load_import_regressor(saved, encoder)
+    if not isinstance(model, RatingImportHead) or model.image_rating is None:
+        raise ValueError("Для сравнения нужна модель со встроенным визуальным классификатором rating.")
+    scores = {
+        "image_rating": import_scores(model, inputs, encoder.device),
+        "gallery_rating": import_scores(model, inputs, encoder.device, ratings),
+    }
+    if "no_rating_model" in saved:
+        no_rating = load_import_regressor({**saved, "model": saved["no_rating_model"], "image_rating": None}, encoder)
+        scores["without_rating"] = import_scores(no_rating, inputs, encoder.device, torch.full_like(ratings, len(RATINGS) - 1))
+    threshold = saved["threshold"]
+    metrics = _signed_score_metrics if is_regression_checkpoint(saved) else validation_metrics
+    result = {
+        "checkpoint": revision,
+        "sample_sha256": hashlib.sha256(sample).hexdigest(),
+        "sampled_at": next(iter(sampled_at)),
+        "images": len(rows),
+        "positives": int(targets.sum()),
+        "threshold": threshold,
+        "unavailable_variants": [] if "without_rating" in scores else ["without_rating"],
+        "variants": {
+            mode: {
+                **metrics(values, targets, threshold),
+                "at_budget": ranking_metrics(values, targets, tuple(args.budget or (50, 100))),
+            }
+            for mode, values in scores.items()
+        },
+    }
+    encoded = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
+    args.report.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=args.report.parent) as work:
+        staged = Path(work) / "evaluation.json"
+        staged.write_text(encoded, encoding="utf-8")
+        staged.replace(args.report)
+    print(encoded, end="", flush=True)

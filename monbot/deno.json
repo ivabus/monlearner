@@ -1,0 +1,8 @@
+{
+  "imports": { "grammy": "npm:grammy@1.43.0" },
+  "tasks": {
+    "start": "deno run --allow-env --allow-net --allow-read=monbot-filters.json,monbot-filters.json.tmp --allow-write=monbot-filters.json,monbot-filters.json.tmp,monbot-decisions.jsonl,monbot-activity.jsonl --allow-run=ffmpeg,/run/current-system/sw/bin/ffmpeg main.ts",
+    "build": "deno compile --allow-env --allow-net --allow-read=monbot-filters.json,monbot-filters.json.tmp --allow-write=monbot-filters.json,monbot-filters.json.tmp,monbot-decisions.jsonl,monbot-activity.jsonl --allow-run=ffmpeg,/run/current-system/sw/bin/ffmpeg --output monbot main.ts",
+    "check": "deno fmt --check && deno lint && deno check main.ts"
+  }
+}

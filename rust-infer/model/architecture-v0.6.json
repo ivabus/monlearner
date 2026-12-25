@@ -1,0 +1,13 @@
+{
+  "version": "0.6",
+  "xy_version": "0.3",
+  "head_format": "monlearner.separate-mlp-regressor-head.v1",
+  "encoder_signature": "fusion-v1-v1-1.0.31-1f9ed8a2378d65e24bb710ba522ac9fa7be4e036d7aefb4384ce022833926332-size384-5aceb4e0c3cb7d93853cf2ebc58f6c8351ae5694901dd1e0c308b4409dedf42d",
+  "backbone": "fusion-v03",
+  "image_size": 384,
+  "blocks": [12],
+  "head_kind": "separate-mlp",
+  "head_inputs": 1792,
+  "head_outputs": 2,
+  "head_hidden": 512
+}

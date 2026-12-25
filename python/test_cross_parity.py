@@ -1,0 +1,191 @@
+"""Cross-language arena tests. Run from the repo root with Deno on PATH."""
+
+import json
+import random
+import subprocess
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from arena_data import (
+    ARENA_ITEMS_FILENAME, ARENA_MATCHES_FILENAME, ArenaItem, ArenaMatch,
+    read_arena_snapshot, recompute_arena_ratings, write_arena_items, write_arena_matches,
+)
+
+
+def deno_eval(script, payload):
+    source = """
+        import { ArenaStore, recomputeArenaRatings } from "./web/server/arena-storage.ts";
+        const input = await new Response(Deno.stdin.readable).json();
+    """ + script
+    result = subprocess.run(
+        ["deno", "eval", "--no-lock", source], cwd=Path(__file__).resolve().parents[1],
+        input=json.dumps(payload, allow_nan=False), text=True, capture_output=True, timeout=60,
+    )
+    if result.returncode:
+        raise AssertionError(f"deno eval failed ({result.returncode})\n{result.stderr}")
+    return json.loads(result.stdout)
+
+
+def snapshot(items, matches):
+    # Deno keeps 64-bit image IDs as decimal strings, including in the journal.
+    return {
+        "items": [dict(vars(i), image_id=str(i.image_id)) for i in items],
+        "matches": [dict(vars(m), left_image_id=str(m.left_image_id), right_image_id=str(m.right_image_id))
+                    for m in matches],
+    }
+
+
+def deno_ratings(graphs, mode):
+    # Batch graphs over stdin to avoid both per-graph startup and argv size limits.
+    return deno_eval("""
+        console.log(JSON.stringify(input.graphs.map(({ items, matches }) => {
+            const result = recomputeArenaRatings(items, matches, input.mode);
+            return { items, ...result };
+        })));
+    """, {"mode": mode, "graphs": [snapshot(*graph) for graph in graphs]})
+
+
+def item(i, prior=1500.0, offset=0.0):
+    return ArenaItem(f"{i:032x}", i, "streaming" if i % 2 else "default",
+                     init_elo=prior, elo=prior + offset)
+
+
+def match(key, left, right, outcome, timestamp="2026-01-01T00:00:00.000Z", *, undone=False):
+    return ArenaMatch(str(key), timestamp, left.md5, right.md5, left.image_id, right.image_id,
+                      left.gallery, right.gallery, outcome, undone=undone)
+
+
+def random_graph(rng, size):
+    items = [item(i, rng.uniform(1100, 1900), rng.uniform(-500, 500)) for i in range(1, size + 1)]
+    # Some partitions are singletons. Undone votes can span partitions.
+    cuts = sorted(rng.sample(range(1, size), rng.randint(0, min(4, size - 2))))
+    groups = [items[a:b] for a, b in zip([0, *cuts], [*cuts, size]) if b - a >= 2]
+    matches = []
+    for i in range(rng.randint(size, 6 * size)):
+        undone = rng.random() < 0.15
+        left, right = rng.sample(items if undone else rng.choice(groups), 2)
+        matches.append(match(i, left, right, rng.choice(("left", "right", "draw")), undone=undone))
+    return items, matches
+
+
+class CrossParityTest(unittest.TestCase):
+    def assert_ratings(self, items, matches, deno, mode, delta):
+        rows, scale = recompute_arena_ratings(items, matches, mode=mode)
+        self.assertEqual(deno["activeMatches"], sum(not m.undone for m in matches))
+        self.assertEqual(deno["activeItems"], sum(i.matches > 0 for i in rows))
+        self.assertEqual(len(rows), len(items))
+        for row, other in zip(rows, deno["items"], strict=True):
+            self.assertEqual(row.md5, other["md5"])
+            for field in ("matches", "wins", "losses", "draws"):
+                self.assertEqual(getattr(row, field), other[field], f"{row.md5} {field}")
+            for field in ("elo", "score"):
+                self.assertAlmostEqual(getattr(row, field), other[field], delta=delta, msg=f"{row.md5} {field}")
+            self.assertTrue(-10 <= row.score <= 10)
+            self.assertTrue(-10 <= other["score"] <= 10)
+        for field in ("center", "std", "sigma_span"):
+            self.assertAlmostEqual(scale[field], deno["scale"][field], delta=delta, msg=field)
+        return rows
+
+    def test_randomized_bt_map_and_normalization(self):
+        rng = random.Random(20261225)
+        sizes = list(range(2, 61))
+        sizes.extend(rng.randint(2, 60) for _ in range(100 - len(sizes)))
+        graphs = [random_graph(rng, size) for size in sizes]
+        results = deno_ratings(graphs, "bt-map")
+        self.assertEqual(len(results), 100)
+        for index, ((items, matches), result) in enumerate(zip(graphs, results, strict=True)):
+            with self.subTest(graph=index, items=len(items), votes=len(matches)):
+                self.assert_ratings(items, matches, result, "bt-map", 1e-5)
+
+    def test_normalization_clips_both_tails(self):
+        items = [item(1, 500), item(2, 2500)] + [item(i) for i in range(3, 23)]
+        result, = deno_ratings([(items, [])], "bt-map")
+        rows = self.assert_ratings(items, [], result, "bt-map", 1e-5)
+        self.assertEqual([i.score for i in rows[:2]], [-10, 10])
+        self.assertEqual([i["score"] for i in result["items"][:2]], [-10, 10])
+
+    def test_replay_timestamp_order(self):
+        a, b, c, d = items = [item(i, offset=100 * i) for i in range(1, 5)]
+        first = "2026-01-01T00:00:00.123999Z"
+        graphs = []
+        for second in (first, "2026-01-01T03:00:00.123001+03:00"):
+            # The first CSV row is one millisecond later. The tied rows have
+            # reverse-sorted IDs and must reach B before C.
+            graphs.append((items, [
+                match("later", a, d, "draw", "2025-12-31T19:00:00.124-05:00"),
+                match("ignored", b, d, "right", undone=True),
+                match("z", a, b, "left", first),
+                match("a", a, c, "right", second),
+            ]))
+        for graph, result in zip(graphs, deno_ratings(graphs, "elo-replay"), strict=True):
+            with self.subTest(timestamp=graph[1][-1].timestamp):
+                rows = self.assert_ratings(*graph, result, "elo-replay", 1e-6)
+                self.assertEqual(rows[1].elo, 1476)
+                self.assertEqual(result["items"][1]["elo"], 1476)
+                self.assertGreater(rows[2].elo, 1524)
+                self.assertEqual(rows[3].draws, 1)
+                # D's draw only moves its rating if it occurs after both wins.
+                self.assertNotEqual(rows[3].elo, 1500)
+
+    def test_replay_extreme_elo(self):
+        low, high = items = [item(1, 0), item(2, 124000)]
+        matches = [match(1, low, high, "left"), match(2, high, low, "draw")]
+        result, = deno_ratings([(items, matches)], "elo-replay")
+        rows = self.assert_ratings(items, matches, result, "elo-replay", 1e-6)
+        self.assertGreater(rows[0].elo, 48)
+        self.assertLess(rows[1].elo, 124000 - 48)
+
+    def test_bt_map_recenters_disconnected_warm_starts(self):
+        a, b, c, d = items = [item(1, offset=100), item(2, offset=100),
+                              item(3, offset=-300), item(4, offset=-300)]
+        matches = [match(i, a, b, "draw") for i in range(1000)]
+        matches.extend([match("bridge", b, c, "left", undone=True), match("other", c, d, "draw")])
+        result, = deno_ratings([(items, matches)], "bt-map")
+        rows = self.assert_ratings(items, matches, result, "bt-map", 1e-5)
+        self.assertEqual(result["scale"]["std"], 150)
+        for i, row in enumerate(rows):
+            self.assertEqual(row.draws, 1000 if i < 2 else 1)
+            self.assertAlmostEqual(row.elo, 1500.0, delta=1e-4)
+            self.assertAlmostEqual(result["items"][i]["elo"], 1500.0, delta=1e-4)
+
+    def test_csv_round_trip(self):
+        directory = self.enterContext(TemporaryDirectory())
+        items_path = Path(directory) / ARENA_ITEMS_FILENAME
+        matches_path = Path(directory) / ARENA_MATCHES_FILENAME
+        original = deno_eval("""
+            const store = new ArenaStore(input);
+            const items = ["1", "2", "3", "9007199254740993", "5"].map((image_id, i) => ({
+                image_id, md5: (i + 1).toString(16).padStart(32, "0"),
+                gallery: i % 2 ? "streaming" : "default", init_elo: 1500,
+                rating: i ? "general" : "unknown", label: [null, 0, 1][i % 3],
+                source: ["manual", "inbox", "import_dataset"][i % 3],
+                sha256: i ? "a".repeat(64) : "", phash: i ? "b".repeat(16) : "",
+            }));
+            store.upsertItems(items, "elo-replay");
+            for (const [l, r, outcome] of [[0, 1, "left"], [2, 3, "right"], [1, 4, "left"]]) {
+                store.recordVote({ leftMd5: items[l].md5, rightMd5: items[r].md5, outcome, mode: "mixed" });
+            }
+            store.undoLastVote();
+            store.recordVote({ leftMd5: items[0].md5, rightMd5: items[3].md5, outcome: "draw", mode: "balanced" });
+            store.flush();
+            console.log(JSON.stringify(store.readSnapshot()));
+        """, directory)
+        items, matches = read_arena_snapshot(items_path, matches_path)
+        self.assertEqual(snapshot(items, matches), original)
+        self.assertEqual([m.undone for m in matches], [False, False, True, False])
+        self.assertEqual([i.matches for i in items], [2, 1, 1, 2, 0])
+        self.assertEqual([i.elo for i in items], [1524, 1476, 1476, 1524, 1500])
+        rows, _ = recompute_arena_ratings(items, matches, mode="elo-replay")
+        self.assertEqual(rows, items)
+        # Only the Python CSVs are available on the return trip. Write the
+        # checkpoint last so ArenaStore reads it without a journal rebuild.
+        output = self.enterContext(TemporaryDirectory())
+        write_arena_matches(Path(output) / ARENA_MATCHES_FILENAME, matches)
+        write_arena_items(Path(output) / ARENA_ITEMS_FILENAME, rows)
+        restored = deno_eval("console.log(JSON.stringify(new ArenaStore(input).readSnapshot()));", output)
+        self.assertEqual(restored, original)
+
+
+if __name__ == "__main__":
+    unittest.main()

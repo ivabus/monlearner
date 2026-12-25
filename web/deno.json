@@ -1,0 +1,23 @@
+{
+  "nodeModulesDir": "manual",
+  "tasks": {
+    "build": "npm run build",
+    "check": "deno check server/*.ts && npm run check",
+    "serve": "deno run --no-prompt --allow-env=MONBOORU_TOKEN,INIT_CWD,MONEMBEDDB_URL --allow-read --allow-write --allow-net --allow-run server/main.ts",
+    "test": "deno test --allow-read --allow-write server/"
+  },
+  "fmt": {
+    "exclude": [
+      "client",
+      "dist",
+      "node_modules",
+      "package-lock.json"
+    ],
+    "lineWidth": 110
+  },
+  "lint": {
+    "include": [
+      "server"
+    ]
+  }
+}

@@ -1,0 +1,6 @@
+/monbot
+/.env
+/monbot-filters.json
+/monbot-filters.json.tmp
+/monbot-decisions.jsonl
+/monbot-activity.jsonl

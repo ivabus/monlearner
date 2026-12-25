@@ -1,0 +1,1035 @@
+import assert from "node:assert/strict";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { digest, HttpError, Router } from "./http.ts";
+import { Inference } from "./inference.ts";
+import { type ImageRow, Monbooru } from "./monbooru.ts";
+import { Predictions } from "./predict.ts";
+import { Recommendations } from "./recommendations.ts";
+import { DEFAULT_SOURCE, ImportReviews } from "./storage.ts";
+
+Deno.test("review feed keeps tagged examples separate and paginates both tagged galleries independently", async () => {
+  const dir = await Deno.makeTempDir();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  const source = new Monbooru({ ...DEFAULT_SOURCE, token: "test" }, ["streaming", "default"]);
+  const row = (id: string, sample: boolean) => ({
+    id, md5: "a".repeat(32), sha256: "b".repeat(64), is_inbox: !sample, width: 1200, height: 800, file_size: 100,
+    phash: sample ? "invalid" : "ABCDEF0123456789",
+    tags: [
+      { category: "general", name: "scenery" }, { category: "style", name: "1" },
+      { category: "quality", name: "2" }, { category: "artist", name: "test" },
+      ...(sample ? [{ category: "meta", name: "train_import" }] : []),
+    ],
+  });
+  const queries: string[] = [];
+  const randomRequests: { seed: string | number; page: string | number }[] = [];
+  source.search = (gallery, query, options) => {
+    if (query.includes("AND ( meta:import OR meta:no_import )")) return Promise.resolve({ results: [], total: 0 });
+    queries.push(`${gallery}:${query}`);
+    const sample = !query.includes("inbox:true");
+    const firstId = gallery === "default" ? 50 : 30;
+    if (options.sort === "random") randomRequests.push({ seed: options.seed, page: options.page });
+    const results = sample && query.includes("rating:questionable")
+      ? ["import", "no_import"].map((name, i) => {
+        const reviewed = row(String(firstId - i), true);
+        reviewed.tags.push({ category: "meta", name });
+        return reviewed;
+      })
+      : options.sort === "random"
+      ? [10, 2, 9, 5, 6, 7, 8, 1, 4, 3].map(id => row(String(id), false))
+      : options.sort === "filesize"
+      ? query.includes("size:>100") ? [] : Array.from({ length: 8 }, (_, i) => row(String(i + 1), false))
+      : sample ? query.includes("id:<") ? [] : Array.from({ length: 8 }, (_, i) => row(String(firstId - i), true))
+      : [row("80", false)];
+    return Promise.resolve({ results: results.map(item => ({ ...item, gallery })), total: results.length });
+  };
+  const worker = new Inference(dir, []);
+  const recommendations = new Recommendations(() => source, new Predictions(worker, () => source, () => source),
+    reviews, join(dir, "report.csv"), join(dir, "import.pt"), false);
+  const router = new Router();
+  recommendations.register(router);
+  try {
+    const call = async (query: string) => (await router.respond(new Request(`http://localhost/api/import-review${query}`))).json();
+    const first = await call("");
+    assert.deepEqual(first.cards.map(({ gallery, image_id, training_sample }: { gallery: string; image_id: string; training_sample: boolean }) =>
+      [gallery, image_id, training_sample]), [["streaming", "80", false]]);
+    assert.equal(first.before, null);
+    assert.equal(first.cards[0].phash, "abcdef0123456789");
+    assert.equal(queries.length, 1);
+    assert(queries[0].includes("inbox:true -meta:train_import"));
+    queries.length = 0;
+    const only = await call("?train_import_only=1&rating=sensitive");
+    assert.deepEqual(only.cards.map((card: { gallery: string; training_sample: boolean }) =>
+      [card.gallery, card.training_sample]), Array.from({ length: 8 }, () => ["default", true]));
+    assert.deepEqual(only.cards[0].tags.map(({ category }: { category: string }) => category), ["artist", "meta"]);
+    assert.equal(only.cards[0].width, 1200);
+    assert.equal(only.cards[0].height, 800);
+    assert.equal(only.cards[0].phash, undefined);
+    assert.equal(only.before, "-:43:*");
+    assert.equal(queries.length, 2);
+    assert(queries.every(query => query.includes("meta:train_import -meta:import -meta:no_import") &&
+      query.includes("rating:sensitive") && !query.includes("inbox:true")));
+    assert.deepEqual(await call("?train_import_only=1&rating=questionable"), { cards: [], before: null });
+    const second = await call(`?train_import_only=1&before=${only.before}`);
+    assert.deepEqual(second.cards.map((card: { image_id: string }) => card.image_id), ["30", "29", "28", "27", "26", "25", "24", "23"]);
+    assert.equal(second.before, "-:-:23");
+    assert(queries.some(query => query.startsWith("default:") && query.includes("id:<43")));
+    assert.deepEqual(await call(`?train_import_only=1&before=${second.before}`), { cards: [], before: null });
+    const bySize = await call("?sort=filesize&order=asc");
+    assert.equal(bySize.cards[0].image_id, "1");
+    assert.equal(bySize.before, "100~8:-:-");
+    assert.deepEqual(await call(`?sort=filesize&order=asc&before=${bySize.before}`), { cards: [], before: null });
+    assert(queries.some(query => query.includes("size:>100 OR ( size:100 AND id:>8 )")));
+    const random = await call("?sort=random");
+    assert.deepEqual(random.cards.map((card: { image_id: string }) => card.image_id), ["10", "2", "9", "5", "6", "7", "8", "1"]);
+    assert.equal(random.before, "p1~1:-:-");
+    const randomNext = await call(`?sort=random&before=${random.before}`);
+    assert.deepEqual(randomNext.cards.map((card: { image_id: string }) => card.image_id), ["4", "3"]);
+    assert.equal(randomNext.before, null);
+    assert.deepEqual(randomRequests, [{ seed: 42, page: 1 }, { seed: 42, page: 1 }]);
+    await assert.rejects(call("?train_import_only=invalid"), { status: 400 });
+  } finally {
+    await recommendations.close();
+    reviews.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("inbox hides already reviewed MD5s even when the card has a different ID or gallery", async () => {
+  const dir = await Deno.makeTempDir();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  const source = new Monbooru({ ...DEFAULT_SOURCE, token: "test" }, ["streaming", "default"]);
+  const row = (id: string, hash: string, decision?: string) => ({ gallery: "streaming", id, md5: hash.repeat(32),
+    sha256: hash.repeat(64), is_inbox: true, tags: decision ? [{ category: "meta", name: decision }] : [] });
+  const inbox = [row("44", "a", "no_import"), row("43", "b"), row("42", "c"), row("41", "d")];
+  const id = crypto.randomUUID();
+  assert(reviews.enqueue({ id, source: source.url, image_id: "1", md5: "c".repeat(32), decision: "import",
+    expected: {}, report: null }));
+  assert.equal(reviews.claim(source.url, "test")?.id, id);
+  reviews.finishOperation(id, "test", null);
+  source.search = (gallery, query) => {
+    if (query.includes("AND ( meta:import OR meta:no_import )")) {
+      assert(!query.includes(`md5:${"c".repeat(32)}`));
+      const results = gallery === "default" ? [{ ...row("93", "b", "import"), gallery }] : [];
+      return Promise.resolve({ results, total: results.length });
+    }
+    assert.equal(gallery, "streaming");
+    assert.match(query, /inbox:true .* -meta:import -meta:no_import/);
+    return Promise.resolve({ results: inbox, total: inbox.length });
+  };
+  const worker = new Inference(dir, []);
+  const app = new Recommendations(() => source, new Predictions(worker, () => source, () => source),
+    reviews, join(dir, "report.csv"), join(dir, "import.pt"), false);
+  const router = new Router();
+  app.register(router);
+  try {
+    const response = await router.respond(new Request("http://localhost/api/import-review?rating=all"));
+    const { cards } = await response.json();
+    assert.deepEqual(cards.map((card: { image_id: string }) => card.image_id), ["41"]);
+  } finally {
+    await app.close();
+    reviews.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("explicit review deletion checks the original and uses a gallery-scoped guarded DELETE", async () => {
+  const dir = await Deno.makeTempDir();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  const source = new Monbooru({ ...DEFAULT_SOURCE, token: "test" }, ["streaming", "default"]);
+  const md5 = "a".repeat(32), sha256 = "b".repeat(64);
+  let deleted = 0, approvedMeanwhile = false;
+  source.open = (path, gallery, _params, options) => {
+    assert.equal(gallery, "default");
+    if (path === "images/1" && !options?.method) {
+      return Promise.resolve(Response.json({ id: "1", md5, sha256, tags: [{ category: "meta", name: "train_import" }] }));
+    }
+    assert.equal(path, "images/1/guarded");
+    assert.equal(options?.method, "DELETE");
+    assert.deepEqual(JSON.parse(options?.body as string), { sha256, tag_category: "meta", tag_name: "import" });
+    if (approvedMeanwhile) throw new HttpError(412, "image protected", "image_protected");
+    deleted++;
+    return Promise.resolve(new Response(null, { status: 204 }));
+  };
+  const worker = new Inference(dir, []);
+  const recommendations = new Recommendations(() => source, new Predictions(worker, () => source, () => source),
+    reviews, join(dir, "report.csv"), join(dir, "import.pt"), false);
+  const router = new Router();
+  recommendations.register(router);
+  try {
+    const call = (hash: string) => router.respond(new Request(`http://localhost/api/import-review/delete/1/${md5}`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ gallery: "default", sha256: hash }),
+    }));
+    await assert.rejects(call("c".repeat(64)), { status: 409 });
+    approvedMeanwhile = true;
+    await assert.rejects(call(sha256), { status: 409, message: /одобрено к импорту/ });
+    assert.equal(deleted, 0);
+    approvedMeanwhile = false;
+    assert.deepEqual(await (await call(sha256)).json(), { deleted: true, kept_changed_files: false });
+    assert.equal(deleted, 1);
+  } finally {
+    await recommendations.close();
+    reviews.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+for (const native of [false, true]) for (const training of [false, true]) Deno.test(`import (${native ? "native" : "legacy"}, ${training ? "train_import + train" : "ordinary"}) resumes safely after failure`, async () => {
+  const dir = await Deno.makeTempDir();
+  const source = new Monbooru({ ...DEFAULT_SOURCE, token: "test" }, ["streaming", "default"]);
+  const bytes = new Uint8Array([0, 1, 2]);
+  const md5 = digest(bytes), sha256 = digest(bytes, "sha256");
+  const sample = training ? [{ category: "meta", name: "train_import" }] : [];
+  const original = { id: "1", md5, sha256, canonical_path: "/streaming/1.png", is_inbox: !training, tags: sample };
+  let copy: (ImageRow & { canonical_path: string }) | undefined;
+  let postedLabels = 0, copyAttempts = 0, closed = 0, deleted = 0, verified = false, brokenCopy = true;
+  source.search = () => Promise.resolve({ results: copy ? [{ ...copy, gallery: "default" }] : [], total: copy ? 1 : 0 });
+  source.original = (hash, gallery, id) => {
+    assert(!native, "native transfer must not download original bytes");
+    if (gallery === "default") {
+      assert.equal(hash, md5);
+      assert.equal(id, "9");
+      if (brokenCopy) return Promise.resolve({ bytes: new Uint8Array([9]), mime: "image/png", row: copy!, page: "" });
+      verified = true;
+    }
+    return Promise.resolve({ bytes, mime: "image/png", row: { ...(gallery === "default" ? copy! : original), gallery }, page: "" });
+  };
+  source.open = (endpoint, gallery, _params, options) => {
+    if (endpoint === "openapi.json") return Promise.resolve(Response.json({paths: native ? {
+      "/images/{id}/transfer-copy": {post: {operationId: "verifiedTransferCopy"}},
+      "/images/{id}/verify-file": {get: {operationId: "verifyOriginalFile"}},
+    } : {}}));
+    if (endpoint === "images/1/transfer-copy") {
+      assert(native); assert.equal(gallery, "streaming");
+      assert.deepEqual(JSON.parse(String(options?.body)), { target:"default", sha256, md5 });
+      if (++copyAttempts === 1) return Promise.reject(new HttpError(409, "Не удалось создать копию."));
+      copy = {id: "9", md5, sha256, canonical_path:"/default/9.png", tags:[...original.tags]};
+      return Promise.resolve(Response.json(copy));
+    }
+    if (endpoint === "images/9/tags" && gallery === "default" && native) {
+      const {tags} = JSON.parse(String(options?.body));
+      copy!.tags!.push(...tags.map((t: string) => ({category:"meta", name:t.split(":")[1]})));
+      return Promise.resolve(Response.json(copy!.tags));
+    }
+    if (endpoint === "images/9/verify-file") {
+      assert(native); assert.equal(gallery, "default"); assert.deepEqual(_params, {md5,sha256});
+      verified = !brokenCopy;
+      return Promise.resolve(Response.json({verified:true, gallery, id:"9", md5, sha256:verified ? sha256 : "0".repeat(64)}));
+    }
+    if (endpoint === "images/1" && !options?.method) {
+      if (deleted) return Promise.reject(new HttpError(404, "not found"));
+      return Promise.resolve(Response.json(original));
+    }
+    if (endpoint === "images/9" && gallery === "default") return Promise.resolve(Response.json(copy));
+    if (endpoint === "images/1/guarded" && gallery === "streaming") {
+      assert.equal(options?.method, "DELETE");
+      assert.deepEqual(JSON.parse(String(options?.body)), { sha256, tag_category: "meta", tag_name: "no_import" });
+      assert(verified);
+      if (training) assert.deepEqual(copy?.tags?.map(t => t.name).sort(), ["import", "streaming", "train", "train_import"]);
+      assert.equal(original.is_inbox, false);
+      deleted++;
+      return Promise.resolve(new Response(null, { status: 204 }));
+    }
+    if (endpoint === "images/1/tags" && gallery === "streaming") {
+      postedLabels++;
+      const { tags } = JSON.parse(String(options?.body));
+      original.tags = [...sample, ...tags.map((tag: string) => ({ category: "meta", name: tag.split(":")[1] }))];
+      return Promise.resolve(Response.json(original.tags));
+    }
+    if (endpoint === "images" && gallery === "default") {
+      assert(!native);
+      if (++copyAttempts === 1) return Promise.reject(new HttpError(502, "Не удалось создать копию."));
+      const form = options?.body as FormData;
+      const labels = JSON.parse(String(form.get("client_tags"))) as string[];
+      copy = { id: "9", md5, sha256, canonical_path: "/default/9.png",
+        tags: labels.map(tag => ({ category: "meta", name: tag.split(":")[1] })) };
+      return Promise.resolve(Response.json(copy));
+    }
+    if (endpoint === "images/1" && options?.method === "PATCH") {
+      closed++;
+      original.is_inbox = false;
+      return Promise.resolve(new Response(null));
+    }
+    return Promise.reject(new Error(`Unexpected Monbooru request ${endpoint}`));
+  };
+  const worker = new Inference(dir, []);
+  const predictions = new Predictions(worker, () => source, () => source);
+  const open = () => {
+    const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+    const router = new Router();
+    const recommendations = new Recommendations(
+      () => source, predictions, reviews, join(dir, "report.csv"), join(dir, "import.pt"), false,
+    );
+    recommendations.register(router);
+    return {
+      async close() {
+        await recommendations.close();
+        reviews.close();
+      },
+      async call(suffix = "", body?: object, route = "operations") {
+        const request = new Request(`http://localhost/api/import-review/${route}` + suffix,
+          body && { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+        return await router.respond(request);
+      },
+    };
+  };
+  let app = open();
+  const id = crypto.randomUUID();
+  const visitId = crypto.randomUUID();
+  const payload = {
+    id, visit_id: visitId, recommendation: "recommended", image_id: "1", md5,
+    decision: training ? "import_train" : "import", training_sample: training, expected: {
+      training: false, importing: false, rejecting: false, inbox: !training,
+      default_exists: false, default_importing: false, default_rejecting: false,
+    },
+  };
+  const until = async (status: string) => {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const [operation] = await (await app.call()).json();
+      if (operation?.status === status) return operation;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error(`Operation did not reach ${status}`);
+  };
+  try {
+    const event = {
+      visit_id: visitId, sequence: 1, client_at: new Date().toISOString(), event: "card_shown",
+      details: { image_id: "1", md5, recommendation: "recommended" },
+    };
+    assert.equal((await app.call("", event, "activity")).status, 204);
+    assert.equal((await app.call("", event, "activity")).status, 204);
+    await assert.rejects(app.call("", { ...event, event: "decision_saved" }, "activity"), { status: 400 });
+    assert.equal((await app.call("", payload)).status, 202);
+    assert.equal((await until("failed")).id, id);
+    assert.equal(original.is_inbox, !training);
+    assert.equal(postedLabels, 1);
+    await app.close();
+    app = open();
+    assert.equal((await until("failed")).id, id);
+    assert.equal((await app.call(`/${id}/retry`, {})).status, 202);
+    assert.match((await until("failed")).error, /проверку SHA-256/);
+    assert.equal(deleted, 0);
+    brokenCopy = false;
+    assert.equal((await app.call(`/${id}/retry`, {})).status, 202);
+    assert.equal((await until("saved")).id, id);
+    assert.equal((await app.call("", payload)).status, 202);
+    assert.equal(postedLabels, 1);
+    assert.equal(copyAttempts, 2);
+    assert.equal(closed, training ? 0 : 1);
+    assert.equal(original.is_inbox, false);
+    assert.equal(deleted, 1);
+    using db = new DatabaseSync(join(dir, "reviews.sqlite"), { readOnly: true });
+    const events = db.prepare("SELECT visit_id, event, details FROM import_review_events ORDER BY id").all();
+    assert.deepEqual(events.map((row) => row.visit_id), Array(7).fill(visitId));
+    assert.deepEqual(events.map((row) => row.event), [
+      "card_shown", "decision_queued", "decision_failed", "decision_retried", "decision_failed", "decision_retried", "decision_saved",
+    ]);
+    assert.equal(JSON.parse(events[1].details as string).recommendation, "recommended");
+    assert.equal(JSON.parse(events.at(-1)!.details as string).operation_id, id);
+  } finally {
+    await app.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("closing a removed streaming card requires its approved copy in default", async () => {
+  const dir = await Deno.makeTempDir();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  const source = new Monbooru({ ...DEFAULT_SOURCE, token: "test" }, ["streaming", "default"]);
+  const bytes = new Uint8Array([1, 3, 5]);
+  const md5 = digest(bytes), sha256 = digest(bytes, "sha256");
+  const approved: ImageRow = {
+    id: "9", md5, sha256, is_missing: false,
+    tags: [{ category: "meta", name: "import" }, { category: "meta", name: "streaming" }],
+  };
+  let copy: ImageRow = { ...approved, tags: [] };
+  source.supportsVerifiedTransfer = () => Promise.resolve(false);
+  source.original = () => Promise.resolve({ bytes, mime: "image/png", row: copy, page: "" });
+  source.open = (endpoint, gallery, _params, options) => {
+    if (endpoint === "images/9" && gallery === "default") return Promise.resolve(Response.json(copy));
+    assert.equal(endpoint, "images/1");
+    assert.equal(gallery, "streaming");
+    assert.equal(options?.method, undefined);
+    return Promise.reject(new HttpError(404, "Файл не найден."));
+  };
+  source.search = (gallery, query) => {
+    assert.equal(gallery, "default");
+    assert.equal(query, `md5:${md5}`);
+    return Promise.resolve({ results: [{ ...copy, gallery }], total: 1 });
+  };
+  const worker = new Inference(dir, []);
+  const router = new Router();
+  const recommendations = new Recommendations(
+    () => source, new Predictions(worker, () => source, () => source), reviews,
+    join(dir, "report.csv"), join(dir, "import.pt"), false,
+  );
+  recommendations.register(router);
+  const id = crypto.randomUUID();
+  const retry = () => router.respond(new Request(`http://localhost/api/import-review/operations/${id}/retry`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: "{}",
+  }));
+  const untilFinished = async () => {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const [operation] = reviews.operations(source.url);
+      if (operation?.status !== "pending") return operation;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error("Operation did not finish");
+  };
+  try {
+    const expected = {
+      training: false, importing: false, rejecting: false, inbox: true,
+      default_exists: false, default_importing: false, default_rejecting: false,
+    };
+    assert(reviews.enqueue({ id, source: source.url, image_id: "1", md5, decision: "import", expected, report: "r1" }));
+    assert.equal(reviews.claim(source.url, "previous-worker")?.id, id);
+    assert(reviews.advanceOperation(id, "previous-worker", 2));
+    reviews.finishOperation(id, "previous-worker", "Interrupted");
+
+    assert.equal((await retry()).status, 202);
+    const failed = await untilFinished();
+    assert.equal(failed.status, "failed");
+    assert.equal(failed.step, 2);
+    assert.match(failed.error ?? "", /Подтверждённая копия/);
+    assert.equal(reviews.reviews("r1").size, 0);
+
+    copy = approved;
+    assert.equal((await retry()).status, 202);
+    const saved = await untilFinished();
+    assert.equal(saved.status, "saved");
+    assert.equal(saved.step, 4);
+    assert.equal(saved.error, null);
+    assert.equal(reviews.reviews("r1").get(`default:${md5}`), 1);
+  } finally {
+    await recommendations.close();
+    reviews.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("a stale decision already applied in another visit is saved without writing to Monbooru", async () => {
+  const dir = await Deno.makeTempDir();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  const source = new Monbooru({ ...DEFAULT_SOURCE, token: "test" }, ["streaming", "default"]);
+  const md5 = "a".repeat(32), sha256 = "b".repeat(64);
+  const imported = { category: "meta", name: "import" };
+  const original = { id: "1", md5, sha256, is_inbox: false, tags: [imported] };
+  const copy = { id: "9", md5, sha256, tags: [imported, { category: "meta", name: "streaming" }] };
+  source.open = (endpoint, gallery, _params, options) => {
+    assert.equal(endpoint, "images/1");
+    assert.equal(gallery, "streaming");
+    assert.equal(options?.method, undefined);
+    return Promise.resolve(Response.json(original));
+  };
+  source.search = (gallery, query) => {
+    assert.equal(gallery, "default");
+    assert.equal(query, `hash:${sha256}`);
+    return Promise.resolve({ results: [{ ...copy, gallery }], total: 1 });
+  };
+  const worker = new Inference(dir, []);
+  const router = new Router();
+  const recommendations = new Recommendations(
+    () => source, new Predictions(worker, () => source, () => source), reviews,
+    join(dir, "report.csv"), join(dir, "import.pt"), false,
+  );
+  recommendations.register(router);
+  const url = "http://localhost/api/import-review/operations";
+  const payload = {
+    image_id: "1", md5, expected: {
+      training: false, importing: false, rejecting: false, inbox: true,
+      default_exists: false, default_importing: false, default_rejecting: false,
+    },
+  };
+  const list = async () => (await router.respond(new Request(url))).json();
+  const submit = async (decision: string) => {
+    const id = crypto.randomUUID();
+    const response = await router.respond(new Request(url, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...payload, id, decision }),
+    }));
+    assert.equal(response.status, 202);
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const operation = (await list()).find((row: { id: string }) => row.id === id);
+      if (operation && operation.status !== "pending") return operation;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error("Operation did not finish");
+  };
+  const legacyFailure = (decision: string) => {
+    const id = crypto.randomUUID();
+    assert(reviews.enqueue({ ...payload, id, source: source.url, decision, report: null }));
+    assert.equal(reviews.claim(source.url, "previous-worker")?.id, id);
+    reviews.finishOperation(id, "previous-worker", "Теги или положение файла изменились. Проверьте карточку в Monbooru.");
+    return id;
+  };
+  try {
+    assert.equal((await submit("import")).status, "saved");
+    const opposite = await submit("reject");
+    assert.equal(opposite.status, "failed");
+    assert.equal(opposite.conflict, true);
+    assert.equal(opposite.saved_decision, "import");
+    assert.match(opposite.error, /уже вышла из входящих/);
+    const training = await submit("import_train");
+    assert.equal(training.status, "failed");
+    assert.equal(training.conflict, true);
+
+    const repeated = legacyFailure("import");
+    const conflicting = legacyFailure("reject");
+    const operations = await list();
+    assert(!operations.some((row: { id: string }) => row.id === repeated));
+    const legacy = operations.find((row: { id: string }) => row.id === conflicting);
+    assert.equal(legacy.conflict, true);
+    assert.equal(legacy.saved_decision, "import");
+  } finally {
+    await recommendations.close();
+    reviews.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("feed previews follow verified originals; a hinted SHA never substitutes for live decision state", async () => {
+  const dir = await Deno.makeTempDir();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  try {
+    let source = new Monbooru({ ...DEFAULT_SOURCE, token: "test" }, []);
+    const md5 = "a".repeat(32), sha256 = "b".repeat(64), worker = new Inference(dir, []);
+    let renders = 0, files = 0;
+    const attach = () => {
+      source.original = () => { files++; return Promise.resolve({ bytes: new Uint8Array([1]), mime: "jpeg", row: { id: 1 }, page: "p" }); };
+      source.open = () => Promise.resolve(Response.json({ id: 1, md5, sha256, is_inbox: true, tags: [] }));
+      source.search = () => Promise.resolve({ results: [], total: 0 });
+    };
+    attach();
+    worker.preview = () => { renders++; return Promise.resolve(new Uint8Array([1])); };
+    const router = new Router();
+    new Recommendations(() => source, new Predictions(worker, () => source, () => source), reviews,
+      join(dir, "report.csv"), join(dir, "import.pt"), false).register(router);
+    const get = (kind: string, extra = "") => router.respond(new Request(`http://localhost/api/import-outliers/${kind}/1/${md5}?gallery=streaming${extra}`));
+    await (await get("image")).arrayBuffer(); await (await get("image")).arrayBuffer();
+    assert.deepEqual([files, renders], [1, 1]);
+    source = new Monbooru({ ...source.config, token: "changed" }, []); attach();
+    await (await get("image")).arrayBuffer();
+    assert.deepEqual([files, renders], [2, 2]);
+    assert.deepEqual(await (await get("decision", `&sha256=${sha256}`)).json(), await (await get("decision")).json());
+    await assert.rejects(get("decision", `&sha256=${"c".repeat(64)}`), { status: 409 });
+    await assert.rejects(get("decision", "&sha256=invalid"), { status: 400 });
+  } finally { reviews.close(); await Deno.remove(dir, { recursive: true }); }
+});
+
+Deno.test("filtered feed keeps unscored candidates, honors saved buckets and reuses scored-row metadata", async () => {
+  const dir = await Deno.makeTempDir();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  try {
+    const source = new Monbooru({ ...DEFAULT_SOURCE, token: "test" }, []);
+    const row = (id: string) => ({ id, gallery: "streaming", md5: id.repeat(32), sha256: id.repeat(64), is_inbox: true });
+    const worker = new Inference(dir, []);
+    worker.info = () => Promise.resolve({ xy: null, import: { revision: "r", encoder_name: "test", image_size: 384,
+      fusion: true, backbone: "test", axes: { x: "x", y: "y" }, oof_available: false, threshold: 0.5,
+      uncertainty: null, import_calibrated: true } });
+    worker.predictImport = rows => Promise.resolve({ values: Object.fromEntries(rows.map(({ md5 }) => [md5, md5.startsWith("1") ? 0.8 : 0.1])), problem: null });
+    let legacy = false, unknownQueries = 0, plain = 0;
+    source.search = (_gallery, query) => {
+      if (query.includes("inbox:true -meta:train_import")) {
+        if (query.includes("-recommended:false")) {
+          assert(query.includes("-recommended:maybe"));
+          assert(!query.includes(" recommended:true")); // Must not exclude unscored rows.
+          if (legacy) return Promise.reject(new HttpError(400, "unsupported filter"));
+        } else { assert(legacy); plain++; }
+        return Promise.resolve({ results: [row("2"), row("1")], total: 2 });
+      }
+      if (query.includes("AND ( meta:import OR meta:no_import )")) return Promise.resolve({ results: [], total: 0 });
+      if (query.endsWith("AND recommended:true")) return Promise.resolve({ results: [row("2")], total: 1 });
+      if (query.includes("AND recommended:")) return Promise.resolve({ results: [], total: 0 });
+      assert(query.includes("( id:1 ) AND ( inbox:true OR meta:train_import )"), query);
+      unknownQueries++;
+      return Promise.resolve({ results: [row("1")], total: 1 });
+    };
+    const router = new Router();
+    new Recommendations(() => source, new Predictions(worker, () => source, () => source), reviews,
+      join(dir, "report.csv"), join(dir, "import.pt"), false).register(router);
+    const call = async (path: string) => (await router.respond(new Request(`http://localhost/api/import-review${path}`))).json();
+    for (legacy of [false, true]) {
+      const result = await call("?recommendation=recommended");
+      assert.deepEqual(result.cards.map((r: ImageRow) => r.md5), [row("2").md5, row("1").md5]);
+    }
+    assert.equal(plain, 1);
+    const scores = await call("/recommendations?id=1&id=2&details=1");
+    assert.deepEqual(scores, { 1: { mode: "classification", category: "recommended", probability: 0.8, threshold: 0.5 },
+      2: { mode: "classification", category: "rejected", probability: 0.1, threshold: 0.5 } });
+    assert.equal(unknownQueries, 1);
+    const { import: classifier } = await worker.info();
+    worker.info = () => Promise.resolve({ xy: null, import: {
+      ...classifier!, import_mode: "regression", import_calibrated: false, threshold: null,
+    } });
+    worker.predictImport = () => Promise.resolve({ values: { [row("2").md5]: -2.5 }, problem: null });
+    const stream = await router.respond(new Request(
+      "http://localhost/api/import-review/recommendations?id=2&details=1&stream=1",
+    ));
+    const frames = (await stream.text()).trim().split("\n").map(line => JSON.parse(line));
+    assert.deepEqual(frames, [
+      { 2: { category: "recommended" } },
+      { 2: { mode: "regression", category: "rejected", score: -2.5, threshold: 0 } },
+    ]);
+    worker.info = () => Promise.resolve({ xy: null, import: {
+      ...classifier!, import_mode: "regression", import_calibrated: false, threshold: -1.5,
+    } });
+    worker.predictImport = () => Promise.resolve({ values: { [row("2").md5]: 0.25 }, problem: null });
+    assert.deepEqual(await call("/recommendations?id=2&details=1"), {
+      2: { mode: "regression", category: "recommended", score: 0.25, threshold: -1.5 },
+    });
+  } finally { reviews.close(); await Deno.remove(dir, { recursive: true }); }
+});
+
+Deno.test("outliers use the active checkpoint's immutable report and its own threshold", async () => {
+  const dir = await Deno.makeTempDir();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  try {
+    const source = new Monbooru(DEFAULT_SOURCE, ["streaming", "default"]);
+    const report = `gallery,image_id,md5,label,import_score,threshold,uncertain_low,uncertain_high\n` +
+      `streaming,1,${"a".repeat(32)},1,0.55,0.6,0.3,0.7\n`;
+    const sha256 = digest(report, "sha256");
+    const reportDir = join(dir, ".import-reports");
+    await Deno.mkdir(reportDir);
+    await Deno.writeTextFile(join(reportDir, `${sha256}.csv`), report);
+    const alias = join(dir, "validation.csv");
+    await Deno.writeTextFile(alias, report.replace("0.6", "0.5"));
+    const worker = new Inference(dir, []);
+    worker.info = () => Promise.resolve({
+      xy: null,
+      import: {
+        revision: "active", encoder_name: "test", image_size: 384, fusion: true,
+        backbone: "fusion-v03", axes: { x: "X", y: "Y" }, oof_available: false,
+        threshold: 0.6, uncertainty: [0.3, 0.7], validation_report_sha256: sha256,
+      },
+    });
+    const predictions = new Predictions(worker, () => source, () => source);
+    const router = new Router();
+    new Recommendations(() => source, predictions, reviews, alias, join(dir, "import.pt"), false).register(router);
+    const route = () => router.respond(new Request("http://localhost/api/import-outliers"));
+    const result = await (await route()).json();
+    assert.equal(result.mode, "classification");
+    assert.equal(result.threshold, 0.6);
+    assert.deepEqual(result.uncertainty, [0.3, 0.7]);
+    assert.equal(result.sources.final.errors[0].image_id, "1");
+    reviews.review(`${source.url}|${join(dir, "import.pt")}|${sha256}`, ["streaming"], "a".repeat(32), 0);
+    assert.deepEqual((await (await route()).json()).sources.final.errors, []);
+    await Deno.writeTextFile(join(reportDir, `${sha256}.csv`), report.replace("0.6", "0.5"));
+    await assert.rejects(route, { status: 422 });
+  } finally {
+    reviews.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("outliers detect Arena scores, enforce report bounds and measure distance from the cutoff", async (t) => {
+  const dir = await Deno.makeTempDir();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  try {
+    const source = new Monbooru(DEFAULT_SOURCE, ["default"]);
+    const worker = new Inference(dir, []);
+    worker.info = () => Promise.resolve({ xy: null, import: null });
+    const predictions = new Predictions(worker, () => source, () => source);
+    const path = join(dir, "report.csv");
+    const router = new Router();
+    new Recommendations(() => source, predictions, reviews, path, join(dir, "import.pt"), false).register(router);
+    const read = async (columns: string, ...rows: string[]) => {
+      const header = "gallery,image_id,md5,label,import_score" + columns;
+      const data = rows.map((row, i) => `default,${i + 1},${String(i + 1).repeat(32)},${row}`);
+      await Deno.writeTextFile(path, [header, ...data, ""].join("\n"));
+      return (await router.respond(new Request("http://localhost/api/import-outliers"))).json();
+    };
+    const signed = await read(",threshold,uncertain_low,uncertain_high,oof_fold,train_import_score",
+      "1,-10,-2,-3,1,1,-2.5", "0,10,-2,-3,1,2,11", "0,NaN,-2,-3,1,3,Infinity");
+    assert.equal(signed.mode, "regression");
+    assert.equal(signed.threshold, -2);
+    assert.deepEqual(signed.uncertainty, [-3, 1]);
+    assert.equal(signed.sources.oof.scored, 2);
+    assert.equal(signed.sources.oof.errors[0].distance, 12);
+    assert.equal(signed.sources.oof.errors[1].score, -10);
+    assert.equal(signed.sources.final.scored, 1);
+    assert.equal(signed.sources.final.errors[0].uncertain, true);
+    await t.step("unlabelled regression rows are neither binary errors nor corrupt rows", async () => {
+      const report = await read(",train_import_score,oof_fold,threshold,uncertain_low,uncertain_high,score_mode",
+        "1,-8.5,-0.25,0,-1.5,-2,2,regression",
+        "0,-1.5,4.75,1,-1.5,-2,2,regression",
+        ",10,-10,2,-1.5,-2,2,regression");
+      assert.equal(report.mode, "regression");
+      assert.equal(report.total, 3);
+      assert.equal(report.skipped, 0);
+      assert.equal(report.threshold, -1.5);
+      assert.deepEqual(report.uncertainty, [-2, 2]);
+      const { oof, final } = report.sources;
+      assert.equal(oof.scored, 2);
+      assert.deepEqual(oof.errors.map((row: { score: number; uncertain: boolean }) => [row.score, row.uncertain]),
+        [[-8.5, false], [-1.5, true]]);
+      assert.equal(final.scored, 2);
+      assert.equal(final.errors.length, 1);
+      assert.equal(final.errors[0].score, 4.75);
+      const unlabelled = await read(",score_mode", ",-8.5,regression", "x,0,regression");
+      assert.equal(unlabelled.skipped, 1);
+      assert.deepEqual(unlabelled.sources.final, { scored: 0, errors: [] });
+    });
+    const band = await read(",threshold,uncertain_low,uncertain_high", "1,0.2,0,-10,10");
+    assert.equal(band.mode, "regression");
+    assert.deepEqual(band.uncertainty, [-10, 10]);
+    await assert.rejects(read(",threshold,uncertain_low,uncertain_high", "1,-1,0,-10.1,10"), { status: 422 });
+    const explicit = await read(",score_mode", "0,0.2,regression");
+    assert.equal(explicit.mode, "regression");
+    assert.equal(explicit.threshold, 0);
+    assert.equal(explicit.sources.final.errors[0].score, 0.2);
+    assert.equal((await read("", "1,-2.35")).threshold, 0);
+    assert.equal((await read(",threshold", "1,0.9,1.5")).mode, "regression");
+    const legacy = await read(",score_mode", "1,-2,classification", "1,0.2,classification");
+    assert.equal(legacy.mode, "classification");
+    assert.equal(legacy.threshold, 0.5);
+    assert.equal(legacy.sources.final.scored, 1);
+    await assert.rejects(read(",score_mode,threshold", "1,0,classification,-1"), { status: 422 });
+    await assert.rejects(read(",score_mode,threshold", "1,0,regression,10.1"), { status: 422 });
+    worker.info = () => Promise.resolve({ xy: null, import: {
+      revision: "reg", encoder_name: "test", image_size: 384, fusion: true, backbone: "fusion-v03",
+      axes: { x: "X", y: "Y" }, oof_available: false, threshold: null, uncertainty: null, import_mode: "regression",
+    } });
+    assert.equal((await read("", "1,0.4")).mode, "regression");
+    await t.step("an explicit legacy classifier report ignores the active regressor", async () => {
+      const override = new Router();
+      new Recommendations(() => source, predictions, reviews, path, join(dir, "import.pt"), true).register(override);
+      const report = await (await override.respond(new Request("http://localhost/api/import-outliers"))).json();
+      assert.equal(report.mode, "classification");
+      assert.equal(report.threshold, 0.5);
+      assert.equal(report.sources.final.errors[0].score, 0.4);
+    });
+  } finally {
+    reviews.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("random feed follows the last seeded key after reviews remove cards and the cursor itself", async () => {
+  const dir = Deno.makeTempDirSync();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  const source = new Monbooru({ ...DEFAULT_SOURCE, token: "test" }, ["streaming", "default"]);
+  // Monbooru db.RandomSortKey(id, 42) order, including a full second window.
+  const ids = [35, 10, 40, 2, 34, 39, 9, 32, 5, 27, 33, 19, 29, 38, 6, 18, 7, 13, 36, 8,
+    1, 16, 24, 31, 11, 28, 15, 4, 14, 26, 3, 37, 20, 30, 25, 22, 21, 23, 17, 12];
+  const remaining = [...ids];
+  source.search = (gallery, q, options) => {
+    if (!q.includes("inbox:true")) return Promise.resolve({ results: [], total: 0 });
+    assert.equal(options.seed, 42);
+    const start = (Number(options.page) - 1) * Number(options.limit);
+    const results = remaining.slice(start, start + Number(options.limit)).map(id => ({
+      gallery, id, is_inbox: true, md5: String(id).padStart(32, "0"), sha256: String(id).padStart(64, "0"),
+    }));
+    return Promise.resolve({ results, total: remaining.length });
+  };
+  const worker = new Inference(dir, []);
+  const router = new Router();
+  const app = new Recommendations(() => source, new Predictions(worker, () => source, () => source),
+    reviews, join(dir, "report.csv"), join(dir, "import.pt"), false);
+  app.register(router);
+  try {
+    let before: string | null = null;
+    const seen: number[] = [];
+    do {
+      const url = new URL("http://localhost/api/import-review?sort=random");
+      if (before) url.searchParams.set("before", before);
+      const page = await (await router.respond(new Request(url))).json();
+      seen.push(...page.cards.map((card: { image_id: string }) => Number(card.image_id)));
+      before = page.before;
+      if (seen.length === 16) remaining.splice(0, 5);
+      if (seen.length === 29) remaining.splice(0, 24);
+      assert(seen.length <= ids.length);
+    } while (before);
+    assert.equal(remaining.length, 11);
+    assert.deepEqual(seen, ids);
+  } finally {
+    await app.close();
+    reviews.close();
+    Deno.removeSync(dir, { recursive: true });
+  }
+});
+
+Deno.test("resuming an import never overwrites a rejection or removes its streaming original", async () => {
+  const dir = Deno.makeTempDirSync();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  const source = new Monbooru({ ...DEFAULT_SOURCE, token: "test" }, ["streaming", "default"]);
+  const worker = new Inference(dir, []);
+  const bytes = new Uint8Array([5, 4, 3]);
+  const md5 = digest(bytes), sha256 = digest(bytes, "sha256");
+  const meta = (name: string) => ({ category: "meta", name });
+  const image = { id: 1, md5, sha256, canonical_path: "/streaming/1", is_inbox: false, tags: [meta("import")] };
+  const copy = { id: 9, md5, sha256, canonical_path: "/default/9", tags: [meta("streaming"), meta("import")] };
+  source.search = () => Promise.resolve({ results: [{ ...copy, gallery: "default" }], total: 1 });
+  source.supportsVerifiedTransfer = () => Promise.resolve(false);
+  source.original = () => Promise.resolve({ bytes, mime: "image/png", row: copy, page: "" });
+  try {
+    for (const rejectOnRead of [1, 2]) {
+      let reads = 0;
+      const writes: string[] = [];
+      source.open = (endpoint, gallery, _params, options) => {
+        if (options?.method) {
+          writes.push(endpoint);
+          return Promise.reject(new HttpError(409, "Unexpected mutation"));
+        }
+        if (gallery === "streaming") return Promise.resolve(Response.json(image));
+        const fresh = ++reads >= rejectOnRead ? { ...copy, tags: [meta("no_import"), meta("streaming")] } : copy;
+        return Promise.resolve(Response.json(fresh));
+      };
+      const id = crypto.randomUUID();
+      const expected = { training: false, importing: false, rejecting: false, inbox: true,
+        default_exists: false, default_importing: false, default_rejecting: false };
+      reviews.enqueue({ id, source: source.url, image_id: "1", md5, decision: "import", expected, report: "r1" });
+      reviews.claim(source.url, "previous");
+      reviews.advanceOperation(id, "previous", 3);
+      reviews.finishOperation(id, "previous", "Interrupted");
+      const app = new Recommendations(() => source, new Predictions(worker, () => source, () => source),
+        reviews, join(dir, "report.csv"), join(dir, "import.pt"), false);
+      const router = new Router();
+      app.register(router);
+      await router.respond(new Request(`http://localhost/api/import-review/operations/${id}/retry`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: "{}",
+      }));
+      await app.close();
+      assert.equal(reads, rejectOnRead);
+      assert.deepEqual(writes, []);
+      assert.equal(reviews.operations(source.url)[0].status, "failed");
+      assert.equal(reviews.reviews("r1").size, 0);
+    }
+  } finally {
+    reviews.close();
+    Deno.removeSync(dir, { recursive: true });
+  }
+});
+
+Deno.test("review uses saved numeric import scores across galleries, ties and pages, independent of style", async (t) => {
+  const dir = Deno.makeTempDirSync();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  const source = new Monbooru({ ...DEFAULT_SOURCE, token: "test" }, ["streaming", "default"]);
+  const worker = new Inference(dir, []);
+  worker.info = () => Promise.reject(new Error("saved order must not query a different local head"));
+  const app = new Recommendations(() => source, new Predictions(worker, () => source, () => source),
+    reviews, join(dir, "report.csv"), join(dir, "import.pt"), false);
+  const router = new Router();
+  app.register(router);
+  const galleryRows = (gallery: string, scores: (number | null)[]) => scores.map((import_score, i) => {
+    const id = i + 1;
+    const hash = String(id + (gallery === "default" ? 100 : 0));
+    const recommended = import_score === null ? null : import_score > .6 ? "true" : import_score < .4 ? "false" : "maybe";
+    return {
+      id, gallery, md5: hash.padStart(32, "0"), sha256: hash.padStart(64, "0"), is_inbox: true,
+      import_score, recommended,
+      tags: [{ category: "style", name: String(1 - (import_score ?? 0)) }, { category: "quality", name: "3" }],
+    } as const;
+  });
+  const streaming = galleryRows("streaming", [.98, .91, .72, .95, .81, .94, .76, .89, .84, .78, .5, 0, 1e-8, null, null]);
+  const defaults = galleryRows("default", [.91, .65, .99, .84, .84, .85, .91, .84, .9, null, null, .01]);
+  const base = "http://localhost/api/import-review?sort=recommendation&rating=all";
+  const call = async (params: string) => (await router.respond(new Request(base + params))).json();
+  const compare = (a: typeof streaming[number], b: typeof streaming[number], dir: number) => {
+    if (a.import_score === null && b.import_score !== null) return 1;
+    if (b.import_score === null && a.import_score !== null) return -1;
+    return dir * ((Number(a.import_score) - Number(b.import_score)) || a.id - b.id);
+  };
+  source.search = (gallery, q, options) => {
+    if (q.includes("AND ( meta:import OR meta:no_import )")) return Promise.resolve({ results: [], total: 0 });
+    assert.equal(options.sort, "import_score");
+    const training = !q.includes("inbox:true");
+    const dir = options.order === "asc" ? 1 : -1;
+    const bucket = / recommended:(true|maybe|false)/.exec(q)?.[1];
+    let rows = (gallery === "default" ? defaults : streaming)
+      .filter(row => !bucket || row.recommended === bucket).sort((a, b) => compare(a, b, dir));
+    if (options.after_import_score !== undefined) {
+      const cursor = rows.findIndex(row => `${row.import_score ?? "none"}~${row.id}` === options.after_import_score);
+      assert(cursor >= 0, String(options.after_import_score));
+      rows = rows.slice(cursor + 1);
+    }
+    const results = rows.slice(0, Number(options.limit)).map(row => ({
+      ...row, tags: [...row.tags, ...(training ? [{ category: "meta", name: "train_import" }] : [])],
+    }));
+    return Promise.resolve({ results, total: results.length });
+  };
+  try {
+    for (const training of [false, true]) for (const order of ["asc", "desc"]) {
+      const dir = order === "asc" ? 1 : -1;
+      const expected = [...(training ? defaults : []), ...streaming].sort((a, b) => compare(a, b, dir));
+      const actual = [];
+      let cursor = "";
+      do {
+        const page = await call(`&order=${order}` + (training ? "&train_import_only=1" : "") + cursor);
+        actual.push(...page.cards);
+        assert(actual.length <= expected.length);
+        cursor = page.before ? "&before=" + encodeURIComponent(page.before) : "";
+      } while (cursor);
+      assert.deepEqual(actual.map(card => [card.gallery, Number(card.image_id), card.import_score]),
+        expected.map(row => [row.gallery, row.id, row.import_score]));
+      assert.equal(actual.at(-1).recommendation, null);
+      if (!training && order === "desc") {
+        assert.equal(actual[0].import_score, .98);
+        assert.equal(actual[0].recommendation, "recommended");
+        assert(actual[0].point.x < actual[1].point.x);
+      }
+    }
+    const only = await call("&recommendation=uncertain");
+    assert.deepEqual(only.cards.map((c: ImageRow) => c.import_score), [.5]);
+    assert.equal(only.cards[0].recommendation, "uncertain");
+    await t.step("signed cursors resume in either order, with missing scores always last", async () => {
+      const scores = [-10, -8.5, -0.25, -0.25, -1e-8, 0, 0.25, 4.75, 10, null, null];
+      streaming.splice(0, streaming.length, ...galleryRows("streaming", scores));
+      for (const order of ["asc", "desc"]) {
+        const ids = order === "asc" ? [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] : [9, 8, 7, 6, 5, 4, 3, 2, 1, 11, 10];
+        const first = await call(`&order=${order}`);
+        assert.equal(first.before, order === "asc" ? "4.75~8:-:-" : "-8.5~2:-:-");
+        const last = await call(`&order=${order}&before=${encodeURIComponent(first.before)}`);
+        assert.equal(last.before, null);
+        assert.deepEqual([...first.cards, ...last.cards].map(card => card.import_score), ids.map(id => scores[id - 1]));
+        for (const [index, id] of ids.entries()) {
+          const cursor = `${scores[id - 1] ?? "none"}~${id}`;
+          const page = await call(`&order=${order}&before=${encodeURIComponent(cursor)}`);
+          assert.deepEqual(page.cards.map((card: { image_id: string }) => Number(card.image_id)),
+            ids.slice(index + 1, index + 9));
+        }
+      }
+    });
+    await t.step("only finite scores in [-10, 10] can reach or come from Monbooru", async () => {
+      for (const value of [NaN, Infinity, -Infinity, 10.1, -10.1]) {
+        await assert.rejects(call(`&before=${value}~1:-:-`), { status: 400 });
+        source.search = () => Promise.resolve({ results: [{ ...streaming[0], import_score: value, tags: [] }], total: 1 });
+        await assert.rejects(call(""), { status: 502 });
+      }
+      await assert.rejects(call("&before=1e999~1:-:-"), { status: 400 });
+      source.search = (_gallery, q, options) => {
+        if (!q.includes("inbox:true")) return Promise.resolve({ results: [], total: 0 });
+        assert.equal(options.after_import_score, "-1e+1~1");
+        const row = galleryRows("streaming", [0.25])[0];
+        return Promise.resolve({ results: [{ ...row, import_score_mode: "regression", import_threshold: -2, tags: [] }], total: 1 });
+      };
+      const { cards: [card] } = await call("&order=asc&before=-1e%2B1~1:-:-");
+      assert.equal(card.mode, "regression");
+      assert.equal(card.threshold, -2);
+      assert.equal(card.import_score, 0.25);
+    });
+    await t.step("saved scores in [0, 1] retain their explicit mode without a threshold", async () => {
+      for (const mode of ["regression", "classification", null] as const) {
+        source.search = (gallery, query) => {
+          if (!query.includes("inbox:true")) return Promise.resolve({ results: [], total: 0 });
+          const row = galleryRows(gallery, [0.42])[0];
+          return Promise.resolve({ results: [{ ...row, import_score_mode: mode, tags: [] }], total: 1 });
+        };
+        const { cards: [card] } = await call("");
+        assert.equal(card.import_score, 0.42);
+        assert.equal(card.import_score_mode, mode);
+      }
+    });
+    await t.step("classification rejects saved scores outside [0, 1]", async () => {
+      for (const score of [-0.5, 1.5]) {
+        const row = galleryRows("streaming", [score])[0];
+        source.search = () => Promise.resolve({
+          results: [{ ...row, import_score_mode: "classification", tags: [] }], total: 1,
+        });
+        await assert.rejects(call(""), { status: 502, message: /некорректный сохранённый прогноз/ });
+      }
+    });
+    await t.step("training galleries cannot merge classification and regression scores", async () => {
+      source.search = (gallery, _query, options) => {
+        if (options.sort !== "import_score") return Promise.resolve({ results: [], total: 0 });
+        const row = galleryRows(gallery, [0.42])[0];
+        return Promise.resolve({
+          results: [{
+            ...row, import_score_mode: gallery === "default" ? "classification" : "regression",
+            tags: [{ category: "meta", name: "train_import" }],
+          }], total: 1,
+        });
+      };
+      await assert.rejects(call("&train_import_only=1"), {
+        status: 409,
+        message: "В галереях смешаны старые [0, 1] и новые [−10, +10] оценки импорта. Дождитесь пересчёта Monbooru.",
+      });
+    });
+    source.search = () => Promise.resolve({ results: [{ ...streaming[0], import_score: undefined, tags: [] }], total: 1 });
+    await assert.rejects(call(""), { status: 502, message: /обновите Monbooru/ });
+  } finally {
+    await app.close();
+    reviews.close();
+    Deno.removeSync(dir, { recursive: true });
+  }
+});
+
+Deno.test("import-outliers decide() verifies default copy and performs guarded DELETE from streaming", async () => {
+  const dir = await Deno.makeTempDir();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  const source = new Monbooru({ ...DEFAULT_SOURCE, token: "test" }, ["streaming", "default"]);
+  const bytes = new Uint8Array([3, 4, 5]);
+  const md5 = digest(bytes), sha256 = digest(bytes, "sha256");
+  const original = {
+    id: "1", md5, sha256, canonical_path: "/streaming/1.png", is_inbox: true,
+    tags: [{ category: "meta", name: "streaming" }],
+  };
+  let copy: (ImageRow & { canonical_path: string }) | undefined;
+  let verified = false, deleted = 0;
+  source.search = () => Promise.resolve({ results: copy ? [{ ...copy, gallery: "default" }] : [], total: copy ? 1 : 0 });
+  source.open = (endpoint, gallery, _params, options) => {
+    if (endpoint === "openapi.json") {
+      return Promise.resolve(Response.json({
+        paths: {
+          "/images/{id}/transfer-copy": { post: { operationId: "verifiedTransferCopy" } },
+          "/images/{id}/verify-file": { get: { operationId: "verifyOriginalFile" } },
+        },
+      }));
+    }
+    if (endpoint === "images/1/transfer-copy") {
+      copy = { id: "9", md5, sha256, canonical_path: "/default/9.png", tags: [...original.tags] };
+      return Promise.resolve(Response.json(copy));
+    }
+    if (endpoint === "images/9/tags" && gallery === "default") {
+      const { tags } = JSON.parse(String(options?.body));
+      copy!.tags!.push(...tags.map((t: string) => ({ category: "meta", name: t.split(":")[1] })));
+      return Promise.resolve(Response.json(copy!.tags));
+    }
+    if (endpoint === "images/9/verify-file" && gallery === "default") {
+      verified = true;
+      return Promise.resolve(Response.json({ verified: true, gallery, id: "9", md5, sha256 }));
+    }
+    if (endpoint === "images/1" && !options?.method) {
+      if (deleted) return Promise.reject(new HttpError(404, "not found"));
+      return Promise.resolve(Response.json(original));
+    }
+    if (endpoint === "images/9" && gallery === "default") return Promise.resolve(Response.json(copy));
+    if (endpoint === "images/1/tags" && gallery === "streaming") {
+      const { tags } = JSON.parse(String(options?.body));
+      original.tags = [...original.tags, ...tags.map((t: string) => ({ category: "meta", name: t.split(":")[1] }))];
+      return Promise.resolve(Response.json(original.tags));
+    }
+    if (endpoint === "images/1" && options?.method === "PATCH") {
+      original.is_inbox = false;
+      return Promise.resolve(new Response(null));
+    }
+    if (endpoint === "images/1/guarded" && gallery === "streaming") {
+      assert.equal(options?.method, "DELETE");
+      assert(verified);
+      deleted++;
+      return Promise.resolve(new Response(null, { status: 204 }));
+    }
+    return Promise.reject(new Error(`Unexpected Monbooru request ${endpoint}`));
+  };
+  const worker = new Inference(dir, []);
+  worker.info = () => Promise.resolve({ xy: null, import: null });
+  const predictions = new Predictions(worker, () => source, () => source);
+  const app = new Recommendations(() => source, predictions, reviews, join(dir, "report.csv"), join(dir, "import.pt"), false);
+  const router = new Router();
+  app.register(router);
+  try {
+    const response = await router.respond(
+      new Request(`http://localhost/api/import-outliers/decision/1/${md5}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ gallery: "streaming", decision: "import" }),
+      }),
+    );
+    assert.equal(response.status, 200);
+    assert.equal(verified, true);
+    assert.equal(deleted, 1);
+  } finally {
+    await app.close();
+    reviews.close();
+    Deno.removeSync(dir, { recursive: true });
+  }
+});

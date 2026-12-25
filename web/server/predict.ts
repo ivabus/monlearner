@@ -1,0 +1,218 @@
+import { HttpError, type Point } from "./http.ts";
+import { base64, type Inference, type ModelInfo, type ModelInput } from "./inference.ts";
+import type { ImageRow, Monbooru } from "./monbooru.ts";
+
+export interface Candidate {
+  image_id: string;
+  md5: string;
+  gallery?: string;
+  sha256?: string;
+}
+export function candidate(row: ImageRow, md5: string): Candidate {
+  return {
+    image_id: String(row.id),
+    md5,
+    gallery: row.gallery,
+    sha256: row.sha256,
+  };
+}
+
+type Values<T> = { values: Record<string, T>; problem: string | null };
+type Batch<T> = Values<T> & { pending: number; total: number };
+
+export class Predictions {
+  constructor(
+    readonly worker: Inference,
+    private source: () => Monbooru,
+    private annotation: () => Monbooru,
+  ) {}
+
+  run(kind: "xy", rows: Candidate[], signal?: AbortSignal, model?: ModelInfo): Promise<Values<Point>>;
+  run(kind: "import", rows: Candidate[], signal?: AbortSignal, model?: ModelInfo): Promise<Values<number>>;
+  async run(
+    kind: "xy" | "import",
+    rows: Candidate[],
+    signal?: AbortSignal,
+    model?: ModelInfo,
+  ): Promise<Values<Point | number>> {
+    const values: Record<string, Point | number> = Object.create(null);
+    let problem: string | null = null;
+    const run = kind === "xy"
+      ? this.worker.predictXY.bind(this.worker)
+      : this.worker.predictImport.bind(this.worker);
+    const revision = (model ?? (await this.worker.info())[kind])?.revision;
+    if (!revision) return { values, problem: "Чекпойнт модели отсутствует." };
+    for await (
+      const batch of this.batches<Point | number>(
+        rows,
+        (inputs) => run(inputs, revision, { background: true, signal }),
+        4,
+        signal,
+      )
+    ) {
+      Object.assign(values, batch.values);
+      problem ??= batch.problem;
+    }
+    return { values, problem };
+  }
+
+  async *batches<T>(
+    rows: Candidate[],
+    predict: (inputs: ModelInput[]) => Promise<Values<T>>,
+    batchSize = 4,
+    signal?: AbortSignal,
+  ): AsyncGenerator<Batch<T>> {
+    signal?.throwIfAborted();
+    if (!rows.length) return;
+    const source = rows.some(({ gallery }) => gallery) ? this.source() : this.annotation();
+    const groups = Map.groupBy(rows, ({ md5 }) => md5);
+    const resolved = [...groups.values()].map((options) =>
+      options.find(({ sha256 }) => sha256) ?? options[0]
+    );
+    const inputs = resolved.map(({ md5, sha256 }) => ({ md5, sha256 }));
+    const total = inputs.length;
+    const pending: ModelInput[] = [];
+    let problem: string | null = null;
+    for (let start = 0; start < inputs.length; start += 1024) {
+      signal?.throwIfAborted();
+      const group = inputs.slice(start, start + 1024);
+      const cached = await predict(group);
+      problem ??= cached.problem;
+      const misses = group.filter(({ md5 }) => !(md5 in cached.values));
+      const unresolved = misses.filter(({ sha256 }) => !sha256);
+      // Predictions and normalized features are keyed by MD5. Only the runtime
+      // feature store needs SHA-256; don't query the gallery for a cache hit.
+      if (source.config.token && unresolved.length) {
+        let matches: ImageRow[] = [];
+        try {
+          matches = await source.matches(unresolved.map(({ md5 }) => md5), "md5", "", signal);
+        } catch (error) {
+          if (!(error instanceof HttpError)) throw error;
+        }
+        const hashes = new Map(matches.filter(row => !row.is_missing && row.sha256)
+          .map(row => [row.md5?.toLowerCase(), row.sha256]));
+        const retry: ModelInput[] = [];
+        for (const input of unresolved) {
+          const sha256 = hashes.get(input.md5);
+          if (sha256) {
+            input.sha256 = sha256;
+            retry.push(input);
+          }
+        }
+        if (retry.length) {
+          const runtime = await predict(retry);
+          Object.assign(cached.values, runtime.values);
+          problem ??= runtime.problem;
+        }
+      }
+      pending.push(...misses.filter(({ md5 }) => !(md5 in cached.values)));
+      yield { ...cached, pending: pending.length + total - start - group.length, total, problem };
+    }
+    for (let start = 0; start < pending.length; start += batchSize) {
+      signal?.throwIfAborted();
+      const remaining = pending.slice(start, start + batchSize);
+      const batch = await Promise.all(
+        remaining.map(async (input): Promise<ModelInput | null> => {
+          for (const row of groups.get(input.md5)!) {
+            try {
+              const file = await source.original(
+                input.md5,
+                row.gallery,
+                row.gallery ? row.image_id : undefined,
+                signal,
+              );
+              return { ...input, data: base64(file.bytes) };
+            } catch (error) {
+              if (!(error instanceof HttpError)) throw error;
+              problem ??= error.message;
+            }
+          }
+          return null;
+        }),
+      );
+      const available = batch.filter((row): row is ModelInput => row !== null);
+      const result = available.length ? await predict(available) : { values: {}, problem };
+      problem ??= result.problem;
+      yield {
+        values: result.values,
+        problem,
+        pending: pending.length - start - remaining.length,
+        total,
+      };
+    }
+  }
+}
+
+function importThreshold(model: ModelInfo) {
+  const defaultThreshold = model.import_mode === "regression" ? 0 : 0.5;
+  return model.threshold ?? defaultThreshold;
+}
+
+export function importCategory(score: number, model: ModelInfo) {
+  const band = model.uncertainty;
+  return band && band[0] <= score && score <= band[1]
+    ? "uncertain"
+    : score >= importThreshold(model)
+    ? "recommended"
+    : "rejected";
+}
+
+export function importFrame(
+  model: ModelInfo | null,
+  scores: Record<string, number> = {},
+  problem: string | null = null,
+): {
+  available: boolean;
+  model_revision: string;
+  mode?: ModelInfo["import_mode"];
+  score_range?: [number, number];
+  predictions: Record<string, { score: number; category: string }>;
+  threshold?: number | null;
+  uncertainty?: [number, number] | null;
+  problem?: string | null;
+} {
+  if (!model) return { available: false, model_revision: "", predictions: {} };
+  return {
+    available: true,
+    model_revision: model.revision,
+    mode: model.import_mode ?? "classification",
+    score_range: model.score_range ?? (model.import_mode === "regression" ? [-10, 10] : [0, 1]),
+    threshold: importThreshold(model),
+    uncertainty: model.uncertainty,
+    problem,
+    predictions: Object.fromEntries(
+      Object.entries(scores).map((
+        [md5, score],
+      ) => [md5, { score, category: importCategory(score, model) }]),
+    ),
+  };
+}
+
+export async function* recommendationUpdates(
+  predictions: Predictions,
+  model: ModelInfo | null,
+  rows: Candidate[],
+  batchSize = 4,
+  signal?: AbortSignal,
+) {
+  if (!model) {
+    yield importFrame(null);
+    return;
+  }
+  const total = new Set(rows.map(({ md5 }) => md5)).size;
+  yield { ...importFrame(model), pending: total, total };
+  for await (
+    const batch of predictions.batches(
+      rows,
+      (inputs) => predictions.worker.predictImport(inputs, model.revision, { background: true, signal }),
+      batchSize,
+      signal,
+    )
+  ) {
+    yield {
+      ...importFrame(model, batch.values, batch.problem),
+      pending: batch.pending,
+      total,
+    };
+  }
+}

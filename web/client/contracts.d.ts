@@ -1,0 +1,370 @@
+export type Axis = "x" | "y";
+export type Axes = Record<Axis, string>;
+export type Point = Record<Axis, number>;
+
+export interface ImageKey {
+  image_id: string;
+  md5: string;
+}
+
+export interface Rating extends Point, ImageKey {
+  name?: string;
+  timestamp?: string;
+  phash?: string;
+}
+
+export interface RatingEdit extends Point, ImageKey {
+  previous: Point;
+}
+
+export interface RatingCount {
+  count: number;
+}
+
+export interface ScorerSource {
+  url: string;
+  gallery: string;
+  galleries: string[];
+  query: string;
+  can_go_back: boolean;
+}
+
+export interface ScorerState extends ScorerSource, RatingCount {
+  configured: boolean;
+  axes: Axes;
+  annotation_prefetch: boolean;
+  annotation_queue_by_image: boolean;
+}
+
+export interface ActiveCheckpoint {
+  revision: string;
+  trained_at: string | null;
+  activated_at: string | null;
+}
+
+export interface ActiveImport extends ActiveCheckpoint {
+  mode: ImportMode;
+  architecture: string | null;
+}
+
+export interface ModelConfig {
+  axes: Axes;
+  monbooru: boolean;
+  query: string;
+  image_size: number;
+  encoder_name: string;
+  model_revision: string;
+  active_import: ActiveImport | null;
+  active_xy: ActiveCheckpoint | null;
+}
+
+export interface GalleryPrediction extends Point {
+  md5: string;
+  model_axes: Axes;
+  model_revision: string;
+}
+
+export interface InferenceResult extends Point {
+  axes: Axes;
+  md5: string;
+  preview: string;
+  name: string;
+  page: string | null;
+  encoder_name: string;
+  image_size: number;
+  model_revision: string;
+  recommendation: {
+    mode?: ImportMode;
+    score: number;
+    calibrated: boolean;
+    threshold: number | null;
+    category: ImportCategory;
+    revision: string;
+    import_trained_at: string | null;
+    import_activated_at: string | null;
+    import_architecture: string | null;
+  } | null;
+  recommendation_error: string | null;
+  activations: HeadLayers;
+}
+
+export interface TensorView {
+  name: string;
+  operation: string | null;
+  shape: [rows: number, columns: number];
+  grid: [rows: number, columns: number];
+  range: [min: number, max: number];
+  limit: number;
+  values: number[];
+  network?: WeightNetwork;
+  input?: { values: number[]; limit: number };
+}
+
+export interface WeightNetwork {
+  shape: [outputs: number, inputs: number];
+  inputs: number[];
+  outputs: number[];
+  values: number[];
+  limit: number;
+  overview?: { inputs: number[]; outputs: number[]; values: number[]; limit: number };
+}
+
+export type NeuronSide = "input" | "output";
+export type InferenceHead = "x" | "y" | "import";
+export type HeadLayers = Partial<Record<InferenceHead, TensorView[]>>;
+
+export interface ModelGraphLayer {
+  label: string;
+  detail: string;
+  name: string | null;
+  width: number | null;
+  sources: string[];
+}
+
+export interface ModelGraphNode {
+  id: string;
+  label: string;
+  detail: string;
+  tone: "io" | "encoder" | "layer" | "merge";
+  inputs: string[];
+  layers: ModelGraphLayer[];
+}
+
+export type ModelWeights = Record<"xy" | "import", {
+  revision: string;
+  layers: HeadLayers;
+  graphs: Partial<Record<InferenceHead, ModelGraphNode[]>>;
+} | null>;
+
+export interface MapRating extends Rating {
+  gallery?: string;
+  label?: number;
+  xy_source?: "tags";
+  manual_rating?: Point;
+}
+
+export type ImportCategory = "recommended" | "uncertain" | "rejected";
+export type ImportMode = "regression" | "classification";
+export type ImportBand = [number, number];
+
+export interface ImportPrediction {
+  score: number;
+  category: ImportCategory;
+  color?: string;
+}
+
+export type MapImport = {
+  mode?: ImportMode;
+  score_range?: [number, number];
+  model_revision: string;
+} & ({
+  available: false;
+} | {
+  available: true;
+  predictions: Record<string, ImportPrediction>;
+  threshold: number;
+  uncertainty: ImportBand | null;
+  problem: string | null;
+  pending?: number;
+  total?: number;
+});
+
+export interface MapData {
+  ratings: MapRating[];
+  total?: number;
+  axes?: Axes;
+  model_axes?: Axes;
+  warning: string | null;
+  gallery_count?: number | null;
+  recommendations?: MapImport | null;
+}
+
+export type MapUpdate =
+  | ({ kind: "map"; loading?: boolean } & MapData)
+  | { kind: "map-points"; ratings: MapRating[]; total: number; warning: string | null; loading: boolean }
+  | ({ kind: "import" } & MapImport)
+  | { kind: "import-error"; error: string };
+
+export type PredictionSource = "final" | "oof";
+export type ReviewAxis = Axis | "both";
+
+export interface OutlierRating extends Rating {
+  prediction: Point;
+  distance: number;
+}
+
+export interface OutliersData {
+  ratings: OutlierRating[];
+  axes: Axes;
+  model_axes: Axes;
+  encoder_name: string;
+  image_size: number;
+  model_revision: string;
+  total: number;
+  skipped: number;
+  problem: string | null;
+  warning: string | null;
+  prediction_source: PredictionSource;
+  oof_available: boolean;
+}
+
+export interface ImportOutlier extends ImageKey {
+  gallery: string;
+  label: 0 | 1;
+  predicted: 0 | 1;
+  fold: string | null;
+  score: number;
+  distance: number;
+  uncertain: boolean;
+}
+
+export interface ImportReport {
+  mode?: ImportMode;
+  threshold: number;
+  total: number;
+  skipped: number;
+  sources: Record<PredictionSource, { scored: number; errors: ImportOutlier[] }>;
+  filename: string;
+  modified: string;
+}
+
+export interface ImportTags {
+  training: boolean;
+  importing: boolean;
+  rejecting: boolean;
+  inbox: boolean;
+  default_exists: boolean;
+  default_importing: boolean;
+  default_rejecting: boolean;
+}
+
+export interface ImportDecisionResult {
+  report: ImportReport | null;
+  warning?: string;
+}
+
+export interface ImageSize {
+  width: number;
+  height: number;
+  file_size: number | null;
+}
+
+export interface SimilarRating extends Rating {
+  size: ImageSize | null;
+}
+
+export type SimilarMetric = "phash" | "embedding";
+
+export type SimilarDistance = { bits: number; similarity?: never } | { bits?: never; similarity: number };
+
+export type SimilarPair = SimilarDistance & {
+  left: SimilarRating;
+  right: SimilarRating;
+  gap: number;
+  smaller: 0 | 1 | null;
+};
+
+interface SimilarPage {
+  rated: number;
+  hashed: number;
+  metric?: SimilarMetric;
+  covered?: number;
+  count: number;
+  page: number;
+  pages: number;
+}
+
+export interface SimilarData extends SimilarPage {
+  axes: Axes;
+  warning: string | null;
+  pairs: SimilarPair[];
+}
+
+export interface SimilarRecommendation extends ImageKey {
+  gallery: string;
+  label: 0 | 1;
+  page: string;
+}
+
+export interface SimilarRecommendationData extends SimilarPage {
+  pairs: (SimilarDistance & { left: SimilarRecommendation; right: SimilarRecommendation })[];
+}
+
+export interface ImportReviewCard extends ImageKey {
+  import_score?: number | null;
+  import_score_mode?: ImportMode | null;
+  gallery: "default" | "streaming";
+  training_sample: boolean;
+  sha256: string;
+  phash?: string;
+  width?: number;
+  height?: number;
+  tags: { category: string; name: string }[];
+  page: string;
+  point: Point | null;
+  recommendation: ImportCategory | null;
+}
+
+export interface ImportReviewPage {
+  cards: ImportReviewCard[];
+  before: string | null;
+}
+
+export type ModelKind = "xy" | "import";
+export type ReloadOutcome = "loaded" | "current" | "missing" | "failed" | "unavailable";
+
+export interface ReloadResult {
+  models: Record<ModelKind, ReloadOutcome>;
+  model_revision: string;
+  import_revision: string;
+}
+
+export interface DeployModelsResult {
+  ok: boolean;
+  promoted?: ModelKind[];
+  unchanged?: boolean;
+  warning?: string | null;
+  message?: string;
+}
+
+export interface TrainingInfo {
+  model_type?: string | null;
+  revision?: string | null;
+  trained_at?: string | null;
+  activated_at?: string | null;
+  architecture?: string | null;
+  checkpoint?: string | null;
+  encoder?: string | null;
+  data?: string[];
+  source?: string | null;
+  output?: string;
+  report?: string | null;
+  trained_available?: boolean;
+  activates?: boolean;
+  supports_epochs?: boolean;
+  supports_learning_rate?: boolean;
+  supports_pairwise_weight?: boolean;
+  supports_dropout?: boolean;
+  supports_played_weight?: boolean;
+  supports_unplayed_weight?: boolean;
+  supports_batch_size?: boolean;
+  supports_external_embeddings?: boolean;
+}
+
+export interface TrainingLossSeries {
+  label: string;
+  metric: string;
+  planned_epochs?: number;
+  points: [epoch: number, loss: number][];
+}
+
+export interface TrainingState {
+  status: "idle" | "running" | "failed" | "succeeded" | "unavailable";
+  message: string;
+  log: string[];
+  run_id: string | null;
+  log_path?: string;
+  loss: TrainingLossSeries[];
+  model_revision: string;
+  info?: TrainingInfo;
+}
