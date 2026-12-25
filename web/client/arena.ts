@@ -12,6 +12,7 @@ interface Item extends ImageKey {
   source: "import_dataset" | "inbox" | "manual";
   label: 0 | 1 | null;
   preview_url: string;
+  original_url: string;
   page: string;
   init_elo: number;
   elo: number;
@@ -28,8 +29,19 @@ interface Pair {
   left: Item;
   right: Item;
 }
+interface PreparedImage {
+  item: Item;
+  thumb: HTMLImageElement;
+  original: HTMLImageElement;
+  originalStarted: boolean;
+  originalLoading: boolean;
+  originalReady: boolean;
+  originalFailed: boolean;
+  thumbFailed: boolean;
+  onUpdate?: () => void;
+}
 interface Prepared extends Pair {
-  images: Record<Side, HTMLImageElement>;
+  images: Record<Side, PreparedImage>;
   pendingVote: { match_id: string; left_md5: string; right_md5: string; outcome: Outcome } | null;
 }
 interface Job {
@@ -129,9 +141,19 @@ function loaded(image: HTMLImageElement) {
   return image.complete && image.naturalWidth > 0;
 }
 
+function slotReady(slot: PreparedImage) {
+  return (slot.originalReady && loaded(slot.original)) || loaded(slot.thumb);
+}
+
+function activeElement(slot: PreparedImage) {
+  if (slot.originalReady && loaded(slot.original)) return slot.original;
+  if (loaded(slot.thumb)) return slot.thumb;
+  return slot.originalStarted && !slot.originalFailed ? slot.original : slot.thumb;
+}
+
 function canVote() {
   const pair = current;
-  return !busy && !running && !!pair && sides.every(side => loaded(pair.images[side]));
+  return !busy && !running && !!pair && sides.every(side => slotReady(pair.images[side]));
 }
 
 function controls() {
@@ -203,14 +225,61 @@ async function pollJob() {
   }
 }
 
+const MAX_ORIGINAL_PRELOADS = 2;
+let activeOriginalPreloads = 0;
+
+function activePairs(): Prepared[] {
+  return current ? [current, ...queue] : [...queue];
+}
+
+function pumpOriginalQueue() {
+  if (activeOriginalPreloads >= MAX_ORIGINAL_PRELOADS) return;
+  for (const pair of activePairs()) {
+    for (const side of sides) {
+      if (activeOriginalPreloads >= MAX_ORIGINAL_PRELOADS) return;
+      const slot = pair.images[side];
+      if (slot.originalStarted || slot.originalReady || slot.originalFailed) continue;
+      slot.originalStarted = true;
+      slot.originalLoading = true;
+      activeOriginalPreloads += 1;
+      const finish = () => {
+        if (!slot.originalLoading) return;
+        slot.originalLoading = false;
+        activeOriginalPreloads = Math.max(0, activeOriginalPreloads - 1);
+        pumpOriginalQueue();
+      };
+      slot.original.onload = () => {
+        const markReady = () => {
+          slot.originalReady = loaded(slot.original);
+          if (!slot.originalReady) slot.originalFailed = true;
+          slot.onUpdate?.();
+          finish();
+        };
+        if (typeof slot.original.decode === "function") {
+          void slot.original.decode().then(markReady, markReady);
+        } else {
+          markReady();
+        }
+      };
+      slot.original.onerror = () => {
+        slot.originalFailed = true;
+        if (slot.thumbFailed) failedPreview(slot.item, slot);
+        slot.onUpdate?.();
+        finish();
+      };
+      slot.original.src = slot.item.original_url || slot.item.preview_url;
+    }
+  }
+}
+
 function cancelPrefetch() {
   pendingPairs?.abort();
   pendingPairs = undefined;
 }
 
-function failedPreview(item: Item, image: HTMLImageElement) {
-  const usesImage = (pair: Prepared) => sides.some(side => pair.images[side] === image);
-  if (!(current && usesImage(current)) && !queue.some(usesImage)) return;
+function failedPreview(item: Item, slot: PreparedImage) {
+  const usesSlot = (pair: Prepared) => sides.some(side => pair.images[side] === slot);
+  if (!(current && usesSlot(current)) && !queue.some(usesSlot)) return;
   failedMd5s.add(item.md5);
   queue = queue.filter(pair => !sides.some(side => failedMd5s.has(pair[side].md5)));
   cancelPrefetch();
@@ -218,14 +287,35 @@ function failedPreview(item: Item, image: HTMLImageElement) {
 }
 
 function prepare(pair: Pair): Prepared {
-  function preview(item: Item) {
-    const image = new Image();
-    image.alt = nameOf(item);
-    image.onerror = () => failedPreview(item, image);
-    image.src = item.preview_url;
-    return image;
+  function prepareSlot(item: Item): PreparedImage {
+    const thumb = new Image();
+    thumb.alt = nameOf(item);
+    thumb.decoding = "async";
+    const original = new Image();
+    original.alt = nameOf(item);
+    original.decoding = "async";
+    const slot: PreparedImage = {
+      item,
+      thumb,
+      original,
+      originalStarted: false,
+      originalLoading: false,
+      originalReady: false,
+      originalFailed: false,
+      thumbFailed: false,
+    };
+    thumb.onload = () => {
+      slot.onUpdate?.();
+    };
+    thumb.onerror = () => {
+      slot.thumbFailed = true;
+      if (slot.originalFailed) failedPreview(item, slot);
+      slot.onUpdate?.();
+    };
+    thumb.src = item.preview_url;
+    return slot;
   }
-  return { ...pair, pendingVote: null, images: { left: preview(pair.left), right: preview(pair.right) } };
+  return { ...pair, pendingVote: null, images: { left: prepareSlot(pair.left), right: prepareSlot(pair.right) } };
 }
 
 function renderScores() {
@@ -237,6 +327,9 @@ function renderScores() {
 }
 
 function display(pair?: Prepared) {
+  if (current) {
+    for (const side of sides) current.images[side].onUpdate = undefined;
+  }
   current = pair;
   find("[data-pair]").hidden = !pair;
   find("[data-pair-placeholder]").hidden = !!pair;
@@ -251,22 +344,24 @@ function display(pair?: Prepared) {
       link.textContent = nameOf(item);
       find("[data-image-rating]", card).textContent = item.rating;
       find("[data-source-badge]", card).textContent = sources[item.source];
-      const image = pair.images[side];
+      const slot = pair.images[side];
       const prompt = find("[data-preview-status]", card);
       function showImage() {
         if (current !== pair) return;
-        image.hidden = !loaded(image);
-        prompt.hidden = !image.hidden;
-        prompt.textContent = image.complete ? "Изображение недоступно. Пропустите пару." : "Загружаю изображение…";
+        const element = activeElement(slot);
+        const existing = find("img", card);
+        if (existing !== element) existing.replaceWith(element);
+        const visible = slotReady(slot);
+        element.hidden = !visible;
+        prompt.hidden = visible;
+        const failed = slot.originalFailed && slot.thumbFailed;
+        prompt.textContent = failed ? "Изображение недоступно. Пропустите пару." : "Загружаю изображение…";
+        controls();
       }
-      image.onload = image.onerror = event => {
-        if (event instanceof Event && event.type === "error") failedPreview(item, image);
-        showImage();
-        if (current === pair) controls();
-      };
-      find("img", card).replaceWith(image);
+      slot.onUpdate = showImage;
       showImage();
     }
+    pumpOriginalQueue();
   }
   renderScores();
   controls();
@@ -299,6 +394,8 @@ async function fillQueue() {
         find("[data-pair-status]").textContent = "Нет пары для выбранных фильтров.";
         button("retry-pairs").hidden = false;
       }
+    } else {
+      pumpOriginalQueue();
     }
   } catch (error) {
     if (!controller.signal.aborted && !current) {

@@ -357,7 +357,8 @@ Deno.test("Arena HTTP ingests explicit items, serves pairs and leaderboard, vote
   assert.equal(state.bootstrap_job.status, "idle");
   const { pairs } = await request("pairs?mode=balanced&count=12&exclude=");
   assert.equal(pairs.length, 1);
-  assert.match(pairs[0].left.preview_url, /^\/api\/arena\/image\?/);
+  assert.match(pairs[0].left.preview_url, /^\/api\/arena\/image\?.*kind=thumb$/);
+  assert.match(pairs[0].left.original_url, /^\/api\/arena\/image\?.*kind=original$/);
   assert.deepEqual((await request(`pairs?exclude=${b.md5},${a.md5}`)).pairs, []);
   const vote = await request("vote", {
     left_md5: a.md5,

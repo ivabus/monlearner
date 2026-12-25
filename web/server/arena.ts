@@ -284,8 +284,9 @@ function optionalId(value: unknown) {
 function card(item: ArenaItem, source: Monbooru) {
   const { gallery, image_id, md5 } = item;
   const url = `/api/arena/image?${new URLSearchParams({ gallery, image_id, md5 })}`;
-  const page = item.sha256 ? `${source.endpoint}/i/${item.sha256}` : `${url}&kind=original`;
-  return { ...item, preview_url: `${url}&kind=thumb`, monbooru_url: page, page };
+  const original = `${url}&kind=original`;
+  const page = item.sha256 ? `${source.endpoint}/i/${item.sha256}` : original;
+  return { ...item, preview_url: `${url}&kind=thumb`, original_url: original, monbooru_url: page, page };
 }
 
 async function imageResponse(source: Monbooru, params: URLSearchParams, signal: AbortSignal) {
