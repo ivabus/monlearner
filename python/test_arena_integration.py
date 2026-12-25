@@ -191,7 +191,7 @@ class ArenaIntegrationTest(unittest.TestCase):
         self.assertEqual((defaults.architecture, defaults.epochs, defaults.lr, defaults.hidden_widths),
                          ("mlp", None, None, None))
         self.assertEqual((defaults.ensemble_size, defaults.dropout, defaults.pairwise_weight, defaults.match_weight_alpha,
-                          defaults.recompute_arena), (3, .1, .25, 2., "bt-map"))
+                          defaults.recompute_arena), (3, .25, .25, 2., "bt-map"))
         self.assertIsNone(defaults.batch_size)
         for architecture in ("mlp", "rbf", "regressor"):
             with self.subTest(architecture=architecture), patch("cli.train_import") as train:
@@ -490,7 +490,7 @@ class ArenaIntegrationTest(unittest.TestCase):
         self.assertEqual(len(default.members), 3)
         self.assertEqual([layer.out_features for layer in default.members[0].head
                           if isinstance(layer, torch.nn.Linear)], [256, 256, 1])
-        self.assertEqual(default.members[0].head[3].p, .1)
+        self.assertEqual(default.members[0].head[3].p, .25)
         minimal = {k: v for k, v in saved.items() if k not in ("ensemble_size", "hidden_widths")}
         defaults = LoadedModel(self.output, "import", saved=minimal).info()["import_regressor"]
         self.assertEqual((defaults["members"], defaults["hidden_widths"]), (len(default.members), [256, 256]))

@@ -38,11 +38,11 @@ from train import (
 IMPORT_REGRESSOR_ARCH = "xy-style-import-regressor-v1"
 DEFAULT_REGRESSOR_WIDTHS = (256, 256)
 DEFAULT_REGRESSOR_ENSEMBLE = 3
-DEFAULT_REGRESSOR_DROPOUT = 0.1
+DEFAULT_REGRESSOR_DROPOUT = 0.25
 DEFAULT_REGRESSOR_LR = 2e-4
 DEFAULT_REGRESSOR_BATCH_SIZE = 256
 DEFAULT_REGRESSOR_EPOCHS = 100
-MIN_REGRESSOR_EPOCHS = 40
+MIN_REGRESSOR_EPOCHS = 10
 REGRESSOR_PATIENCE = 12
 DEFAULT_PAIRWISE_WEIGHT = 0.25
 DEFAULT_PLAYED_WEIGHT = 4.0
@@ -264,7 +264,8 @@ def fit_regressor_member(
     weights = torch.ones(len(inputs), dtype=torch.float64) if weights is None else weights.flatten().cpu().double()
     if not torch.isfinite(weights).all():
         raise ValueError("Веса обучающих примеров должны быть конечными.")
-    if weights.sum() <= 0:
+    has_point_weights = bool(weights.sum() > 0)
+    if not has_point_weights:
         if not use_pairs:
             raise ValueError("Суммарный вес обучающих примеров равен нулю при отсутствии парных матчей.")
     else:
@@ -280,9 +281,7 @@ def fit_regressor_member(
     generator = torch.Generator().manual_seed(seed)
     if use_pairs:
         left, right, outcomes = (tensor.to(device) for tensor in pair_indices)
-        pair_count = min(len(left), max(batch_size, 64))
-        pair_left = torch.arange(pair_count, device=device)
-        pair_right = pair_left + pair_count
+        pair_total = len(left)
     adaptive = epochs is None and validation is not None
     if adaptive:
         valid_inputs, valid_ratings, valid_targets = (tensor.to(device) for tensor in validation)
@@ -291,16 +290,30 @@ def fit_regressor_member(
     for epoch in range(1, planned_epochs + 1):
         member.train()
         loss_sum = torch.zeros((), device=device) if REPORT_TRAINING_LOSS and series is not None else None
-        for batch in torch.randperm(len(inputs), generator=generator).to(device).split(batch_size):
+        batches = torch.randperm(len(inputs), generator=generator).to(device).split(batch_size)
+        num_batches = len(batches)
+        pair_order = torch.randperm(pair_total, generator=generator).to(device) if use_pairs else None
+        for batch_index, batch in enumerate(batches):
+            selected = None
+            if use_pairs:
+                start = (batch_index * pair_total) // num_batches
+                end = ((batch_index + 1) * pair_total) // num_batches
+                if end > start:
+                    selected = pair_order[start:end]
+            if not has_point_weights and selected is None:
+                continue
             optimizer.zero_grad(set_to_none=True)
             indices = batch
-            if use_pairs:
-                selected = torch.randint(len(left), (pair_count,), generator=generator).to(device)
+            if selected is not None:
                 indices = torch.cat((batch, left[selected], right[selected]))
             predictions = member(inputs[indices], ratings[indices]).squeeze(1)
             loss = (criterion(predictions[:len(batch)], targets[batch]) * weights[batch]).mean()
-            if use_pairs:
-                loss = loss + pairwise_weight * pairwise_bt_loss(
+            if selected is not None:
+                count = len(selected)
+                pair_left = torch.arange(count, device=device)
+                pair_right = pair_left + count
+                pair_scale = min(1.0, count / len(batch)) if has_point_weights else 1.0
+                loss = loss + pairwise_weight * pair_scale * pairwise_bt_loss(
                     predictions[len(batch):], pair_left, pair_right, outcomes[selected], elo_half_span=elo_half_span,
                 )
             loss.backward()

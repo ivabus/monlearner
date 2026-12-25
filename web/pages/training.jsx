@@ -40,7 +40,7 @@ function TrainingJob({kind, title, action, href, review}) {
           <label className="training-epochs" htmlFor="import-dropout">
             Dropout
             <Field id="import-dropout" type="number" inputMode="decimal" min="0" step="any"
-              data-dropout="" placeholder="0.1" disabled />
+              data-dropout="" placeholder="0.25" disabled />
           </label>
           <label className="training-epochs" htmlFor="import-played-weight">
             Вес сыгравших (matches &gt; 0)

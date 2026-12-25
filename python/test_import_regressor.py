@@ -583,3 +583,24 @@ class ArenaTrainingTest(unittest.TestCase):
         self.assertNotIn(items[-1].md5, saved["oof_predictions"])
         self.assertNotIn("roc_auc", saved["metrics"]["oof"])
         self.assertEqual(saved["metrics"]["oof"]["pairwise_accuracy"]["matches"], 1)
+
+    def test_pairwise_bt_loss_visits_each_pair_once_per_epoch(self):
+        generator = torch.Generator().manual_seed(7)
+        inputs = torch.randn(64, 6, generator=generator)
+        ratings = torch.zeros(64, dtype=torch.long)
+        targets = torch.linspace(-5.0, 5.0, 64)
+        pair_indices = (torch.arange(0, 10), torch.arange(10, 20), torch.ones(10))
+        seen_counts = []
+        original = pairwise_bt_loss
+
+        def spy(pred, left, right, pair_targets, *, elo_half_span):
+            seen_counts.append(len(left))
+            return original(pred, left, right, pair_targets, elo_half_span=elo_half_span)
+
+        with patch("import_regressor.pairwise_bt_loss", side_effect=spy):
+            fit_regressor_member(
+                (inputs, ratings, targets), 4, (8,), epochs=3, seed=7, device="cpu", lr=1e-3, series=None,
+                batch_size=8, pair_indices=pair_indices, pairwise_weight=0.25, elo_half_span=400.0,
+            )
+        # 10 pairs across 3 epochs = 30 total pair evaluations (not 8 batches * 10 * 3 = 240).
+        self.assertEqual(sum(seen_counts), 30)
