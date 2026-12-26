@@ -399,6 +399,7 @@ def fit_regressor_member(
     if use_pairs:
         left, right, outcomes = (tensor.to(device) for tensor in pair_indices)
         pair_total = len(left)
+    pair_scale = min(1.0, pair_total / len(inputs)) if has_point_weights else 1.0
     adaptive = epochs is None and validation is not None
     if adaptive:
         valid_inputs, valid_ratings, valid_targets = (tensor.to(device) for tensor in validation)
@@ -427,7 +428,7 @@ def fit_regressor_member(
                 count = len(selected)
                 pair_left = torch.arange(count, device=device)
                 pair_right = pair_left + count
-                loss = loss + pairwise_weight * pairwise_bt_loss(
+                loss = loss + (pairwise_weight * pair_scale) * pairwise_bt_loss(
                     predictions[len(batch):], pair_left, pair_right, outcomes[selected], elo_half_span=elo_half_span,
                 )
             loss.backward()
@@ -526,6 +527,7 @@ def _fit_regressor_ensemble_batched(
     if use_pairs:
         left, right, outcomes = (tensor.to(device) for tensor in pair_indices)
         pair_total = len(left)
+    pair_scale = min(1.0, pair_total / len(inputs)) if has_point_weights else 1.0
     adaptive = epochs is None and validation is not None
     if adaptive:
         valid_inputs, valid_ratings = pack_features(*validation[:2])
@@ -580,7 +582,7 @@ def _fit_regressor_ensemble_batched(
                 bt_losses = F.binary_cross_entropy_with_logits(
                     delta_elo / ELO_LOGIT_SCALE, bt_targets, reduction="none",
                 ).mean(dim=1)
-                member_losses = member_losses + pairwise_weight * bt_losses
+                member_losses = member_losses + (pairwise_weight * pair_scale) * bt_losses
             loss = member_losses.sum()
             loss.backward()
             optimizer.step()

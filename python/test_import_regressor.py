@@ -168,7 +168,7 @@ class ImportRegressorTest(unittest.TestCase):
         reverse = pairwise_bt_loss(scores, left, right, torch.zeros(1), elo_half_span=400)
         self.assertLess(loss, reverse)
 
-    def test_tail_batches_receive_proportional_pairs_at_full_weight(self):
+    def test_tail_batches_receive_proportional_pairs_at_uniform_scale(self):
         n = 544
         data = torch.randn(n, 6), torch.zeros(n, dtype=torch.long), torch.zeros(n)
         pairs = torch.arange(34), torch.arange(34) + 1, torch.ones(34)
@@ -177,10 +177,11 @@ class ImportRegressorTest(unittest.TestCase):
         def observe(logits, targets, **kwargs):
             counts.append(logits.shape[-1])
             loss = original(logits, targets, **kwargs)
-            # The derivative with respect to the mean BT loss is the configured weight.
+            # Every batch uses the same epoch-level pair ratio scale without tail amplification.
             loss.register_hook(lambda grad: gradients.append(grad.reshape(members, -1).sum(1)))
             return loss
 
+        expected_weight = 0.25 * (34 / n)
         for members in (1, 3):
             counts, gradients = [], []
             with (self.subTest(members=members),
@@ -188,7 +189,7 @@ class ImportRegressorTest(unittest.TestCase):
                 fit_regressor_ensemble(*data, 4, (8,), epochs=1, member_count=members, batch_size=512,
                                        pair_indices=pairs, pairwise_weight=.25)
                 self.assertEqual(counts, [32, 2])
-                torch.testing.assert_close(torch.stack(gradients), torch.full((2, members), .25))
+                torch.testing.assert_close(torch.stack(gradients), torch.full((2, members), expected_weight))
 
     def test_auxiliary_labels_mask_missing_rows_and_only_change_training(self):
         inputs = torch.randn(12, 6, generator=torch.Generator().manual_seed(7))
