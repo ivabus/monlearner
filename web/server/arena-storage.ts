@@ -417,6 +417,7 @@ export function recomputeArenaRatings(
   for (const group of groups) {
     for (const i of group) if (!items[i].matches) indices.push(i);
   }
+  const springLinkedItems = indices.length - activeItems;
   // Match Python's reduction order across item and journal permutations.
   if (groups.length) indices.sort((a, b) => items[a].md5.localeCompare(items[b].md5));
   const local = new Int32Array(items.length).fill(-1);
@@ -439,7 +440,7 @@ export function recomputeArenaRatings(
   for (let i = 0; i < items.length; i++) {
     if (local[i] < 0) items[i].elo = items[i].init_elo;
   }
-  return { scale: normalizeEloScores(items), activeItems, activeMatches };
+  return { scale: normalizeEloScores(items), activeItems, activeMatches, springLinkedItems };
 }
 
 export function choice<const T extends string>(value: unknown, allowed: readonly T[], field: string): T {
@@ -726,6 +727,7 @@ export class ArenaStore {
   private lastMatch?: ArenaMatch;
   private activeMatches = 0;
   private comparedItems = 0;
+  private springLinkedItems = 0;
   private bySource = { import_dataset: 0, inbox: 0, manual: 0 };
   private daily = new Map<number, number>();
 
@@ -807,9 +809,23 @@ export class ArenaStore {
       this.rebuild();
     } else {
       this.eloScale = eloScale(items).scale;
+      this.springLinkedItems = this.computeSpringLinkedItems();
       this.lastRecomputedMatchId = this.lastMatch?.match_id ?? null;
       this.cachedRevision = this.revisions();
     }
+  }
+
+  private computeSpringLinkedItems() {
+    if (this.ratingMode !== "bt-map" || !this.groupPriorStd || !this.comparedItems) return 0;
+    const matched: number[] = [];
+    for (let i = 0; i < this.itemsCache.length; i++) {
+      if (this.itemsCache[i].matches) matched.push(i);
+    }
+    let linked = 0;
+    for (const group of activePhashGroups(this.itemsCache, matched)) {
+      for (const i of group) if (!this.itemsCache[i].matches) linked++;
+    }
+    return linked;
   }
 
   private countMatch(match: ArenaMatch) {
@@ -837,6 +853,7 @@ export class ArenaStore {
       active_matches: this.activeMatches,
       total_matches: this.matchesCache.length,
       compared_items: this.comparedItems,
+      spring_linked_items: this.springLinkedItems,
       by_source: { ...this.bySource },
       can_undo: !!this.lastMatch,
       last_match: this.lastMatch ? { ...this.lastMatch } : null,
@@ -872,6 +889,7 @@ export class ArenaStore {
     const result = recomputeArenaRatings(this.itemsCache, this.matchesCache, mode, priorStd, groupPriorStd);
     this.items.write(this.itemsCache);
     this.eloScale = result.scale;
+    this.springLinkedItems = result.springLinkedItems;
     this.ratingMode = mode;
     this.priorStd = priorStd;
     this.groupPriorStd = groupPriorStd;

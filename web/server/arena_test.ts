@@ -932,7 +932,12 @@ Deno.test("ArenaStore recouples a clean legacy checkpoint with active matches on
   assert.equal(repaired.group_prior_std, BT_GROUP_PRIOR_STD);
   assert.equal(repaired.last_recomputed_match_id, "legacy");
   assert.equal(repaired.pending_bt_matches, 0);
-  assert.deepEqual(new ArenaStore(dir).readItems(), migrated.readItems());
+  assert.equal(migrated.stats().spring_linked_items, 1);
+  const reopened = new ArenaStore(dir);
+  assert.deepEqual(reopened.readItems(), migrated.readItems());
+  assert.equal(reopened.stats().spring_linked_items, 1);
+  assert.equal(reopened.recompute("bt-map", BT_PRIOR_STD, 0).state.spring_linked_items, 0);
+  assert.equal(reopened.recompute("elo-replay", BT_PRIOR_STD, BT_GROUP_PRIOR_STD).state.spring_linked_items, 0);
 });
 
 Deno.test("Arena preserves prior_std across pending recovery, clean reopen and omitted HTTP options", async () => {

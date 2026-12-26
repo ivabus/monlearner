@@ -53,6 +53,7 @@ interface Stats {
   items_count: number;
   active_matches: number;
   compared_items: number;
+  spring_linked_items?: number;
   rating_mode: RatingMode;
   can_undo: boolean;
   last_match: { match_id: string } | null;
@@ -179,13 +180,18 @@ function renderStats(data: Stats) {
   daily.dataset.reached = String(reached);
   daily.title = reached ? "Дневная цель достигнута — можно сделать перерыв" : "Бои за сегодня";
   daily.hidden = false;
-  const { items_count, active_matches, compared_items, rating_mode } = data;
+  const { items_count, active_matches, compared_items, spring_linked_items = 0, rating_mode } = data;
   const coverage = items_count ? Math.round(100 * compared_items / items_count) : 0;
-  find("[data-counts]").textContent = [
+  const parts = [
     `Пул · ${numbers.format(items_count)}`,
     `Бои · ${numbers.format(active_matches)}`,
     `Сравнено · ${numbers.format(compared_items)} (${coverage}%)`,
-  ].join(" / ");
+  ];
+  if (spring_linked_items > 0) {
+    const totalCoverage = items_count ? Math.round(100 * (compared_items + spring_linked_items) / items_count) : 0;
+    parts.push(`Пружиной · +${numbers.format(spring_linked_items)} (всего ${totalCoverage}%)`);
+  }
+  find("[data-counts]").textContent = parts.join(" / ");
   const badge = find("[data-mode-badge]");
   badge.textContent = rating_mode === "elo-replay" ? "Elo" : "Bradley-Terry MAP";
   badge.hidden = false;
