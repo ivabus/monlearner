@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import {
+  activePhashGroups,
   adaptiveKFactor,
   ARENA_ITEMS_COLUMNS,
   ARENA_MATCHES_COLUMNS,
@@ -9,6 +10,7 @@ import {
   type ArenaOutcome,
   ArenaStore,
   BT_AUTO_FLUSH_INTERVAL,
+  BT_GROUP_PRIOR_STD,
   BT_PRIOR_STD,
   ELO_BOOTSTRAP_SCALE,
   ELO_CENTER,
@@ -16,6 +18,7 @@ import {
   eloExpected,
   normalizeEloScores,
   outcomeValue,
+  PHASH_GROUP_MAX_BITS,
   recomputeArenaRatings,
 } from "./arena-storage.ts";
 import { type ArenaDeps, phashDistance, registerArena, selectPairs } from "./arena.ts";
@@ -145,6 +148,190 @@ Deno.test("BT-MAP is invariant to permutations of items and comparisons, includi
   const previous = items.map((row) => row.elo);
   recomputeArenaRatings(items, matches);
   assert(items.every((row, i) => Math.abs(row.elo - previous[i]) < 0.001));
+});
+
+// Each adjacent pair differs by nine bits, with 18 bits between the endpoints.
+const chain = ["0000000000000000", "80000000000000FF", "800001ff000000ff"];
+
+function clone(id: number, init = ELO_CENTER) {
+  return { ...item(id, init), phash: chain[id - 1] };
+}
+
+// Reference results from python/arena_data.py, including the solver stopping tolerance.
+function assertRatings(items: ArenaItem[], expected: readonly number[]) {
+  assert.equal(items.length, expected.length);
+  items.forEach(({ elo }, i) => assert(Math.abs(elo - expected[i]) < 1e-10, `${elo} vs ${expected[i]}`));
+}
+
+Deno.test("BT-MAP pulls an unplayed clone toward the winner without crediting a match", () => {
+  assert.equal(PHASH_GROUP_MAX_BITS, 9);
+  assert.equal(BT_GROUP_PRIOR_STD, 75);
+  const items = [clone(1), clone(2), item(3)];
+  const result = recomputeArenaRatings(items, [match(1, 3)]);
+  assertRatings(items, [1543.1702527227249, 1533.6938554279798, 1423.1358918492951]);
+  assert.equal(items[1].matches, 0);
+  assert.equal(result.activeItems, 2);
+  recomputeArenaRatings(items, [match(1, 3, "left", true)]);
+  assert(items.every((row) => row.elo === row.init_elo));
+});
+
+Deno.test("BT-MAP separates played pHash siblings with opposite results", () => {
+  const items = [clone(1), clone(2), item(3)];
+  recomputeArenaRatings(items, [match(1, 3), match(2, 3, "right")]);
+  assertRatings(items, [1513.6371749853697, 1486.3628250146303, 1500]);
+  assert.equal(items[0].wins, 1);
+  assert.equal(items[1].losses, 1);
+});
+
+Deno.test("BT-MAP leaves entirely unplayed groups and invalid hashes at their exact priors", () => {
+  const items = [
+    clone(1, 1392.81),
+    clone(2, 1742.92),
+    { ...item(3), phash: "FFFFFFFFFFFFFFFF" },
+    item(4),
+    { ...item(5), phash: "fffffffffffffffz" },
+    { ...item(6), phash: "fffffffffffffff" },
+    { ...item(7), phash: "fffffffffffffc00" }, // Ten bits away.
+    item(8),
+  ];
+  for (const row of items) row.elo = 1710;
+  assert.deepEqual(activePhashGroups(items, [2, 3]), []);
+  recomputeArenaRatings(items, [match(3, 4), match(1, 2, "left", true), match(1, 99)]);
+  for (const row of items.filter((row) => !row.matches)) assert.equal(row.elo, row.init_elo);
+});
+
+Deno.test("BT-MAP follows a transitive pHash chain through an unplayed bridge", () => {
+  const items = [clone(1), clone(2), clone(3), item(4)];
+  assert.deepEqual(activePhashGroups(items, [0], 8), []);
+  assert.deepEqual(activePhashGroups(items, [0]), [[0, 1, 2]]);
+  recomputeArenaRatings(items, [match(1, 4)]);
+  assertRatings(items, [1532.9146894581081, 1523.1487921656797, 1523.1487921656797, 1420.7877262105321]);
+});
+
+Deno.test("pHash groups expand duplicate seeds and unplayed bridges in item order", () => {
+  const items = [clone(3), clone(2), clone(1), { phash: chain[1].toLowerCase() }, clone(3)];
+  assert.deepEqual(activePhashGroups(items, [4, 2, 0]), [[0, 1, 2, 3, 4]]);
+  assert.deepEqual(activePhashGroups(items, [3], 0), [[1, 3]]);
+});
+
+Deno.test("BT-MAP matches Python across permutations, warm starts and groups joining match components", () => {
+  const items = [
+    clone(1, 1530),
+    clone(2, 1450),
+    clone(3, 1400),
+    item(4, 1690),
+    { ...item(5, 1580), phash: "ffffffffffffffff" },
+    { ...item(6), phash: "fffffffffffffff0" },
+    item(7, 1100),
+  ];
+  const warm = [1500, 1900, 1200, 1550, 1350, 1400, 1310];
+  items.forEach((row, i) => row.elo = warm[i]);
+  const matches = [
+    match(1, 4),
+    match(3, 5, "draw"),
+    match(3, 5, "right"),
+    match(3, 5),
+    match(5, 3),
+    match(7, 4, "right"),
+  ];
+  const reversed = items.toReversed().map((row) => ({ ...row }));
+  recomputeArenaRatings(items, matches, "bt-map", BT_PRIOR_STD, 42);
+  recomputeArenaRatings(reversed, matches.toReversed(), "bt-map", BT_PRIOR_STD, 42);
+  assert.deepEqual(reversed.reverse(), items);
+  assertRatings(items, [
+    1503.0477373408846,
+    1493.9156727720635,
+    1490.5936520174894,
+    1567.3854309552908,
+    1556.6202116099582,
+    1552.03107093032,
+    1086.4062243739934,
+  ]);
+});
+
+Deno.test("BT-MAP strong pHash priors converge from opposite warm starts", () => {
+  for (const [std, winner] of [[1, 1500.0028781117276], [5, 1500.071881084559]]) {
+    for (const [left, right] of [[1500, 1500], [2300, 850], [850, 2300]]) {
+      const items = [{ ...clone(1), elo: left }, { ...clone(2), elo: right }];
+      recomputeArenaRatings(items, [match(1, 2)], "bt-map", BT_PRIOR_STD, std);
+      assertRatings(items, [winner, 2 * ELO_CENTER - winner]);
+    }
+  }
+});
+
+Deno.test("BT-MAP accepts disabled group priors, rejects invalid ones and leaves replay uncoupled", () => {
+  for (const std of [0, null]) {
+    const items = [clone(1), clone(2), item(3)];
+    recomputeArenaRatings(items, [match(1, 3)], "bt-map", BT_PRIOR_STD, std);
+    assertRatings(items, [1570.700040130538, 1500, 1429.299959869462]);
+    assert.equal(items[1].elo, items[1].init_elo);
+  }
+  for (const std of [-1, NaN, Infinity, -Infinity, 1e-200]) {
+    assert.throws(() => recomputeArenaRatings([], [], "bt-map", BT_PRIOR_STD, std), { status: 400 });
+  }
+  const items = [clone(1), clone(2), item(3)];
+  recomputeArenaRatings(items, [match(1, 3)], "elo-replay");
+  assert.deepEqual(items.map((row) => row.elo), [1524, 1500, 1476]);
+});
+
+Deno.test("BT-MAP clusters 30,000 pHashes with 1,200 played items and recomputes in under 250 ms", () => {
+  let seed = 12345678;
+  function random32() {
+    seed ^= seed << 13;
+    seed ^= seed >>> 17;
+    seed ^= seed << 5;
+    return seed;
+  }
+  const hex = (x: number) => (x >>> 0).toString(16).padStart(8, "0");
+  const items = Array.from({ length: 30_000 }, (_, i) => {
+    const row = item(i + 1);
+    row.phash = hex(random32()) + hex(random32());
+    return row;
+  });
+  const played = Array.from({ length: 1200 }, (_, i) => i);
+  for (const i of played) {
+    // Nine flipped bits spread across all five index blocks.
+    const hash = items[i].phash;
+    items[i + played.length].phash = hex(parseInt(hash.slice(0, 8), 16) ^ 0x41041) +
+      hex(parseInt(hash.slice(8), 16) ^ 0x1041041);
+  }
+  const matches = Array.from({ length: 600 }, (_, i) => match(2 * i + 1, 2 * i + 2));
+  const start = performance.now();
+  const groups = activePhashGroups(items, played);
+  const clustered = performance.now();
+  const { activeItems } = recomputeArenaRatings(items, matches);
+  const elapsed = performance.now() - clustered;
+  assert(clustered - start < 100, `Clustering took ${clustered - start} ms`);
+  assert(elapsed < 250, `Recomputing took ${elapsed} ms`);
+  assert.equal(activeItems, played.length);
+  assert.equal(groups.length, played.length);
+  for (const i of played) {
+    assert(groups[i].includes(i + played.length));
+    const sibling = items[i + played.length];
+    assert.equal(sibling.matches, 0);
+    assert((sibling.elo - ELO_CENTER) * (items[i].elo - ELO_CENTER) > 0);
+  }
+});
+
+Deno.test("BT-MAP groups and rates 30,000 items with 5,000 identical pHashes in under 200 ms", () => {
+  const items = Array.from({ length: 30_000 }, (_, i) => {
+    const row = item(i + 1);
+    // The unrelated hashes share index buckets with the clones, but differ by at least 16 bits.
+    row.phash = i < 5000 ? "00000000000000ff" : "0000ffff0000" + i.toString(16).padStart(4, "0");
+    return row;
+  });
+  items.at(-1)!.phash = "ffffffffffffffff";
+  const matches = [match(5000, items.length)];
+  const start = performance.now();
+  const groups = activePhashGroups(items, [4999, items.length - 1]);
+  const { activeItems } = recomputeArenaRatings(items, matches);
+  const elapsed = performance.now() - start;
+  assert(elapsed < 200, `Grouping and recomputing took ${elapsed} ms`);
+  assert.deepEqual(groups, [Array.from({ length: 5000 }, (_, i) => i)]);
+  assert.equal(activeItems, 2);
+  assert(items[0].elo > ELO_CENTER);
+  assert.equal(items[0].matches, 0);
+  assert.equal(items[5000].elo, ELO_CENTER);
 });
 
 Deno.test("Elo replay uses each participant's own K and the pre-match ratings", () => {
@@ -655,6 +842,7 @@ Deno.test("ArenaStore repairs empty, truncated and invalid metadata even with a 
       "{}",
       JSON.stringify({ ...meta, rating_mode: "unknown" }),
       JSON.stringify({ ...meta, prior_std: -1 }),
+      JSON.stringify({ ...meta, group_prior_std: -1 }),
       JSON.stringify({ ...meta, pending_bt_matches: "0" }),
       JSON.stringify({ ...meta, last_recomputed_match_id: 123 }),
       JSON.stringify({ ...meta, updated_at: null }),
@@ -672,6 +860,79 @@ Deno.test("ArenaStore repairs empty, truncated and invalid metadata even with a 
     const repaired = JSON.parse(Deno.readTextFileSync(path));
     assert.deepEqual({ ...repaired, updated_at: meta.updated_at }, meta);
   }
+});
+
+Deno.test("ArenaStore live flush and pending restart agree exactly for strong pHash priors", () => {
+  for (
+    const [std, expected] of [
+      [1, [1538.9114709553762, 1538.9245247293263, 1422.1640043152977]],
+      [5, [1538.7710011287907, 1539.0971297212739, 1422.1318691499353]],
+    ] as const
+  ) {
+    using live = temporaryStore();
+    using pending = temporaryStore();
+    for (const { store } of [live, pending]) {
+      store.upsertItems([clone(1, 1200), clone(2, 1800), item(3)]);
+      store.recordVote({ ...vote, rightMd5: item(3).md5, groupPriorStd: std });
+      assert.equal(store.stats().pending_bt_matches, 1);
+    }
+    live.store.flush();
+    const restarted = new ArenaStore(pending.dir);
+    const fitted = live.store.readItems();
+    assertRatings(fitted, expected);
+    assert.deepEqual(restarted.readItems().map((row) => row.elo), fitted.map((row) => row.elo));
+    assert.equal(restarted.stats().pending_bt_matches, 0);
+  }
+});
+
+Deno.test("ArenaStore preserves custom and disabled group priors through checkpoints and recovery", () => {
+  using temp = temporaryStore();
+  const { store, dir } = temp;
+  const path = join(dir, "arena-meta.json");
+  const meta = () => JSON.parse(Deno.readTextFileSync(path));
+  const duel = { ...vote, rightMd5: item(3).md5 };
+  store.upsertItems([clone(1), clone(2), item(3)]);
+  assert.equal(meta().group_prior_std, BT_GROUP_PRIOR_STD);
+  assert.throws(() => store.recordVote({ ...duel, groupPriorStd: -1 }), { status: 400 });
+  assert.equal(store.readMatches().length, 0);
+  for (const std of [42, 0, null]) {
+    store.recompute("bt-map", BT_PRIOR_STD, std);
+    assert.equal(new ArenaStore(dir).stats().group_prior_std, std);
+    store.recordVote(duel);
+    assert.equal(meta().group_prior_std, std);
+    assert.equal(meta().pending_bt_matches, 1);
+    const reopened = new ArenaStore(dir);
+    const expected = [clone(1), clone(2), item(3)];
+    recomputeArenaRatings(expected, reopened.readMatches(), "bt-map", BT_PRIOR_STD, std);
+    assertRatings(reopened.readItems(), expected.map((row) => row.elo));
+    assert.equal(meta().group_prior_std, std);
+    assert.equal(meta().pending_bt_matches, 0);
+    assert.equal(reopened.undoLastVote().state.group_prior_std, std);
+  }
+});
+
+Deno.test("ArenaStore recouples a clean legacy checkpoint with active matches on load", () => {
+  using temp = temporaryStore();
+  const { store, dir } = temp;
+  const path = join(dir, "arena-meta.json");
+  store.upsertItems([clone(1), clone(2), item(3)]);
+  store.recordVote({ ...vote, rightMd5: item(3).md5, groupPriorStd: null, matchId: "legacy" });
+  store.flush();
+  assert.equal(store.readItems()[1].elo, ELO_CENTER);
+  const legacy = JSON.parse(Deno.readTextFileSync(path));
+  assert.equal(legacy.pending_bt_matches, 0);
+  assert.equal(legacy.last_recomputed_match_id, "legacy");
+  delete legacy.group_prior_std;
+  Deno.writeTextFileSync(path, JSON.stringify(legacy));
+  const migrated = new ArenaStore(dir);
+  const expected = [clone(1), clone(2), item(3)];
+  recomputeArenaRatings(expected, migrated.readMatches());
+  assertRatings(migrated.readItems(), expected.map((row) => row.elo));
+  const repaired = JSON.parse(Deno.readTextFileSync(path));
+  assert.equal(repaired.group_prior_std, BT_GROUP_PRIOR_STD);
+  assert.equal(repaired.last_recomputed_match_id, "legacy");
+  assert.equal(repaired.pending_bt_matches, 0);
+  assert.deepEqual(new ArenaStore(dir).readItems(), migrated.readItems());
 });
 
 Deno.test("Arena preserves prior_std across pending recovery, clean reopen and omitted HTTP options", async () => {

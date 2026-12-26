@@ -1,3 +1,4 @@
+import json
 import unittest
 from contextlib import redirect_stdout
 from dataclasses import replace
@@ -9,6 +10,7 @@ from unittest.mock import patch
 
 import torch
 
+import arena_data
 from cli import make_parser
 from import_model import (
     KERNEL_RIDGE_IMPORT,
@@ -27,9 +29,46 @@ from import_training import (
     MAX_RBF_SUPPORTS,
     choose_import_threshold,
     import_loss_weights,
+    recompute_arena_files,
     split_import_datasets,
     train_import,
 )
+
+
+class ArenaGroupPriorTest(unittest.TestCase):
+    def test_training_and_standalone_recompute_preserve_group_prior(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        items_path = root / arena_data.ARENA_ITEMS_FILENAME
+        meta_path = root / arena_data.ARENA_META_FILENAME
+        items = [arena_data.ArenaItem(f"{i:032x}", i, "default", phash="a" * 16 if i < 3 else "")
+                 for i in range(1, 4)]
+        matches = [arena_data.ArenaMatch("vote", "", items[0].md5, items[2].md5, 1, 3,
+                                         "default", "default", "left")]
+        arena_data.write_arena_matches(root / arena_data.ARENA_MATCHES_FILENAME, matches)
+        for settings in ({}, {"group_prior_std": 40.0}, {"group_prior_std": 0}, {"group_prior_std": None}):
+            std = settings.get("group_prior_std", arena_data.BT_GROUP_PRIOR_STD)
+            expected, scale = arena_data.recompute_arena_ratings(items, matches, group_prior_std=std)
+            for mode in ("none", "bt-map", "standalone"):
+                with self.subTest(settings=settings, mode=mode):
+                    arena_data.write_arena_items(items_path, items)
+                    meta = json.dumps({"rating_mode": "bt-map", **settings})
+                    meta_path.write_text(meta)
+                    if mode == "standalone":
+                        with redirect_stdout(StringIO()):
+                            self.assertEqual(recompute_arena_files(root, "bt-map"), scale)
+                    else:
+                        args = SimpleNamespace(architecture="regressor", arena_dir=root, recompute_arena=mode)
+                        with patch("import_regressor.train_import_regressor", autospec=True) as train:
+                            train_import(args, None, {}, None)
+                        self.assertEqual(train.call_args.kwargs["items"], expected)
+                        self.assertEqual(train.call_args.kwargs["elo_scale"], scale)
+                        self.assertEqual(train.call_args.kwargs["group_prior_std"], std)
+                    if mode == "none":
+                        self.assertEqual(meta_path.read_text(), meta)
+                        self.assertEqual(arena_data.read_arena_items(items_path), items)
+                    else:
+                        self.assertEqual(json.loads(meta_path.read_text())["group_prior_std"], std)
+                        self.assertEqual(arena_data.read_arena_items(items_path), expected)
 
 
 class ImportKernelTest(unittest.TestCase):

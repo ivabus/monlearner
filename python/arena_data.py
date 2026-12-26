@@ -16,13 +16,16 @@ from statistics import median
 import numpy as np
 
 from import_model import RATINGS
-from train import rating_time
+from train import TRAINING_PHASH_MAX_BITS, rating_time
 
 ELO_CENTER = 1500.0
 ELO_BOOTSTRAP_SCALE = 150.0
 ELO_LOGIT_SCALE = 400.0 / math.log(10.0)
 _MAX_LOG_ODDS = math.log(sys.float_info.max)
 BT_PRIOR_STD = 200.0
+BT_GROUP_PRIOR_STD = 75.0
+PHASH_GROUP_MAX_BITS = TRAINING_PHASH_MAX_BITS
+_PHASH = re.compile(r"[0-9a-fA-F]{16}")
 BT_MAX_ITER = 1000
 BT_TOL = 1e-7
 MIN_ELO_STD = 1e-3
@@ -125,7 +128,7 @@ def arena_image_metadata(row):
     md5, image_id, gallery = _identity(row)
     sha256, phash = row["sha256"].lower(), row["phash"].lower()
     if ((sha256 and not re.fullmatch(r"[0-9a-f]{64}", sha256))
-            or (phash and not re.fullmatch(r"[0-9a-f]{16}", phash))
+            or (phash and not _PHASH.fullmatch(phash))
             or row["label"] not in ("", "0", "1") or row["rating"] not in RATINGS):
         raise ValueError
     return dict(md5=md5, image_id=image_id, gallery=gallery, sha256=sha256, phash=phash,
@@ -244,10 +247,10 @@ def _write_sidecar(path, data):
         json.dump(data, stream, allow_nan=False)
 
 
-def read_arena_meta(path) -> dict | None:
+def _read_arena_meta(path) -> dict | None:
     try:
         meta = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(meta, dict) or not meta:
+        if not isinstance(meta, dict):
             return None
         pending = meta.get("pending_bt_matches", 0)
         last_id = meta.get("last_recomputed_match_id")
@@ -256,15 +259,27 @@ def read_arena_meta(path) -> dict | None:
                 or (last_id is not None and (not isinstance(last_id, str) or not last_id.strip()))):
             return None
         _bt_precision(meta.get("prior_std", BT_PRIOR_STD))
+        _bt_group_precision(meta.get("group_prior_std", BT_GROUP_PRIOR_STD))
         return meta
     except (OSError, ValueError, TypeError, OverflowError, RecursionError):
         return None
 
 
-def write_arena_meta(path, *, rating_mode, prior_std, pending_bt_matches, last_recomputed_match_id):
+def read_arena_meta(path) -> dict | None:
+    meta = _read_arena_meta(path)
+    if not meta:
+        return None
+    meta.setdefault("group_prior_std", BT_GROUP_PRIOR_STD)
+    return meta
+
+
+def write_arena_meta(path, *, rating_mode, prior_std, pending_bt_matches, last_recomputed_match_id,
+                     group_prior_std=BT_GROUP_PRIOR_STD):
+    _bt_group_precision(group_prior_std)
     _write_sidecar(path, {
         "rating_mode": rating_mode,
         "prior_std": prior_std,
+        "group_prior_std": group_prior_std,
         "pending_bt_matches": pending_bt_matches,
         "last_recomputed_match_id": last_recomputed_match_id,
     })
@@ -311,30 +326,40 @@ def read_arena_snapshot(items_path, matches_path) -> tuple[list[ArenaItem], list
           arena_lock(matches_path, shared=True)):
         items = _read_csv(items_path, ITEM_FIELDS, _item_from_row)
         matches = _read_csv(matches_path, MATCH_FIELDS, _match_from_row)
-        meta = read_arena_meta(items_path.parent / ARENA_META_FILENAME)
+        # Preserve a missing group setting so we can identify pre-spring checkpoints.
+        meta = _read_arena_meta(items_path.parent / ARENA_META_FILENAME)
     # A vote reaches the journal before the sidecar and can precede the next CSV flush.
     settings = meta or {}
-    if (settings.get("pending_bt_matches", 0) > 0
-            or sum(item.matches for item in items) != 2 * sum(not m.undone for m in matches)
+    active_count = sum(not m.undone for m in matches)
+    legacy = active_count > 0 and meta is not None and "group_prior_std" not in meta
+    if (legacy or settings.get("pending_bt_matches", 0) > 0
+            or sum(item.matches for item in items) != 2 * active_count
             or (meta is not None and meta.get("last_recomputed_match_id") != _last_active_id(matches))):
+        # Match ArenaStore's restart point even if the CSV contains provisional Elo updates.
+        if settings.get("rating_mode", "bt-map") == "bt-map":
+            items = [replace(item, elo=item.init_elo) if item.elo != item.init_elo else item for item in items]
         items, _ = recompute_arena_ratings(
             items, matches, mode=settings.get("rating_mode", "bt-map"), prior_std=settings.get("prior_std", BT_PRIOR_STD),
+            group_prior_std=settings.get("group_prior_std", BT_GROUP_PRIOR_STD),
         )
     return items, matches
 
 
-def _write_checkpoint_locked(items_path, items, matches, mode, prior_std):
+def _write_checkpoint_locked(items_path, items, matches, mode, prior_std, group_prior_std):
     if mode not in ("bt-map", "elo-replay"):
         raise ValueError(f"Неизвестный режим пересчёта Elo: {mode}.")
     _bt_precision(prior_std)
+    _bt_group_precision(group_prior_std)
     _write_csv(items_path, ITEM_FIELDS, items)
     write_arena_meta(items_path.parent / ARENA_META_FILENAME, rating_mode=mode, prior_std=prior_std,
-                     pending_bt_matches=0, last_recomputed_match_id=_last_active_id(matches))
+                     group_prior_std=group_prior_std, pending_bt_matches=0,
+                     last_recomputed_match_id=_last_active_id(matches))
 
 
-def write_arena_checkpoint(items_path, matches_path, items, matches, *, mode="bt-map", prior_std=BT_PRIOR_STD):
+def write_arena_checkpoint(items_path, matches_path, items, matches, *, mode="bt-map", prior_std=BT_PRIOR_STD,
+                           group_prior_std=BT_GROUP_PRIOR_STD):
     with arena_lock(items_path.parent / "arena"), arena_lock(items_path), arena_lock(matches_path, shared=True):
-        _write_checkpoint_locked(items_path, items, matches, mode, prior_std)
+        _write_checkpoint_locked(items_path, items, matches, mode, prior_std, group_prior_std)
 
 
 def write_arena_matches(path, matches):
@@ -385,7 +410,50 @@ def normalize_elo_scores(
     return updated, {"center": center, "std": std, "sigma_span": sigma_span}
 
 
-def _match_components(n, left, right):
+def _phash_value(phash):
+    if isinstance(phash, str) and _PHASH.fullmatch(phash):
+        return int(phash, 16)
+    return None
+
+
+def active_phash_groups(items, matched_indices, max_bits=PHASH_GROUP_MAX_BITS):
+    """Find non-singleton pHash components reachable from a played item."""
+    seeds = {_phash_value(items[i].phash) for i in matched_indices}
+    seeds.discard(None)
+    if not seeds:
+        return []
+    by_hash: dict[int, list[int]] = {}
+    for i, item in enumerate(items):
+        value = _phash_value(item.phash)
+        if value is not None:
+            by_hash.setdefault(value, []).append(i)
+
+    remaining = np.fromiter(by_hash, dtype=np.uint64)
+    groups = []
+    for seed in by_hash:
+        if not seeds:
+            break
+        if seed not in seeds:
+            continue
+        component = [seed]
+        # Each distinct hash enters the BFS queue once, including unplayed bridges.
+        for h in component:
+            nearby = np.bitwise_count(remaining ^ h) <= max_bits
+            if not nearby.any():
+                continue
+            neighbours = remaining[nearby].tolist()
+            remaining = remaining[~nearby]
+            seeds.difference_update(neighbours)
+            # The first scan also removes the seed itself.
+            component.extend(value for value in neighbours if value != h)
+            if not remaining.size:
+                break
+        if sum(len(by_hash[h]) for h in component) >= 2:
+            groups.append(sorted(i for h in component for i in by_hash[h]))
+    return groups
+
+
+def _match_components(n, left, right, groups):
     parents = list(range(n))
     sizes = [1] * n
 
@@ -395,13 +463,19 @@ def _match_components(n, left, right):
             i = parents[i]
         return i
 
-    for i, j in zip(left, right, strict=True):
+    def join(i, j):
         a, b = root(i), root(j)
         if a != b:
             if sizes[a] < sizes[b]:
                 a, b = b, a
             parents[b] = a
             sizes[a] += sizes[b]
+
+    for i, j in zip(left, right, strict=True):
+        join(i, j)
+    for group in groups:
+        for i in group[1:]:
+            join(group[0], i)
     return np.array([root(i) for i in range(n)])
 
 
@@ -415,18 +489,42 @@ def _bt_precision(prior_std):
     return precision
 
 
-def _bt_map(items, matches, prior_std, max_iter=BT_MAX_ITER, tol=BT_TOL):
+def _bt_group_precision(group_prior_std):
+    if group_prior_std is None or (not isinstance(group_prior_std, bool) and group_prior_std == 0):
+        return 0.0
+    try:
+        return _bt_precision(group_prior_std)
+    except (TypeError, OverflowError) as error:
+        raise ValueError("Некорректное стандартное отклонение для группы pHash.") from error
+
+
+def _bt_map(items, active_matches, *, prior_std=BT_PRIOR_STD, group_prior_std=BT_GROUP_PRIOR_STD,
+            max_iter=BT_MAX_ITER, tol=BT_TOL):
     precision = _bt_precision(prior_std)
-    if not matches:
+    group_precision = _bt_group_precision(group_prior_std)
+    if not active_matches:
         return {}
-    active = [item for item in items if item.matches]
+    matched = {md5 for m in active_matches for md5 in (m.left_md5, m.right_md5)}
+    nodes = [i for i, item in enumerate(items) if item.md5 in matched]
+    groups = active_phash_groups(items, nodes) if group_prior_std else []
+    if groups:
+        # Fix reduction order so item and journal permutations give identical ratings.
+        nodes = sorted(set(nodes).union(*groups), key=lambda i: items[i].md5)
+        local = {i: j for j, i in enumerate(nodes)}
+        groups = sorted(sorted(local[i] for i in group) for group in groups)
+        active_matches = sorted(active_matches, key=lambda m: (m.left_md5, m.right_md5, m.outcome))
+        members = np.concatenate(groups)
+        counts = np.array([len(group) for group in groups])
+        group_ids = np.repeat(np.arange(len(groups)), counts)
+
+    active = [items[i] for i in nodes]
     index = {item.md5: i for i, item in enumerate(active)}
-    left = np.array([index[m.left_md5] for m in matches])
-    right = np.array([index[m.right_md5] for m in matches])
-    targets = np.array([outcome_value(m.outcome) for m in matches])
+    left = np.array([index[m.left_md5] for m in active_matches])
+    right = np.array([index[m.right_md5] for m in active_matches])
+    targets = np.array([outcome_value(m.outcome) for m in active_matches])
     initial = np.array([item.init_elo for item in active]) / ELO_LOGIT_SCALE
     u = np.array([item.elo for item in active]) / ELO_LOGIT_SCALE
-    component = _match_components(len(u), left, right)
+    component = _match_components(len(u), left, right, groups)
     sizes = np.bincount(component)[component]
 
     def recenter(values):
@@ -435,42 +533,48 @@ def _bt_map(items, matches, prior_std, max_iter=BT_MAX_ITER, tol=BT_TOL):
         offsets = np.bincount(component, weights=values - initial)
         values -= offsets[component] / sizes
 
-    def objective(values):
+    def base_derivatives(values):
         delta = values[left] - values[right]
-        loss = np.logaddexp(0.0, -delta) + (1.0 - targets) * delta
-        return loss.sum() + 0.5 * precision * np.square(values - initial).sum()
-
-    recenter(u)
-    loss = objective(u)
-    for _ in range(max_iter):
-        delta = u[left] - u[right]
         p = np.exp(-np.logaddexp(0.0, -delta))
         residual = p - targets
+        # Twice the diagonal bounds each match's two-node Hessian.
         weight = 2.0 * p * (1.0 - p)
-        gradient = precision * (u - initial)
+        gradient = precision * (values - initial)
         gradient += np.bincount(left, residual, len(u)) - np.bincount(right, residual, len(u))
         curvature = precision + np.bincount(left, weight, len(u)) + np.bincount(right, weight, len(u))
-        step = gradient / curvature
-        alpha = 1.0
-        while alpha > 1e-12:
-            candidate = u - alpha * step
-            recenter(candidate)
-            next_loss = objective(candidate)
-            if next_loss <= loss + 1e-12:
-                break
-            alpha *= 0.5
-        else:
-            break
-        change = np.abs(candidate - u).max()
-        u, loss = candidate, next_loss
-        if change < tol and np.abs(gradient).max() < tol * 100:
+        return gradient, curvature
+
+    recenter(u)
+    for _ in range(max_iter):
+        gradient, curvature = base_derivatives(u)
+        if groups:
+            grouped = u[members]
+            means = np.bincount(group_ids, weights=grouped) / counts
+            gradient[members] += group_precision * (grouped - means[group_ids])
+            # The mean-subtraction projection has largest eigenvalue one.
+            curvature[members] += group_precision
+        max_grad = np.abs(gradient).max()
+        step = np.clip(gradient / curvature, -2.0, 2.0)
+        u -= step
+        change = np.abs(step).max()
+        recenter(u)
+        if groups:
+            # Translating a whole group leaves its spring energy unchanged.
+            gradient, curvature = base_derivatives(u)
+            g_sum = np.bincount(group_ids, weights=gradient[members])
+            h_sum = np.bincount(group_ids, weights=curvature[members])
+            shift = np.clip(g_sum / h_sum, -2.0, 2.0)
+            u[members] -= shift[group_ids]
+            change = max(change, np.abs(shift).max())
+            recenter(u)
+        if change < tol and max_grad < tol * 100:
             break
     return dict(zip(index, (u * ELO_LOGIT_SCALE).tolist(), strict=True))
 
 
 def recompute_arena_ratings(
     items: list[ArenaItem], matches: list[ArenaMatch], *, mode: str = "bt-map", prior_std: float = BT_PRIOR_STD,
-    max_iter: int = BT_MAX_ITER, tol: float = BT_TOL,
+    group_prior_std: float | None = BT_GROUP_PRIOR_STD, max_iter: int = BT_MAX_ITER, tol: float = BT_TOL,
 ) -> tuple[list[ArenaItem], dict[str, float]]:
     if mode not in ("bt-map", "elo-replay"):
         raise ValueError(f"Неизвестный режим пересчёта Elo: {mode}.")
@@ -481,6 +585,7 @@ def recompute_arena_ratings(
     }
     active = [m for m in matches if not m.undone and m.left_md5 in by_md5 and m.right_md5 in by_md5]
     if mode == "elo-replay":
+        _bt_group_precision(group_prior_std)
         active.sort(key=lambda match: rating_time(match.timestamp))
     for match in active:
         if match.left_md5 == match.right_md5:
@@ -500,17 +605,20 @@ def recompute_arena_ratings(
 
     updated = list(by_md5.values())
     if mode == "bt-map":
-        ratings = _bt_map(updated, active, prior_std, max_iter, tol)
+        ratings = _bt_map(updated, active, prior_std=prior_std, group_prior_std=group_prior_std,
+                          max_iter=max_iter, tol=tol)
         updated = [replace(item, elo=ratings.get(item.md5, item.init_elo)) for item in updated]
     return normalize_elo_scores(updated)
 
 
-def merge_bootstrap_items(existing_items, new_items, matches, *, mode="bt-map", prior_std=BT_PRIOR_STD):
+def merge_bootstrap_items(existing_items, new_items, matches, *, mode="bt-map", prior_std=BT_PRIOR_STD,
+                          group_prior_std=BT_GROUP_PRIOR_STD):
     merged = {item.md5: item for item in existing_items}
     for item in new_items:
         previous = merged.get(item.md5)
         merged[item.md5] = replace(item, elo=previous.elo) if previous is not None else item
-    return recompute_arena_ratings(list(merged.values()), matches, mode=mode, prior_std=prior_std)
+    return recompute_arena_ratings(list(merged.values()), matches, mode=mode, prior_std=prior_std,
+                                   group_prior_std=group_prior_std)
 
 
 @contextmanager
@@ -524,8 +632,10 @@ def bootstrap_publication(items_path, matches_path, new_items, *, mode=None, pri
             mode = meta.get("rating_mode", "bt-map")
         if prior_std is None:
             prior_std = meta.get("prior_std", BT_PRIOR_STD)
-        items, scale = merge_bootstrap_items(existing, new_items, matches, mode=mode, prior_std=prior_std)
-        _write_checkpoint_locked(items_path, items, matches, mode, prior_std)
+        group_prior_std = meta.get("group_prior_std", BT_GROUP_PRIOR_STD)
+        items, scale = merge_bootstrap_items(existing, new_items, matches, mode=mode, prior_std=prior_std,
+                                             group_prior_std=group_prior_std)
+        _write_checkpoint_locked(items_path, items, matches, mode, prior_std, group_prior_std)
         yield items, scale
 
 

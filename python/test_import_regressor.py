@@ -38,6 +38,7 @@ from import_regressor import (
     pairwise_match_accuracy,
     regression_metrics,
     spearman_rank_correlation,
+    suppress_unplayed_group_clones,
     train_import_regressor,
     training_pairs,
 )
@@ -89,6 +90,21 @@ class ImportRegressorTest(unittest.TestCase):
                                    expected)
         torch.testing.assert_close(arena_sample_weights(counts, alpha=0., played_weight=3., unplayed_weight=.5),
                                    torch.tensor([.5, .5, 3., 3.], dtype=torch.float64))
+
+    def test_suppress_unplayed_group_clones(self):
+        for matches, suppressed in (
+            ([0, 3, 0, 0], [0, 2, 3]),
+            ([2, 0, 0, 5], [1, 2]),
+            ([0, 0, 0, 0], []),
+        ):
+            with self.subTest(matches=matches):
+                counts = torch.tensor(matches)
+                weights = arena_sample_weights(counts, unplayed_weight=.25)
+                expected = weights.clone()
+                expected[suppressed] = 0.
+                actual = suppress_unplayed_group_clones(weights, counts[:, None], [range(4)])
+                torch.testing.assert_close(actual, expected)
+                torch.testing.assert_close(weights, arena_sample_weights(counts, unplayed_weight=.25))
 
     def test_large_weights_normalize_before_float32_conversion(self):
         data = torch.randn(4, 5), torch.zeros(4, dtype=torch.long), torch.arange(4.)
@@ -280,6 +296,49 @@ class ArenaTrainingTest(unittest.TestCase):
         self.assertTrue(use_oof_xy)
         return rows, self.features[[row.image_id for row in rows]], torch.zeros(len(rows), 2)
 
+    def test_unplayed_clone_weight_depends_on_partition_matches(self):
+        items = [ArenaItem(f"{i:032x}", i, "default", phash=f"{i:016x}" if i in (0, 2) else "")
+                 for i in range(4)]
+        matches = [match(items[0].md5, items[1].md5, "left")]
+        self.args.unplayed_weight = .25
+        with (patch("import_regressor.import_inputs", side_effect=self.inputs),
+              patch("import_regressor.fit_regressor_ensemble", wraps=fit_regressor_ensemble) as fit,
+              redirect_stdout(StringIO())):
+            train_import_regressor(self.args, self.encoder, {}, None, items=items, matches=matches)
+
+        observed = []
+        for call in fit.call_args_list:
+            ids = call.args[0][:, 0].long().tolist()
+            weights = dict(zip(ids, call.kwargs["weights"].tolist(), strict=True))
+            if 2 in weights:
+                played = 1 in weights
+                self.assertAlmostEqual(weights[0], 4 + .5 * math.log(2) if played else .25)
+                self.assertEqual(weights[2], 0. if played else .25)
+                observed.append(played)
+        # Holding out the opponent removes the group's only match.
+        self.assertCountEqual(observed, [False, True, True])
+
+    def test_zero_group_prior_disables_clone_spring_in_training_partitions(self):
+        items = [ArenaItem(f"{i:032x}", i, "default", phash="a" * 16 if i < 2 else "") for i in range(5)]
+        matches = [match(items[0].md5, items[2].md5, "left")]
+        rated, _ = recompute_arena_ratings(items, matches)
+        self.assertGreater(rated[1].score, 0)
+        with (patch("import_regressor.import_inputs", side_effect=self.inputs),
+              patch("import_regressor.fit_regressor_ensemble", wraps=fit_regressor_ensemble) as fit,
+              redirect_stdout(StringIO())):
+            train_import_regressor(self.args, self.encoder, {}, None, items=rated, matches=matches, group_prior_std=0)
+
+        played_partitions = []
+        for call in fit.call_args_list:
+            ids = call.args[0][:, 0].long().tolist()
+            scores = dict(zip(ids, call.args[2].tolist(), strict=True))
+            if 1 in scores and 2 in scores:
+                self.assertGreater(scores[0], 0)
+                self.assertEqual(scores[1], 0)
+                played_partitions.append(len(ids))
+        self.assertIn(len(items), played_partitions)
+        self.assertTrue(any(size < len(items) for size in played_partitions))
+
     def test_matching_folds_validation_report_and_reload(self):
         # A tagged copy holds out 1, plus 2 and 3 through a transitive pHash bridge.
         # Items 5 and 6 must be assigned to the same OOF fold.
@@ -297,14 +356,14 @@ class ArenaTrainingTest(unittest.TestCase):
         matches.append(match(items[4].md5, items[5].md5, "left", True))
         scale = {"center": 1500., "std": 150., "sigma_span": 3.}
         training = set(range(5, 13))
+        priors = {item.image_id: ArenaItem(item.md5, item.image_id, item.gallery, phash=item.phash) for item in items}
         fits = []
 
         def observe(data, **options):
             inputs, ratings, targets = data
             ids = inputs[:, 0].long()
             self.assertTrue(set(ids.tolist()) <= training)
-            priors = [ArenaItem(f"{i:032x}", i, "default") for i in ids.tolist()]
-            expected, local_scale = recompute_arena_ratings(priors, matches)
+            expected, local_scale = recompute_arena_ratings([priors[i] for i in ids.tolist()], matches)
             torch.testing.assert_close(targets, torch.tensor([item.score for item in expected]))
             torch.testing.assert_close(options["weights"], torch.full_like(targets, 4 + .5 * math.log(len(ids)),
                                                                            dtype=torch.float64))
@@ -327,8 +386,7 @@ class ArenaTrainingTest(unittest.TestCase):
         self.assertEqual(saved["kind"], KIND)
         self.assertEqual(saved["score_mode"], "regression")
         self.assertEqual(saved["score_range"], [-10., 10.])
-        _, final_scale = recompute_arena_ratings([ArenaItem(f"{i:032x}", i, "default") for i in sorted(training)],
-                                                 matches)
+        _, final_scale = recompute_arena_ratings([priors[i] for i in sorted(training)], matches)
         self.assertEqual(saved["elo_scale"], final_scale)
         self.assertNotEqual(saved["elo_scale"], scale)
         self.assertEqual(saved["rating_mode"], "visual")

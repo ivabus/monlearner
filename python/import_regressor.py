@@ -220,6 +220,34 @@ def arena_sample_weights(match_counts: torch.Tensor, alpha: float = DEFAULT_MATC
     return weights
 
 
+def suppress_unplayed_group_clones(weights: torch.Tensor, match_counts: torch.Tensor, groups) -> torch.Tensor:
+    """Keep unplayed priors only in pHash groups with no local matches."""
+    result = weights.clone()
+    counts = match_counts.flatten().cpu().tolist()
+    for group in groups:
+        if len(group) > 1 and any(counts[i] > 0 for i in group):
+            for i in group:
+                if counts[i] == 0:
+                    result[i] = 0.0
+    return result
+
+
+def phash_group_ids(groups, size):
+    group_of = [0] * size
+    for group_id, group in enumerate(groups):
+        for i in group:
+            group_of[i] = group_id
+    return group_of
+
+
+def subset_phash_groups(group_of, indices):
+    """Remap precomputed components to positions in a training partition."""
+    local = {}
+    for local_i, i in enumerate(indices):
+        local.setdefault(group_of[i], []).append(local_i)
+    return list(local.values())
+
+
 def pairwise_bt_loss(pred_01: torch.Tensor, pair_left: torch.Tensor, pair_right: torch.Tensor,
                      pair_targets: torch.Tensor, *, elo_half_span: float) -> torch.Tensor:
     scores = pred_01.flatten()
@@ -676,7 +704,8 @@ def regressor_weights(args):
 
 
 def train_import_regressor(args, encoder, score_model, source, *, items=None, matches=None, elo_scale=None,
-                           rating_mode=None, prior_std=arena_data.BT_PRIOR_STD, validation_samples=None):
+                           rating_mode=None, prior_std=arena_data.BT_PRIOR_STD,
+                           group_prior_std=arena_data.BT_GROUP_PRIOR_STD, validation_samples=None):
     from import_training import import_progress, split_import_datasets
 
     rating_checkpoint = getattr(args, "rating_checkpoint", None)
@@ -753,22 +782,28 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
     priors = []
     for item in available[:n]:
         initial = getattr(item, "init_elo", arena_data.ELO_CENTER)
-        priors.append(arena_data.ArenaItem(item.md5, item.image_id, item.gallery, init_elo=initial, elo=initial))
+        priors.append(arena_data.ArenaItem(item.md5, item.image_id, item.gallery, phash=item.phash,
+                                          init_elo=initial, elo=initial))
+
+    groups = rating_groups(rows)
+    group_of = phash_group_ids(groups, n)
 
     def partition(indices):
         local_items = [priors[i] for i in indices]
         keys = {item.md5 for item in local_items}
         local_matches = [m for m in matches if not m.undone and m.left_md5 in keys and m.right_md5 in keys]
-        rated, scale = arena_data.recompute_arena_ratings(local_items, local_matches, mode=recompute_mode,
-                                                        prior_std=prior_std)
+        rated, scale = arena_data.recompute_arena_ratings(
+            local_items, local_matches, mode=recompute_mode, prior_std=prior_std, group_prior_std=group_prior_std,
+        )
         local_targets = torch.tensor([item.score for item in rated], dtype=torch.float32)
         local_counts = torch.tensor([item.matches for item in rated])
         local_weights = arena_sample_weights(local_counts, alpha, played_weight=played_weight,
                                             unplayed_weight=unplayed_weight)
-        return local_targets, local_weights, scale
+        local_groups = subset_phash_groups(group_of, indices)
+        local_weights = suppress_unplayed_group_clones(local_weights, local_counts, local_groups)
+        return local_groups, (local_targets, local_weights, scale)
 
     pairs = training_pairs(rows, matches) if pairwise_weight > 0 else None
-    groups = rating_groups(rows)
     folds = grouped_folds(groups, args.seed, fold_count=DEFAULT_REGRESSOR_FOLDS)
     fold_numbers = [None] * len(all_rows)
     oof_scores, oof_tag = torch.empty(n), torch.empty(n)
@@ -776,20 +811,14 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
 
     def fit(groups, stage, *, target_epochs=None):
         indices = list(chain.from_iterable(groups))
-        local_groups = []
-        offset = 0
-        if target_epochs is None:
-            for group in groups:
-                local_groups.append(list(range(offset, offset + len(group))))
-                offset += len(group)
         import_progress(f"{stage} · обучение {len(indices)} изображений · {member_count} MLP · {device}")
-        local_targets, weights, scale = partition(indices)
+        local_groups, (local_targets, weights, scale) = partition(indices)
         model, member_epochs = fit_regressor_ensemble(
             inputs[indices], ratings[indices], local_targets, inputs.shape[1] - 2, widths, target_epochs, args.seed,
             device, lr, stage=stage, member_count=member_count, dropout=dropout, weights=weights,
             batch_size=batch_size, pair_indices=subset_pairs(pairs, indices, n), pairwise_weight=pairwise_weight,
             elo_half_span=elo_half_span_from_scale(scale), groups=local_groups,
-            tuning_partition=lambda train: partition([indices[i] for i in train]),
+            tuning_partition=lambda train: partition([indices[i] for i in train])[1],
         )
         return model, member_epochs, scale
 

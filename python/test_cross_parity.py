@@ -4,6 +4,7 @@ import json
 import random
 import subprocess
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -36,14 +37,14 @@ def snapshot(items, matches):
     }
 
 
-def deno_ratings(graphs, mode):
+def deno_ratings(graphs, mode, **options):
     # Batch graphs over stdin to avoid both per-graph startup and argv size limits.
     return deno_eval("""
         console.log(JSON.stringify(input.graphs.map(({ items, matches }) => {
-            const result = recomputeArenaRatings(items, matches, input.mode);
+            const result = recomputeArenaRatings(items, matches, input.mode, undefined, input.group_prior_std);
             return { items, ...result };
         })));
-    """, {"mode": mode, "graphs": [snapshot(*graph) for graph in graphs]})
+    """, {"mode": mode, "graphs": [snapshot(*graph) for graph in graphs], **options})
 
 
 def item(i, prior=1500.0, offset=0.0):
@@ -69,9 +70,50 @@ def random_graph(rng, size):
     return items, matches
 
 
+def random_phash_graph(rng):
+    base = rng.getrandbits(64)
+    # Disjoint bit flips make each hop a neighbour, but keep the endpoints 12–18 bits apart.
+    bits = rng.sample(range(64), 18)
+    middle = base ^ sum(1 << bit for bit in bits[:rng.randint(6, 9)])
+    end = middle ^ sum(1 << bit for bit in bits[9:9 + rng.randint(6, 9)])
+    clones = base ^ 0xAAAAAAAAAAAAAAAA
+    idle = base ^ 0xFFFFFFFFFFFFFFFF
+    hashes = [base, middle, end, idle, idle ^ 1] + [clones] * rng.randint(3, 10)
+    items = [replace(item(i, rng.uniform(1100, 1900), rng.uniform(-500, 500)), phash=f"{h:016x}")
+             for i, h in enumerate(hashes, 1)]
+    a, bridge, c, idle_a, _, winner, loser, *unplayed = items
+    start = len(items) + 1
+    opponents = [item(i, rng.uniform(1100, 1900), rng.uniform(-500, 500))
+                 for i in range(start, start + rng.randint(2, 30))]
+    split = rng.randrange(1, len(opponents))
+    first, second = opponents[:split], opponents[split:]
+    # Only undone votes touch the bridge, the idle group or both partitions.
+    matches = [
+        match("a", a, first[0], "left"),
+        match("win", winner, second[0], "left"),
+        match("loss", loser, second[0], "right"),
+        match("undone", bridge, idle_a, "draw", undone=True),
+        match("cross", first[0], unplayed[0], "left", undone=True),
+    ]
+    first.append(a)
+    if rng.random() < 0.5:
+        first.append(c)
+        matches.append(match("c", c, first[0], "right"))
+    second.extend([winner, loser])
+    for i in range(rng.randint(1, len(opponents) * 5)):
+        left, right = rng.sample(rng.choice((first, second)), 2)
+        matches.append(match(i, left, right, rng.choice(("left", "right", "draw")), undone=rng.random() < 0.1))
+    items.extend(opponents)
+    rng.shuffle(items)
+    rng.shuffle(matches)
+    return items, matches
+
+
 class CrossParityTest(unittest.TestCase):
-    def assert_ratings(self, items, matches, deno, mode, delta):
-        rows, scale = recompute_arena_ratings(items, matches, mode=mode)
+    def assert_ratings(self, items, matches, deno, mode, delta, *, score_delta=None, **options):
+        if score_delta is None:
+            score_delta = delta
+        rows, scale = recompute_arena_ratings(items, matches, mode=mode, **options)
         self.assertEqual(deno["activeMatches"], sum(not m.undone for m in matches))
         self.assertEqual(deno["activeItems"], sum(i.matches > 0 for i in rows))
         self.assertEqual(len(rows), len(items))
@@ -79,8 +121,8 @@ class CrossParityTest(unittest.TestCase):
             self.assertEqual(row.md5, other["md5"])
             for field in ("matches", "wins", "losses", "draws"):
                 self.assertEqual(getattr(row, field), other[field], f"{row.md5} {field}")
-            for field in ("elo", "score"):
-                self.assertAlmostEqual(getattr(row, field), other[field], delta=delta, msg=f"{row.md5} {field}")
+            self.assertLess(abs(row.elo - other["elo"]), delta, f"{row.md5} elo")
+            self.assertLess(abs(row.score - other["score"]), score_delta, f"{row.md5} score")
             self.assertTrue(-10 <= row.score <= 10)
             self.assertTrue(-10 <= other["score"] <= 10)
         for field in ("center", "std", "sigma_span"):
@@ -97,6 +139,22 @@ class CrossParityTest(unittest.TestCase):
         for index, ((items, matches), result) in enumerate(zip(graphs, results, strict=True)):
             with self.subTest(graph=index, items=len(items), votes=len(matches)):
                 self.assert_ratings(items, matches, result, "bt-map", 1e-5)
+
+    def test_bt_map_phash_group_spring_matches_deno(self):
+        rng = random.Random(20261226)
+        graphs = [random_phash_graph(rng) for _ in range(60)]
+        for std in (75.0, 40.0, 150.0, 0, None):
+            results = deno_ratings(graphs, "bt-map", group_prior_std=std)
+            for index, ((items, matches), result) in enumerate(zip(graphs, results, strict=True)):
+                with self.subTest(graph=index, group_prior_std=std):
+                    rows = self.assert_ratings(items, matches, result, "bt-map", 1e-4,
+                                               score_delta=1e-5, group_prior_std=std)
+                    for row in rows:
+                        # IDs 4 and 5 form the idle group. IDs 2 and 3 include the transitive hop.
+                        if row.image_id in (4, 5) or (not std and not row.matches):
+                            self.assertEqual(row.elo, row.init_elo)
+                        elif row.phash and not row.matches:
+                            self.assertNotEqual(row.elo, row.init_elo)
 
     def test_normalization_clips_both_tails(self):
         items = [item(1, 500), item(2, 2500)] + [item(i) for i in range(3, 23)]

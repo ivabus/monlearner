@@ -9,6 +9,7 @@ from dataclasses import replace
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from timeit import repeat
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -34,6 +35,7 @@ from arena_data import (
     ARENA_MATCHES_FILENAME,
     ARENA_META_FILENAME,
     ARENA_VALIDATION_FILENAME,
+    BT_GROUP_PRIOR_STD,
     BT_PRIOR_STD,
     ELO_BOOTSTRAP_SCALE,
     ELO_CENTER,
@@ -43,6 +45,7 @@ from arena_data import (
     MIN_ELO_STD,
     ArenaItem,
     ArenaMatch,
+    active_phash_groups,
     adaptive_k_factor,
     elo_expected,
     merge_bootstrap_items,
@@ -71,6 +74,12 @@ def match(i, left, right, outcome="left", *, undone=False):
         str(i), f"2026-01-01T00:00:{i:02d}Z", left.md5, right.md5, left.image_id, right.image_id,
         left.gallery, right.gallery, outcome, undone=undone,
     )
+
+
+def strong_spring_case():
+    a, b = [replace(item(i, elo), phash="f" * 16) for i, elo in ((1, 1200.), (2, 1800.))]
+    opponent = item(3)
+    return [a, b, opponent], [match(1, a, opponent)]
 
 
 class ArenaStorageTest(unittest.TestCase):
@@ -163,8 +172,8 @@ class ArenaStorageTest(unittest.TestCase):
         self.assertEqual(read_arena_items(items_path), items)
         meta = read_arena_meta(meta_path)
         self.assertRegex(meta.pop("updated_at"), r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$")
-        self.assertEqual(meta, dict(rating_mode="elo-replay", prior_std=120.0, pending_bt_matches=0,
-                                    last_recomputed_match_id="1"))
+        self.assertEqual(meta, dict(rating_mode="elo-replay", prior_std=120.0, group_prior_std=BT_GROUP_PRIOR_STD,
+                                    pending_bt_matches=0, last_recomputed_match_id="1"))
         write_arena_meta(meta_path, **dict(meta, pending_bt_matches=1))
         merged, _ = arena_data.merge_bootstrap_files(items_path, matches_path, [item(3)])
         self.assertEqual(merged, recompute_arena_ratings([a, b, item(3)], matches, mode="elo-replay")[0])
@@ -174,6 +183,76 @@ class ArenaStorageTest(unittest.TestCase):
         updated = read_arena_meta(meta_path)
         self.assertEqual((updated["rating_mode"], updated["prior_std"]), ("bt-map", 95.0))
         self.assertEqual(read_arena_matches(matches_path), matches)
+
+    def test_group_prior_survives_snapshot_recovery_and_bootstrap(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        items_path, matches_path = root / ARENA_ITEMS_FILENAME, root / ARENA_MATCHES_FILENAME
+        meta_path = root / ARENA_META_FILENAME
+        a, b = [replace(item(i), phash="f" * 16) for i in (1, 2)]
+        items = [a, b, item(3)]
+        matches = [match(1, a, items[2])]
+        write_arena_matches(matches_path, matches)
+        for std in (None, 0.0, 120.0, BT_GROUP_PRIOR_STD):
+            with self.subTest(std=std):
+                write_arena_checkpoint(items_path, matches_path, items, [], group_prior_std=std)
+                self.assertEqual(json.loads(meta_path.read_text())["group_prior_std"], std)
+                if std == BT_GROUP_PRIOR_STD:
+                    meta_path.write_text('{"rating_mode":"bt-map"}')
+                self.assertEqual(read_arena_meta(meta_path)["group_prior_std"], std)
+                expected, _ = recompute_arena_ratings(items, matches, group_prior_std=std)
+                self.assertEqual(read_arena_snapshot(items_path, matches_path), (expected, matches))
+                merged, _ = arena_data.merge_bootstrap_files(items_path, matches_path, [])
+                self.assertEqual(merged, expected)
+                self.assertEqual(read_arena_meta(meta_path)["group_prior_std"], std)
+
+    def test_snapshot_recomputes_clean_legacy_checkpoint_in_memory(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        items_path, matches_path = root / ARENA_ITEMS_FILENAME, root / ARENA_MATCHES_FILENAME
+        meta_path = root / ARENA_META_FILENAME
+        a, b = [replace(item(i), phash="f" * 16) for i in (1, 2)]
+        items = [a, b, item(3)]
+        matches = [match(1, a, items[2])]
+        write_arena_matches(matches_path, matches)
+        stale, _ = recompute_arena_ratings(items, matches, prior_std=120.0, group_prior_std=None)
+        write_arena_checkpoint(items_path, matches_path, stale, matches, prior_std=120.0, group_prior_std=None)
+        self.assertEqual(read_arena_snapshot(items_path, matches_path), (stale, matches))
+        meta = json.loads(meta_path.read_text())
+        del meta["group_prior_std"]
+        meta_path.write_text(json.dumps(meta))
+        before = [path.read_bytes() for path in (items_path, matches_path, meta_path)]
+        expected, _ = recompute_arena_ratings(items, matches, prior_std=120.0, group_prior_std=BT_GROUP_PRIOR_STD)
+        self.assertGreater(expected[1].elo, stale[1].elo)
+        self.assertEqual(read_arena_snapshot(items_path, matches_path), (expected, matches))
+        self.assertEqual([path.read_bytes() for path in (items_path, matches_path, meta_path)], before)
+
+    def test_pending_snapshot_ignores_provisional_elo_for_strong_springs(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        items_path, matches_path = root / ARENA_ITEMS_FILENAME, root / ARENA_MATCHES_FILENAME
+        items, matches = strong_spring_case()
+        write_arena_matches(matches_path, matches)
+        for std in (1.0, 5.0):
+            write_arena_meta(root / ARENA_META_FILENAME, rating_mode="bt-map", prior_std=BT_PRIOR_STD,
+                             group_prior_std=std, pending_bt_matches=1, last_recomputed_match_id=None)
+            expected, _ = recompute_arena_ratings(items, matches, group_prior_std=std)
+            for start in ([1500., 1500., 1500.], [1900., 1100., 1700.], [row.elo for row in expected]):
+                with self.subTest(std=std, start=start):
+                    write_arena_items(items_path, [replace(r, elo=e) for r, e in zip(expected, start, strict=True)])
+                    self.assertEqual(read_arena_snapshot(items_path, matches_path), (expected, matches))
+
+    def test_invalid_group_prior_rejected_before_checkpoint_replacement(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        items_path, matches_path = root / ARENA_ITEMS_FILENAME, root / ARENA_MATCHES_FILENAME
+        meta_path = root / ARENA_META_FILENAME
+        write_arena_items(items_path, [item(1)])
+        for std in (-1, math.inf, math.nan, 1e-180, True, False, "75"):
+            with self.subTest(std=std):
+                meta_path.write_text(json.dumps({"group_prior_std": std}))
+                self.assertIsNone(read_arena_meta(meta_path))
+                with self.assertRaises(ValueError):
+                    write_arena_checkpoint(items_path, matches_path, [], [], group_prior_std=std)
+                self.assertEqual(read_arena_items(items_path), [item(1)])
+                with self.assertRaises(ValueError):
+                    recompute_arena_ratings([], [], group_prior_std=std)
 
     def test_missing_or_corrupt_meta_and_failed_atomic_replacement(self):
         path = Path(self.enterContext(TemporaryDirectory())) / ARENA_META_FILENAME
@@ -274,6 +353,128 @@ class ArenaStorageTest(unittest.TestCase):
 
 
 class ArenaRatingsTest(unittest.TestCase):
+    def test_unplayed_phash_clone_follows_winner_at_nine_bits(self):
+        a, b, opponent = replace(item(1), phash="0" * 16), replace(item(2), phash="00000000000001FF"), item(3)
+        (winner, clone, loser), _ = recompute_arena_ratings([a, b, opponent], [match(1, a, opponent)])
+        self.assertGreater(winner.elo, ELO_CENTER)
+        self.assertEqual((clone.matches, clone.wins, clone.losses, clone.draws), (0, 0, 0, 0))
+        # At the optimum the clone's prior balances half the pair's spring force.
+        ratio = (clone.elo - ELO_CENTER) / (winner.elo - ELO_CENTER)
+        self.assertAlmostEqual(ratio, 200 ** 2 / (200 ** 2 + 2 * 75 ** 2), delta=1e-6)
+        self.assertAlmostEqual(winner.elo + clone.elo + loser.elo, 3 * ELO_CENTER)
+
+    def test_opposite_results_separate_played_phash_clones(self):
+        a, b = [replace(item(i), phash="a" * 16) for i in (1, 2)]
+        opponent = item(3)
+        matches = [match(2 * i, a, opponent) for i in range(30)] + [match(2 * i + 1, opponent, b) for i in range(30)]
+        (winner, loser, other), _ = recompute_arena_ratings([a, b, opponent], matches)
+        self.assertGreater(winner.elo - loser.elo, 400.0)
+        self.assertAlmostEqual(other.elo, ELO_CENTER)
+        self.assertEqual((winner.wins, loser.losses), (30, 30))
+
+    def test_unplayed_phash_group_restores_exact_priors_even_after_undo(self):
+        a, b = replace(item(1), phash="0" * 16), item(2)
+        c = replace(item(3, 1333.125), phash="00000000000003ff", elo=1600.0, matches=1)
+        d = replace(item(4, 1799.875), phash=c.phash, elo=1400.0)
+        items = [a, b, c, d]
+        self.assertEqual(active_phash_groups(items, {0, 1}), [])
+        rows, _ = recompute_arena_ratings(items, [match(1, a, b), match(2, c, a, undone=True)])
+        self.assertEqual([r.elo for r in rows[2:]], [c.init_elo, d.init_elo])
+        self.assertEqual([r.matches for r in rows[2:]], [0, 0])
+
+    def test_phash_group_crosses_unplayed_bridge_and_ignores_invalid_hashes(self):
+        a, b, c = [replace(item(i), phash=f"{h:016x}") for i, h in enumerate((0, 0x3f, 0xfff), 1)]
+        invalid = [replace(item(i), phash=h) for i, h in enumerate(
+            ("", "0" * 15, "0" * 17, "g" * 16, "+" + "0" * 15, "0_" + "0" * 14), 4)]
+        items = [a, b, c, *invalid]
+        self.assertEqual(active_phash_groups(items, {0, 3}), [[0, 1, 2]])
+        self.assertEqual(active_phash_groups(items, [0, 2], max_bits=5), [])
+        self.assertEqual(active_phash_groups(items, [0, 2], max_bits=6), [[0, 1, 2]])
+        rows, _ = recompute_arena_ratings(items, [match(1, a, invalid[0])])
+        self.assertGreater(rows[2].elo, ELO_CENTER)
+        self.assertEqual(rows[1].elo, rows[2].elo)
+        self.assertTrue(all(r.elo == r.init_elo for r in rows[4:]))
+
+    def test_phash_group_scans_duplicate_hash_only_once(self):
+        items = [ArenaItem(f"{i:032x}", i, "default", phash="f" * 16 if i <= 5000 else f"{i:016x}")
+                 for i in range(1, 30001)]
+        with patch("arena_data.np.bitwise_count", wraps=arena_data.np.bitwise_count) as scan:
+            self.assertEqual(active_phash_groups(items, [4999, 0]), [list(range(5000))])
+        scan.assert_called_once()
+        self.assertEqual(scan.call_args.args[0].size, 25001)
+        timings = repeat(lambda: active_phash_groups(items, [4999]), number=1, repeat=3)
+        self.assertLess(min(timings), 0.1)
+
+    def test_phash_groups_expand_interleaved_duplicates_and_unplayed_bridges(self):
+        hashes = (0xfff, 2**64 - 1, 0, 0x3f, 2**64 - 1, 0xfff, 0)
+        items = [replace(item(i), phash=f"{h:016x}") for i, h in enumerate(hashes, 1)]
+        items[4] = replace(items[4], phash=items[4].phash.upper())
+        self.assertEqual(active_phash_groups(items, [4, 6, 5], max_bits=6), [[0, 2, 3, 5, 6], [1, 4]])
+        self.assertEqual(active_phash_groups(items, [5], max_bits=0), [[0, 5]])
+
+    def test_phash_groups_join_match_components_before_first_step(self):
+        a, b = [replace(item(i), phash="a" * 16, elo=elo) for i, elo in ((1, 1600.), (2, 1400.))]
+        c, d = item(3), item(4)
+        rows, _ = recompute_arena_ratings([a, b, c, d], [match(1, a, c), match(2, b, d)], max_iter=0)
+        for row, expected in zip(rows, [a, b, c, d], strict=True):
+            self.assertAlmostEqual(row.elo, expected.elo)
+
+    def test_three_item_spring_uses_absolute_ratings_and_full_majorizer(self):
+        a, b, c = [replace(item(i, elo), phash="f" * 16) for i, elo in enumerate((1500., 1600., 1400.), 1)]
+        opponent = item(4)
+        # The draw and the individual priors have zero initial gradient.
+        rows, _ = recompute_arena_ratings([a, b, c, opponent], [match(1, a, opponent, "draw")], max_iter=1)
+        # Opposite displacements cancel, so the subsequent group shift is zero.
+        step = 100.0 / ((BT_GROUP_PRIOR_STD / BT_PRIOR_STD) ** 2 + 1.0)
+        self.assertAlmostEqual(rows[1].elo, b.init_elo - step)
+        self.assertAlmostEqual(rows[2].elo, c.init_elo + step)
+
+    def test_strong_phash_springs_converge_from_different_warm_starts(self):
+        items, matches = strong_spring_case()
+        for std, expected in ((1.0, 1538.91146961805), (5.0, 1538.77099980171)):
+            # The shared default tolerance is in logits. Tighten it to compare Elo within 1e-10.
+            options = dict(group_prior_std=std, max_iter=24, tol=1e-12)
+            fitted, _ = recompute_arena_ratings(items, matches, **options)
+            self.assertAlmostEqual(fitted[0].elo, expected, delta=1e-10)
+            for start in ([r.init_elo for r in items], [1500., 1500., 1500.], [1900., 1100., 1700.],
+                          [row.elo for row in fitted]):
+                with self.subTest(std=std, start=start):
+                    warm = [replace(row, elo=elo) for row, elo in zip(items, start, strict=True)]
+                    rows, _ = recompute_arena_ratings(warm, matches, **options)
+                    for row, reference in zip(rows, fitted, strict=True):
+                        self.assertAlmostEqual(row.elo, reference.elo, delta=1e-10)
+                    rows, _ = recompute_arena_ratings(warm, matches, group_prior_std=std, max_iter=24)
+                    winner, clone, opponent = rows
+                    self.assertAlmostEqual(winner.elo, expected, delta=1e-5)
+                    residual = elo_expected(winner.elo, opponent.elo) - 1.0
+                    spring = (winner.elo - clone.elo) * ELO_LOGIT_SCALE / (2 * std ** 2)
+                    prior = [(row.elo - row.init_elo) * ELO_LOGIT_SCALE / BT_PRIOR_STD ** 2 for row in rows]
+                    gradient = [prior[0] + residual + spring, prior[1] - spring, prior[2] - residual]
+                    self.assertLess(max(map(abs, gradient)), 1e-7)
+
+    def test_grouped_bt_map_is_exactly_invariant_to_item_and_match_permutations(self):
+        items = [replace(item(i, 1250.0 + 80 * i), phash=f"{h:016x}")
+                 for i, h in enumerate((0, 63, 4095, 2**64 - 1, 2**64 - 2, 0xaaaaaaaaaaaaaaaa), 1)]
+        a, b, c, d, e, f = items
+        matches = [match(1, a, d), match(2, c, f, "draw"), match(3, f, a), match(4, a, f, "right"),
+                   match(5, d, c), match(6, a, d, "draw"), match(7, f, d)]
+        rows, scale = recompute_arena_ratings(items, matches)
+        permuted, other_scale = recompute_arena_ratings([e, c, a, f, b, d], matches[::-1])
+        self.assertEqual({r.md5: r for r in rows}, {r.md5: r for r in permuted})
+        self.assertEqual(scale, other_scale)
+
+    def test_disabled_phash_spring_matches_uncoupled_bt_map_exactly(self):
+        items = [item(1, 1400.0), item(2, 1650.0), item(3)]
+        matches = [match(1, items[0], items[1])]
+        expected, scale = recompute_arena_ratings(items, matches)
+        clones = [replace(row, phash="a" * 16) for row in items]
+        for std in (None, 0):
+            with self.subTest(std=std), patch("arena_data.active_phash_groups") as group:
+                rows, actual_scale = recompute_arena_ratings(clones, matches, group_prior_std=std)
+                group.assert_not_called()
+                self.assertEqual([replace(r, phash="") for r in rows], expected)
+                self.assertEqual(actual_scale, scale)
+
     def test_expected_score_saturates_for_extreme_differences(self):
         self.assertEqual(elo_expected(0, 124000), 0.0)
         self.assertEqual(elo_expected(124000, 0), 1.0)
@@ -352,7 +553,7 @@ class ArenaRatingsTest(unittest.TestCase):
         self.assertEqual([(r.matches, r.wins, r.losses, r.draws) for r in rows], [(3, 1, 2, 0), (3, 1, 1, 1), (2, 1, 0, 1)])
         self.assertAlmostEqual(sum(r.elo for r in rows), sum(r.init_elo for r in rows), delta=0.001)
 
-    def test_bt_map_prior_pull_and_backtracking_from_extreme_warm_start(self):
+    def test_bt_map_prior_pull_and_clipped_steps_from_extreme_warm_start(self):
         a, b = item(1), item(2)
         matches = [match(i, a, b) for i in range(20)]
         one, _ = recompute_arena_ratings([a, b], matches[:1])

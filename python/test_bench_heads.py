@@ -83,21 +83,57 @@ class BenchmarkTest(unittest.TestCase):
             self.assertTrue(0 <= row["pairwise_acc"] <= 1)
             self.assertLessEqual(row["oof_mae"], row["oof_rmse"])
 
+    def test_ridge_ignores_suppressed_clone_features_in_fitting_and_tuning(self):
+        matches = [m for m in self.matches if self.items[1].md5 not in (m.left_md5, m.right_md5)]
+        targets, weights, _ = bench.arena_partition(self.items, matches, range(12))
+        self.assertEqual(weights[1], 0.)
+        ratings = torch.tensor([reg.arena_import_row(item).rating for item in self.items])
+        inputs = self.inputs[:12]
+        changed = inputs.clone()
+        changed[1] = -100 * inputs[0]
+        # In these two splits, including the clone in the inner fit or validation changes the winning alpha.
+        for valid in (None, [2, 11], [0, 1, 2, 4, 10]):
+            with self.subTest(valid=valid):
+                inner = None
+                if valid is not None:
+                    fit = [i for i in range(12) if i not in valid]
+                    inner = fit, valid, bench.arena_partition(self.items, matches, fit)
+                args = ratings[:12], targets, self.inputs[12:], ratings[12:], inner
+                expected = bench.ridge_scores(inputs, *args, weights=weights)
+                actual = bench.ridge_scores(changed, *args, weights=weights)
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_ridge_weighted_intercept_and_empty_partition(self):
+        inputs = torch.ones(3, 4)
+        ratings = torch.zeros(3, dtype=torch.long)
+        targets = torch.tensor([-4., 4., 9.])
+        args = inputs, ratings, targets, inputs[:1], ratings[:1], None
+        scores = bench.ridge_scores(*args, weights=torch.tensor([1., 3., 0.]))
+        torch.testing.assert_close(scores, torch.tensor([2.]))
+        empty = bench.ridge_scores(*args, weights=torch.zeros(3))
+        torch.testing.assert_close(empty, torch.zeros(1))
+
     def test_adaptive_training_uses_only_local_priors_and_votes(self):
         # Poison the stored Elo so a full-arena warm start cannot pass unnoticed.
         items = [replace(row, elo=5000. + i) for i, row in enumerate(self.items)]
+        # Leave the second member of the first pHash group without local matches.
+        matches = [m for m in self.matches if items[1].md5 not in (m.left_md5, m.right_md5)]
         observed = []
 
         def check_fit(data, **kwargs):
             inputs, _, targets = data
             indices = inputs[:, 0].long().tolist()
             priors = [replace(items[i], elo=items[i].init_elo) for i in indices]
-            rated, scale = arena_data.recompute_arena_ratings(priors, self.matches)
+            rated, scale = arena_data.recompute_arena_ratings(priors, matches)
             torch.testing.assert_close(targets, torch.tensor([row.score for row in rated]))
             counts = torch.tensor([row.matches for row in rated])
-            torch.testing.assert_close(kwargs["weights"], reg.arena_sample_weights(counts))
+            weights = reg.arena_sample_weights(counts)
+            if 1 in indices:
+                self.assertGreater(counts[indices.index(0)], 0)
+                weights[indices.index(1)] = 0.
+            torch.testing.assert_close(kwargs["weights"], weights)
             self.assertAlmostEqual(kwargs["elo_half_span"], reg.elo_half_span_from_scale(scale))
-            expected = reg.training_pairs(priors, self.matches)
+            expected = reg.training_pairs(priors, matches)
             for actual, wanted in zip(kwargs["pair_indices"], expected, strict=True):
                 torch.testing.assert_close(actual, wanted)
             observed.append(set(indices))
@@ -105,9 +141,12 @@ class BenchmarkTest(unittest.TestCase):
 
         original_fit = reg.fit_regressor_member
         with (patch.object(reg, "fit_regressor_member", side_effect=check_fit),
+              patch.object(train, "rating_groups", wraps=train.rating_groups) as grouping,
               patch.object(reg, "DEFAULT_REGRESSOR_EPOCHS", 2), patch.object(reg, "MIN_REGRESSOR_EPOCHS", 1)):
-            bench.benchmark_regressor(items, self.matches, self.inputs, folds=2, configs=["reg-128-d0.3-b256"])
+            bench.benchmark_regressor(items, matches, self.inputs, folds=2, configs=["reg-128-d0.3-b256"])
+        grouping.assert_called_once_with(items)
         self.assertEqual(len(observed), 2 * 3 * 2)
+        self.assertTrue(any(1 in inner for inner in observed[::2]))
         for inner, outer in zip(observed[::2], observed[1::2], strict=True):
             self.assertLess(inner, outer)
             self.assertEqual(0 in outer, 1 in outer)
@@ -224,6 +263,21 @@ class BenchmarkTest(unittest.TestCase):
                 self.assertIsNone(result["pairwise_acc"])
                 self.assertEqual(journal.exists(), empty)
 
+    def test_regressor_cli_uses_group_prior_for_reference_and_all_folds(self):
+        directory, args = self.cli_fixture()
+        arena_data.write_arena_matches(directory / "arena-matches.csv", self.matches)
+        for settings in ({}, {"group_prior_std": 40.}, {"group_prior_std": 0}, {"group_prior_std": None}):
+            with self.subTest(settings=settings):
+                (directory / "arena-meta.json").write_text(json.dumps({"rating_mode": "bt-map", **settings}))
+                recompute = arena_data.recompute_arena_ratings
+                with patch.object(arena_data, "recompute_arena_ratings", wraps=recompute) as rate:
+                    bench.main([*args, "--target", "regressor", "--configs", "reg-ridge"])
+                # Full reference, cache-covered reference, then an outer and inner partition per fold.
+                self.assertEqual(rate.call_count, 6)
+                for call in rate.call_args_list:
+                    self.assertEqual(call.kwargs["group_prior_std"],
+                                     settings.get("group_prior_std", arena_data.BT_GROUP_PRIOR_STD))
+
     def test_validation_match_flip_cannot_change_oof_metrics(self):
         directory = Path(self.enterContext(TemporaryDirectory()))
         # An external anchor excludes the first two images. A CSV tag excludes the third.
@@ -240,11 +294,12 @@ class BenchmarkTest(unittest.TestCase):
             rated, _ = arena_data.recompute_arena_ratings(self.items, matches)
             arena_data.write_arena_items(directory / "arena-items.csv", rated)
             arena_data.write_arena_matches(directory / "arena-matches.csv", matches)
-            items, local = bench.read_arena(directory, dataset)
+            items, local, group_prior_std = bench.read_arena(directory, dataset)
             self.assertEqual([item.image_id for item in items], list(range(4, 15)))
             self.assertTrue(all(m.left_image_id > 3 and m.right_image_id > 3 for m in local))
             self.assertEqual(sum(item.matches for item in items), 2 * len(local))
-            row, = bench.benchmark_regressor(items, local, self.inputs[3:], configs=["reg-ridge"], folds=2)
+            row, = bench.benchmark_regressor(items, local, self.inputs[3:], configs=["reg-ridge"], folds=2,
+                                             group_prior_std=group_prior_std)
             return rated[3].score, row
 
         first_score, first = run("left")

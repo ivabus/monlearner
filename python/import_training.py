@@ -362,7 +362,7 @@ def choose_import_threshold(scores, targets, *, default_cutoff=IMPORT_THRESHOLD,
     return float(best[(best - default_cutoff).abs().argmin()])
 
 
-def _arena_ratings_locked(directory, mode, prior_std, *, persist):
+def _arena_ratings_locked(directory, mode, prior_std, *, group_prior_std, persist):
     """The caller holds arena.lock from the first read through checkpoint publication."""
     items_path = directory / arena_data.ARENA_ITEMS_FILENAME
     matches_path = directory / arena_data.ARENA_MATCHES_FILENAME
@@ -372,15 +372,23 @@ def _arena_ratings_locked(directory, mode, prior_std, *, persist):
     matches = arena_data.read_arena_matches(matches_path)
     scale = None
     if items and (persist or matches):
-        items, scale = arena_data.recompute_arena_ratings(items, matches, mode=mode, prior_std=prior_std)
+        items, scale = arena_data.recompute_arena_ratings(
+            items, matches, mode=mode, prior_std=prior_std, group_prior_std=group_prior_std,
+        )
         if persist:
-            arena_data.write_arena_checkpoint(items_path, matches_path, items, matches, mode=mode, prior_std=prior_std)
+            arena_data.write_arena_checkpoint(
+                items_path, matches_path, items, matches, mode=mode, prior_std=prior_std, group_prior_std=group_prior_std,
+            )
     return items, matches, scale
 
 
 def recompute_arena_files(directory, mode, prior_std=arena_data.BT_PRIOR_STD):
     with arena_data.arena_lock(directory / "arena"):
-        items, _, scale = _arena_ratings_locked(directory, mode, prior_std, persist=True)
+        meta = arena_data.read_arena_meta(directory / arena_data.ARENA_META_FILENAME) or {}
+        items, _, scale = _arena_ratings_locked(
+            directory, mode, prior_std, group_prior_std=meta.get("group_prior_std", arena_data.BT_GROUP_PRIOR_STD),
+            persist=True,
+        )
     if not items:
         raise ValueError("Для пересчёта нужны изображения Арены.")
     active = sum(item.matches for item in items) // 2
@@ -402,11 +410,15 @@ def train_import(args, encoder, score_model, source, *, rows=None, full_validati
             if not persist:
                 mode = meta.get("rating_mode", "bt-map")
             prior_std = meta.get("prior_std", arena_data.BT_PRIOR_STD)
+            group_prior_std = meta.get("group_prior_std", arena_data.BT_GROUP_PRIOR_STD)
             validation_samples = arena_data.read_arena_validation(directory / arena_data.ARENA_VALIDATION_FILENAME)
-            items, matches, scale = _arena_ratings_locked(directory, mode, prior_std, persist=persist)
+            items, matches, scale = _arena_ratings_locked(
+                directory, mode, prior_std, group_prior_std=group_prior_std, persist=persist,
+            )
         return train_import_regressor(
             args, encoder, score_model, source, items=items, matches=matches, elo_scale=scale,
-            rating_mode=mode, prior_std=prior_std, validation_samples=validation_samples,
+            rating_mode=mode, prior_std=prior_std, group_prior_std=group_prior_std,
+            validation_samples=validation_samples,
         )
     joint_rbf = architecture == "rbf"
     if joint_rbf and score_model.get('backbone') != 'fusion-v03':

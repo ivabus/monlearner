@@ -9,6 +9,8 @@ export const MIN_ELO_STD = 1e-3;
 export const ELO_LOGIT_SCALE = 400 / Math.LN10;
 export const BT_AUTO_FLUSH_INTERVAL = 25;
 export const BT_PRIOR_STD = 200;
+export const BT_GROUP_PRIOR_STD = 75;
+export const PHASH_GROUP_MAX_BITS = 9;
 export const NORM_SIGMA_SPAN = 3;
 export const ARENA_ITEMS_COLUMNS =
   "md5,image_id,gallery,sha256,phash,rating,label,source,init_elo,elo,score,matches,wins,losses,draws,updated_at";
@@ -123,14 +125,128 @@ export function normalizeEloScores(items: ArenaItem[], sigmaSpan = NORM_SIGMA_SP
   return scale;
 }
 
+function popcount32(x: number) {
+  x -= (x >>> 1) & 0x55555555;
+  x = (x & 0x33333333) + ((x >>> 2) & 0x33333333);
+  return Math.imul((x + (x >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24;
+}
+
+function validPhash(hash: unknown): hash is string {
+  return typeof hash === "string" && PHASH.test(hash);
+}
+
+export function activePhashGroups(
+  items: readonly Pick<ArenaItem, "phash">[],
+  matchedIndices: Iterable<number>,
+  maxBits = PHASH_GROUP_MAX_BITS,
+) {
+  const matched = new Set<string>();
+  for (const i of matchedIndices) {
+    const hash = items[i]?.phash;
+    if (validPhash(hash)) matched.add(hash.toLowerCase());
+  }
+  if (!matched.size) return [];
+
+  // Identical hashes have the same neighbours. Expand each one only once.
+  const byHash = new Map<string, number[]>();
+  for (let i = 0; i < items.length; i++) {
+    const hash = items[i].phash;
+    if (!validPhash(hash)) continue;
+    const key = hash.toLowerCase(), indices = byHash.get(key);
+    if (indices) indices.push(i);
+    else byHash.set(key, [i]);
+  }
+  const n = byHash.size, lo = new Uint32Array(n), hi = new Uint32Array(n);
+  const members: number[][] = [], seeds: number[] = [];
+  // With at most nine differences, one of five disjoint 12-bit blocks must
+  // differ by at most one bit. Probe those buckets, then check all 64 bits.
+  // For small pools or wider radii just scan one compact list.
+  const blocks = n >= 1024 && maxBits <= 9 ? 5 : 1;
+  const masks = [0];
+  if (blocks > 1) {
+    for (let bit = 0; bit < 12; bit++) masks.push(1 << bit);
+  }
+  const buckets: number[][] = [];
+  const positions = new Int32Array(n * blocks);
+  let remaining = n;
+  function key(i: number, block: number) {
+    if (blocks === 1) return 0;
+    const shift = block * 6;
+    return (block << 12) | (((hi[i] >>> shift) & 63) << 6) | ((lo[i] >>> shift) & 63);
+  }
+  for (const [hash, indices] of byHash) {
+    const i = members.push(indices) - 1;
+    if (matched.has(hash)) seeds.push(i);
+    lo[i] = parseInt(hash.slice(8), 16);
+    hi[i] = parseInt(hash.slice(0, 8), 16);
+    for (let b = 0; b < blocks; b++) {
+      const bucket = buckets[key(i, b)] ??= [];
+      positions[i * blocks + b] = bucket.push(i) - 1;
+    }
+  }
+
+  // Remove a discovered hash from every unvisited list in constant time.
+  function visit(i: number) {
+    remaining--;
+    for (let b = 0; b < blocks; b++) {
+      const bucket = buckets[key(i, b)], pos = positions[i * blocks + b];
+      const last = bucket.pop()!;
+      if (last !== i) {
+        bucket[pos] = last;
+        positions[last * blocks + b] = pos;
+      }
+      positions[i * blocks + b] = -1;
+    }
+  }
+
+  function expand(i: number, group: number[]) {
+    for (let b = 0; b < blocks; b++) {
+      const base = key(i, b);
+      for (const mask of masks) {
+        const bucket = buckets[base ^ mask];
+        if (!bucket) continue;
+        // Scan backwards so a swap-pop can only move an already checked index.
+        for (let p = bucket.length - 1; p >= 0; p--) {
+          const j = bucket[p];
+          if (popcount32(lo[i] ^ lo[j]) + popcount32(hi[i] ^ hi[j]) <= maxBits) {
+            visit(j);
+            group.push(j);
+          }
+        }
+      }
+    }
+  }
+
+  const groups: number[][] = [];
+  for (const seed of seeds) {
+    if (positions[seed * blocks] < 0) continue;
+    visit(seed);
+    const component = [seed];
+    for (let head = 0; remaining && head < component.length; head++) expand(component[head], component);
+    if (component.length === 1) {
+      if (members[seed].length > 1) groups.push(members[seed]);
+    } else {
+      const group = component.flatMap((i) => members[i]);
+      groups.push(group.sort((a, b) => a - b));
+    }
+  }
+  return groups;
+}
+
 type Edge = { left: number; right: number; value: number };
 
-function fitBradleyTerry(nodes: ArenaItem[], edges: Edge[], priorStd: number) {
+function fitBradleyTerry(
+  nodes: ArenaItem[],
+  edges: Edge[],
+  priorStd: number,
+  groups: number[][],
+  groupPrecision: number,
+) {
   const scale = ELO_LOGIT_SCALE, lambda = (scale / priorStd) ** 2;
   const prior = Float64Array.from(nodes, (item) => item.init_elo / scale);
   const u = Float64Array.from(nodes, (item) => item.elo / scale);
   const gradient = new Float64Array(nodes.length), diagonal = new Float64Array(nodes.length);
-  const trial = new Float64Array(nodes.length);
+  const rightGradient = new Float64Array(nodes.length), rightDiagonal = new Float64Array(nodes.length);
 
   // The likelihood only sees differences within a component. The Gaussian
   // prior fixes its mean exactly, even when thousands of edges dominate it.
@@ -140,12 +256,16 @@ function fitBradleyTerry(nodes: ArenaItem[], edges: Edge[], priorStd: number) {
     while (parent[i] !== i) i = parent[i] = parent[parent[i]];
     return i;
   }
-  for (const edge of edges) {
-    let a = root(edge.left), b = root(edge.right);
-    if (a === b) continue;
+  function connect(i: number, j: number) {
+    let a = root(i), b = root(j);
+    if (a === b) return;
     if (size[a] < size[b]) [a, b] = [b, a];
     parent[b] = a;
     size[a] += size[b];
+  }
+  for (const edge of edges) connect(edge.left, edge.right);
+  for (const group of groups) {
+    for (let j = 1; j < group.length; j++) connect(group[0], group[j]);
   }
   for (let i = 0; i < parent.length; i++) parent[i] = root(i);
   const offsets = new Float64Array(nodes.length);
@@ -156,52 +276,65 @@ function fitBradleyTerry(nodes: ArenaItem[], edges: Edge[], priorStd: number) {
   }
   recenter(u);
 
-  // Stable negative log likelihood plus the Gaussian prior in logit units.
-  function objective(x: Float64Array, derivatives: boolean) {
-    let loss = 0;
-    for (let i = 0; i < x.length; i++) {
-      const delta = x[i] - prior[i];
-      loss += 0.5 * lambda * delta ** 2;
-      if (derivatives) {
-        gradient[i] = lambda * delta;
-        diagonal[i] = lambda;
-      }
-    }
+  function baseDerivatives() {
+    // Match NumPy's separate left and right bincount reductions.
+    gradient.fill(0);
+    diagonal.fill(0);
+    rightGradient.fill(0);
+    rightDiagonal.fill(0);
     for (const { left, right, value } of edges) {
-      const d = x[left] - x[right];
-      const exp = Math.exp(-Math.abs(d));
-      loss += Math.max(d, 0) - value * d + Math.log1p(exp);
-      if (derivatives) {
-        const p = (d >= 0 ? 1 : exp) / (1 + exp);
-        gradient[left] += p - value;
-        gradient[right] -= p - value;
-        // Bound each edge Hessian by twice its diagonal, as in arena_data.py.
-        const curvature = 2 * p * (1 - p);
-        diagonal[left] += curvature;
-        diagonal[right] += curvature;
-      }
+      const d = u[left] - u[right];
+      const negLogP = Math.max(-d, 0) + Math.log1p(Math.exp(-Math.abs(d)));
+      const p = Math.exp(-negLogP);
+      gradient[left] += p - value;
+      rightGradient[right] += p - value;
+      // Twice the diagonal bounds each match's two-node Hessian.
+      const curvature = 2 * p * (1 - p);
+      diagonal[left] += curvature;
+      rightDiagonal[right] += curvature;
     }
-    return loss;
+    for (let i = 0; i < u.length; i++) {
+      gradient[i] = lambda * (u[i] - prior[i]) + (gradient[i] - rightGradient[i]);
+      diagonal[i] = lambda + diagonal[i] + rightDiagonal[i];
+    }
   }
 
   for (let iteration = 0; iteration < 1000; iteration++) {
-    const loss = objective(u, true);
-    let maxGrad = 0;
+    baseDerivatives();
+    for (const group of groups) {
+      let mean = 0;
+      for (const i of group) mean += u[i];
+      mean /= group.length;
+      // The projection that subtracts the mean has largest eigenvalue one.
+      for (const i of group) {
+        gradient[i] += groupPrecision * (u[i] - mean);
+        diagonal[i] += groupPrecision;
+      }
+    }
+    let change = 0, maxGrad = 0;
     for (let i = 0; i < u.length; i++) {
       maxGrad = Math.max(maxGrad, Math.abs(gradient[i]));
-      gradient[i] /= diagonal[i];
+      const step = Math.max(-2, Math.min(2, gradient[i] / diagonal[i]));
+      u[i] -= step;
+      change = Math.max(change, Math.abs(step));
     }
-    let rate = 1;
-    while (rate > 1e-12) {
-      for (let i = 0; i < u.length; i++) trial[i] = u[i] - rate * gradient[i];
-      recenter(trial);
-      if (objective(trial, false) <= loss + 1e-12) break;
-      rate /= 2;
+    recenter(u);
+
+    if (groups.length) {
+      // A shared shift leaves the group's spring penalty unchanged.
+      baseDerivatives();
+      for (const group of groups) {
+        let gSum = 0, hSum = 0;
+        for (const i of group) {
+          gSum += gradient[i];
+          hSum += diagonal[i];
+        }
+        const shift = Math.max(-2, Math.min(2, gSum / hSum));
+        for (const i of group) u[i] -= shift;
+        change = Math.max(change, Math.abs(shift));
+      }
+      recenter(u);
     }
-    if (rate <= 1e-12) break;
-    let change = 0;
-    for (let i = 0; i < u.length; i++) change = Math.max(change, Math.abs(trial[i] - u[i]));
-    u.set(trial);
     if (change < 1e-7 && maxGrad < 1e-5) break;
   }
   nodes.forEach((item, i) => item.elo = u[i] * scale);
@@ -228,29 +361,31 @@ export function validatePrior(priorStd: unknown): asserts priorStd is number {
   }
 }
 
+function validateGroupPrior(std: unknown) {
+  if (std !== null && std !== 0) validatePrior(std);
+}
+
 export function recomputeArenaRatings(
   items: ArenaItem[],
   matches: ArenaMatch[],
   mode: ArenaRatingMode = "bt-map",
   priorStd = BT_PRIOR_STD,
+  groupPriorStd: number | null = BT_GROUP_PRIOR_STD,
 ) {
   validatePrior(priorStd);
-  const byMd5 = new Map<string, ArenaItem>();
-  for (const item of items) {
+  validateGroupPrior(groupPriorStd);
+  const byMd5 = new Map<string, number>();
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
     item.matches =
       item.wins =
       item.losses =
       item.draws =
         0;
     if (mode === "elo-replay") item.elo = item.init_elo;
-    byMd5.set(item.md5, item);
+    byMd5.set(item.md5, i);
   }
-  const nodes: ArenaItem[] = [], edges: Edge[] = [];
-  const indices = new Map<ArenaItem, number>();
-  function index(item: ArenaItem) {
-    if (!indices.has(item)) indices.set(item, nodes.push(item) - 1);
-    return indices.get(item)!;
-  }
+  const edges: Edge[] = [];
   // Imported journals can be out of order. Equal timestamps retain CSV order.
   const ordered = mode === "elo-replay"
     ? matches.toSorted((a, b) => ratingTime(a.timestamp) - ratingTime(b.timestamp))
@@ -258,8 +393,9 @@ export function recomputeArenaRatings(
   let activeMatches = 0;
   for (const match of ordered) {
     if (match.undone) continue;
-    const left = byMd5.get(match.left_md5), right = byMd5.get(match.right_md5);
-    if (!left || !right) continue;
+    const a = byMd5.get(match.left_md5), b = byMd5.get(match.right_md5);
+    if (a === undefined || b === undefined) continue;
+    const left = items[a], right = items[b];
     if (left === right) throw new HttpError(409, "В журнале Арены некорректная пара.");
     const value = outcomeValue(match.outcome);
     if (mode === "elo-replay") {
@@ -267,16 +403,41 @@ export function recomputeArenaRatings(
       left.elo += adaptiveKFactor(left.matches) * delta;
       right.elo -= adaptiveKFactor(right.matches) * delta;
     } else {
-      edges.push({ left: index(left), right: index(right), value });
+      edges.push({ left: a, right: b, value });
     }
     activeMatches++;
     countOutcome(left, right, value);
   }
-  if (edges.length) fitBradleyTerry(nodes, edges, priorStd);
-  let activeItems = 0;
-  for (const item of items) {
-    if (item.matches) activeItems++;
-    else item.elo = item.init_elo;
+  const indices: number[] = [];
+  for (let i = 0; i < items.length; i++) {
+    if (items[i].matches) indices.push(i);
+  }
+  const activeItems = indices.length;
+  const groups = edges.length && groupPriorStd ? activePhashGroups(items, indices) : [];
+  for (const group of groups) {
+    for (const i of group) if (!items[i].matches) indices.push(i);
+  }
+  // Match Python's reduction order across item and journal permutations.
+  if (groups.length) indices.sort((a, b) => items[a].md5.localeCompare(items[b].md5));
+  const local = new Int32Array(items.length).fill(-1);
+  indices.forEach((i, j) => local[i] = j);
+  if (edges.length) {
+    for (const edge of edges) {
+      edge.left = local[edge.left];
+      edge.right = local[edge.right];
+    }
+    if (groups.length) {
+      // Python sorts outcomes lexically (draw, left, right).
+      const order = [2, 0, 1];
+      edges.sort((a, b) => a.left - b.left || a.right - b.right || order[2 * a.value] - order[2 * b.value]);
+    }
+    const localGroups = groups.map((group) => group.map((i) => local[i]).sort((a, b) => a - b));
+    localGroups.sort((a, b) => a[0] - b[0]);
+    const groupPrecision = groupPriorStd ? (ELO_LOGIT_SCALE / groupPriorStd) ** 2 : 0;
+    fitBradleyTerry(indices.map((i) => items[i]), edges, priorStd, localGroups, groupPrecision);
+  }
+  for (let i = 0; i < items.length; i++) {
+    if (local[i] < 0) items[i].elo = items[i].init_elo;
   }
   return { scale: normalizeEloScores(items), activeItems, activeMatches };
 }
@@ -498,11 +659,13 @@ interface Vote {
   mode: ArenaMatchMode;
   ratingMode?: ArenaRatingMode;
   priorStd?: number;
+  groupPriorStd?: number | null;
 }
 
 interface ArenaMeta {
   rating_mode: ArenaRatingMode;
   prior_std: number;
+  group_prior_std?: number | null;
   pending_bt_matches: number;
   last_recomputed_match_id: string | null;
   updated_at: string;
@@ -522,6 +685,7 @@ function readMeta(path: string) {
     ) throw new Error("Некорректная структура файла.");
     if (meta.prior_std !== undefined) validatePrior(meta.prior_std);
     else console.warn("В arena-meta.json нет prior_std. Пересчитываю рейтинги со стандартным значением.");
+    if (meta.group_prior_std !== undefined) validateGroupPrior(meta.group_prior_std);
     return meta;
   } catch {
     console.warn("Не удалось прочитать arena-meta.json. Восстанавливаю рейтинги из CSV.");
@@ -557,6 +721,7 @@ export class ArenaStore {
   private dirtyItems = false;
   private ratingMode: ArenaRatingMode = "bt-map";
   private priorStd = BT_PRIOR_STD;
+  private groupPriorStd: number | null = BT_GROUP_PRIOR_STD;
   private lastRecomputedMatchId: string | null = null;
   private lastMatch?: ArenaMatch;
   private activeMatches = 0;
@@ -607,6 +772,7 @@ export class ArenaStore {
     this.cachedRevision = undefined;
     this.ratingMode = meta?.rating_mode ?? "bt-map";
     this.priorStd = meta?.prior_std ?? BT_PRIOR_STD;
+    this.groupPriorStd = meta?.group_prior_std === undefined ? BT_GROUP_PRIOR_STD : meta.group_prior_std;
     if (!rev.matches.empty) this.matches.repairTail(matches);
     this.itemsCache = items;
     this.matchesCache = matches;
@@ -620,14 +786,15 @@ export class ArenaStore {
     // mtime. Still detect edits to the journal alone, even with unchanged IDs.
     const newerJournal = rev.matches.mtime > rev.items.mtime &&
       !(meta && (itemsChanged || rev.meta.mtime >= rev.matches.mtime));
-    this.dirtyItems = (!!rev.meta.key && meta?.prior_std === undefined) || this.pendingBtMatches > 0 ||
+    this.dirtyItems =
+      (!!rev.meta.key && (meta?.prior_std === undefined || meta?.group_prior_std === undefined)) ||
+      this.pendingBtMatches > 0 ||
       newerJournal ||
       recorded !== this.activeMatches ||
       (!!meta && this.lastRecomputedMatchId !== (this.lastMatch?.match_id ?? null));
     if (this.dirtyItems) {
       // The journal is durable before the sidecar. Its tail or counts
       // can reveal an interrupted vote even if the sidecar is still clean.
-      for (const item of items) item.elo = item.init_elo;
       for (const match of matches) {
         if (match.undone) continue;
         for (const md5 of [match.left_md5, match.right_md5]) {
@@ -675,6 +842,7 @@ export class ArenaStore {
       last_match: this.lastMatch ? { ...this.lastMatch } : null,
       rating_mode: this.ratingMode,
       prior_std: this.priorStd,
+      group_prior_std: this.groupPriorStd,
       today_matches: this.daily.get(localDay(new Date())) ?? 0,
       daily_goal: 100,
       pending_bt_matches: this.pendingBtMatches,
@@ -685,6 +853,7 @@ export class ArenaStore {
     const meta: ArenaMeta = {
       rating_mode: this.ratingMode,
       prior_std: this.priorStd,
+      group_prior_std: this.groupPriorStd,
       pending_bt_matches: this.pendingBtMatches,
       last_recomputed_match_id: this.lastRecomputedMatchId,
       updated_at: new Date().toISOString(),
@@ -693,13 +862,19 @@ export class ArenaStore {
     this.cachedRevision = this.revisions();
   }
 
-  private rebuild(mode = this.ratingMode, priorStd = this.priorStd) {
+  private rebuild(mode = this.ratingMode, priorStd = this.priorStd, groupPriorStd = this.groupPriorStd) {
     this.cachedRevision = undefined;
-    const result = recomputeArenaRatings(this.itemsCache, this.matchesCache, mode, priorStd);
+    // Live votes have provisional Elo updates that journal recovery never saw.
+    // Start both checkpoint paths at the priors so stopping tolerances cannot cause drift.
+    if (mode === "bt-map") {
+      for (const item of this.itemsCache) item.elo = item.init_elo;
+    }
+    const result = recomputeArenaRatings(this.itemsCache, this.matchesCache, mode, priorStd, groupPriorStd);
     this.items.write(this.itemsCache);
     this.eloScale = result.scale;
     this.ratingMode = mode;
     this.priorStd = priorStd;
+    this.groupPriorStd = groupPriorStd;
     this.indexCounters();
     this.lastRecomputedMatchId = this.lastMatch?.match_id ?? null;
     this.pendingBtMatches = 0;
@@ -708,9 +883,9 @@ export class ArenaStore {
     return result;
   }
 
-  flush(ratingMode?: ArenaRatingMode, priorStd?: number) {
+  flush(ratingMode?: ArenaRatingMode, priorStd?: number, groupPriorStd?: number | null) {
     using _lock = this.lock();
-    if (this.dirtyItems || this.pendingBtMatches) this.rebuild(ratingMode, priorStd);
+    if (this.dirtyItems || this.pendingBtMatches) this.rebuild(ratingMode, priorStd, groupPriorStd);
   }
 
   readSnapshot() {
@@ -754,7 +929,7 @@ export class ArenaStore {
     };
   }
 
-  recordVote({ leftMd5, rightMd5, outcome, mode, ratingMode, priorStd, matchId }: Vote) {
+  recordVote({ leftMd5, rightMd5, outcome, mode, ratingMode, priorStd, groupPriorStd, matchId }: Vote) {
     using _lock = this.lock();
     leftMd5 = checksum(leftMd5);
     rightMd5 = checksum(rightMd5);
@@ -774,6 +949,8 @@ export class ArenaStore {
     }
     priorStd ??= this.priorStd;
     validatePrior(priorStd);
+    if (groupPriorStd === undefined) groupPriorStd = this.groupPriorStd;
+    validateGroupPrior(groupPriorStd);
     if (leftMd5 === rightMd5) throw new HttpError(400, "Нельзя сравнивать изображение с самим собой.");
     const left = this.byMd5.get(leftMd5), right = this.byMd5.get(rightMd5);
     if (!left || !right) throw new HttpError(404, "Изображение не найдено в Арене.");
@@ -814,6 +991,7 @@ export class ArenaStore {
     this.byId.set(match.match_id, recorded);
     this.ratingMode = ratingMode ?? this.ratingMode;
     this.priorStd = priorStd;
+    this.groupPriorStd = groupPriorStd;
     this.dirtyItems = true;
     this.pendingBtMatches++;
     if (this.pendingBtMatches >= this.autoFlushInterval) this.rebuild();
@@ -821,11 +999,17 @@ export class ArenaStore {
     return this.voteResult(recorded);
   }
 
-  undoLastVote(ratingMode?: ArenaRatingMode, priorStd?: number, expectedMatchId?: string) {
+  undoLastVote(
+    ratingMode?: ArenaRatingMode,
+    priorStd?: number,
+    expectedMatchId?: string,
+    groupPriorStd?: number | null,
+  ) {
     using _lock = this.lock(expectedMatchId);
     const match = this.lastMatch;
     if (!match) throw new HttpError(409, "Нет сравнений для отмены.");
     validatePrior(priorStd ?? this.priorStd);
+    if (groupPriorStd !== undefined) validateGroupPrior(groupPriorStd);
     const left = this.byMd5.get(match.left_md5), right = this.byMd5.get(match.right_md5);
     if (!left || !right) throw new HttpError(409, "Изображение из сравнения отсутствует в Арене.");
     const leftChange = changes(left), rightChange = changes(right);
@@ -833,7 +1017,7 @@ export class ArenaStore {
     match.undone = true;
     left.updated_at = right.updated_at = new Date().toISOString();
     this.matches.write(this.matchesCache);
-    this.rebuild(ratingMode, priorStd);
+    this.rebuild(ratingMode, priorStd, groupPriorStd);
     return {
       undone_match_id: match.match_id,
       left: leftChange(),
@@ -842,10 +1026,10 @@ export class ArenaStore {
     };
   }
 
-  recompute(mode?: ArenaRatingMode, priorStd?: number) {
+  recompute(mode?: ArenaRatingMode, priorStd?: number, groupPriorStd?: number | null) {
     using _lock = this.lock();
     const start = performance.now();
-    const result = this.rebuild(mode, priorStd);
+    const result = this.rebuild(mode, priorStd, groupPriorStd);
     return {
       ...result,
       mode: this.ratingMode,
@@ -857,12 +1041,18 @@ export class ArenaStore {
   upsertItems(
     incoming: ArenaInput[],
     ratingMode?: ArenaRatingMode,
-    options: boolean | { insertOnly?: boolean; overwrite?: boolean; priorStd?: number } = {},
+    options: boolean | {
+      insertOnly?: boolean;
+      overwrite?: boolean;
+      priorStd?: number;
+      groupPriorStd?: number | null;
+    } = {},
   ) {
     using _lock = this.lock();
-    const { insertOnly, overwrite, priorStd } = typeof options === "boolean"
+    const { insertOnly, overwrite, priorStd, groupPriorStd } = typeof options === "boolean"
       ? { insertOnly: options }
       : options;
+    if (groupPriorStd !== undefined) validateGroupPrior(groupPriorStd);
     const updated_at = new Date().toISOString();
     let added = 0, updated = 0, skipped = 0;
     for (const row of incoming) {
@@ -896,7 +1086,7 @@ export class ArenaStore {
         added++;
       }
     }
-    if (added || updated) this.rebuild(ratingMode, priorStd);
+    if (added || updated) this.rebuild(ratingMode, priorStd, groupPriorStd);
     return { added, updated, skipped, items: this.itemsCache.length };
   }
 

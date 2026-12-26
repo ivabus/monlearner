@@ -45,7 +45,7 @@ from model import (
     pick_device,
 )
 from monembeddb import compatible_signature, fetch_embeddings
-from ridge import ridge_parameters, select_ridge
+from ridge import DEFAULT_ALPHAS
 from training_pool import DEFAULT_MPS_TRAINING_WORKERS, parallel_training, training_workers
 
 
@@ -209,53 +209,90 @@ def benchmark_xy(ratings, embeddings, *, configs=None, folds=train.OOF_FOLD_COUN
                     (embeddings.float(), targets), train.evaluate_xy_fold, options, metrics)
 
 
-def arena_reference(items, matches):
+def arena_reference(items, matches, *, group_prior_std=arena_data.BT_GROUP_PRIOR_STD):
     # BT-MAP warm-starts from elo. Only the pre-vote prior can enter a training split.
     priors = [replace(row, elo=row.init_elo) for row in items]
     keys = {row.md5 for row in priors}
     local = [m for m in matches if not m.undone and m.left_md5 in keys and m.right_md5 in keys]
-    rated, scale = arena_data.recompute_arena_ratings(priors, local)
+    rated, scale = arena_data.recompute_arena_ratings(priors, local, group_prior_std=group_prior_std)
     return rated, local, scale
 
 
-def arena_partition(items, matches, indices):
-    rated, _, scale = arena_reference((items[i] for i in indices), matches)
+def arena_partition(items, matches, indices, groups=None, *, group_prior_std=arena_data.BT_GROUP_PRIOR_STD):
+    rated, _, scale = arena_reference((items[i] for i in indices), matches, group_prior_std=group_prior_std)
     targets = torch.tensor([row.score for row in rated], dtype=torch.float32)
-    weights = reg.arena_sample_weights(torch.tensor([row.matches for row in rated]))
+    counts = torch.tensor([row.matches for row in rated])
+    if groups is None:
+        groups = train.rating_groups(rated)
+    weights = reg.suppress_unplayed_group_clones(reg.arena_sample_weights(counts), counts, groups)
     return targets, weights, scale
 
 
-def arena_fold_data(items, matches, folds, number, seed, tune):
+def arena_fold_data(items, matches, folds, number, seed, tune, group_of=None, *,
+                    group_prior_std=arena_data.BT_GROUP_PRIOR_STD):
     groups = list(chain.from_iterable(folds[:number] + folds[number + 1:]))
     indices = list(chain.from_iterable(groups))
-    local_groups = []
-    offset = 0
-    for group in groups:
-        local_groups.append(list(range(offset, offset + len(group))))
-        offset += len(group)
-    outer = arena_partition(items, matches, indices)
+    if group_of is None:
+        group_of = reg.phash_group_ids(groups, len(items))
+    local_groups = reg.subset_phash_groups(group_of, indices)
+    outer = arena_partition(items, matches, indices, local_groups, group_prior_std=group_prior_std)
     inner = None
     if tune and len(local_groups) > 1:
         train_ids, valid_ids = train.split_groups(local_groups, .2, seed)
-        inner = train_ids, valid_ids, arena_partition(items, matches, [indices[i] for i in train_ids])
+        train_indices = [indices[i] for i in train_ids]
+        train_groups = reg.subset_phash_groups(group_of, train_indices)
+        inner = train_ids, valid_ids, arena_partition(
+            items, matches, train_indices, train_groups, group_prior_std=group_prior_std,
+        )
     return indices, local_groups, outer, inner
 
 
-def ridge_scores(inputs, ratings, targets, validation, visual, inner):
+def _weighted_ridge_predictions(x, y, weights, validation, alphas):
+    """Fit one scalar head per alpha on layer-normalized features, with an unpenalized intercept."""
+    w = weights.double().clamp_min(0)
+    keep = w > 0
+    if not keep.any():
+        return x.new_full((len(validation), len(alphas)), normalize(0.0))
+    x, y, w = x[keep], y[keep], w[keep]
+    w = w / w.mean()
+    mean_x = w @ x / w.sum()
+    mean_y = w @ y / w.sum()
+    # Apply row weights after layer normalization and weighted centering.
+    root = w.sqrt()
+    x = (x - mean_x) * root[:, None]
+    y = (y - mean_y) * root
+
+    # Match ridge_parameters' dimension-scaled penalty and solve the smaller system.
+    dim = x.shape[1]
+    dual = len(x) < dim
+    gram, rhs = (x @ x.T, y) if dual else (x.T @ x, x.T @ y)
+    identity = torch.eye(len(gram), dtype=x.dtype, device=x.device)
+    solutions = torch.stack([torch.linalg.solve(gram + alpha * dim * identity, rhs) for alpha in alphas], dim=1)
+    coefficients = x.T @ solutions if dual else solutions
+    return ((validation - mean_x) @ coefficients + mean_y).clamp(0, 1)
+
+
+def ridge_scores(inputs, ratings, targets, validation, visual, inner, *, weights):
     def features(x, codes):
-        return torch.cat((x, F.one_hot(codes, len(RATINGS)).to(x.dtype)), dim=1)
+        rows = torch.cat((x, F.one_hot(codes, len(RATINGS)).to(x.dtype)), dim=1)
+        return F.layer_norm(rows.double(), (rows.shape[1],))
 
     x = features(inputs, ratings)
-    y = normalize(targets[:, None])
+    y = normalize(targets.double())
     if inner is None:
-        alphas, _ = select_ridge(x, y, x, y)
+        fit = valid = slice(None)
+        local_targets, local_weights = targets, weights
     else:
-        fit, valid, (local_targets, _, _) = inner
-        alphas, _ = select_ridge(x[fit], normalize(local_targets[:, None]), x[valid], y[valid])
-    weights, biases = ridge_parameters(x, y, alphas)
-    held_out = features(validation, visual)
-    scores = F.linear(F.layer_norm(held_out.double(), (x.shape[1],)), weights[0], biases[0])
-    return denormalize(scores.clamp(0, 1)).flatten().float()
+        fit, valid, (local_targets, local_weights, _) = inner
+    valid_weights = weights[valid].double().clamp_min(0)
+    keep = valid_weights > 0
+    candidates = _weighted_ridge_predictions(
+        x[fit], normalize(local_targets.double()), local_weights, x[valid][keep], DEFAULT_ALPHAS,
+    )
+    errors = (candidates - y[valid][keep, None]).abs()
+    alpha = DEFAULT_ALPHAS[(valid_weights[keep] @ errors).argmin().item()]
+    scores = _weighted_ridge_predictions(x, y, weights, features(validation, visual), (alpha,))
+    return denormalize(scores[:, 0]).float()
 
 
 def evaluate_regressor_fold(data, folds, number, args, device):
@@ -271,7 +308,8 @@ def evaluate_regressor_fold(data, folds, number, args, device):
         return inner[2]
 
     if spec is None:
-        scores = ridge_scores(inputs[indices], ratings[indices], targets, inputs[valid], visual[valid], inner)
+        scores = ridge_scores(inputs[indices], ratings[indices], targets, inputs[valid], visual[valid], inner,
+                              weights=weights)
     else:
         model, _ = reg.fit_regressor_ensemble(
             inputs[indices], ratings[indices], targets, inputs.shape[1] - 2, spec.widths, epochs, seed,
@@ -285,7 +323,8 @@ def evaluate_regressor_fold(data, folds, number, args, device):
 
 
 def benchmark_regressor(items, matches, inputs, *, visual_ratings=None, configs=None, folds=train.OOF_FOLD_COUNT,
-                        seed=42, epochs=None, device="cpu", mps_workers=DEFAULT_MPS_TRAINING_WORKERS):
+                        seed=42, epochs=None, device="cpu", mps_workers=DEFAULT_MPS_TRAINING_WORKERS,
+                        group_prior_std=arena_data.BT_GROUP_PRIOR_STD):
     """Evaluate Arena items aligned with import_features (embeddings plus signed X/Y)."""
     partitions = benchmark_folds(items, folds, seed)
     if len(inputs) != len(items) or len({item.md5 for item in items}) != len(items):
@@ -298,7 +337,11 @@ def benchmark_regressor(items, matches, inputs, *, visual_ratings=None, configs=
     visual = ratings if visual_ratings is None else visual_ratings
     # Share identical labels across candidates. Development targets and counts stay out of the worker snapshot.
     tune = epochs is None or configs is None or "reg-ridge" in configs
-    splits = [arena_fold_data(items, matches, partitions, i, seed, tune) for i in range(len(partitions))]
+    group_of = reg.phash_group_ids(chain.from_iterable(partitions), len(items))
+    splits = [
+        arena_fold_data(items, matches, partitions, i, seed, tune, group_of, group_prior_std=group_prior_std)
+        for i in range(len(partitions))
+    ]
     data = inputs.float(), ratings, visual, reg.training_pairs(items, matches), splits
 
     def metrics(predictions):
@@ -412,12 +455,16 @@ def read_arena(directory, dataset=None):
             raise ValueError(f"Missing Arena input: {items_path}")
         items = arena_data.read_arena_items(items_path)
         matches = arena_data.read_arena_matches(matches_path)
+        meta = arena_data.read_arena_meta(directory / arena_data.ARENA_META_FILENAME) or {}
+        group_prior_std = meta.get("group_prior_std", arena_data.BT_GROUP_PRIOR_STD)
         samples = arena_data.read_arena_validation(directory / arena_data.ARENA_VALIDATION_FILENAME)
     tagged = reg.arena_validation_images(directory, dataset, samples=samples)
     training, _, _ = split_import_datasets([reg.arena_import_row(item) for item in items], [], tagged)
     keep = {row.md5 for row in training}
-    rated, local, _ = arena_reference((item for item in items if item.md5 in keep), matches)
-    return rated, local
+    rated, local, _ = arena_reference(
+        (item for item in items if item.md5 in keep), matches, group_prior_std=group_prior_std,
+    )
+    return rated, local, group_prior_std
 
 
 def format_markdown(rows):
@@ -494,12 +541,13 @@ def main(argv=None):
                 if backbone not in FUSION_PRESETS or size != FUSION_PRESETS[backbone].image_size:
                     raise ValueError("Arena requires a fusion X/Y checkpoint.")
                 encoder = cache_encoder(backbone, device, checkpoint)
-                pool, matches = read_arena(args.arena_dir, args.dataset)
+                pool, matches, group_prior_std = read_arena(args.arena_dir, args.dataset)
                 items, embeddings = load_embeddings(pool, encoder, args)
                 if len(items) != len(pool):
-                    items, matches, _ = arena_reference(items, matches)
+                    items, matches, _ = arena_reference(items, matches, group_prior_std=group_prior_std)
                 inputs, visual = regressor_inputs(items, embeddings, encoder, checkpoint, args.rating_checkpoint)
-                rows = benchmark_regressor(items, matches, inputs, visual_ratings=visual, configs=configs, **options)
+                rows = benchmark_regressor(items, matches, inputs, visual_ratings=visual, configs=configs,
+                                           group_prior_std=group_prior_std, **options)
             print("\n" + format_markdown(rows) + "\n", flush=True)
             results.extend(rows)
         if args.output_csv:

@@ -272,7 +272,11 @@ function ratingOptions(body: Record<string, unknown>, vote = false) {
   const ratingMode = mode === undefined ? undefined : choice(mode, RATING_MODES, "rating_mode");
   const priorStd = body.prior_std;
   if (priorStd !== undefined) validatePrior(priorStd);
-  return { ratingMode, priorStd };
+  const groupPriorStd = body.group_prior_std;
+  if (groupPriorStd !== undefined && groupPriorStd !== null && groupPriorStd !== 0) {
+    validatePrior(groupPriorStd);
+  }
+  return { ratingMode, priorStd, groupPriorStd };
 }
 
 function optionalId(value: unknown) {
@@ -591,12 +595,12 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
   });
   router.post("/api/arena/undo", async ({ request }) => {
     const body = await readJson(request);
-    const { ratingMode, priorStd } = ratingOptions(body);
-    return json(store.undoLastVote(ratingMode, priorStd, optionalId(body.expected_match_id)));
+    const { ratingMode, priorStd, groupPriorStd } = ratingOptions(body);
+    return json(store.undoLastVote(ratingMode, priorStd, optionalId(body.expected_match_id), groupPriorStd));
   });
   router.post("/api/arena/recompute", async ({ request }) => {
-    const { ratingMode, priorStd } = ratingOptions(await readJson(request));
-    return json(store.recompute(ratingMode, priorStd));
+    const { ratingMode, priorStd, groupPriorStd } = ratingOptions(await readJson(request));
+    return json(store.recompute(ratingMode, priorStd, groupPriorStd));
   });
   router.get("/api/arena/leaderboard", ({ url }) => {
     const params = url.searchParams;
@@ -619,7 +623,7 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
   });
   router.post("/api/arena/ingest", async ({ request }) => {
     const body = await readJson(request);
-    const { ratingMode, priorStd } = ratingOptions(body);
+    const { ratingMode, priorStd, groupPriorStd } = ratingOptions(body);
     if (body.overwrite !== undefined && typeof body.overwrite !== "boolean") {
       throw new HttpError(400, "Проверьте поле overwrite.");
     }
@@ -634,6 +638,7 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
       insertOnly: body.from === "inbox",
       overwrite: body.overwrite === true,
       priorStd,
+      groupPriorStd,
     }));
   });
   router.get("/api/arena/bootstrap", () => json(job.state));
