@@ -1,5 +1,5 @@
 import { request } from "./api.js";
-import type { ExplainResult, InferenceResult } from "./contracts.js";
+import type { ExplainResult, InferenceHead, InferenceResult, PatchHeatmapResult } from "./contracts.js";
 import { errorMessage, get } from "./dom.js";
 import { setupInspector } from "./inference-inspector.js";
 import { onSfwChange, renderCheckpoint } from "./ui.js";
@@ -22,11 +22,191 @@ const importError = get("inference-import-error");
 const explanation = get("inference-explain", "details");
 const explanationStatus = get("inference-explain-status");
 const neighbors = get("inference-neighbors");
+const heatmapHead = get("heatmap-head", "select");
 let explainMd5: string | null = null;
 let explainRequest: AbortController | null = null;
 const inspect = setupInspector();
+const resetHeatmap = setupHeatmap(heatmapHead);
 let busy = false;
-let galleryRequest: AbortController | null = null;
+let predictionRequest: AbortController | null = null;
+let predictionToken = 0;
+
+type HeatmapSource = { result: InferenceResult; file?: File };
+
+function fileData(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(",", 2)[1]);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
+
+// Sample patch centres inside the crop. Interpolating signed values before choosing
+// a colour keeps zero crossings transparent even between strong opposite signs.
+function patchSamples(start: number, end: number, count: number) {
+  const first = Math.floor(start * count);
+  const last = Math.ceil(end * count) - 1;
+  // Rasterize once at 16 samples per patch, then scale the canvas with the preview.
+  const length = Math.max(1, Math.round((end - start) * count * 16));
+  return Array.from({ length }, (_, i) => {
+    const position = (start + (i + .5) / length * (end - start)) * count - .5;
+    const clamped = Math.min(last, Math.max(first, position));
+    const low = Math.floor(clamped);
+    return { low, high: Math.min(last, low + 1), weight: clamped - low };
+  });
+}
+
+function paintHeatmap(canvas: HTMLCanvasElement, result: PatchHeatmapResult, values: number[]) {
+  const { grid_cols: cols, grid_rows: rows, content_box: [x0, y0, x1, y1] } = result;
+  const columns = patchSamples(x0, x1, cols);
+  const lines = patchSamples(y0, y1, rows);
+  canvas.width = columns.length;
+  canvas.height = lines.length;
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("Не удалось отобразить карту влияния.");
+  const pixels = context.createImageData(canvas.width, canvas.height);
+  let offset = 0;
+  for (const y of lines) {
+    const top = y.low * cols, bottom = y.high * cols;
+    for (const x of columns) {
+      const a = values[top + x.low] * (1 - x.weight) + values[top + x.high] * x.weight;
+      const b = values[bottom + x.low] * (1 - x.weight) + values[bottom + x.high] * x.weight;
+      const value = a * (1 - y.weight) + b * y.weight;
+      pixels.data[offset++] = value > 0 ? 16 : 255;
+      pixels.data[offset++] = value > 0 ? 232 : 56;
+      pixels.data[offset++] = value > 0 ? 120 : 72;
+      pixels.data[offset++] = Math.abs(value) * 255;
+    }
+  }
+  context.putImageData(pixels, 0, 0);
+}
+
+function setupHeatmap(head: HTMLSelectElement) {
+  const canvas = get("inference-heatmap", "canvas");
+  const layer = get("heatmap-layer", "select");
+  const opacity = get("heatmap-opacity", "input");
+  const feedback = get("heatmap-status");
+  const legend = get("heatmap-legend");
+  let source: HeatmapSource | null = null;
+  let data: Promise<string> | null = null;
+  let active: PatchHeatmapResult | null = null;
+  let controller = new AbortController();
+  // Scope completed and in-flight requests to the current image and SFW mode.
+  const cache = new Map<string, Promise<PatchHeatmapResult>>();
+
+  function align() {
+    const { naturalWidth, naturalHeight } = preview;
+    if (!active || !preview.complete || !naturalWidth || !naturalHeight) {
+      canvas.hidden = true;
+      return;
+    }
+    const { width, height } = preview.getBoundingClientRect();
+    const scale = Math.min(width / naturalWidth, height / naturalHeight);
+    canvas.style.width = `${naturalWidth * scale}px`;
+    canvas.style.height = `${naturalHeight * scale}px`;
+    canvas.hidden = !scale;
+  }
+
+  function draw() {
+    if (!active) return;
+    const key = layer.value === "dino" || layer.value === "siglip" ? layer.value : "combined";
+    paintHeatmap(canvas, active, active[key] ?? active.combined);
+    align();
+  }
+
+  function updateOpacity() {
+    canvas.style.opacity = opacity.value;
+    const value = percent.format(opacity.valueAsNumber);
+    get("heatmap-opacity-value").textContent = value;
+    opacity.setAttribute("aria-valuetext", value);
+  }
+
+  async function load({ result: prediction, file }: HeatmapSource, target: InferenceHead, revision: string, signal: AbortSignal) {
+    const { md5, gallery, image_id } = prediction;
+    const payload = file ? { data: await (data ??= fileData(file)) } : { md5, gallery, image_id };
+    signal.throwIfAborted();
+    const response = await request("/api/inference/heatmap", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...payload, head: target, expected_revision: revision }), signal,
+    });
+    const result: PatchHeatmapResult = await response.json();
+    if (!result.available) throw new Error(result.problem || "Карта влияния недоступна.");
+    if (result.model_revision != null && result.model_revision !== revision) {
+      throw new Error(result.problem || "Версия модели изменилась. Рассчитайте прогноз заново.");
+    }
+    const { grid_rows: rows, grid_cols: cols, content_box: [x0, y0, x1, y1] } = result;
+    if (result.head !== target || !Number.isInteger(rows) || !Number.isInteger(cols) ||
+        rows < 1 || cols < 1 || result.combined.length !== rows * cols ||
+        !(0 <= x0 && x0 < x1 && x1 <= 1 && 0 <= y0 && y0 < y1 && y1 <= 1)) {
+      throw new Error("Сервер вернул некорректную карту влияния.");
+    }
+    return result;
+  }
+
+  async function selectHead() {
+    active = null;
+    canvas.hidden = legend.hidden = layer.disabled = opacity.disabled = true;
+    feedback.dataset.error = "false";
+    feedback.textContent = "";
+    const target = head.value;
+    if (!source || (target !== "x" && target !== "y" && target !== "import")) return;
+    const revision = target === "import" ? source.result.recommendation?.revision : source.result.model_revision;
+    if (!revision) {
+      feedback.dataset.error = "true";
+      feedback.textContent = "Нет прогноза для этой модели. Карта влияния недоступна.";
+      return;
+    }
+    const cacheKey = `${target}:${revision}`;
+    const { signal } = controller;
+    feedback.textContent = "Рассчитываю карту влияния…";
+    try {
+      const pending = cache.get(cacheKey) ?? load(source, target, revision, signal);
+      cache.set(cacheKey, pending);
+      const result = await pending;
+      if (signal.aborted || head.value !== target) return;
+      for (const option of layer.options) {
+        const key = option.value;
+        if (key === "dino" || key === "siglip") option.disabled = result[key]?.length !== result.combined.length;
+      }
+      if (layer.selectedOptions[0].disabled) layer.value = "combined";
+      active = result;
+      draw();
+      legend.hidden = layer.disabled = opacity.disabled = false;
+      feedback.textContent = [
+        `${result.grid_cols}×${result.grid_rows}`,
+        `DINOv3 ${percent.format(result.dino_share)}`,
+        `SigLIP 2 ${percent.format(result.siglip_share)}`,
+      ].join(" · ");
+    } catch (error) {
+      if (signal.aborted) return;
+      cache.delete(cacheKey);
+      if (head.value !== target) return;
+      active = null;
+      feedback.dataset.error = "true";
+      feedback.textContent = errorMessage(error);
+    }
+  }
+
+  preview.addEventListener("load", align);
+  new ResizeObserver(align).observe(preview);
+  head.addEventListener("change", selectHead);
+  layer.addEventListener("change", draw);
+  opacity.addEventListener("input", updateOpacity);
+  updateOpacity();
+
+  return (next: HeatmapSource | null = source) => {
+    controller.abort();
+    controller = new AbortController();
+    cache.clear();
+    data = null;
+    source = next;
+    head.disabled = !source;
+    head.value = "off";
+    canvas.width = 0;
+    void selectHead();
+  };
+}
 
 function recommendationText(recommendation: NonNullable<InferenceResult["recommendation"]>) {
   const { mode, category, calibrated, threshold } = recommendation;
@@ -112,7 +292,8 @@ explanation.addEventListener("toggle", async () => {
   }
 });
 
-function render(result: InferenceResult | null) {
+function render(result: InferenceResult | null, file?: File) {
+  resetHeatmap(result ? { result, file } : null);
   resetExplanation(result?.md5 ?? null);
   if (result) preview.src = `data:image/jpeg;base64,${result.preview}`;
   else preview.removeAttribute("src");
@@ -128,8 +309,11 @@ function render(result: InferenceResult | null) {
     const output = get(id);
     output.textContent = output.title = value ?? "";
   }
+  const axes = Array.isArray(result?.axes) ? { x: result.axes[0], y: result.axes[1] } : result?.axes;
   for (const axis of ["x", "y"] as const) {
-    get(`inference-label-${axis}`).textContent = result?.axes[axis] ?? axis.toUpperCase();
+    const name = axes?.[axis];
+    if (name) heatmapHead.querySelector(`option[value="${axis}"]`)!.textContent = `${axis.toUpperCase()} · ${name}`;
+    get(`inference-label-${axis}`).textContent = name ?? axis.toUpperCase();
     get(`inference-${axis}`).textContent = result ? score.format(result[axis]).replace("-", "−") : "—";
   }
   const recommendation = result?.recommendation;
@@ -164,8 +348,9 @@ function setBusy(value: boolean) {
 
 async function predict(file?: File) {
   if (busy) return;
-  const controller = file ? null : new AbortController();
-  galleryRequest = controller;
+  const token = ++predictionToken;
+  predictionRequest = new AbortController();
+  const { signal } = predictionRequest;
   setBusy(true);
   status.textContent = file ? "Загружаю файл и рассчитываю прогноз…" : "Рассчитываю прогноз…";
   status.dataset.error = "false";
@@ -174,39 +359,47 @@ async function predict(file?: File) {
   try {
     const response = file
       ? await request(`/api/inference/file?${new URLSearchParams({ name: file.name })}`, {
-        method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: file,
+        method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: file, signal,
       })
       : await request("/api/inference", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query: input.value }), signal: controller?.signal,
+        body: JSON.stringify({ query: input.value }), signal,
       });
     const result: InferenceResult = await response.json();
-    if (controller?.signal.aborted) return;
-    render(result);
+    if (token !== predictionToken) return;
+    render(result, file);
     inspect(result);
     status.textContent = "Прогноз готов.";
   } catch (error) {
-    if (controller?.signal.aborted) return;
-    galleryRequest = null;
+    if (token !== predictionToken) return;
     render(null);
     inspect(null);
     status.dataset.error = "true";
     status.textContent = errorMessage(error);
   } finally {
-    if (!controller?.signal.aborted) setBusy(false);
+    if (token === predictionToken) {
+      predictionRequest = null;
+      setBusy(false);
+    }
   }
 }
 
 onSfwChange(sfw => {
-  resetExplanation(explainMd5);
-  if (!sfw || !galleryRequest) return;
-  galleryRequest.abort();
-  galleryRequest = null;
+  predictionToken++;
+  predictionRequest?.abort();
+  predictionRequest = null;
+  if (sfw || busy) {
+    render(null);
+    inspect(null);
+  } else {
+    resetHeatmap();
+    resetExplanation(explainMd5);
+  }
   setBusy(false);
-  render(null);
-  inspect(null);
   status.dataset.error = "false";
-  status.textContent = "Режим SFW включён — нажмите «Рассчитать», чтобы загрузить general-изображение.";
+  status.textContent = sfw
+    ? "Режим SFW включён — нажмите «Рассчитать», чтобы загрузить general-изображение."
+    : "Режим SFW выключен.";
 });
 
 get("inference-search", "form").addEventListener("submit", event => {

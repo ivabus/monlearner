@@ -37,6 +37,7 @@ type TrainingOptions = {
   playedWeight?: number;
   unplayedWeight?: number;
   batchSize?: number;
+  noOof?: boolean;
   externalEmbeddings?: boolean;
 };
 
@@ -82,8 +83,12 @@ export function trainingHyperparameters(body: Record<string, unknown>, kind: Mod
     throw new HttpError(400, "Размер батча должен быть положительным целым числом.");
   }
   if (body.no_age_decay !== undefined) throw new HttpError(400, "Параметр no_age_decay не поддерживается.");
+  if (body.no_oof !== undefined && (kind !== "import" || typeof body.no_oof !== "boolean")) {
+    throw new HttpError(400, "Поле no_oof доступно только для импорта и должно быть логическим значением.");
+  }
   return {
     learningRate,
+    noOof: body.no_oof,
     pairwiseWeight: readImportNumber("pairwise_weight", "Вес парного BT"),
     dropout,
     playedWeight: readImportNumber("played_weight", "Вес сыгравших"),
@@ -104,6 +109,7 @@ export function importTrainingArgs(arenaDir: string, options: TrainingOptions) {
   if (playedWeight !== undefined) args.push("--played-weight", String(playedWeight));
   if (unplayedWeight !== undefined) args.push("--unplayed-weight", String(unplayedWeight));
   if (batchSize !== undefined) args.push("--batch-size", String(batchSize));
+  if (options.noOof) args.push("--no-oof");
   if (offline) {
     args.push("--offline");
     if (dataset && exists(dataset)) args.push("--dataset", dataset);
@@ -619,6 +625,8 @@ export function registerRuntime(
       supports_played_weight: kind === "import",
       supports_unplayed_weight: kind === "import",
       supports_batch_size: kind === "import",
+      supports_no_oof: kind === "import",
+      metrics: model?.metrics ?? null,
       data: kind === "xy" ? [store.csvPath] : [join(settings.arenaDir, "arena-items.csv"), "Галереи default и streaming"],
       output: trainingOutput(kind === "xy" ? settings.checkpoint : settings.importCheckpoint),
       trained_available: exists(trainingOutput(kind === "xy" ? settings.checkpoint : settings.importCheckpoint)),
@@ -631,10 +639,11 @@ export function registerRuntime(
   }
 
   for (
-    const [path, kind] of [["/api/training", "xy"], [
-      "/api/map/import/training",
-      "import",
-    ]] as const
+    const [path, kind] of [
+      ["/api/training", "xy"],
+      ["/api/training/import", "import"],
+      ["/api/map/import/training", "import"],
+    ] as const
   ) {
     router.get(path, (context) => training(context, kind));
     router.post(path, (context) => training(context, kind));

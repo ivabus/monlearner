@@ -5,13 +5,16 @@ import {
   HttpError,
   identity,
   json,
+  MAX_BYTES,
+  object,
   readBytes,
   readJson,
+  requireJson,
   type Point,
   type Router,
 } from "./http.ts";
 import { base64, type Inference, type ModelInfo, type ModelInput, type ModelKind } from "./inference.ts";
-import { generalMatches } from "./maps.ts";
+import { generalMatches, guardSfwRoutes, routerSfw } from "./maps.ts";
 import { type ImageRow, type Monbooru, searchQuery } from "./monbooru.ts";
 import { importCategory } from "./predict.ts";
 import { assertSfwAllowed, isGeneralRating, type SfwState } from "./sfw.ts";
@@ -19,6 +22,53 @@ import { exists } from "./storage.ts";
 
 const MD5 = /^(?:(?:md5|hash):\s*)?("?)([a-f0-9]{32})\1$/i;
 const IMAGE_ID = /^(?:id:\s*)?([1-9]\d{0,18})$/i;
+
+function imageDigests(bytes: Uint8Array) {
+  return { md5: digest(bytes), sha256: digest(bytes, "sha256") };
+}
+
+function verifyGalleryOriginal(bytes: Uint8Array, row: ImageRow, expectedMd5?: string) {
+  const hashes = imageDigests(bytes);
+  if (
+    (expectedMd5 && hashes.md5 !== expectedMd5) ||
+    (row.md5 && hashes.md5 !== row.md5.toLowerCase()) ||
+    (row.sha256 && hashes.sha256 !== row.sha256.toLowerCase())
+  ) {
+    throw new HttpError(409, "Хеш оригинала отличается от записи в Monbooru.");
+  }
+  return hashes;
+}
+
+async function verifyGeneralUpload(
+  source: Monbooru,
+  { md5, sha256 }: ReturnType<typeof imageDigests>,
+  signal: AbortSignal,
+) {
+  if (source.config.token) {
+    try {
+      const rows = await generalMatches(source, [md5], signal);
+      if (rows.some(row => row.md5?.toLowerCase() === md5 &&
+        (!row.sha256 || row.sha256.toLowerCase() === sha256))) return;
+    } catch {
+      signal.throwIfAborted();
+      // An unavailable gallery cannot establish a general rating.
+    }
+  }
+  throw new HttpError(403, "В режиме SFW локальная загрузка разрешена только для проверенных general-изображений");
+}
+
+// A local image can exceed the standard 1 MiB JSON limit. Allow the same
+// decoded file size as /api/inference/file, plus base64 and JSON overhead.
+async function heatmapBody(request: Request) {
+  requireJson(request);
+  const bytes = await readBytes(request, 4 * Math.ceil(MAX_BYTES / 3) + 4096);
+  try {
+    return object(JSON.parse(new TextDecoder().decode(bytes)));
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+    throw new HttpError(400, "Некорректный JSON.");
+  }
+}
 
 export function registerModels(
   router: Router,
@@ -28,9 +78,12 @@ export function registerModels(
   sfw?: SfwState,
   candidates?: Record<ModelKind, string>,
 ) {
+  if (sfw) routerSfw.set(router, sfw);
+  const guard = guardSfwRoutes(() => sfw?.enabled() ?? source().sfw, () => sfw?.version() ?? 0);
+
   async function predictImage(
     bytes: Uint8Array,
-    image: { md5: string; sha256: string; name: string; page: string | null },
+    image: { md5: string; sha256: string; name: string; page: string | null; gallery?: string; image_id?: string },
     xy: ModelInfo,
     recommender: ModelInfo | null,
     signal: AbortSignal,
@@ -91,6 +144,8 @@ export function registerModels(
     return json({
       ...point,
       md5,
+      gallery: image.gallery,
+      image_id: image.image_id,
       preview,
       name,
       page,
@@ -189,6 +244,57 @@ export function registerModels(
     });
   });
   router.get("/api/inference/metrics", () => json(model.metrics()));
+  router.post("/api/inference/heatmap", guard(async ({ request }, startedSfw, checkSfw) => {
+    const { head = "x", data, gallery, image_id, md5, expected_revision } = await heatmapBody(request);
+    checkSfw();
+    if (head !== "x" && head !== "y" && head !== "import") {
+      throw new HttpError(400, "Выберите модель X, Y или импорта.");
+    }
+    if (expected_revision !== undefined && typeof expected_revision !== "string") {
+      throw new HttpError(400, "Некорректная версия модели.");
+    }
+    const { signal } = request;
+    const monbooru = source();
+    if (data !== undefined) {
+      if (gallery !== undefined || image_id !== undefined || md5 !== undefined ||
+        typeof data !== "string" || data.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) {
+        throw new HttpError(400, "Передайте изображение в формате base64 без идентификаторов галереи.");
+      }
+      const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+      if (data.length / 4 * 3 - padding > MAX_BYTES) {
+        throw new HttpError(413, "Файл изображения превышает допустимый размер.");
+      }
+      // Verify the actual upload, never a caller-provided rating or hash.
+      if (startedSfw) {
+        await verifyGeneralUpload(monbooru, imageDigests(Uint8Array.fromBase64(data)), signal);
+        checkSfw();
+      }
+      return json(await model.patchHeatmap({ head, data, expected_revision }, { signal }));
+    }
+
+    const hash = checksum(md5);
+    let name = gallery === undefined ? undefined : boundedText(gallery, 256, "Галерея");
+    let id = image_id === undefined ? undefined : identity(image_id, hash).image_id;
+    if (name === "") throw new HttpError(400, "Укажите непустое имя галереи.");
+    // original() uses a direct lookup only when both selectors are present.
+    if (!!name !== !!id) {
+      const rows = startedSfw ? await generalMatches(monbooru, [hash], signal)
+        : await monbooru.matches([hash], "md5", "", signal);
+      checkSfw();
+      const match = rows.find(row => !row.is_missing && row.md5?.toLowerCase() === hash &&
+        (!name || monbooru.galleryFor(row) === name) && (!id || String(row.id) === id));
+      if (!match) throw new HttpError(404, "Изображение не найдено в галерее.");
+      assertSfwAllowed(isGeneralRating(match), startedSfw);
+      name = monbooru.galleryFor(match);
+      id = identity(match.id, hash).image_id;
+    }
+    const file = await monbooru.original(hash, name, id, signal);
+    checkSfw();
+    verifyGalleryOriginal(file.bytes, file.row, hash);
+    const general = !file.row.is_missing && isGeneralRating(file.row) && !!(file.row.md5 || file.row.sha256);
+    assertSfwAllowed(general, startedSfw);
+    return json(await model.patchHeatmap({ head, data: base64(file.bytes), expected_revision }, { signal }));
+  }));
   router.get("/api/inference/weights", async ({ request }) => {
     return json(await model.weights({ signal: request.signal }));
   });
@@ -246,22 +352,15 @@ export function registerModels(
       assertSfwAllowed(isGeneralRating(row), isSfw());
       bytes = (await monbooru.file(row, false, signal)).bytes;
     }
-    const actual = digest(bytes), sha256 = digest(bytes, "sha256");
-    if (
-      row.md5 && actual !== row.md5.toLowerCase() ||
-      row.sha256 && sha256 !== row.sha256.toLowerCase()
-    ) {
-      throw new HttpError(
-        409,
-        "Хеш оригинала отличается от записи в Monbooru.",
-      );
-    }
+    const { md5: actual, sha256 } = verifyGalleryOriginal(bytes, row, md5);
     assertSfwAllowed(isGeneralRating(row), isSfw());
     const response = await predictImage(
       bytes,
       {
         md5: actual,
         sha256,
+        gallery: monbooru.galleryFor(row) || undefined,
+        image_id: String(row.id),
         name: `${monbooru.galleryFor(row) || "monbooru"} #${row.id}`,
         page: `${monbooru.endpoint}/i/${sha256}`,
       },
@@ -272,20 +371,26 @@ export function registerModels(
     assertSfwAllowed(isGeneralRating(row), isSfw());
     return response;
   });
-  router.post("/api/inference/file", async ({ request, url }) => {
+  router.post("/api/inference/file", guard(async ({ request, url }, startedSfw, checkSfw) => {
     if (request.headers.get("content-type") !== "application/octet-stream") {
       throw new HttpError(415, "Ожидается файл изображения.");
     }
     const bytes = await readBytes(request);
+    checkSfw();
     if (!bytes.length) throw new HttpError(400, "Файл изображения пуст.");
+    const hashes = imageDigests(bytes);
+    if (startedSfw) {
+      await verifyGeneralUpload(source(), hashes, request.signal);
+      checkSfw();
+    }
     const { xy, import: recommender } = await model.info();
+    checkSfw();
     if (!xy) throw new HttpError(409, "Чекпойнт модели X/Y отсутствует.");
     const name = url.searchParams.get("name")?.split(/[/\\]/).at(-1)?.trim().slice(0, 255);
     return predictImage(
       bytes,
       {
-        md5: digest(bytes),
-        sha256: digest(bytes, "sha256"),
+        ...hashes,
         name: name || "Локальное изображение",
         page: null,
       },
@@ -293,5 +398,5 @@ export function registerModels(
       recommender,
       request.signal,
     );
-  });
+  }));
 }

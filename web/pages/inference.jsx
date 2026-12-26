@@ -6,6 +6,43 @@ import {AnnotationControls, AnnotationImagePanel} from '../screens/AnnotationLay
 export const title = 'Инференс · MonLearner';
 export const script = 'inference';
 
+function HeatmapControls() {
+  return (
+    <div className="heatmap-controls" role="group" aria-label="Карта влияния участков изображения">
+      <label>
+        Карта влияния
+        <select id="heatmap-head" data-heatmap-head="" defaultValue="off" disabled>
+          <option value="off">Выкл</option>
+          <option value="x">X · Стиль</option>
+          <option value="y">Y · Картинка</option>
+          <option value="import">Импорт</option>
+        </select>
+      </label>
+      <label>
+        Слой
+        <select id="heatmap-layer" data-heatmap-layer="" defaultValue="combined" disabled>
+          <option value="combined">Суммарно</option>
+          <option value="dino">DINOv3</option>
+          <option value="siglip">SigLIP 2</option>
+        </select>
+      </label>
+      <label className="heatmap-opacity">
+        Непрозрачность
+        <input id="heatmap-opacity" data-heatmap-opacity="" type="range" min="0" max="1" step="0.01"
+               defaultValue="0.55" disabled />
+        <span id="heatmap-opacity-value" aria-hidden="true">55%</span>
+      </label>
+      <div className="heatmap-feedback" data-heatmap-status="" role="status">
+        <span id="heatmap-status" className="status"></span>
+        <span id="heatmap-legend" hidden>
+          <span className="heatmap-positive">Зелёный повышает</span>
+          <span className="heatmap-negative">Красный понижает</span>
+        </span>
+      </div>
+    </div>
+  );
+}
+
 function ModelInspector() {
   return (
     <section className="inference-inspector" id="inference-inspector" aria-labelledby="inspector-title">
@@ -142,7 +179,11 @@ export default function Inference() {
       <div className="inference-workspace">
         <AnnotationImagePanel
           prompt="Выберите файл, перетащите изображение или вставьте его из буфера (Ctrl / ⌘ + V)."
-          preview={<img id="inference-preview" alt="" />} />
+          preview={<>
+            <img id="inference-preview" alt="" />
+            <canvas id="inference-heatmap" className="inference-heatmap" aria-hidden="true" hidden />
+          </>}
+          reference={<HeatmapControls />} />
         <AnnotationControls title="Прогноз модели" titleId="inference-results-title">
           <dl className="inference-scores">
             <div><dt id="inference-label-x">X</dt><dd id="inference-x">—</dd></div>

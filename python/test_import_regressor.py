@@ -21,6 +21,7 @@ if __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import arena_data
+import cli
 from arena_data import ArenaItem, ArenaMatch, recompute_arena_ratings, write_arena_items, write_arena_matches
 from import_model import KIND, RATINGS, ImportImage, build_image_rating, image_rating_model, import_scores
 from import_regressor import (
@@ -302,6 +303,76 @@ class ImportRegressorTest(unittest.TestCase):
 
 
 class RegressionMetricsTest(unittest.TestCase):
+    def test_error_distribution_uncertainty_and_slices(self):
+        scores = torch.tensor([-4., -2., -1., 1., 2., 4.])
+        targets = torch.tensor([-2., -3., 0., 1., -1., 8.])
+        result = regression_metrics(
+            scores[:, None], targets, member_stds=torch.tensor([2., 1., 1., 0., 3., 4.]),
+            matches_counts=torch.tensor([1, 0, 0, 2, 0, 0]),
+            binary_labels=torch.tensor([0, 1, 0, 1, 0, 1]), threshold=0., band=[-1., 1.],
+            ratings=torch.tensor([0, 0, 1, 1, 2, 3]),
+            xy=torch.tensor([[1, 1], [0, 1], [1, 0], [1, 2], [-1, 1], [-1, -1]]),
+        )
+        for key, expected in {
+            "images": 6, "mae": 11 / 6, "rmse": math.sqrt(31 / 6), "median_ae": 1.5, "p90_ae": 3.5,
+            "r2": 1 - 31 / 77.5, "bias": -.5, "score_std": math.sqrt(7), "target_std": math.sqrt(77.5 / 6),
+            "mean_member_std": 11 / 6, "error_uncertainty_corr": 1, "compared_images": 2, "compared_bias": -1.,
+            "specificity": 2 / 3, "positive_rate": .5, "f1": 2 / 3, "uncertain_count": 2, "uncertain_share": 1 / 3,
+            "auto_precision": .5, "auto_recall": .5, "auto_error_rate": .5,
+        }.items():
+            with self.subTest(key=key):
+                self.assertAlmostEqual(result[key], expected)
+        self.assertEqual(set(result["by_rating"]), set(RATINGS[:-1]))
+        self.assertEqual(result["by_rating"]["general"], {
+            "images": 2, "mae": 1.5, "roc_auc": 1., "balanced_accuracy": .5, "precision": 0., "recall": 0.,
+        })
+        self.assertIsNone(result["by_rating"]["questionable"]["roc_auc"])
+        self.assertEqual(result["positive_xy"], {
+            "images": 2, "mae": 1., "roc_auc": 1., "balanced_accuracy": 1., "precision": 1., "recall": 1.,
+        })
+        json.dumps(result, allow_nan=False)
+
+    def test_ranking_ties_and_unknown_labels(self):
+        # Ten certain hits followed by a tie across all three review budgets.
+        scores = torch.tensor([3.] + [2.] * 10 + [1.] * 100)
+        labels = torch.tensor([-1] + [1] * 10 + [0] * 80 + [1] * 20)
+        for order in (torch.arange(len(scores)), torch.arange(len(scores) - 1, -1, -1)):
+            metrics = regression_metrics(scores[order], scores[order], binary_labels=labels[order],
+                                         threshold=2., band=[1., 2.])
+            self.assertAlmostEqual(metrics["positive_rate"], 10 / 110)
+            self.assertEqual(metrics["uncertain_count"], 110)
+            self.assertEqual(metrics["uncertain_share"], 1.)
+            for key in ("auto_precision", "auto_recall", "auto_error_rate"):
+                self.assertIsNone(metrics[key])
+            for k in (20, 50, 100):
+                hits = 10 + (k - 10) * .2
+                self.assertAlmostEqual(metrics["precision_at_k"][str(k)], hits / k)
+                self.assertAlmostEqual(metrics["recall_at_k"][str(k)], hits / 30)
+
+    def test_r2_is_undefined_for_constant_and_nearly_constant_float64_targets(self):
+        targets = torch.full((3,), 0.1, dtype=torch.float64)
+        scores = torch.zeros_like(targets)
+        self.assertIsNone(regression_metrics(scores, targets)["r2"])
+        targets[0] += 1e-8
+        self.assertIsNone(regression_metrics(scores, targets)["r2"])
+
+    def test_degenerate_slices_and_unlabelled_regression_stay_json_safe(self):
+        for n in (0, 1, 3):
+            scores = torch.ones(n)
+            metrics = regression_metrics(scores, scores, member_stds=scores, matches_counts=torch.zeros(n),
+                                         ratings=["explicit"] * n, xy=torch.zeros(n, 2),
+                                         binary_labels=torch.full((n,), -1), threshold=0.)
+            self.assertIsNone(metrics["r2"])
+            self.assertIsNone(metrics["error_uncertainty_corr"])
+            self.assertEqual(metrics["compared_images"], 0)
+            self.assertEqual(metrics["positive_xy"]["images"], 0)
+            self.assertIsNone(metrics["positive_xy"]["mae"])
+            if n:
+                self.assertEqual(metrics["score_std"], 0.)
+                self.assertEqual(metrics["by_rating"]["explicit"]["images"], n)
+                self.assertIsNone(metrics["by_rating"]["explicit"]["precision"])
+            json.dumps(metrics, allow_nan=False)
+
     def test_ranks_and_ties(self):
         x = torch.tensor([1, 1, 2, 3])
         y = torch.tensor([1, 2, 2, 3])
@@ -394,6 +465,109 @@ class ArenaTrainingTest(unittest.TestCase):
         self.assertTrue(use_oof_xy)
         return rows, self.features[[row.image_id for row in rows]], torch.zeros(len(rows), 2)
 
+    def test_no_oof_rejects_options_requiring_oof(self):
+        parser = cli.make_parser()
+        for flag in ("--tune-threshold", "--full-validation"):
+            with self.subTest(flag=flag):
+                args = parser.parse_args(["train-import", "--architecture", "regressor", "--no-oof", flag])
+                with self.assertRaisesRegex(ValueError, f"--no-oof.*{flag}"):
+                    cli.run_import_command(args, {}, "")
+                with self.assertRaisesRegex(ValueError, f"--no-oof.*{flag}"):
+                    train_import_regressor(args, self.encoder, {}, None, items=[], matches=[])
+
+    def test_no_oof_tunes_on_pre_refit_predictions_for_whole_phash_groups(self):
+        # Grouping moves image 6 next to 1. Image 9 is a clone of the external validation anchor.
+        hashes = {1: "a" * 16, 6: "a" * 16, 9: "b" * 16, 10: "b" * 16}
+        items = [ArenaItem(f"{i:032x}", i, "default", label=i % 2, phash=hashes.get(i, ""))
+                 for i in range(1, 11)]
+        self.args.no_oof = True
+        self.args.epochs = None
+        self.args.binary_aux_weight = .15
+        for size in (1, 2):
+            self.args.ensemble_size = size
+            events = []
+
+            def fit(data, **options):
+                ids = data[0][:, 0].long()
+                events.append(set(ids.tolist()))
+                torch.testing.assert_close(options["binary_labels"], ids % 2)
+                return trainer(data, **options)
+
+            def predict(model, inputs, codes, device, tag_codes=None):
+                scores = _regressor_predictions(model, inputs, codes, device, tag_codes)
+                events.append((inputs[:, 0].long().tolist(), scores[0]))
+                return scores
+
+            trainer = fit_regressor_member if size == 1 else _fit_regressor_ensemble_batched
+            with (self.subTest(size=size), patch("import_regressor.import_inputs", side_effect=self.inputs),
+                  patch("import_regressor.grouped_folds", side_effect=AssertionError("unexpected OOF")),
+                  patch("import_regressor.split_groups", side_effect=lambda groups, *_: (sum(groups[1:], []), groups[0])),
+                  patch("import_regressor.MIN_REGRESSOR_EPOCHS", 1), patch("import_regressor.DEFAULT_REGRESSOR_EPOCHS", 2),
+                  patch(f"import_regressor.{trainer.__name__}", side_effect=fit),
+                  patch("import_regressor._regressor_predictions", side_effect=predict),
+                  patch("import_regressor.choose_regression_threshold", wraps=choose_regression_threshold) as choose,
+                  redirect_stdout(StringIO())):
+                train_import_regressor(self.args, self.encoder, {}, None, items=items, matches=[],
+                                       validation_samples=[(items[-1].md5, items[-1].phash)])
+                tune, (valid_ids, valid_scores), refit, (final_ids, _) = events
+                self.assertEqual(tune, {2, 3, 4, 5, 7, 8})
+                self.assertEqual(valid_ids, [1, 6])
+                self.assertEqual(refit, set(range(1, 9)))
+                self.assertEqual(final_ids, [*range(1, 9), 10])
+                expected = valid_scores, torch.tensor([1, 0])
+                choose.assert_called_once()
+                torch.testing.assert_close(choose.call_args.args, expected)
+                saved = torch.load(self.args.output, weights_only=True)
+                self.assertEqual(saved["threshold_source"], "holdout")
+                self.assertEqual(saved["threshold_selection"]["kind"], "holdout_balanced_accuracy")
+                self.assertEqual((saved["threshold"], saved["uncertainty_band"]), choose_regression_threshold(*expected))
+                self.assertEqual(saved["validation_images"], 1)
+
+    def test_no_oof_one_class_holdout_does_not_borrow_validation_or_train_labels(self):
+        items = [ArenaItem(f"{i:032x}", i, "default", label=i % 2) for i in range(6)]
+        self.args.no_oof = True
+        self.args.epochs = None
+        with (patch("import_regressor.import_inputs", side_effect=self.inputs),
+              patch("import_regressor.MIN_REGRESSOR_EPOCHS", 1), patch("import_regressor.DEFAULT_REGRESSOR_EPOCHS", 2),
+              patch("import_regressor.choose_regression_threshold", wraps=choose_regression_threshold) as choose,
+              redirect_stdout(StringIO())):
+            train_import_regressor(self.args, self.encoder, {}, None, items=items, matches=[],
+                                   validation_samples=[(item.md5, "") for item in items[-2:]])
+        choose.assert_called_once()
+        self.assertEqual(len(choose.call_args.args[1]), 1)
+        saved = torch.load(self.args.output, weights_only=True)
+        self.assertEqual(saved["threshold_source"], "holdout")
+        self.assertEqual(saved["threshold_selection"]["kind"], "fixed")
+        self.assertEqual((saved["threshold"], saved["uncertainty_band"]), (0., None))
+        for split in ("train", "validation"):
+            self.assertIn("roc_auc", saved["metrics"][split])
+
+    def test_no_oof_single_group_without_holdout_uses_train(self):
+        self.args.no_oof = True
+        self.args.epochs = None
+        items = [ArenaItem(f"{i:032x}", i, "default", phash="a" * 16, label=i % 2) for i in (1, 2)]
+        with (patch("import_regressor.import_inputs", side_effect=self.inputs),
+              patch("import_regressor.DEFAULT_REGRESSOR_EPOCHS", 2),
+              patch("import_regressor.split_groups", side_effect=AssertionError("unexpected holdout")),
+              redirect_stdout(StringIO())):
+            train_import_regressor(self.args, self.encoder, {}, None, items=items, matches=[])
+        saved = torch.load(self.args.output, weights_only=True)
+        self.assertEqual(saved["threshold_source"], "train")
+        self.assertEqual(saved["ensemble_epochs"], [2, 2])
+
+    def test_oof_single_phash_group_keeps_default_threshold_even_with_both_classes(self):
+        items = [ArenaItem(f"{i:032x}", i, "default", phash="a" * 16, label=i % 2) for i in (1, 2)]
+        with patch("import_regressor.import_inputs", side_effect=self.inputs), redirect_stdout(StringIO()) as log:
+            train_import_regressor(self.args, self.encoder, {}, None, items=items, matches=[])
+        saved = torch.load(self.args.output, weights_only=True)
+        self.assertEqual(saved["evaluation"]["oof_folds"], 0)
+        self.assertEqual(saved["oof_predictions"], {})
+        self.assertEqual(saved["threshold_source"], "default")
+        self.assertEqual(saved["threshold_selection"]["kind"], "fixed")
+        self.assertEqual((saved["threshold"], saved["uncertainty_band"]), (0., None))
+        self.assertIn("OOF-фолды пропущены · меньше двух независимых групп pHash", log.getvalue())
+        self.assertNotIn("нет обоих классов", log.getvalue())
+
     def test_independent_fold_epochs_and_matching_report_uncertainty(self):
         items = [ArenaItem(f"{i:032x}", i, "default", label=i % 2) for i in range(1, 12)]
         self.args.epochs = None
@@ -423,13 +597,20 @@ class ArenaTrainingTest(unittest.TestCase):
                                    validation_samples=[(items[-1].md5, "")])
         self.assertEqual(len(expected_std), 6)
         saved = torch.load(self.args.output, weights_only=True)
+        self.assertFalse(saved["oof_skipped"])
+        self.assertEqual(saved["threshold_source"], "oof")
         self.assertEqual(saved["ensemble_epochs"], [13, 25])
         self.assertEqual(metrics.call_count, 3)
         for split in ("train", "oof", "validation"):
             self.assertEqual(saved["metrics"][split], saved["metrics"]["tag_" + split])
+            self.assertIn("mean_member_std", saved["metrics"][split])
+            self.assertIn("error_uncertainty_corr", saved["metrics"][split])
+            self.assertIn("positive_xy", saved["metrics"][split])
         with self.args.report.open(newline="") as stream:
             report = list(csv.DictReader(stream))
         self.assertEqual(len(report), len(items))
+        self.assertAlmostEqual(saved["metrics"]["oof"]["mean_member_std"],
+                               sum(float(row["import_std"]) for row in report if row["oof_fold"]) / 10)
         for row in report:
             fold = int(row["oof_fold"] or 6)
             self.assertEqual(float(row["import_std"]), expected_std[fold - 1])

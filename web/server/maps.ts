@@ -1,8 +1,9 @@
-import type { TasteVocabularyResult } from "../client/contracts.d.ts";
+import type { ConceptDiscoveryResult, TasteVocabularyResult } from "../client/contracts.d.ts";
 import { type Annotation, newest } from "./annotation.ts";
 import {
   boundedText,
   checksum,
+  type Context,
   HttpError,
   identity,
   jpeg,
@@ -15,7 +16,7 @@ import {
   type Router,
 } from "./http.ts";
 import type { Inference, ModelInfo } from "./inference.ts";
-import { type Monbooru, searchQuery } from "./monbooru.ts";
+import { type Monbooru, searchQuery, type Tag } from "./monbooru.ts";
 import {
   type Candidate,
   candidate,
@@ -23,8 +24,30 @@ import {
   type Predictions,
   recommendationUpdates,
 } from "./predict.ts";
-import { coordinates, type Recommendations } from "./recommendations.ts";
-import { assertSfwAllowed, isGeneralRating, SFW_QUERY, withSfwQuery } from "./sfw.ts";
+import { coordinates, galleryName, type Recommendations } from "./recommendations.ts";
+import { assertSfwAllowed, isGeneralRating, SFW_QUERY, type SfwState, withSfwQuery } from "./sfw.ts";
+
+// registerModels receives the global state. Resolve it at request time because
+// the map routes can be registered first on the same router.
+export const routerSfw = new WeakMap<Router, SfwState>();
+
+type SfwHandler = (context: Context, sfw: boolean, checkSfw: () => void) => Promise<Response>;
+
+export function guardSfwRoutes(isSfw: () => boolean, sfwVersion: () => number) {
+  return (handler: SfwHandler) => async (context: Context) => {
+    const sfwStart = { enabled: isSfw(), version: sfwVersion() };
+    function checkSfw() {
+      if (isSfw() !== sfwStart.enabled || sfwVersion() !== sfwStart.version) {
+        throw new HttpError(403, "Режим SFW изменился во время запроса — повторите запрос");
+      }
+    }
+    try {
+      return await handler(context, sfwStart.enabled, checkSfw);
+    } finally {
+      checkSfw();
+    }
+  };
+}
 
 type MapRow = Point & Candidate & {
   name?: string;
@@ -61,13 +84,14 @@ export async function generalMatches(source: Monbooru, hashes: string[], signal:
   return rows.filter(row => !row.is_missing && isGeneralRating(row));
 }
 
-async function generalCandidates(source: Monbooru, signal: AbortSignal) {
-  const allowed = new Set<string>();
-  const galleries = source.galleries.length ? source.galleries : [source.gallery];
+async function* galleryCandidates(source: Monbooru, signal: AbortSignal, sfw: boolean, selected?: string) {
+  const galleries = selected ? [selected] : source.galleries.length ? source.galleries : [source.gallery];
+  const query = searchQuery(withSfwQuery("", sfw));
   for (const gallery of galleries) {
     try {
-      for await (const row of source.scan(gallery, searchQuery(SFW_QUERY), "asc", undefined, 200, signal)) {
-        if (!row.is_missing && isGeneralRating(row) && row.md5) allowed.add(checksum(row.md5));
+      for await (const row of source.scan(gallery, query, "asc", undefined, 200, signal)) {
+        if (row.is_missing || !row.md5 || (sfw && !isGeneralRating(row))) continue;
+        yield { row, md5: checksum(row.md5) };
       }
     } catch (error) {
       signal.throwIfAborted();
@@ -75,7 +99,50 @@ async function generalCandidates(source: Monbooru, signal: AbortSignal) {
       if (error.code !== "invalid_gallery" && !(gallery === "streaming" && error.status === 404)) throw error;
     }
   }
+}
+
+async function generalCandidates(source: Monbooru, signal: AbortSignal) {
+  const allowed = new Set<string>();
+  for await (const { md5 } of galleryCandidates(source, signal, true)) allowed.add(md5);
   return [...allowed];
+}
+
+// Keep the allowlist, naming evidence and links tied to the same gallery scan.
+async function conceptCandidates(source: Monbooru, signal: AbortSignal, sfw: boolean, gallery?: string) {
+  const rows = new Map<string, Candidate>();
+  const tags_by_md5: Record<string, Tag[]> = {};
+  const artists_by_md5: Record<string, string[]> = {};
+  for await (const { row, md5 } of galleryCandidates(source, signal, sfw, gallery)) {
+    if (!rows.has(md5) || row.gallery === "default") rows.set(md5, candidate(row, md5));
+    if (!gallery && row.tags?.length) {
+      const tags = row.tags.map(({ category, name }) => ({ category, name }));
+      // Copies in streaming and default can carry different tags. The
+      // worker counts tag support once per image.
+      if (tags_by_md5[md5]) tags_by_md5[md5].push(...tags);
+      else tags_by_md5[md5] = tags;
+      for (const { category, name } of tags) {
+        if (category !== "artist" || !name) continue;
+        const artists = artists_by_md5[md5] ??= [];
+        if (!artists.includes(name)) artists.push(name);
+      }
+    }
+  }
+  function enrich<T extends { md5: string }>(hits: T[]) {
+    return hits.flatMap(hit => {
+      const md5 = hit.md5.toLowerCase();
+      const row = rows.get(md5);
+      if (!row) return sfw || gallery ? [] : [hit];
+      const { image_id, gallery: name, sha256 } = row;
+      return [{
+        ...hit, md5, image_id, gallery: name,
+        preview_url: name === "default" || name === "streaming"
+          ? `/api/import-outliers/thumbnail/${image_id}/${md5}?gallery=${name}`
+          : `/api/map/thumbnail/${image_id}/${md5}`,
+        page: sha256 ? `${source.endpoint}/i/${sha256}` : null,
+      }];
+    });
+  }
+  return { rows, tags_by_md5, artists_by_md5, enrich };
 }
 
 // Keep the prompt pairs aligned with semantic_search.DEFAULT_TASTE_CONCEPTS.
@@ -121,13 +188,78 @@ export function registerMaps(
   annotation: Annotation,
   recommendations: Recommendations,
   predictions: Predictions,
-  isSfw: () => boolean = () => false,
+  isSfw: () => boolean = () => routerSfw.get(router)?.enabled() ?? false,
+  sfwVersion: () => number = () => routerSfw.get(router)?.version() ?? 0,
 ) {
   const worker = predictions.worker;
+  const guard = guardSfwRoutes(isSfw, sfwVersion);
   const filterCache = new Map<
     string,
     { at: number; rows: Map<string, Candidate> }
   >();
+
+  router.post("/api/concepts/discover", guard(async ({ request }, sfw, checkSfw) => {
+    const body = await readJson(request);
+    checkSfw();
+    const {
+      head = body.axis === "import" ? "import" : "xy",
+      axis = head === "import" ? "import" : "x",
+      n_axes = 12,
+    } = body;
+    if (
+      (head !== "xy" && head !== "import") ||
+      (axis !== "x" && axis !== "y" && axis !== "x-y" && axis !== "import") ||
+      (head === "import") !== (axis === "import") ||
+      typeof n_axes !== "number" || !Number.isSafeInteger(n_axes) || n_axes < 1
+    ) throw new HttpError(400, "Проверьте модель, ось и число концептов.");
+
+    const { signal } = request;
+    const source = recommendations.source();
+    const index = sfw || source.config.token ? await conceptCandidates(source, signal, sfw) : undefined;
+    checkSfw();
+    const candidate_md5s = sfw && index ? [...index.rows.keys()] : undefined;
+    if (candidate_md5s?.length === 0) {
+      return json({
+        available: false, problem: "Нет доступных изображений с рейтингом general.", head, axis,
+        revision: null, analyzed: 0, global_r2: null, mean_grad_cosine: null, effective_rank: null,
+        encoder_share: { dino: 0, siglip: 0 }, axes: [], blind_spots: [],
+      } satisfies ConceptDiscoveryResult);
+    }
+    const result = await worker.discoverConcepts({
+      head, axis, n_axes, candidate_md5s, ratings_path: annotation.store?.csvPath,
+      tags_by_md5: index?.tags_by_md5, artists_by_md5: index?.artists_by_md5,
+    }, { signal });
+    if (!index) return json(result);
+    return json({
+      ...result,
+      axes: result.axes.map(axis => ({
+        ...axis,
+        positive_exemplars: index.enrich(axis.positive_exemplars),
+        negative_exemplars: index.enrich(axis.negative_exemplars),
+      })),
+      blind_spots: result.blind_spots.map(cluster => ({ ...cluster, exemplars: index.enrich(cluster.exemplars) })),
+    });
+  }));
+
+  router.post("/api/concepts/search-axis", guard(async ({ request }, sfw, checkSfw) => {
+    const { axis_id, direction = 1, gallery = "streaming", top_k = 24 } = await readJson(request);
+    checkSfw();
+    const id = boundedText(axis_id, 256, "Идентификатор оси");
+    if (!id || (direction !== 1 && direction !== -1) ||
+      typeof top_k !== "number" || !Number.isSafeInteger(top_k) || top_k < 1) {
+      throw new HttpError(400, "Проверьте ось, направление и число результатов.");
+    }
+    const { signal } = request;
+    const index = await conceptCandidates(recommendations.source(), signal, sfw, galleryName(gallery));
+    checkSfw();
+    const result = await worker.searchConceptAxis({
+      axis_id: id, direction, candidate_md5s: [...index.rows.keys()], top_k,
+    }, { signal });
+    if (result.unknown_axis || !result.available) {
+      return json({ error: result.problem || "Ось концептов не найдена" }, 404);
+    }
+    return json({ ...result, results: index.enrich(result.results).slice(0, top_k) });
+  }));
 
   router.get("/api/search/taste-vocabulary", async ({ request }) => {
     const { signal } = request;

@@ -76,6 +76,8 @@ export interface GalleryPrediction extends Point {
 export interface InferenceResult extends Point {
   axes: Axes;
   md5: string;
+  gallery?: string;
+  image_id?: string;
   preview: string;
   name: string;
   page: string | null;
@@ -360,7 +362,9 @@ export interface TrainingInfo {
   supports_played_weight?: boolean;
   supports_unplayed_weight?: boolean;
   supports_batch_size?: boolean;
+  supports_no_oof?: boolean;
   supports_external_embeddings?: boolean;
+  metrics?: Record<string, Record<string, unknown> | null> | null;
 }
 
 export interface TrainingLossSeries {
@@ -479,4 +483,99 @@ export interface ChallengerSummary {
   active_wins: number;
   draws: number;
   candidate_win_rate: number | null;
+}
+
+export interface ConceptExemplar {
+  md5: string;
+  image_id?: string | null;
+  gallery?: string | null;
+  artist?: string | null;
+  projection: number;
+  score?: number | null;
+  preview_url?: string | null;
+  page?: string | null;
+}
+
+export interface ConceptTagEvidence {
+  tag: string;
+  category: string;
+  log_odds: number;
+  top_count: number;
+  bottom_count: number;
+  artists: number;
+  heldout_consistent?: boolean;
+}
+
+export interface ConceptAxis {
+  axis_id: string;
+  index: number;
+  variance_ratio: number;
+  score_corr: number | null;
+  dino_share: number;
+  siglip_share: number;
+  label_status: "verified_tags" | "visual_only";
+  positive_tags: ConceptTagEvidence[];
+  negative_tags: ConceptTagEvidence[];
+  positive_exemplars: ConceptExemplar[];
+  negative_exemplars: ConceptExemplar[];
+  steerable: boolean;
+}
+
+export interface BlindSpotCluster {
+  cluster_id: number;
+  count: number;
+  mae: number;
+  overall_mae: number;
+  signed_bias: number;
+  replicated: boolean;
+  eval_mae?: number | null;
+  eval_bias?: number | null;
+  exemplars: ConceptExemplar[];
+}
+
+export interface ConceptDiscoveryResult {
+  available: boolean;
+  problem?: string | null;
+  head: "xy" | "import";
+  axis: "x" | "y" | "x-y" | "import";
+  revision: string | null;
+  analyzed: number;
+  global_r2: number | null;
+  mean_grad_cosine: number | null;
+  effective_rank: number | null;
+  encoder_share: { dino: number; siglip: number; xy?: number; rating?: number };
+  axes: ConceptAxis[];
+  blind_spots: BlindSpotCluster[];
+}
+
+export interface ConceptAxisSearchResult {
+  available: boolean;
+  problem?: string | null;
+  axis_id: string;
+  direction: 1 | -1;
+  results: {
+    md5: string;
+    image_id?: string | null;
+    gallery?: string | null;
+    similarity: number;
+    preview_url?: string | null;
+    page?: string | null;
+  }[];
+}
+
+export interface PatchHeatmapResult {
+  available: boolean;
+  problem?: string | null;
+  head: "x" | "y" | "import";
+  model_revision?: string | null;
+  grid_rows: number;
+  grid_cols: number;
+  /** Signed attribution values in [-1, 1], row-major length = grid_rows * grid_cols */
+  combined: number[];
+  dino?: number[];
+  siglip?: number[];
+  dino_share: number;
+  siglip_share: number;
+  /** Normalized content crop box inside the padded square [x0, y0, x1, y1] in [0, 1] */
+  content_box: [number, number, number, number];
 }

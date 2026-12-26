@@ -1,14 +1,336 @@
-import type { ModelCompareResult, TasteConceptScore, TasteVocabularyResult, TrainingInfo, TrainingState } from "./contracts.js";
+import type {
+  Axes, BlindSpotCluster, ConceptAxis, ConceptAxisSearchResult, ConceptDiscoveryResult, ConceptExemplar,
+  ModelCompareResult, ModelConfig, TasteConceptScore, TasteVocabularyResult, TrainingInfo, TrainingState,
+} from "./contracts.js";
 import { errorMessage } from "./dom.js";
 import { json, request } from "./api.js";
 import { setupLossChart } from "./training-loss.js";
 import { checkpointChanged, checkpointDate, onSfwChange, setActionLabel, setupModelReload } from "./ui.js";
 
-const paths = { xy: "/api/training", import: "/api/map/import/training" };
+const paths = { xy: "/api/training", import: "/api/training/import" };
 const pollInterval = 1000;
 const number = new Intl.NumberFormat("ru", { maximumSignificantDigits: 5 });
 const signed = new Intl.NumberFormat("ru", { maximumSignificantDigits: 5, signDisplay: "exceptZero" });
 const correlation = new Intl.NumberFormat("ru", { minimumFractionDigits: 3, signDisplay: "exceptZero" });
+const percent = new Intl.NumberFormat("ru", { style: "percent", maximumFractionDigits: 1 });
+const decimal = new Intl.NumberFormat("ru", { maximumFractionDigits: 3 });
+
+function format(value: unknown, formatter = decimal) {
+  return typeof value === "number" && Number.isFinite(value) ? formatter.format(value) : "—";
+}
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
+}
+
+function metricTable(headers: string[]) {
+  const table = document.createElement("table");
+  const header = table.createTHead().insertRow();
+  for (const label of headers) {
+    const th = document.createElement("th");
+    th.scope = "col";
+    th.textContent = label;
+    header.append(th);
+  }
+  const body = table.createTBody();
+  function add(label: string, cells: string[]) {
+    const row = body.insertRow();
+    const th = document.createElement("th");
+    th.scope = "row";
+    th.textContent = label;
+    row.append(th);
+    for (const cell of cells) row.insertCell().textContent = cell;
+  }
+  return { table, add };
+}
+
+function renderMetrics(summary: HTMLDetailsElement, metrics: TrainingInfo["metrics"]) {
+  const output = summary.querySelector<HTMLElement>("[data-metrics]")!;
+  output.replaceChildren();
+  summary.hidden = true;
+  const splits = [["validation", "Валидация"], ["train", "Обучение"], ["oof", "OOF"]].flatMap(([key, label]) => {
+    const xy = metrics?.[`${key}_mae`];
+    const values: Record<string, unknown> | undefined = metrics?.[key] ?? (xy ? { mae_x: xy.x, mae_y: xy.y } : undefined);
+    return values && Object.keys(values).length ? [{ label, values }] : [];
+  });
+  if (!splits.length) return;
+
+  const main = metricTable(["Метрика", ...splits.map(split => split.label)]);
+  const rows: [string, string, Intl.NumberFormat?][] = [
+    ["Изображения", "images"], ["MAE X", "mae_x"], ["MAE Y", "mae_y"],
+    ["MAE", "mae"], ["RMSE", "rmse"], ["MedAE", "median_ae"],
+    ["P90", "p90_ae"], ["R²", "r2"], ["Spearman", "spearman"], ["Bias", "bias", correlation],
+    ["ROC-AUC", "roc_auc"], ["AP", "average_precision"], ["BalAcc", "balanced_accuracy"],
+    ["F1", "f1"], ["Precision", "precision"], ["Recall", "recall"], ["P@50", "precision_at_k"],
+    ["В зоне сомнения", "uncertain_share", percent], ["Auto-Precision вне зоны сомнения", "auto_precision"],
+    ["Точность парных сравнений", "pairwise_accuracy", percent], ["MAE сыгравших", "compared_mae"],
+  ];
+  for (const [label, key, formatter] of rows) {
+    const cells = splits.map(({ values }) => {
+      const value = values[key];
+      if (key === "precision_at_k") return format(record(value)?.["50"], formatter);
+      if (key === "pairwise_accuracy") return format(record(value)?.accuracy ?? value, formatter);
+      return format(value, formatter);
+    });
+    if (cells.some(cell => cell !== "—")) main.add(label, cells);
+  }
+  if (main.table.tBodies[0].rows.length) output.append(main.table);
+
+  const slices = metricTable(["Срез", "N", "MAE", "ROC-AUC", "BalAcc", "Prec", "Rec"]);
+  for (const { label, values } of splits) {
+    const ratings = record(values.by_rating);
+    const groups = [["X > 0, Y > 0", values.positive_xy], ...Object.entries(ratings ?? {})] as const;
+    for (const [name, group] of groups) {
+      const slice = record(group);
+      if (!slice) continue;
+      const cells = ["images", "mae", "roc_auc", "balanced_accuracy", "precision", "recall"].map(key => format(slice[key]));
+      if (cells.some(cell => cell !== "—")) slices.add(`${label} · ${name}`, cells);
+    }
+  }
+  if (slices.table.tBodies[0].rows.length) {
+    slices.table.createCaption().textContent = "Срезы по оценкам и рейтингу";
+    output.append(slices.table);
+  }
+  summary.hidden = !output.childElementCount;
+}
+
+function element<Tag extends keyof HTMLElementTagNameMap>(tag: Tag, className: string, text?: string) {
+  const node = document.createElement(tag);
+  node.className = className;
+  if (text) node.textContent = text;
+  return node;
+}
+
+async function postConcepts<Result>(path: string, body: object, signal: AbortSignal): Promise<Result> {
+  const response = await request(path, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body), signal, cache: "no-store",
+  });
+  return response.json();
+}
+
+function conceptOverview(data: ConceptDiscoveryResult) {
+  const overview = element("div", "concept-overview");
+  const { dino, siglip, xy, rating } = data.encoder_share;
+  const contribution = element("div", "concept-contribution");
+  const bar = element("div", "concept-bar");
+  bar.setAttribute("aria-hidden", "true");
+  for (const [label, share] of [["DINOv3", dino], ["SigLIP 2", siglip], ["X/Y", xy], ["Рейтинг", rating]] as const) {
+    if (share == null) continue;
+    const segment = document.createElement("span");
+    segment.style.width = `${100 * Math.max(0, Math.min(1, share))}%`;
+    bar.append(segment);
+    contribution.append(element("span", "concept-key", `${label} ${format(share, percent)}`));
+  }
+  contribution.prepend(element("strong", "concept-caption", "Вклад в оценку"), bar);
+  overview.append(contribution);
+  for (const [label, value] of [
+    ["Глобальность · R²", data.global_r2], ["Средний cos градиентов", data.mean_grad_cosine],
+    ["Эффективный ранг", data.effective_rank], ["Изображения", data.analyzed],
+  ] as const) {
+    const stat = element("div", "concept-stat");
+    stat.append(element("span", "concept-caption", label), element("strong", "concept-value", format(value)));
+    overview.append(stat);
+  }
+  return overview;
+}
+
+type ConceptImage = ConceptExemplar | ConceptAxisSearchResult["results"][number];
+
+function thumbnails(items: ConceptImage[], projectionLabel = "Проекция") {
+  const strip = element("div", "concept-strip");
+  for (const item of items) {
+    const { image_id, gallery, md5 } = item;
+    const key = image_id && `${encodeURIComponent(image_id)}/${encodeURIComponent(md5)}`;
+    const inGallery = gallery === "default" || gallery === "streaming";
+    const path = inGallery ? "import-outliers" : "map";
+    const query = inGallery ? `?gallery=${gallery}` : "";
+    const preview = item.preview_url || (key && `/api/${path}/thumbnail/${key}${query}`);
+    const page = item.page || (key && `/api/${path}/image/${key}${query}`) || preview;
+    const label = image_id ? `#${image_id}` : md5.slice(0, 8);
+    const tile = element("a", "concept-tile", label);
+    if (page) {
+      tile.href = page;
+      if (!["http:", "https:"].includes(tile.protocol)) tile.removeAttribute("href");
+      tile.target = "_blank";
+      tile.rel = "noopener noreferrer";
+    }
+    const detail = "similarity" in item
+      ? `Сходство ${format(item.similarity)}`
+      : [item.artist, `${projectionLabel} ${format(item.projection, correlation)}`, item.score != null && `Оценка ${format(item.score)}`]
+        .filter(Boolean).join(" · ");
+    tile.title = `${label} · ${detail}`;
+    if (preview) {
+      const image = new Image();
+      image.loading = "lazy";
+      image.alt = label;
+      image.addEventListener("error", () => tile.replaceChildren(label), { once: true });
+      image.src = preview;
+      tile.replaceChildren(image);
+    }
+    strip.append(tile);
+  }
+  return strip;
+}
+
+function conceptDirection(axis: ConceptAxis, direction: 1 | -1, signal: AbortSignal) {
+  const positive = direction === 1;
+  const sign = positive ? "+" : "−";
+  const side = element("div", "concept-direction");
+  const tags = positive ? axis.positive_tags : axis.negative_tags;
+  const heading = element("div", "concept-tags");
+  heading.append(element("strong", "concept-sign", sign));
+  if (axis.label_status === "verified_tags") {
+    for (const tag of tags) {
+      const badge = element("span", "concept-tag", tag.tag);
+      badge.title = `Danbooru · ${tag.category} · +/−: ${tag.top_count}/${tag.bottom_count} · авторов: ${tag.artists} · log odds: ${format(tag.log_odds)}`;
+      heading.append(badge);
+    }
+  }
+  if (heading.childElementCount === 1) heading.append(positive ? "Положительный полюс" : "Отрицательный полюс");
+  side.append(heading, thumbnails(positive ? axis.positive_exemplars : axis.negative_exemplars));
+
+  const search = element("button", "concept-search", `Найти в streaming (${sign})`);
+  search.type = "button";
+  search.setAttribute("aria-label", `Найти в streaming (${sign}), ось ${axis.index}`);
+  const status = element("p", "status");
+  status.setAttribute("role", "status");
+  const matches = element("div", "concept-matches");
+  side.append(search, status, matches);
+  if (!axis.steerable) {
+    search.disabled = true;
+    search.title = "Для этой оси поиск по изображениям недоступен.";
+    return side;
+  }
+  search.addEventListener("click", async () => {
+    search.disabled = true;
+    matches.replaceChildren();
+    status.dataset.error = "false";
+    status.textContent = "Ищу изображения в streaming…";
+    try {
+      const data = await postConcepts<ConceptAxisSearchResult>("/api/concepts/search-axis", {
+        axis_id: axis.axis_id, direction, gallery: "streaming", top_k: 24,
+      }, signal);
+      if (signal.aborted) return;
+      if (!data.available || !data.results.length) {
+        status.textContent = data.problem || "В streaming нет подходящих изображений.";
+        return;
+      }
+      if (data.axis_id !== axis.axis_id || data.direction !== direction) throw new Error("Сервер вернул другую ось или направление.");
+      status.textContent = `Найдено в streaming · ${format(data.results.length)}`;
+      matches.append(thumbnails(data.results));
+    } catch (error) {
+      if (signal.aborted) return;
+      status.dataset.error = "true";
+      status.textContent = errorMessage(error);
+    } finally {
+      search.disabled = false;
+    }
+  });
+  return side;
+}
+
+function conceptAxis(axis: ConceptAxis, signal: AbortSignal) {
+  const card = element("section", "concept-axis");
+  const header = element("div", "concept-header");
+  header.append(
+    element("h3", "concept-title", `Ось ${axis.index}`),
+    element("span", "concept-badge", axis.label_status === "visual_only" ? "Только визуальный кластер" : "Проверенные теги Danbooru"),
+    element("span", "concept-stat", `Доля дисперсии ${format(axis.variance_ratio, percent)}`),
+    element("span", "concept-stat", `Spearman с оценкой ${format(axis.score_corr, correlation)}`),
+    element("span", "concept-stat", `DINOv3 ${format(axis.dino_share, percent)} · SigLIP 2 ${format(axis.siglip_share, percent)}`),
+  );
+  card.append(header, conceptDirection(axis, 1, signal), conceptDirection(axis, -1, signal));
+  return card;
+}
+
+function blindSpots(clusters: BlindSpotCluster[]) {
+  const section = element("section", "concept-blind-spots");
+  section.append(element("h3", "concept-title", "Слепые пятна модели"));
+  const replicated = clusters.filter(cluster => cluster.replicated);
+  if (!replicated.length) section.append(element("p", "plot-hint", "Нет подтверждённых кластеров ошибок."));
+  for (const cluster of replicated) {
+    const card = element("div", "concept-cluster");
+    const header = element("div", "concept-header");
+    header.append(
+      element("strong", "concept-title", `Кластер ${cluster.cluster_id}`),
+      element("span", "concept-stat", `Изображения · ${format(cluster.count)}`),
+      element("span", "concept-stat", `MAE ${format(cluster.mae)} · общая MAE ${format(cluster.overall_mae)}`),
+      element("span", "concept-stat", `Смещение ${format(cluster.signed_bias, correlation)}`),
+    );
+    if (cluster.eval_mae != null) {
+      header.append(element("span", "concept-stat", `Проверка · MAE ${format(cluster.eval_mae)} · смещение ${format(cluster.eval_bias, correlation)}`));
+    }
+    card.append(header, thumbnails(cluster.exemplars, "Ошибка"));
+    section.append(card);
+  }
+  return section;
+}
+
+type TrainingAxes = Axes | [string, string];
+
+function setupModelConcepts(panel: HTMLElement) {
+  const axis = panel.querySelector<HTMLSelectElement>("[data-concept-axis]")!;
+  const discover = panel.querySelector<HTMLButtonElement>("[data-discover-concepts]")!;
+  const status = panel.querySelector<HTMLElement>("[data-concept-status]")!;
+  const results = panel.querySelector<HTMLElement>("#concept-results")!;
+  let axesVersion = 0;
+  async function updateAxes(axes?: TrainingAxes) {
+    const version = ++axesVersion;
+    // Training responses can omit the active X/Y model's axis names.
+    if (!axes) {
+      const config = await json<ModelConfig>("/api/config").catch(() => null);
+      if (!config?.axes || version !== axesVersion) return;
+      axes = config.axes;
+    }
+    const [x, y] = Array.isArray(axes) ? axes : [axes.x, axes.y];
+    for (const option of axis.options) {
+      if (option.value === "x") option.textContent = `X · ${x}`;
+      if (option.value === "y") option.textContent = `Y · ${y}`;
+      if (option.value === "x-y") option.textContent = `X − Y · ${x} − ${y}`;
+    }
+  }
+  // All searches belong to the discovery that supplied their axis IDs.
+  let session: AbortController | undefined;
+  function clear() {
+    session?.abort();
+    session = undefined;
+    discover.disabled = false;
+    results.hidden = true;
+    results.replaceChildren();
+    status.textContent = "";
+    status.dataset.error = "false";
+  }
+  onSfwChange(clear);
+  axis.addEventListener("change", clear);
+  discover.addEventListener("click", async () => {
+    clear();
+    const controller = session = new AbortController();
+    const { signal } = controller;
+    discover.disabled = true;
+    status.textContent = "Извлекаю оси и проверяю кластеры ошибок…";
+    try {
+      const data = await postConcepts<ConceptDiscoveryResult>("/api/concepts/discover", {
+        head: axis.value === "import" ? "import" : "xy", axis: axis.value, n_axes: 12,
+      }, signal);
+      if (signal.aborted) return;
+      if (!data.available) {
+        status.textContent = data.problem || "Анализ модели пока недоступен.";
+        return;
+      }
+      status.textContent = data.axes.length ? `Найдено осей · ${data.axes.length}` : "Устойчивых осей не найдено.";
+      results.replaceChildren(conceptOverview(data), ...data.axes.map(item => conceptAxis(item, signal)), blindSpots(data.blind_spots));
+      results.hidden = false;
+    } catch (error) {
+      if (signal.aborted) return;
+      status.dataset.error = "true";
+      status.textContent = `Не удалось извлечь концепты. ${errorMessage(error)}`;
+    } finally {
+      if (session === controller) discover.disabled = false;
+    }
+  });
+  return { clear, updateAxes };
+}
 
 function tasteRow(concept: TasteConceptScore) {
   const row = document.createElement("tr");
@@ -148,8 +470,10 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
     input: card.querySelector<HTMLInputElement>(`[data-${key.replaceAll("_", "-")}]`),
   }));
   const offline = card.querySelector<HTMLInputElement>("input[data-offline]");
+  const noOof = card.querySelector<HTMLInputElement>("input[data-no-oof]");
   const external = card.querySelector<HTMLInputElement>("input[data-external-embeddings]")!;
   const info = card.querySelector<HTMLElement>(".model-info")!;
+  const metrics = card.querySelector<HTMLDetailsElement>(".metrics-summary")!;
   const status = card.querySelector<HTMLElement>("[data-status]")!;
   const log = card.querySelector<HTMLElement>("[data-log]")!;
   const details = card.querySelector<HTMLDetailsElement>("[data-journal]")!;
@@ -208,10 +532,12 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
     }
   });
 
-  function showInfo(model: TrainingInfo, logPath?: string) {
+  function showInfo(model: TrainingInfo & { axes?: TrainingAxes }, logPath?: string) {
     const fingerprint = JSON.stringify([model, logPath]);
     if (fingerprint === infoText) return;
     infoText = fingerprint;
+    if (kind === "xy") void concepts.updateAxes(model.axes);
+    renderMetrics(metrics, model.metrics);
     const fields: [string, string | null | undefined, (string | null)?][] = [
       ["Активная модель", [model.checkpoint, model.encoder].filter(Boolean).join(" · ") || "Не загружена"],
       ["Тип модели", model.model_type ?? "—"],
@@ -252,6 +578,7 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
       if (input) input.disabled = disabled || !capabilities[`supports_${key}`];
     }
     if (offline) offline.disabled = disabled;
+    if (noOof) noOof.disabled = disabled || !capabilities.supports_no_oof;
     external.disabled = disabled || !capabilities.supports_external_embeddings || !!offline?.checked;
   }
 
@@ -295,6 +622,7 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
       const body = start
         ? {
           ...hyperparameters,
+          ...(capabilities.supports_no_oof && noOof?.checked && { no_oof: noOof.checked }),
           ...(offline?.checked && { offline: true }),
           ...(capabilities.supports_external_embeddings && external.checked && !offline?.checked && { external_embeddings: true }),
         }
@@ -366,8 +694,10 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
 }
 
 const refreshJobs: Array<() => Promise<void>> = [];
+const concepts = setupModelConcepts(document.querySelector<HTMLElement>("[data-model-concepts]")!);
 const clearTaste = setupTasteVocabulary(document.querySelector<HTMLElement>("[data-taste-vocabulary]")!);
 function refreshModels() {
+  concepts.clear();
   clearTaste();
   return Promise.all(refreshJobs.map(check => check()));
 }

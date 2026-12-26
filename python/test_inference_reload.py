@@ -1,7 +1,9 @@
+import base64
 from collections import OrderedDict
 from contextlib import redirect_stderr
 import hashlib
-from io import StringIO
+from io import BytesIO, StringIO
+import json
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -10,14 +12,17 @@ import unittest
 from unittest.mock import Mock, patch
 
 import torch
+from PIL import Image
 
 if __package__ == "python":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from import_model import KIND, import_features
+import concepts
+from images import ImageError
+from import_model import KIND, RATINGS, build_image_rating, import_features
 from import_regressor import IMPORT_REGRESSOR_ARCH, ImportRegressorEnsemble
 from inference import ArenaBootstrapModel, Inference, LoadedModel, _validate_import_metadata
-from model import BACKBONES, fuse_features, linear_head
+from model import ALL_BLOCKS, BACKBONES, FEATURE_DIM, LEGACY_BLOCKS, fuse_features, linear_head
 from monembeddb import FUSION_DIM, SIGLIP_MODEL, compatible_signature
 from train import fusion_cache_dir
 
@@ -82,6 +87,8 @@ class InferenceTest(unittest.TestCase):
     def test_multi_kind_reload_stages_both_and_rolls_back_on_failed_smoke(self):
         old_xy = self.activate("xy", self.score)
         old_import = self.activate("import", {"kind": KIND, "score_model": self.score})
+        axis_id = f"{old_xy.id}:x:0"
+        self.worker.concept_axes[axis_id] = {"w": torch.ones(FUSION_DIM), "signature": self.encoder.signature}
         previous = {"xy": old_xy.id, "import": old_import.id}
         self.worker.validated_revisions.update(previous)
         torch.save(dict(self.score, trained_at="later"), self.xy)
@@ -100,11 +107,269 @@ class InferenceTest(unittest.TestCase):
             self.assertEqual(result["smoke"]["import"]["error"], "invalid import")
         self.assertEqual(self.worker.models, {"xy": old_xy, "import": old_import})
         self.assertEqual(self.worker.validated_revisions, previous)
+        self.assertIn(axis_id, self.worker.concept_axes)
         torch.save(old_import.saved, self.imp)
         with patch.object(self.worker, "initialize", return_value={"ok": True}):
             self.assertEqual(self.worker.reload(["xy", "import"])["outcomes"], {"xy": "loaded", "import": "loaded"})
         self.assertNotEqual(self.worker.models["xy"].id, old_xy.id)
         self.assertNotEqual(self.worker.models["import"].id, old_import.id)
+        self.assertFalse(self.worker.concept_axes)
+        self.assertFalse(self.worker.execute({"op": "search_concept_axis", "axis_id": axis_id})["available"])
+
+    def test_info_keeps_nested_metrics_and_omits_duplicate_reports(self):
+        xy = {"train_mae": {"x": .2, "y": .3}, "oof_mae": None}
+        metrics = {"train": {"images": 20, "mae": .6}, "oof": None,
+                   "validation": {"by_rating": {"general": {"roc_auc": .75}}, "precision_at_k": {"20": .8}}}
+        self.activate("xy", dict(self.score, metrics=xy))
+        model = self.activate("import", {"kind": KIND, "score_model": self.score,
+                                         "metrics": dict(metrics, tag_train=metrics["train"])})
+        info = self.worker.execute({"op": "info"})
+        self.assertEqual(info["xy"]["metrics"], xy)
+        self.assertEqual(info["import"]["metrics"], metrics)
+        model.saved["metrics"]["validation"]["spearman"] = float("nan")
+        self.assertIsNone(json.loads(json.dumps(model.info(), allow_nan=False))["metrics"]["validation"]["spearman"])
+
+    def test_info_wraps_legacy_xy_metrics_in_validation(self):
+        losses = {"mse": .05, "mae_x": 1., "mae_y": 2.}
+        self.activate("xy", dict(self.score, metrics=losses))
+        self.assertEqual(self.worker.execute({"op": "info"})["xy"]["metrics"], {"validation": losses})
+
+    def test_unknown_axis_precedes_empty_candidate_shortcut(self):
+        request = {"op": "search_concept_axis", "axis_id": "expired", "candidate_md5s": [], "direction": -1}
+        self.assertEqual(self.worker.execute(request), {
+            "available": False, "unknown_axis": True, "axis_id": "expired", "direction": -1, "results": [],
+            "problem": "Ось концептов устарела или не найдена — выполните поиск осей заново",
+        })
+
+    def test_rediscovery_preserves_earlier_steering_vector_and_results(self):
+        self.score["head"]["1.bias"].fill_(.5)
+        weight = self.score["head"]["1.weight"]
+        weight.zero_()
+        weight[0, :len(self.keys)] = torch.arange(len(self.keys)) * .001
+        self.activate("xy", self.score)
+        for key, row in zip(self.keys, torch.eye(len(self.keys), FUSION_DIM)):
+            self.worker.embeddings.put(self.encoder.signature, key, row)
+        request = {"op": "discover_concepts", "head": "xy", "axis": "x", "n_axes": 1}
+        first = self.worker.execute(dict(request, candidate_md5s=self.keys[:3]))["axes"][0]["axis_id"]
+        original = self.worker.concept_axes[first]["w"].clone()
+        search = {"op": "search_concept_axis", "axis_id": first}
+        before = self.worker.execute(search)
+        self.assertTrue(before["results"])
+        second = self.worker.execute(dict(request, candidate_md5s=self.keys[2:]))["axes"][0]["axis_id"]
+        self.assertNotEqual(first, second)
+        self.assertIn(second, self.worker.concept_axes)
+        self.assertTrue(torch.equal(self.worker.concept_axes[first]["w"], original))
+        self.assertEqual(self.worker.execute(search), before)
+
+    def test_concept_search_filters_remote_and_local_and_reverses_direction(self):
+        first, second, outside, zero = self.keys[:4]
+        vector = torch.zeros(FUSION_DIM)
+        vector[0] = 1
+        axis_id = "revision:x:0"
+        self.worker.concept_axes[axis_id] = {"w": vector, "signature": self.encoder.signature}
+        for key, scale in ((first, 2), (second, -3), (outside, 1), (zero, 0)):
+            self.worker.embeddings.put(self.encoder.signature, key, vector * scale)
+        request = {"op": "search_concept_axis", "axis_id": axis_id, "candidate_md5s": [first, second, zero]}
+        self.worker.monembeddb.configure(url="http://127.0.0.1:1")
+        remote = [{"md5": key, "similarity": .5} for key in (outside, second)]
+        with patch("monembeddb.search_similar", return_value={"results": remote}) as search:
+            result = self.worker.execute(dict(request, direction=-1, top_k=150))
+            self.assertEqual(result["results"], remote[1:])
+            search.assert_called_once_with(self.worker.monembeddb, vector=(-vector).tolist(), model="fusion",
+                                           top_k=100, candidate_md5s=request["candidate_md5s"])
+            self.assertEqual(self.worker.execute(dict(request, candidate_md5s=[]))["results"], [])
+            search.assert_called_once()
+        with patch("monembeddb.search_similar", side_effect=OSError("offline")), redirect_stderr(StringIO()):
+            result = self.worker.execute(request)
+            self.assertTrue(result["available"], result["problem"])
+            self.assertEqual(result["direction"], 1)
+            self.assertEqual(result["results"], [{"md5": first, "similarity": 1.}, {"md5": second, "similarity": -1.}])
+            self.assertEqual(self.worker.execute(dict(request, top_k=0, direction=-1))["results"],
+                             [{"md5": second, "similarity": 1.}])
+
+    def test_discovery_joins_allowed_vectors_and_xy_ratings_without_loading_towers(self):
+        first, second, third, outside = self.keys[:4]
+        inputs = torch.eye(4, FUSION_DIM)
+        self.worker.embeddings.put(self.encoder.signature, first, inputs[0])
+        self.worker.embeddings.put(self.encoder.signature, outside, inputs[3])
+        self.worker.monembeddb.configure(url="http://127.0.0.1:1")
+        self.score["head"]["1.bias"].fill_(.5)
+        self.score["head"]["1.weight"].zero_()
+        self.score["head"]["1.weight"][0, 0] = .005
+        self.score["head"]["1.weight"][1, 1] = .005
+        model = self.activate("xy", dict(self.score, oof_predictions={first: [3., 1.], second: [1., 4.],
+                                                                    outside: [2., 2.]}))
+        (self.root / "ratings.csv").write_text(
+            f"image_id,md5,x,y\n1,{first},5,1\n2,{second},1,2\n3,{outside},1,2\n"
+        )
+        request = {"op": "discover_concepts", "head": "xy", "axis": "x-y", "n_axes": 0,
+                   "candidate_md5s": [third, first, second], "artists_by_md5": {first: "artist"},
+                   "tags_by_md5": {first: [{"name": "sky", "category": "general"}]}}
+        remote = {second: (inputs[1], "b" * 64), third: (inputs[2], ""), outside: (inputs[3], "")}
+        with (patch.object(self.worker.monembeddb, "fetch", return_value=remote) as fetch,
+              patch("concepts.discover_blind_spots", wraps=concepts.discover_blind_spots) as blind,
+              patch("inference.make_encoder", side_effect=AssertionError("unexpected tower load"))):
+            result = self.worker.execute(request)
+            self.assertTrue(result["available"], result["problem"])
+            self.assertEqual([row.md5 for row in fetch.call_args.args[0]], [second, third])
+            self.assertEqual(blind.call_args.args[1:], ([first, second], [4., -1.], [2., -3.]))
+            self.assertEqual(result["analyzed"], 3)
+            self.assertEqual(result["revision"], model.id)
+            axis, = result["axes"]
+            vector = self.worker.concept_axes[axis["axis_id"]]["w"]
+            suffix = hashlib.sha256(vector.numpy().tobytes()).hexdigest()[:16]
+            self.assertEqual(axis["axis_id"], f"{model.id}:x-y:0:{suffix}")
+            self.assertTrue(axis["steerable"])
+            self.assertEqual(self.worker.concept_axes[axis["axis_id"]]["w"].shape, (FUSION_DIM,))
+            json.dumps(result, allow_nan=False)
+            self.assertFalse(self.worker.execute(dict(request, candidate_md5s=[]))["available"])
+            fetch.assert_called_once()
+        self.assertIsNone(model.encoder)
+        self.worker.monembeddb.configure()
+        search = {"op": "search_concept_axis", "axis_id": axis["axis_id"], "candidate_md5s": [first, second]}
+        self.assertEqual(len(self.worker.execute(search)["results"]), 2)
+        with patch("inference.MAX_CONCEPT_AXES", 2):
+            self.worker.execute(dict(request, axis="x"))
+            self.worker.execute(search)
+            y = self.worker.execute(dict(request, axis="y"))["axes"][0]
+            self.assertEqual(list(self.worker.concept_axes), [axis["axis_id"], y["axis_id"]])
+
+    def test_xy_blind_spots_prefer_configured_ratings_and_merge_nonempty_phashes(self):
+        first, second, third = self.keys[:3]
+        self.activate("xy", dict(self.score, oof_predictions={key: [1., 2.] for key in self.keys[:3]},
+                                 xy_training_samples=[(first, "a" * 16), (second, "b" * 16)]))
+        for key, row in zip(self.keys, torch.eye(3, FUSION_DIM)):
+            self.worker.embeddings.put(self.encoder.signature, key, row)
+        header = "image_id,md5,x,y,phash\n"
+        (self.root / "ratings.csv").write_text(header + f"1,{first},8,5,\n2,{second},9,6,\n")
+        configured = self.root / "custom" / "ratings.csv"
+        configured.parent.mkdir()
+        configured.write_text(header + f"1,{first},3,2,0000000000000000\n2,{second},4,3,\n"
+                              f"3,{third},5,4,0000000000000001\n")
+        request = {"op": "discover_concepts", "head": "xy", "axis": "x", "ratings_path": str(configured),
+                   "artists_by_md5": {first: ["first", "second"], second: "second"}}
+        with patch("concepts.discover_blind_spots", return_value=[]) as blind:
+            result = self.worker.execute(request)
+            self.assertTrue(result["available"], result["problem"])
+            self.assertEqual(blind.call_args.args[1:3], ([first, second, third], [3., 4., 5.]))
+            self.assertEqual(blind.call_args.kwargs["phashes"],
+                             {first: "0" * 16, second: "b" * 16, third: "0" * 15 + "1"})
+            self.assertEqual(blind.call_args.kwargs["artists_by_md5"], request["artists_by_md5"])
+            self.worker.execute(dict(request, ratings_path=str(self.root / "missing.csv")))
+            self.assertEqual(blind.call_args.args[1:3], ([first, second], [8., 9.]))
+
+    def test_partial_ratings_preserve_classifier_predictions_for_missing_keys(self):
+        classifier = build_image_rating([], FUSION_DIM)
+        with torch.no_grad():
+            classifier[0].weight.zero_()
+            classifier[0].bias.zero_()
+            classifier[0].weight[:, :4].copy_(torch.eye(4))
+        image_rating = {"kind": "monbooru-image-rating-v1", "encoder_signature": self.encoder.signature,
+                        "feature_dim": FUSION_DIM, "classes": RATINGS[:-1], "widths": [],
+                        "model": classifier.state_dict()}
+        head = ImportRegressorEnsemble(FUSION_DIM, [4], 2)
+        self.activate("import", {"kind": KIND, "score_model": self.score, "image_rating": image_rating,
+                      "import_architecture": IMPORT_REGRESSOR_ARCH, "hidden_widths": [4],
+                      "ensemble_size": 2, "model": head.state_dict()})
+        for key, row in zip(self.keys, torch.eye(4, FUSION_DIM)):
+            self.worker.embeddings.put(self.encoder.signature, key, row)
+        request = {"op": "discover_concepts", "head": "import", "axis": "import",
+                   "ratings_by_md5": {self.keys[0]: "unknown", self.keys[2]: "general"}}
+        with patch("concepts.discover_concepts", wraps=concepts.discover_concepts) as discover:
+            result = self.worker.execute(request)
+            self.assertTrue(result["available"], result["problem"])
+            self.assertEqual(discover.call_args.kwargs["ratings"], ["unknown", 1, "general", 3])
+
+    def test_import_discovery_uses_verified_targets_and_only_oof_residuals(self):
+        first, second, third = self.keys[:3]
+        report = (f"md5,target_score,import_score,label\n{first},-2,1,1\n{second},4,2,1\n{third},3,3,0\n").encode()
+        digest = hashlib.sha256(report).hexdigest()
+        directory = self.root / ".import-reports"
+        directory.mkdir()
+        (directory / f"{digest}.csv").write_bytes(report)
+        head = ImportRegressorEnsemble(FUSION_DIM, [4], 2)
+        model = self.activate("import", {"kind": KIND, "score_model": self.score,
+                              "import_architecture": IMPORT_REGRESSOR_ARCH, "hidden_widths": [4],
+                              "ensemble_size": 2, "model": head.state_dict(), "validation_report_sha256": digest,
+                              "oof_predictions": {first: -1., second: 2.}})
+        for key, vector in zip(self.keys, torch.eye(len(self.keys), FUSION_DIM)):
+            self.worker.embeddings.put(self.encoder.signature, key, vector)
+        request = {"op": "discover_concepts", "head": "import", "axis": "import", "n_axes": 99,
+                   "ratings_by_md5": {second: "general"}}
+        with (patch("concepts.discover_concepts", wraps=concepts.discover_concepts) as discover,
+              patch("concepts.discover_blind_spots", return_value=[{"cluster_id": 1}]) as blind):
+            result = self.worker.execute(request)
+            self.assertTrue(result["available"], result["problem"])
+            self.assertEqual(result["revision"], model.id)
+            self.assertEqual(discover.call_args.kwargs["n_axes"], 20)
+            self.assertEqual(discover.call_args.kwargs["ratings"][1], "general")
+            self.assertIsNotNone(discover.call_args.kwargs["xy_head"])
+            self.assertEqual(blind.call_args.args[1:], ([first, second], [-2., 4.], [-1., 2.]))
+            self.assertEqual(result["blind_spots"], [{"cluster_id": 1}])
+            (directory / f"{digest}.csv").write_bytes(report + b"changed")
+            with redirect_stderr(StringIO()):
+                result = self.worker.execute(request)
+            self.assertTrue(result["available"], result["problem"])
+            self.assertEqual(result["blind_spots"], [])
+            model.saved["oof_predictions"] = {}
+            with patch("inference._validation_report", side_effect=AssertionError("no OOF data")):
+                self.assertEqual(self.worker.execute(request)["blind_spots"], [])
+            blind.assert_called_once()
+
+    def test_patch_heatmap_checks_revision_before_loading_encoder(self):
+        model = self.activate("xy", self.score)
+        request = {"op": "patch_heatmap", "head": "y", "expected_revision": "stale", "data": "YWJj"}
+        with patch.object(self.worker, "initialize", side_effect=AssertionError("unexpected tower load")):
+            result = self.worker.execute(request)
+            self.assertFalse(result["available"])
+            self.assertEqual(result["head"], "y")
+            self.assertEqual(result["model_revision"], model.id)
+            self.assertEqual(result["problem"], "Модель обновилась — пересчитайте оценку изображения")
+            missing = self.worker.execute({"op": "patch_heatmap", "head": "import", "data": "YWJj"})
+            self.assertFalse(missing["available"])
+            self.assertIsNone(missing["model_revision"])
+
+    def test_patch_heatmap_decodes_image_and_differentiates_both_heads(self):
+        buffer = BytesIO()
+        Image.new("RGB", (8, 4)).save(buffer, "PNG")
+        data = base64.b64encode(buffer.getvalue()).decode()
+        self.activate("xy", self.score)
+        head = ImportRegressorEnsemble(FUSION_DIM, [4], 2)
+        self.activate("import", {"kind": KIND, "score_model": self.score,
+                      "import_architecture": IMPORT_REGRESSOR_ARCH, "hidden_widths": [4],
+                      "ensemble_size": 2, "model": head.state_dict()})
+        self.encoder.blocks = (12,)
+        self.encoder.prepare = Mock(return_value=torch.zeros(2, 3, 1, 1))
+        self.encoder.dino = SimpleNamespace(model=Mock())
+        self.encoder.dino.model.forward_intermediates.return_value = (torch.randn(1, 576, 768),)
+        self.encoder.siglip = SimpleNamespace(attn_pool=lambda tokens: tokens.mean(1),
+                                              forward_features=Mock(return_value=torch.randn(1, 576, 1024)))
+        compute = concepts.compute_patch_heatmap
+
+        def check_gradients(*args, **kwargs):
+            self.assertFalse(torch.is_inference_mode_enabled())
+            self.assertTrue(torch.is_grad_enabled())
+            return compute(*args, **kwargs)
+
+        with (patch.object(self.worker, "_encoder_for", return_value=self.encoder),
+              patch("concepts.compute_patch_heatmap", side_effect=check_gradients)):
+            for name in ("x", "y", "import"):
+                revision = self.worker.models["import" if name == "import" else "xy"].id
+                request = {"op": "patch_heatmap", "head": name, "data": data}
+                if name != "x":
+                    request["expected_revision"] = revision
+                result = self.worker.execute(request)
+                self.assertTrue(result["available"], result["problem"])
+                self.assertEqual(result["model_revision"], revision)
+                self.assertEqual(result["head"], name)
+                self.assertEqual((result["grid_rows"], result["grid_cols"]), (24, 24))
+                self.assertEqual(result["content_box"], [0., .25, 1., .75])
+                for grid in ("combined", "dino", "siglip"):
+                    self.assertEqual(len(result[grid]), 576)
+                    self.assertTrue(all(-1 <= value <= 1 for value in result[grid]))
+                json.dumps(result, allow_nan=False)
+            with self.assertRaises(ImageError):
+                self.worker.execute({"op": "patch_heatmap", "head": "x", "data": "YWJj"})
 
     def test_missing_import_does_not_cancel_xy_reload(self):
         old_import = self.activate("import", {"kind": KIND, "score_model": self.score})
@@ -336,6 +601,41 @@ class InferenceTest(unittest.TestCase):
         keys, vectors = self.worker._siglip_vectors({query, large, incompatible})
         self.assertEqual(keys, [query, large])
         torch.testing.assert_close(vectors[0], vectors[1])
+
+    def test_custom_fusion_discovery_uses_cold_and_initialized_split_caches(self):
+        dino = f"v1-test-{'a' * 64}-size384"
+        weights = "b" * 64
+        signature = f"fusion-v1-{dino}-{weights}"
+        model = self.activate("xy", dict(self.score, encoder=signature))
+        request = {"op": "discover_concepts", "head": "xy", "axis": "x", "n_axes": 1}
+        for initialized in (False, True):
+            with self.subTest(initialized=initialized):
+                if initialized:
+                    self.encoder.signature = signature
+                    self.encoder.dino = SimpleNamespace(signature="actual-dino", spec=BACKBONES["base"],
+                                                        all_blocks=ALL_BLOCKS, legacy_blocks=LEGACY_BLOCKS,
+                                                        legacy_dim=FEATURE_DIM)
+                    self.encoder.siglip_signature = "actual-siglip"
+                    self.encoder.siglip_dim = 1024
+                    model.initialize(self.encoder)
+                dino_dir = self.root / f"{self.encoder.dino.signature if initialized else dino}-patch-means"
+                siglip_dir = self.root / (self.encoder.siglip_signature if initialized
+                                          else f"siglip2-attention-v1-test-{weights}")
+                dino_dir.mkdir()
+                siglip_dir.mkdir()
+                keys = self.keys[2:4] if initialized else self.keys[:2]
+                for i, key in enumerate(keys):
+                    d = torch.arange(12 * 768).float().roll(i)
+                    s = torch.arange(1024).float().roll(i)
+                    torch.save(d, dino_dir / f"{key}.pt")
+                    torch.save(s, siglip_dir / f"{key}.pt")
+                    self.worker.embeddings.put(SIGLIP_MODEL, key, -s)
+                with patch("inference.make_encoder", side_effect=AssertionError("unexpected tower load")):
+                    result = self.worker.execute(request)
+                self.assertTrue(result["available"], result["problem"])
+                self.assertEqual(result["analyzed"], 4 if initialized else 2)
+                torch.testing.assert_close(self.worker.embeddings.get(signature, keys[-1]), fuse_features(d[-768:], s))
+                self.assertEqual(self.worker._local_vectors({keys[0]}, signature=signature).keys(), {keys[0]})
 
     def test_neighbors_can_read_split_training_cache_without_vision_weights(self):
         query, other = self.keys[:2]

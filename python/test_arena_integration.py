@@ -34,7 +34,10 @@ from import_model import (
     KERNEL_RIDGE_IMPORT, KIND, RATINGS, ImportImage, build_image_rating, build_import_regressor,
     default_import_dataset, is_regression_checkpoint, load_import_regressor, resolve_import_threshold,
 )
-from import_regressor import IMPORT_REGRESSOR_ARCH, ImportRegressorEnsemble, train_import_regressor
+from import_regressor import (
+    IMPORT_REGRESSOR_ARCH, ImportRegressorEnsemble, choose_regression_threshold, fit_regressor_ensemble,
+    train_import_regressor,
+)
 from inference import Inference, LoadedModel
 from inference_graph import model_graphs
 from inference_inspection import capture_head, weight_tensors
@@ -262,6 +265,7 @@ class ArenaIntegrationTest(unittest.TestCase):
 
     def test_training_defaults_resolved_by_architecture(self):
         defaults = cli.make_parser().parse_args(["train-import"])
+        self.assertFalse(defaults.no_oof)
         self.assertEqual((defaults.architecture, defaults.epochs, defaults.lr, defaults.hidden_widths),
                          ("mlp", None, None, None))
         self.assertEqual((defaults.ensemble_size, defaults.dropout, defaults.pairwise_weight, defaults.match_weight_alpha,
@@ -337,7 +341,56 @@ class ArenaIntegrationTest(unittest.TestCase):
                 self.assertEqual(float(prediction["import_std"]), 0.)
                 self.assertEqual(float(prediction["train_import_std"]), 0.)
 
+    def test_no_oof_cli_fixed_epochs_train_only_threshold_and_report(self):
+        items, _ = self.write_arena()
+        with (patch("import_regressor.tagged_validation_images", return_value=self.rows[2:]),
+              patch("import_regressor.grouped_folds", side_effect=AssertionError("unexpected OOF")),
+              patch("import_regressor.fit_regressor_ensemble", wraps=fit_regressor_ensemble) as fit,
+              patch("import_regressor.choose_regression_threshold", wraps=choose_regression_threshold) as choose):
+            log = self.run_cli(*self.train, "--architecture", "regressor", "--no-oof", "--epochs", 1,
+                               "--ensemble-size", 2, "--hidden-widths", 5)
+        fit.assert_called_once()
+        self.assertEqual(len(fit.call_args.args[0]), 2)
+        saved = torch.load(self.output, weights_only=True)
+        self.assertTrue(saved["oof_skipped"])
+        self.assertEqual(saved["threshold_source"], "train")
+        self.assertEqual(saved["threshold_selection"]["kind"], "train_balanced_accuracy")
+        self.assertEqual(saved["oof_predictions"], {})
+        self.assertIsNone(saved["metrics"]["oof"])
+        self.assertIsNone(saved["metrics"]["tag_oof"])
+        self.assertFalse(saved["evaluation"]["oof_threshold_tuned_on_same_predictions"])
+        for key in ("oof_folds", "oof_images", "oof_workers"):
+            self.assertEqual(saved["evaluation"][key], 0)
+        with self.report.open(newline="") as stream:
+            report = {row["md5"]: row for row in csv.DictReader(stream)}
+        self.assertEqual(set(report), {item.md5 for item in items})
+        for i, item in enumerate(items):
+            row = report[item.md5]
+            self.assertEqual(row["oof_fold"], "")
+            self.assertEqual(row["meta_validation"], str(int(i >= 2)))
+            self.assertEqual(row["import_score"], row["train_import_score"])
+            self.assertEqual(row["import_std"], row["train_import_std"])
+            self.assertGreater(float(row["import_std"]), 0)
+        train_scores = torch.tensor([float(report[item.md5]["import_score"]) for item in items[:2]])
+        expected = train_scores, torch.tensor([1, 0])
+        choose.assert_called_once()
+        torch.testing.assert_close(choose.call_args.args, expected)
+        self.assertEqual((saved["threshold"], saved["uncertainty_band"]), choose_regression_threshold(*expected))
+        for name in ("train", "validation"):
+            stats = saved["metrics"][name]
+            self.assertEqual(stats["images"], 2)
+            for key in ("by_rating", "positive_xy", "mean_member_std", "roc_auc", "precision_at_k", "pairwise_accuracy"):
+                self.assertIn(key, stats)
+        for text in ("(train)", "(validation)", "MedAE", "P90", "R²", "Spearman", "Bias", "ROC-AUC", "AP",
+                     "BalAcc", "F1", "Prec", "Rec", "P@50", "Auto-Prec", "general", "X>0,Y>0"):
+            self.assertIn(text, log)
+
     def test_joint_training_exports_only_v06_regressor_tensors(self):
+        for no_oof in (False, True):
+            with self.subTest(no_oof=no_oof):
+                self.check_v06_export(no_oof)
+
+    def check_v06_export(self, no_oof):
         rust = Path(__file__).resolve().parents[1] / "rust-infer"
         spec = json.loads((rust / "model/architecture-v0.6.json").read_text())
         self.encoder.signature = spec["encoder_signature"]
@@ -349,11 +402,13 @@ class ArenaIntegrationTest(unittest.TestCase):
         items, matches = self.write_arena()
         args = cli.make_parser().parse_args([*map(str, self.train), "--offline", "--architecture", "regressor",
                                              "--epochs", "2", "--lr", ".001", "--hidden-widths", "8",
-                                             "--ensemble-size", "2"])
+                                             "--ensemble-size", "2", *(["--no-oof"] if no_oof else [])])
         args.xy_checkpoint_sha256 = "fixture"
         with redirect_stdout(StringIO()):
             train_import_regressor(args, self.encoder, score, None, items=items, matches=matches, binary_aux_weight=.15)
         saved = torch.load(self.output, weights_only=True)
+        self.assertEqual(saved["oof_skipped"], no_oof)
+        self.assertEqual(saved["threshold_source"], "train" if no_oof else "oof")
         expected = ImportRegressorEnsemble(self.dim, (8,), 2)
         expected.load_state_dict(saved["model"], strict=True)
         asset = self.root / "head.safetensors"
@@ -361,6 +416,8 @@ class ArenaIntegrationTest(unittest.TestCase):
                         "--import-checkpoint", self.output, "--output", asset], check=True, stdout=subprocess.PIPE)
         with safe_open(asset, framework="pt") as exported:
             self.assertEqual(exported.metadata()["import_score_mode"], "regression")
+            self.assertEqual(json.loads(exported.metadata()["import_threshold"]), saved["threshold"])
+            self.assertEqual(json.loads(exported.metadata().get("import_band", "null")), saved["uncertainty_band"])
             self.assertEqual({key for key in exported.keys() if key.startswith("import.")},
                              {f"import.{key}" for key in expected.state_dict()})
             for key, tensor in saved["model"].items():

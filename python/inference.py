@@ -30,7 +30,7 @@ from arena_bootstrap import load_bootstrap_model, logits_to_init_elo
 from arena_data import ARENA_BOOTSTRAP_FILENAME
 from images import MAX_BYTES, ImageError, decode_image, md5_bytes
 from import_model import (
-    ENSEMBLE_SIZE, KIND, LEGACY_HIDDEN_WIDTHS, RATING_ENSEMBLE, ImportMapHead,
+    ENSEMBLE_SIZE, KIND, LEGACY_HIDDEN_WIDTHS, RATING_ENSEMBLE, RATINGS, ImportMapHead,
     KernelRidgeImportHead, import_features, is_regression_checkpoint, resolve_import_threshold, runtime_embeddings,
 )
 from import_regressor import DEFAULT_REGRESSOR_ENSEMBLE, DEFAULT_REGRESSOR_WIDTHS, ImportRegressorEnsemble
@@ -43,11 +43,14 @@ from model import (
 )
 from monembeddb import MonEmbedDBClient
 from similar import embedding_pair_page
-from train import cached_dino_features, cached_siglip_features, fusion_cache_dir, read_embedding, store_embeddings
+from train import (
+    cached_dino_features, cached_siglip_features, fusion_cache_dir, read_embedding, read_ratings, store_embeddings,
+)
 
 
 EMBEDDING_CACHE_LIMIT = 30_000
 MAX_PREDICTION_CACHE = 25_000
+MAX_CONCEPT_AXES = 64
 MD5 = re.compile(r"[a-f0-9]{32}")
 SHA256 = re.compile(r"[a-fA-F0-9]{64}")
 
@@ -121,10 +124,28 @@ def _cached_keys(directory):
     return {path.stem for path in directory.glob("*.pt") if MD5.fullmatch(path.stem)}
 
 
-def _comparison_data(model, path):
-    predictions = dict(model.saved.get("validation_predictions") or {})
-    predictions.update(model.saved.get("oof_predictions") or {})
-    details = {}
+def _info_metrics(metrics):
+    """Keep split summaries (including X/Y MAE) without duplicate tag reports or per-image data."""
+    if not isinstance(metrics, dict):
+        return None
+
+    def summary(values):
+        result = {}
+        for key, value in values.items():
+            if isinstance(value, dict):
+                result[key] = summary(value)
+            elif value is None or type(value) in (float, int, bool):
+                result[key] = None if isinstance(value, float) and not math.isfinite(value) else value
+        return result
+
+    values = {key: value for key, value in metrics.items() if isinstance(key, str) and not key.startswith("tag_")}
+    # Legacy XY checkpoints stored validation losses directly at the top level.
+    if any(type(value) in (float, int, bool) for value in values.values()):
+        return {"validation": summary(values)}
+    return summary(values)
+
+
+def _validation_report(model, path):
     digest = model.saved.get("validation_report_sha256")
     if model.kind == "import" and isinstance(digest, str) and SHA256.fullmatch(digest):
         report = path.parent / ".import-reports" / f"{digest}.csv"
@@ -132,15 +153,22 @@ def _comparison_data(model, path):
             raw = report.read_bytes()
             if hashlib.sha256(raw).hexdigest() != digest:
                 raise ValueError("Отчёт не соответствует чекпойнту модели.")
-            validation = {key for key, _ in model.saved.get("validation_samples", [])}
-            for row in csv.DictReader(io.StringIO(raw.decode("utf-8-sig"))):
-                key = row["md5"]
-                if key not in predictions and not (row.get("oof_fold") or row.get("meta_validation") == "1"
-                                                   or key in validation or "oof_fold" not in row):
-                    continue
-                predictions.setdefault(key, float(row["import_score"]))
-                details[key] = {"image_id": row.get("image_id"), "gallery": row.get("gallery"),
-                                "label": int(row["label"]) if row.get("label") in ("0", "1") else None}
+            yield from csv.DictReader(io.StringIO(raw.decode("utf-8-sig")))
+
+
+def _comparison_data(model, path):
+    predictions = dict(model.saved.get("validation_predictions") or {})
+    predictions.update(model.saved.get("oof_predictions") or {})
+    details = {}
+    validation = {key for key, _ in model.saved.get("validation_samples", [])}
+    for row in _validation_report(model, path):
+        key = row["md5"]
+        if key not in predictions and not (row.get("oof_fold") or row.get("meta_validation") == "1"
+                                           or key in validation or "oof_fold" not in row):
+            continue
+        predictions.setdefault(key, float(row["import_score"]))
+        details[key] = {"image_id": row.get("image_id"), "gallery": row.get("gallery"),
+                        "label": int(row["label"]) if row.get("label") in ("0", "1") else None}
     return predictions, details
 
 
@@ -245,6 +273,7 @@ class LoadedModel:
             "backbone": self.backbone,
             "fusion": self.backbone in FUSION_PRESETS,
             "axes": self.axes,
+            "metrics": _info_metrics(self.saved.get("metrics")),
             "oof_available": bool(self.score.get("oof_predictions")),
             "threshold": self.saved.get("threshold"),
             "import_calibrated": bool(self.saved.get("calibration")),
@@ -449,6 +478,7 @@ class Inference:
             ssh=getattr(args, "monembeddb_ssh", None),
         )
         self.embeddings = EmbeddingCache()
+        self.concept_axes: OrderedDict[str, dict] = OrderedDict()
         self.models = {}
         self.validated_revisions: dict[str, str] = {}
         for kind, path in self.paths.items():
@@ -584,6 +614,7 @@ class Inference:
         signature = signature or monembeddb.compatible_signature()
         fusion_sources = {signature: (fusion_cache_dir(self.cache, signature), dim)}
         sources = []
+        active = None
         if signature == monembeddb.compatible_signature():
             weights = signature.rsplit("-", 1)[-1]
             sources = sorted(self.cache.glob(f"siglip2-attention-v1-*-{weights}"))
@@ -596,6 +627,17 @@ class Inference:
                     if other and other.endswith(f"-{weights}") and other not in fusion_sources:
                         width = BACKBONES[model.backbone].token_dim
                         fusion_sources[other] = (fusion_cache_dir(self.cache, other), width)
+        elif not siglip:
+            for model in self.models.values():
+                if not model or model.backbone != "fusion-v03" or model.score.get("encoder") != signature:
+                    continue
+                if hasattr(model.encoder, "siglip_signature") and hasattr(model.encoder, "dino"):
+                    active = model
+                    sources = [self.cache / model.encoder.siglip_signature]
+                    break
+                # Cold checkpoints identify both training caches without loading either tower.
+                if match := re.fullmatch(r"fusion-v1-\w[\w.-]*-(\w+)", signature):
+                    sources = sorted(self.cache.glob(f"siglip2-attention-v1-*-{match[1]}"))
         if candidates is None:
             candidates = set()
             for encoder, (directory, _) in fusion_sources.items():
@@ -605,6 +647,10 @@ class Inference:
                 candidates.update(self.embeddings.keys(monembeddb.SIGLIP_MODEL))
             for source in sources:
                 candidates.update(_cached_keys(source))
+        if active:
+            rows = [{"md5": key} for key in candidates]
+            validate_rows(rows)
+            return active.cached(rows, self.cache, memory=self.embeddings)
         vectors = {}
         for key in candidates:
             if not MD5.fullmatch(key):
@@ -637,10 +683,19 @@ class Inference:
                                    spec=BACKBONES["base"], all_blocks=ALL_BLOCKS,
                                    legacy_blocks=LEGACY_BLOCKS, legacy_dim=FEATURE_DIM)
             features = cached_dino_features(remaining, dino, self.cache, FUSION_BLOCKS)
-            for key, vector in self._local_vectors(features.keys(), siglip=True).items():
-                dino_vector = features[key]
-                vectors[key] = torch.cat((F.layer_norm(dino_vector, (dino_vector.shape[-1],)), vector))
-                self.embeddings.put(signature, key, vectors[key])
+            if signature == monembeddb.compatible_signature():
+                for key, vector in self._local_vectors(features.keys(), siglip=True).items():
+                    dino_vector = features[key]
+                    vectors[key] = torch.cat((F.layer_norm(dino_vector, (dino_vector.shape[-1],)), vector))
+                    self.embeddings.put(signature, key, vectors[key])
+                return vectors
+            for key, dino_vector in features.items():
+                for source in sources:
+                    vector = read_embedding(source / f"{key}.pt", monembeddb.SIGLIP_DIM)
+                    if vector is not None:
+                        vectors[key] = fuse_features(dino_vector, vector)
+                        self.embeddings.put(signature, key, vectors[key])
+                        break
         return vectors
 
     def neighbors(self, request):
@@ -680,6 +735,13 @@ class Inference:
         target = vectors.pop(query, None)
         if target is None or not torch.isfinite(target).all() or not target.norm():
             return {"available": False, "problem": "Нет эмбеддинга исходного изображения.", "results": []}
+        results = self._cosine_results(target, vectors, top_k, excluded)
+        for row in results:
+            row["sha256"] = self.embeddings.sha256(signature, row["md5"]) or None
+        return {"available": True, "problem": None, "results": results}
+
+    @staticmethod
+    def _cosine_results(target, vectors, top_k, excluded=()):
         keys = sorted(vectors.keys() - excluded)
         scores = []
         for start in range(0, len(keys), 1024):
@@ -690,9 +752,224 @@ class Inference:
             usable = (features.norm(dim=1) > 0) & torch.isfinite(values)
             scores.extend((score, key) for key, score, valid in zip(batch, values.tolist(), usable.tolist()) if valid)
         scores.sort(key=lambda item: (-item[0], item[1]))
-        results = [{"md5": key, "sha256": self.embeddings.sha256(signature, key) or None, "similarity": score}
-                   for score, key in scores[:top_k]]
-        return {"available": True, "problem": None, "results": results}
+        return [{"md5": key, "similarity": score} for score, key in scores[:top_k]]
+
+    def _concept_vectors(self, model, candidates, known):
+        signature = model.score["encoder"]
+        vectors = self._local_vectors(candidates, signature=signature)
+        if self.monembeddb.ready and signature == monembeddb.compatible_signature():
+            # The batch endpoint cannot enumerate the gallery. Use checkpoint and gallery keys on unrestricted calls.
+            missing = (known if candidates is None else candidates) - vectors.keys()
+            rows = [SimpleNamespace(md5=key) for key in sorted(missing) if MD5.fullmatch(key)]
+            if rows:
+                for key, (vector, sha) in self.monembeddb.fetch(rows, signature, with_sha=True).items():
+                    if key in missing:
+                        self.embeddings.put(signature, key, vector, sha)
+                        vectors[key] = vector
+        if len(vectors) < 2:
+            raise ValueError("Для анализа нужны эмбеддинги как минимум двух изображений.")
+        return vectors
+
+    def _cache_concept_axes(self, model, axis, axes, steering):
+        for item in axes:
+            vector = steering.get(item["axis_id"])
+            vec_hash = item["axis_id"].rsplit("-", 1)[-1]
+            axis_id = f"{model.id}:{axis}:{item['index']}:{vec_hash}"
+            item["axis_id"] = axis_id
+            self.concept_axes.pop(axis_id, None)
+            item["steerable"] = (vector is not None and vector.shape == (monembeddb.FUSION_DIM,)
+                                 and bool(torch.isfinite(vector).all()) and bool(vector.norm()))
+            if item["steerable"]:
+                self.concept_axes[axis_id] = {"w": vector.detach().cpu().float().clone(),
+                                              "signature": model.score["encoder"]}
+        while len(self.concept_axes) > MAX_CONCEPT_AXES:
+            self.concept_axes.popitem(last=False)
+
+    def _concept_blind_spots(self, model, axis, vectors, phashes, artists, ratings, ratings_path=None):
+        import concepts
+
+        predictions = model.saved.get("oof_predictions") or {}
+        if len(predictions.keys() & vectors.keys()) < 2:
+            return []
+        targets = {}
+        if model.kind == "import":
+            # The report can also contain final-model training scores. Never treat those as OOF.
+            field = "target_score" if is_regression_checkpoint(model.saved) else "label"
+            for row in _validation_report(model, self.paths["import"]):
+                key = row["md5"]
+                if key in vectors and key in predictions and row.get(field):
+                    targets[key] = float(row[field])
+        else:
+            def project(x, y):
+                if axis == "x-y":
+                    return x - y
+                return x if axis == "x" else y
+
+            predictions = {key: project(*value) for key, value in predictions.items() if key in vectors}
+            root = self.paths["xy"].parent
+            directories = (root.parent / "monscorer", self.paths["import"].parent, root / ".monlearner", root)
+            paths = [Path(ratings_path)] if ratings_path else []
+            paths.extend(directory / "ratings.csv" for directory in directories)
+            for path in paths:
+                if path.is_file():
+                    rows = read_ratings(path)
+                    targets = {row.md5: project(row.x, row.y) for row in rows}
+                    phashes = {**phashes, **{row.md5: row.phash for row in rows if row.phash}}
+                    break
+            for key in predictions.keys() & ratings.keys():
+                value = ratings[key]
+                if isinstance(value, dict) and "x" in value and "y" in value:
+                    targets[key] = project(value["x"], value["y"])
+                elif isinstance(value, (tuple, list)) and len(value) == 2:
+                    targets[key] = project(*value)
+        keys = sorted(vectors.keys() & predictions.keys() & targets.keys())
+        if len(keys) < 2:
+            return []
+        return concepts.discover_blind_spots(
+            torch.stack([vectors[key] for key in keys]), keys, [targets[key] for key in keys],
+            [predictions[key] for key in keys], phashes=phashes, artists_by_md5=artists,
+        )
+
+    @torch.no_grad()
+    def _concept_ratings(self, head, vectors, keys, ratings):
+        codes = [ratings.get(key, "unknown") for key in keys]
+        if any(r not in RATINGS and not (type(r) is int and 0 <= r < len(RATINGS)) for r in codes):
+            raise ValueError("Некорректный рейтинг изображения.")
+        if head.image_rating is not None:
+            missing = [i for i, key in enumerate(keys) if key not in ratings]
+            for start in range(0, len(missing), 256):
+                batch = missing[start:start + 256]
+                features = torch.stack([vectors[keys[i]] for i in batch]).to(self.device, dtype=torch.float32)
+                predicted = head.image_rating(features).argmax(dim=1).tolist()
+                for i, code in zip(batch, predicted, strict=True):
+                    codes[i] = code
+        return codes
+
+    @torch.inference_mode(False)
+    def discover_concepts(self, request):
+        kind, axis = request["head"], request["axis"]
+        model = self.models.get(kind)
+        result = {"available": False, "problem": None, "head": kind, "axis": axis,
+                  "revision": model.id if model else None, "analyzed": 0, "global_r2": None,
+                  "mean_grad_cosine": None, "effective_rank": None, "encoder_share": {"dino": 0, "siglip": 0},
+                  "axes": [], "blind_spots": []}
+        try:
+            import concepts
+
+            if axis not in ("x", "y", "x-y", "import") or (kind == "import") != (axis == "import"):
+                raise ValueError("Ось не соответствует модели.")
+            if model is None:
+                raise ValueError("Чекпойнт модели отсутствует.")
+            if model.backbone != "fusion-v03":
+                raise ValueError("Для анализа концепций нужна модель fusion-v03.")
+            candidates = _md5s(request.get("candidate_md5s"))
+            n_axes = max(1, min(20, int(request.get("n_axes", 12))))
+            tags = request.get("tags_by_md5") or {}
+            artists = request.get("artists_by_md5") or {}
+            ratings = request.get("ratings_by_md5") or {}
+            if not all(isinstance(metadata, dict) for metadata in (tags, artists, ratings)):
+                raise ValueError("Для метаданных изображений нужны словари по MD5.")
+            samples = "training_samples" if kind == "import" else "xy_training_samples"
+            phashes = dict(model.saved.get(samples) or [])
+            phashes.update(model.saved.get("validation_samples") or [])
+            known = set(phashes) | set(model.saved.get("oof_predictions") or {}) | set(tags) | set(artists) | set(ratings)
+            vectors = self._concept_vectors(model, candidates, known)
+            keys = sorted(vectors)
+            # Cached fusion features only need the prediction modules, even if tower weights are offline.
+            if model.head is None:
+                model = copy(model)
+                model.initialize(self._feature_encoder(model))
+            head = model.head
+            options = {}
+            if kind == "import":
+                head = model.head.regressor
+                if not hasattr(head, "members"):
+                    raise ValueError("Для анализа импорта нужна ансамблевая модель.")
+                options["xy_head"] = model.head.score_head
+                if ratings:
+                    options["ratings"] = self._concept_ratings(head, vectors, keys, ratings)
+            report, steering = concepts.discover_concepts(
+                head, torch.stack([vectors[key] for key in keys]), keys, axis=axis, n_axes=n_axes,
+                artists_by_md5=artists, tags_by_md5=tags, phashes=phashes, device=self.device, revision=model.id,
+                **options,
+            )
+            try:
+                report["blind_spots"] = self._concept_blind_spots(
+                    model, axis, vectors, phashes, artists, ratings, request.get("ratings_path"),
+                )
+            except (OSError, ValueError, csv.Error) as error:
+                # Optional evidence may be missing or stale. Never use a mismatched report.
+                print(f"Не удалось проверить ошибки OOF: {error}", file=sys.stderr)
+                report["blind_spots"] = []
+            self._cache_concept_axes(model, axis, report["axes"], steering)
+            return report
+        except (ImportError, OSError, RuntimeError, ValueError) as error:
+            return {**result, "problem": str(error)}
+
+    @torch.inference_mode(False)
+    def patch_heatmap(self, request):
+        import concepts
+
+        head = request["head"]
+        if head not in ("x", "y", "import"):
+            raise ValueError("Неизвестная ось тепловой карты.")
+        model = self.models["import" if head == "import" else "xy"]
+        revision = model.id if model else None
+        try:
+            if "expected_revision" in request and request["expected_revision"] != revision:
+                raise ValueError("Модель обновилась — пересчитайте оценку изображения")
+            if model is None:
+                raise ValueError("Чекпойнт модели отсутствует.")
+            if model.backbone != "fusion-v03":
+                raise ValueError("Для тепловой карты нужна модель fusion-v03.")
+            raw = image_bytes(request["data"])
+            self.initialize(model)
+            # The heatmap helper runs decode_image on these bytes before preparing either tower.
+            result = concepts.compute_patch_heatmap(
+                model.encoder, model.head.regressor if head == "import" else model.head, raw,
+                head_kind=head, xy_head=model.head.score_head if head == "import" else None, device=self.device,
+            )
+            return {**result, "model_revision": revision}
+        except ImageError:
+            raise
+        except (OSError, RuntimeError, ValueError) as error:
+            return {"available": False, "problem": str(error), "head": head, "model_revision": revision,
+                    "grid_rows": 0, "grid_cols": 0,
+                    "combined": [], "dino_share": 0., "siglip_share": 0., "content_box": [0., 0., 1., 1.]}
+
+    def search_concept_axis(self, request):
+        axis_id = request["axis_id"]
+        direction = request.get("direction", 1)
+        if type(direction) is not int or direction not in (-1, 1):
+            raise ValueError("Направление поиска должно быть 1 или -1.")
+        candidates = _md5s(request.get("candidate_md5s"))
+        top_k = max(1, min(100, int(request.get("top_k", 24))))
+        result = {"axis_id": axis_id, "direction": direction, "available": True, "problem": None, "results": []}
+        entry = self.concept_axes.get(axis_id)
+        if entry is None:
+            return {**result, "available": False, "unknown_axis": True,
+                    "problem": "Ось концептов устарела или не найдена — выполните поиск осей заново"}
+        self.concept_axes.move_to_end(axis_id)
+        if candidates is not None and not candidates:
+            return result
+        target = entry["w"] * direction
+        signature = entry["signature"]
+        if self.monembeddb.ready and signature == monembeddb.compatible_signature():
+            try:
+                response = monembeddb.search_similar(
+                    self.monembeddb, vector=target.tolist(), model="fusion", top_k=top_k,
+                    candidate_md5s=request.get("candidate_md5s"),
+                )
+                result["results"] = [
+                    {"md5": row["md5"], "similarity": row["similarity"]} for row in response["results"]
+                    if candidates is None or row["md5"] in candidates
+                ][:top_k]
+                return result
+            except (OSError, ValueError, http.client.HTTPException) as error:
+                print(f"MonEmbedDB · {error}", file=sys.stderr)
+        vectors = self._local_vectors(candidates, signature=signature)
+        result["results"] = self._cosine_results(target, vectors, top_k)
+        return result
 
     def _siglip_vectors(self, candidates):
         vectors = self._local_vectors(candidates, siglip=True)
@@ -754,6 +1031,10 @@ class Inference:
             return {**result, "available": False, "problem": str(error)}
         return {**result, "available": True, "problem": None}
 
+    def _feature_encoder(self, model):
+        return SimpleNamespace(signature=model.score["encoder"], backbone=model.backbone, image_size=model.size,
+                               spec=BACKBONES[model.backbone], device=self.device)
+
     def _compare_cached(self, active, candidate):
         signature = active.score.get("encoder")
         if not signature or signature != candidate.score.get("encoder") or active.backbone not in FUSION_PRESETS:
@@ -763,8 +1044,7 @@ class Inference:
         if not vectors:
             return {}, {}
         # Both heads can run directly on cached features, even without local encoder weights.
-        encoder = SimpleNamespace(signature=signature, backbone=active.backbone, image_size=active.size,
-                                  spec=spec, device=self.device)
+        encoder = self._feature_encoder(active)
         keys = sorted(vectors)
 
         def evaluate(model):
@@ -902,6 +1182,7 @@ class Inference:
                 smoke[kind] = {"ok": False, "error": str(error)}
             else:
                 self.models.update(staged)
+                self.concept_axes.clear()
                 self.validated_revisions.update({k: model.id for k, model in staged.items()})
                 outcomes.update(dict.fromkeys(staged, "loaded"))
                 if release_cache:
@@ -938,6 +1219,12 @@ class Inference:
             return self.predict_arena_init(request)
         if operation == "neighbors":
             return self.neighbors(request)
+        if operation == "discover_concepts":
+            return self.discover_concepts(request)
+        if operation == "search_concept_axis":
+            return self.search_concept_axis(request)
+        if operation == "patch_heatmap":
+            return self.patch_heatmap(request)
         if operation == "compare_models":
             return self.compare_models(request)
         if operation in ("semantic_search", "taste_vocabulary"):

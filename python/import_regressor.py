@@ -15,6 +15,7 @@ from torch import nn
 from torch.nn import functional as F
 
 import arena_data
+from import_evaluation import _signed_score_metrics, ranking_metrics
 from import_model import (
     KIND,
     RATINGS,
@@ -190,47 +191,100 @@ def choose_regression_threshold(scores_10: torch.Tensor, binary_labels: torch.Te
     return threshold, uncertainty_band(scores, targets, threshold)
 
 
+def _classification_metrics(scores, labels, threshold, band):
+    scores, labels = labelled_scores(scores, labels)
+    if not len(labels):
+        return {}
+    # Use the same signed-score and tie-aware budget metrics as evaluate-import.
+    stats = _signed_score_metrics(scores, labels, threshold if threshold is not None else 0.)
+    ranks = ranking_metrics(scores, labels, budgets=(20, 50, 100))
+    result = {
+        "precision_at_k": {k: values["precision"] for k, values in ranks.items()},
+        "recall_at_k": {k: values["recall"] for k, values in ranks.items()},
+    }
+    if threshold is not None:
+        tp, fp, tn, fn = (stats[key] for key in ("tp", "fp", "tn", "fn"))
+        result.update(stats, f1=2 * tp / (2 * tp + fp + fn) if tp + fp + fn else 0.,
+                      specificity=tn / (tn + fp) if tn + fp else None, positive_rate=(tp + fp) / len(labels))
+    else:
+        result.update(roc_auc=stats["roc_auc"], average_precision=stats["average_precision"])
+    # Preserve the absence of ROC-AUC for single-class samples.
+    if stats["roc_auc"] is None:
+        del result["roc_auc"]
+    if band is not None:
+        low, high = band
+        uncertain = (scores >= low) & (scores <= high)
+        confident = labels[~uncertain]
+        positive = scores[~uncertain] > high
+        hits = int(confident[positive].sum())
+        predicted_count, positive_count = int(positive.sum()), int(confident.sum())
+        result.update(
+            uncertain_count=int(uncertain.sum()), uncertain_share=float(uncertain.double().mean()),
+            auto_precision=hits / predicted_count if predicted_count else None,
+            auto_recall=hits / positive_count if positive_count else None,
+            auto_error_rate=float((positive != confident).double().mean()) if len(confident) else None,
+        )
+    return result
+
+
 def regression_metrics(preds_10: torch.Tensor, targets_10: torch.Tensor, *, matches_counts=None,
-                       binary_labels=None, threshold=None) -> dict:
+                       binary_labels=None, threshold=None, member_stds=None, band=None, ratings=None, xy=None) -> dict:
     scores, targets = (tensor.detach().flatten().cpu().double() for tensor in (preds_10, targets_10))
     errors = scores - targets
+    absolute = errors.abs()
+    total = float((targets - targets.mean()).square().sum()) if len(targets) else 0.
+    # Even constant float64 targets can differ slightly from their rounded mean.
+    variance_floor = 1e-12 * max(1., float(targets.square().sum()))
+    median_ae, p90_ae = absolute.quantile(absolute.new_tensor([.5, .9])).tolist() if len(scores) else (None, None)
     metrics = {
         "images": len(scores),
-        "mae": float(errors.abs().mean()) if len(scores) else None,
+        "mae": float(absolute.mean()) if len(scores) else None,
         "rmse": float(errors.square().mean().sqrt()) if len(scores) else None,
+        "median_ae": median_ae, "p90_ae": p90_ae,
+        "r2": 1 - float(errors.square().sum()) / total if total > variance_floor else None,
+        "bias": float(errors.mean()) if len(scores) else None,
+        "score_std": float(scores.std(unbiased=False)) if len(scores) else None,
+        "target_std": float(targets.std(unbiased=False)) if len(scores) else None,
         "spearman": spearman_rank_correlation(scores, targets),
         "kendall": kendall_tau_b(scores, targets),
     }
+    if member_stds is not None:
+        stds = member_stds.detach().flatten().cpu().double()
+        metrics.update(mean_member_std=float(stds.mean()) if len(stds) else None,
+                       error_uncertainty_corr=spearman_rank_correlation(absolute, stds))
     if matches_counts is not None:
         compared = matches_counts.flatten().cpu() > 0
-        if compared.any():
-            metrics.update(compared_images=int(compared.sum()), compared_mae=float(errors[compared].abs().mean()),
-                           compared_spearman=spearman_rank_correlation(scores[compared], targets[compared]))
-    if binary_labels is None:
-        return metrics
-    scores, labels = labelled_scores(scores, binary_labels)
-    positives = int(labels.sum())
-    negatives = len(labels) - positives
-    if not positives or not negatives:
-        return metrics
+        count = int(compared.sum())
+        metrics.update(compared_images=count, compared_mae=float(absolute[compared].mean()) if count else None,
+                       compared_bias=float(errors[compared].mean()) if count else None,
+                       compared_spearman=spearman_rank_correlation(scores[compared], targets[compared]) if count else None)
+    if binary_labels is not None:
+        binary_labels = binary_labels.flatten().cpu()
+        metrics.update(_classification_metrics(scores, binary_labels, threshold, band))
 
-    # Integrate at distinct scores so ties share a single operating point.
-    ordered, order = scores.sort(descending=True)
-    ends = torch.unique_consecutive(ordered, return_counts=True)[1].cumsum(0)
-    tp = labels[order].cumsum(0)[ends - 1]
-    fp = ends - tp
-    zero = tp.new_zeros(1)
-    metrics["roc_auc"] = float(torch.trapezoid(torch.cat((zero, tp)), torch.cat((zero, fp))) / (positives * negatives))
-    metrics["average_precision"] = float((tp / ends * tp.diff(prepend=zero)).sum() / positives)
-    if threshold is not None:
-        predicted = scores >= threshold
-        tp = int(labels[predicted].sum())
-        fp = int(predicted.sum()) - tp
-        tn = negatives - fp
-        metrics.update(
-            balanced_accuracy=(tp / positives + tn / negatives) / 2, precision=tp / (tp + fp) if tp + fp else 0,
-            recall=tp / positives, accuracy=(tp + tn) / len(labels), tp=tp, fp=fp, tn=tn, fn=positives - tp,
-        )
+    def slice_metrics(mask):
+        count = int(mask.sum())
+        stats = {}
+        if count and binary_labels is not None:
+            values, labels = labelled_scores(scores[mask], binary_labels[mask])
+            if len(labels):
+                stats = _signed_score_metrics(values, labels, threshold if threshold is not None else 0.)
+        return {
+            "images": count, "mae": float(absolute[mask].mean()) if count else None,
+            "roc_auc": stats.get("roc_auc"),
+            **{key: stats.get(key) if threshold is not None else None
+               for key in ("balanced_accuracy", "precision", "recall")},
+        }
+
+    if ratings is not None:
+        if not isinstance(ratings, torch.Tensor):
+            ratings = torch.tensor([RATINGS.index(r) if isinstance(r, str) else r for r in ratings])
+        codes = ratings.flatten().cpu()
+        metrics["by_rating"] = {name: slice_metrics(codes == i) for i, name in enumerate(RATINGS[:-1])
+                                if (codes == i).any()}
+    if xy is not None:
+        coordinates = torch.as_tensor(xy).cpu()
+        metrics["positive_xy"] = slice_metrics((coordinates[:, 0] > 0) & (coordinates[:, 1] > 0))
     return metrics
 
 
@@ -629,14 +683,32 @@ def fit_regressor_ensemble(
     seed=42, device="cpu", lr=DEFAULT_REGRESSOR_LR, *, stage="Итоговая модель",
     member_count=DEFAULT_REGRESSOR_ENSEMBLE, dropout=DEFAULT_REGRESSOR_DROPOUT,
     weights=None, batch_size=DEFAULT_REGRESSOR_BATCH_SIZE, pair_indices=None, pairwise_weight=DEFAULT_PAIRWISE_WEIGHT,
-    elo_half_span=400.0, groups=None, tuning_partition=None,
+    elo_half_span=400.0, groups=None, tuning_partition=None, on_holdout=None,
     binary_labels=None, binary_aux_weight: float = 0.0,
 ):
     """Choose epochs on an inner pHash split, then refit each member on the complete outer training set."""
     model = ImportRegressorEnsemble(feature_dim, widths, member_count, dropout)
     data = (inputs, ratings, targets)
-    tuning = epochs is None and groups is not None and len(groups) > 1
-    if tuning:
+
+    def fit_members(rows, counts, series, **options):
+        options.update(feature_dim=feature_dim, widths=widths, device=device, lr=lr, dropout=dropout,
+                       batch_size=batch_size, pairwise_weight=pairwise_weight, binary_aux_weight=binary_aux_weight)
+        if fit_regressor_member is _DEFAULT_FIT_REGRESSOR_MEMBER and member_count > 1:
+            members, epochs_used = _fit_regressor_ensemble_batched(
+                rows, epochs=counts, series=series, seed=seed, member_count=member_count, **options,
+            )
+            model.members = nn.ModuleList(members)
+        else:
+            epochs_used = []
+            for index in range(member_count):
+                count = counts[index] if isinstance(counts, (list, tuple)) else counts
+                model.members[index], used = fit_regressor_member(
+                    rows, epochs=count, series=f"{series} · MLP {index + 1}/{member_count}", seed=seed + index, **options,
+                )
+                epochs_used.append(used)
+        return epochs_used
+
+    if epochs is None and groups is not None and len(groups) > 1:
         train, valid = split_groups(groups, .2, seed)
         validation = tuple(tensor[valid] for tensor in data)
         if tuning_partition is None:
@@ -650,45 +722,17 @@ def fit_regressor_ensemble(
         train_data = inputs[train], ratings[train], train_targets
         train_pairs = subset_pairs(pair_indices, train, len(inputs))
         train_labels = binary_labels[train] if binary_labels is not None else None
-    if fit_regressor_member is _DEFAULT_FIT_REGRESSOR_MEMBER and member_count > 1:
-        batched_options = dict(
-            feature_dim=feature_dim, widths=widths, seed=seed, device=device, lr=lr,
-            member_count=member_count, dropout=dropout, batch_size=batch_size, pairwise_weight=pairwise_weight,
-            binary_aux_weight=binary_aux_weight,
+        epochs = fit_members(
+            train_data, None, f"{stage} · подбор эпох", validation=validation, weights=train_weights,
+            pair_indices=train_pairs, elo_half_span=train_half_span, binary_labels=train_labels,
         )
-        chosen = epochs
-        if tuning:
-            _, chosen = _fit_regressor_ensemble_batched(
-                train_data, epochs=None, series=f"{stage} · подбор эпох", validation=validation,
-                weights=train_weights, pair_indices=train_pairs, elo_half_span=train_half_span,
-                binary_labels=train_labels, **batched_options,
-            )
-        members, member_epochs = _fit_regressor_ensemble_batched(
-            data, epochs=chosen, series=stage, weights=weights, pair_indices=pair_indices,
-            elo_half_span=elo_half_span, binary_labels=binary_labels, **batched_options,
-        )
-        for index, member in enumerate(members):
-            model.members[index] = member
-        return model.eval(), member_epochs
-    member_epochs = []
-    for index in range(member_count):
-        series = f"{stage} · MLP {index + 1}/{member_count}"
-        options = dict(feature_dim=feature_dim, widths=widths, seed=seed + index, device=device, lr=lr,
-                       dropout=dropout, batch_size=batch_size, pairwise_weight=pairwise_weight,
-                       binary_aux_weight=binary_aux_weight)
-        count = epochs[index] if isinstance(epochs, (list, tuple)) else epochs
-        if tuning:
-            _, count = fit_regressor_member(
-                train_data, epochs=None, series=f"{series} · подбор эпох", validation=validation,
-                weights=train_weights, pair_indices=train_pairs, elo_half_span=train_half_span,
-                binary_labels=train_labels, **options,
-            )
-        member, count = fit_regressor_member(
-            data, epochs=count, series=series, weights=weights, pair_indices=pair_indices,
-            elo_half_span=elo_half_span, binary_labels=binary_labels, **options,
-        )
-        model.members[index] = member
-        member_epochs.append(count)
+        if on_holdout is not None:
+            # Score the untouched groups before replacing the tuning members with the full refit.
+            on_holdout(model.eval(), valid)
+    member_epochs = fit_members(
+        data, epochs, stage, weights=weights, pair_indices=pair_indices, elo_half_span=elo_half_span,
+        binary_labels=binary_labels,
+    )
     return model.eval(), member_epochs
 
 
@@ -796,6 +840,12 @@ def arena_validation_images(directory, dataset=None, source=None, *, samples=Non
     return tagged
 
 
+def validate_oof_options(args):
+    requires_oof = getattr(args, "tune_threshold", False) or getattr(args, "full_validation", False)
+    if getattr(args, "no_oof", False) and requires_oof:
+        raise ValueError("--no-oof нельзя совмещать с --tune-threshold или --full-validation.")
+
+
 def regressor_weights(args):
     _validate_binary_weight(getattr(args, "binary_aux_weight", 0.0))
     pairwise_weight = getattr(args, "pairwise_weight", DEFAULT_PAIRWISE_WEIGHT)
@@ -809,12 +859,51 @@ def regressor_weights(args):
     return pairwise_weight, alpha, played_weight, unplayed_weight
 
 
+def _print_regression_metrics(name, metrics):
+    def value(number):
+        return "н/д" if number is None else f"{number:.4f}"
+
+    def line(title, stats, fields):
+        details = " · ".join(f"{label} {value(stats.get(key))}" for label, key in fields)
+        print(f"  {title} · {details}")
+
+    title = {"train": "Обучение", "validation": "Проверка meta:validation", "oof": "Вне фолда"}[name]
+    print(f"\n{title} ({name}) · {metrics['images']} изображений")
+    line("Ошибки", metrics, [("MAE", "mae"), ("RMSE", "rmse"), ("MedAE", "median_ae"),
+                             ("P90", "p90_ae"), ("R²", "r2"), ("Bias", "bias")])
+    line("Ранги и разброс", metrics, [("Spearman", "spearman"), ("Kendall", "kendall"),
+                                      ("σ прогноза", "score_std"), ("σ цели", "target_std"),
+                                      ("средняя σ ансамбля", "mean_member_std"),
+                                      ("ρ ошибки и σ", "error_uncertainty_corr")])
+    pairs = metrics["pairwise_accuracy"]
+    line(f"Арена · {metrics['compared_images']} изображений · {pairs['matches']} матчей", metrics,
+         [("MAE", "compared_mae"), ("Bias", "compared_bias"), ("Spearman", "compared_spearman")])
+    print(f"  Точность парных сравнений {value(pairs['accuracy'])} · верно {pairs['correct']} · ничьих {pairs['ties']}")
+    classification = [("ROC-AUC", "roc_auc"), ("BalAcc", "balanced_accuracy"), ("Prec", "precision"), ("Rec", "recall")]
+    if "tp" in metrics:
+        line("Импорт", metrics, [*classification, ("AP", "average_precision"), ("F1", "f1"),
+                                 ("Acc", "accuracy"), ("Специфичность", "specificity"), ("Доля «да»", "positive_rate")])
+        print("  " + " · ".join(f"{key.upper()} {metrics[key]}" for key in ("tp", "fp", "tn", "fn")))
+        print("  Ранжирование · " + " · ".join(
+            f"P@{k} {value(precision)} · R@{k} {value(metrics['recall_at_k'][k])}"
+            for k, precision in metrics["precision_at_k"].items()
+        ))
+        line(f"Зона сомнения · {metrics.get('uncertain_count', 'н/д')} изображений", metrics,
+             [("доля", "uncertain_share"), ("Auto-Prec", "auto_precision"), ("Auto-Rec", "auto_recall"),
+              ("доля автоошибок", "auto_error_rate")])
+    else:
+        print("  Нет бинарной разметки для оценки импорта.")
+    for label, stats in [*metrics["by_rating"].items(), ("X>0,Y>0", metrics["positive_xy"])]:
+        line(f"{label} · {stats['images']} изображений", stats, [("MAE", "mae"), *classification])
+
+
 def train_import_regressor(args, encoder, score_model, source, *, items=None, matches=None, elo_scale=None,
                            rating_mode=None, prior_std=arena_data.BT_PRIOR_STD,
                            group_prior_std=arena_data.BT_GROUP_PRIOR_STD, validation_samples=None,
                            binary_aux_weight: float = 0.0):
     from import_training import import_progress, split_import_datasets
 
+    validate_oof_options(args)
     rating_checkpoint = getattr(args, "rating_checkpoint", None)
     if rating_checkpoint is not None and not Path(rating_checkpoint).is_file():
         raise ValueError(f"Файл визуального классификатора rating не найден: {rating_checkpoint}")
@@ -826,6 +915,7 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
     if batch_size is None:
         batch_size = DEFAULT_REGRESSOR_BATCH_SIZE
     epochs = getattr(args, "epochs", None)
+    no_oof = bool(getattr(args, "no_oof", False))
     pairwise_weight, alpha, played_weight, unplayed_weight = regressor_weights(args)
     if binary_aux_weight == 0.0:
         binary_aux_weight = getattr(args, "binary_aux_weight", 0.0)
@@ -915,13 +1005,27 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
         return local_groups, (local_targets, local_weights, scale)
 
     pairs = training_pairs(rows, matches) if pairwise_weight > 0 else None
-    folds = grouped_folds(groups, args.seed, fold_count=DEFAULT_REGRESSOR_FOLDS)
-    fold_numbers = [None] * len(all_rows)
-    oof_scores, oof_tag, oof_std = torch.empty(n), torch.empty(n), torch.empty(n)
+    folds = [] if no_oof else grouped_folds(groups, args.seed, fold_count=DEFAULT_REGRESSOR_FOLDS)
+    fold_numbers = [None] * len(all_rows) if folds else None
+    if folds:
+        oof_scores, oof_tag, oof_std = torch.empty(n), torch.empty(n), torch.empty(n)
+    elif no_oof:
+        import_progress("OOF-фолды пропущены · итоговое обучение на всей обучающей выборке")
+    else:
+        import_progress("OOF-фолды пропущены · меньше двух независимых групп pHash")
     outer_epochs = []
+    holdout = None
 
     def fit(groups, stage, *, target_epochs=None):
         indices = list(chain.from_iterable(groups))
+
+        def capture_holdout(model, valid):
+            nonlocal holdout
+            # The inner split uses positions within the grouped (possibly reordered) training rows.
+            held_out = [indices[i] for i in valid]
+            scores, _, _ = _regressor_predictions(model, inputs[held_out], visual[held_out], device)
+            holdout = scores, labels[held_out]
+
         import_progress(f"{stage} · обучение {len(indices)} изображений · {member_count} MLP · {device}")
         local_groups, (local_targets, weights, scale) = partition(indices)
         model, member_epochs = fit_regressor_ensemble(
@@ -931,6 +1035,7 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
             binary_labels=labels[indices] if binary_aux_weight else None, binary_aux_weight=binary_aux_weight,
             elo_half_span=elo_half_span_from_scale(scale), groups=local_groups,
             tuning_partition=lambda train: partition([indices[i] for i in train])[1],
+            on_holdout=capture_holdout if no_oof else None,
         )
         return model, member_epochs, scale
 
@@ -954,24 +1059,35 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
         final_epochs = [round(median(counts)) for counts in zip(*outer_epochs, strict=True)]
     model, member_epochs, elo_scale = fit(groups, "Итоговая модель", target_epochs=final_epochs)
     final_scores, final_tag, final_std = predict(model, slice(None))
-    threshold, band = choose_regression_threshold(oof_scores, labels[:n]) if folds else (0.0, None)
-    tuned = bool(folds and (labels[:n] == 0).any() and (labels[:n] == 1).any())
+    if holdout is not None:
+        threshold_source = "holdout"
+        tuning_scores, tuning_labels = holdout
+    elif no_oof:
+        threshold_source = "train"
+        tuning_scores, tuning_labels = final_scores[:n], labels[:n]
+    else:
+        threshold_source = "oof" if folds else "default"
+        tuning_scores, tuning_labels = oof_scores if folds else None, labels[:n]
+    tuned = tuning_scores is not None and bool((tuning_labels == 0).any() and (tuning_labels == 1).any())
+    threshold, band = (choose_regression_threshold(tuning_scores, tuning_labels)
+                       if tuning_scores is not None else (0., None))
 
-    def evaluate(scores, partition):
+    def evaluate(scores, partition, member_stds=None):
         result = regression_metrics(scores, targets[partition], matches_counts=counts[partition],
-                                    binary_labels=labels[partition], threshold=threshold)
+                                    binary_labels=labels[partition], threshold=threshold, band=band,
+                                    member_stds=member_stds, ratings=ratings[partition], xy=coordinates[partition])
         lookup = dict(zip((row.md5 for row in all_rows[partition]), scores.tolist(), strict=True))
         result["pairwise_accuracy"] = pairwise_match_accuracy(lookup, matches)
         return result
 
     metrics = {
-        "train": evaluate(final_scores[:n], slice(n)),
-        "oof": evaluate(oof_scores, slice(n)) if folds else None,
+        "train": evaluate(final_scores[:n], slice(n), final_std[:n]),
+        "oof": evaluate(oof_scores, slice(n), oof_std) if folds else None,
     }
     metrics["tag_train"] = metrics["train"] if classifier is None else evaluate(final_tag[:n], slice(n))
     metrics["tag_oof"] = metrics["oof"] if classifier is None or not folds else evaluate(oof_tag, slice(n))
     if validation_rows:
-        metrics["validation"] = evaluate(final_scores[n:], slice(n, None))
+        metrics["validation"] = evaluate(final_scores[n:], slice(n, None), final_std[n:])
         metrics["tag_validation"] = (
             metrics["validation"] if classifier is None else evaluate(final_tag[n:], slice(n, None))
         )
@@ -1010,7 +1126,9 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
         "image_rating": classifier,
         "score_model": {key: score_model[key] for key in model_fields if key in score_model},
         "threshold": threshold,
-        "threshold_selection": {"kind": "oof_balanced_accuracy" if tuned else "fixed"},
+        "oof_skipped": no_oof,
+        "threshold_source": threshold_source,
+        "threshold_selection": {"kind": f"{threshold_source}_balanced_accuracy" if tuned else "fixed"},
         "uncertainty_band": band,
         "validation_report_sha256": revision,
         "xy_checkpoint_sha256": args.xy_checkpoint_sha256,
@@ -1028,11 +1146,19 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
         "evaluation": {
             "oof_images": n if folds else 0, "oof_folds": len(folds), "oof_workers": 1 if folds else 0,
             "training_workers": 1, "oof_epochs": epochs if folds else None, "oof_metrics_scale": "regression",
-            "oof_threshold_tuned_on_same_predictions": tuned, "phash_max_bits": TRAINING_PHASH_MAX_BITS,
+            "oof_threshold_tuned_on_same_predictions": bool(folds and tuned), "phash_max_bits": TRAINING_PHASH_MAX_BITS,
         },
     }, args.output)
     for name, result in metrics.items():
         if result is not None and not name.startswith("tag_"):
-            print(f"{name} · MAE {result['mae']:.4f} · RMSE {result['rmse']:.4f} · "
-                  f"{result['images']} изображений", flush=True)
-    print(f"Чекпойнт регрессора импорта · {args.output} · порог {threshold:.6g}", flush=True)
+            _print_regression_metrics(name, result)
+    if threshold_source == "default":
+        selection = "по умолчанию, нет OOF-прогнозов"
+    else:
+        sources = {"holdout": "внутренняя выборка pHash", "train": "обучающая выборка", "oof": "OOF"}
+        selection = sources[threshold_source]
+        if not tuned:
+            selection = f"по умолчанию, нет обоих классов · {selection}"
+    interval = f"[{band[0]:.6g}, {band[1]:.6g}]" if band else "нет"
+    print(f"\nПорог {threshold:.6g} ({selection}) · зона сомнения {interval}")
+    print(f"Чекпойнт регрессора импорта · {args.output}", flush=True)

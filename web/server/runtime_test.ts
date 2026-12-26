@@ -163,19 +163,48 @@ Deno.test("regressor tuning validates ranges and forwards explicit zeros to trai
   }
 });
 
+Deno.test("only explicit no_oof on import training skips OOF in train-import", () => {
+  for (const no_oof of [undefined, false, true]) {
+    const tuning = trainingHyperparameters({ no_oof, epochs: 3 }, "import");
+    assert.deepEqual(importTrainingArgs("arena", tuning), [
+      "--architecture", "regressor", "--arena-dir", "arena", "--epochs", "3",
+      ...(no_oof ? ["--no-oof"] : []),
+    ]);
+  }
+  for (const no_oof of ["true", 1, null, []]) {
+    assert.throws(() => trainingHyperparameters({ no_oof }, "import"), { status: 400 });
+  }
+  assert.throws(() => trainingHyperparameters({ no_oof: true }, "xy"), { status: 400 });
+});
+
 Deno.test("import training advertises Arena settings and the active regressor", async () => {
   const dir = Deno.makeTempDirSync();
   try {
     const settings = options(["--arena-dir", dir, "--reviews-db", join(dir, "state.sqlite")]);
     const worker = new Inference(dir, []);
+    const metrics = {
+      train: { images: 250, mae: 0.8, precision_at_k: { "20": 0.95 } }, oof: null,
+      validation: { images: 12, by_rating: { general: { images: 9, roc_auc: 0.75 } } },
+    };
     worker.info = () => Promise.resolve({ xy, import: {
       ...xy, revision: "import", import_mode: "regression", import_architecture: "xy-style-import-regressor-v1",
+      metrics,
       trained_at: "2026-12-25T12:00:00Z", activated_at: "2026-12-25T13:00:00Z",
       import_regressor: { members: 3, hidden_widths: [128, 64], pairwise_weight: 0.25 },
     } });
     const router = new Router();
     const stop = registerRuntime(router, settings, new Ratings(dir), worker, () => DEFAULT_SOURCE);
     const { info } = await (await router.respond(new Request("http://localhost/api/map/import/training"))).json();
+    const url = "http://localhost/api/training/import";
+    assert.deepEqual((await (await router.respond(new Request(url))).json()).info, info);
+    await assert.rejects(router.respond(new Request(url, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ no_oof: "false" }),
+    })), { status: 400 });
+    assert.equal(info.supports_no_oof, true);
+    assert.deepEqual(info.metrics, metrics);
+    const xyInfo = (await (await router.respond(new Request("http://localhost/api/training"))).json()).info;
+    assert.equal(xyInfo.supports_no_oof, false);
+    assert.equal(xyInfo.metrics, null);
     assert.equal(info.supports_epochs, true);
     assert.equal(info.supports_learning_rate, true);
     assert.equal(info.supports_pairwise_weight, true);

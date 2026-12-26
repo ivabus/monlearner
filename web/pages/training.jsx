@@ -1,5 +1,5 @@
 import {Text} from '@gravity-ui/uikit';
-import {Action, Field, PageToolbar, Panel, ReloadModels} from '../components.jsx';
+import {Action, Field, PageToolbar, Panel, ReloadModels, SelectField} from '../components.jsx';
 
 export const title = 'Модели и обучение · MonLearner';
 export const script = 'training';
@@ -11,6 +11,10 @@ function TrainingJob({kind, title, action, href, review}) {
     <Panel className="model-job" data-training={kind}>
       <Text as="h2" variant="subheader-2">{title}</Text>
       <dl className="model-info"></dl>
+      <details className="metrics-summary" hidden>
+        <summary>Метрики активной модели</summary>
+        <div data-metrics=""></div>
+      </details>
       <div className="actions">
         <Action className="primary" data-start="" type="button" disabled>{action}</Action>
         <Action data-compare="" type="button" aria-controls={`${kind}-comparison`} aria-expanded="false" hidden>
@@ -66,6 +70,7 @@ function TrainingJob({kind, title, action, href, review}) {
               data-batch-size="" placeholder="512" disabled />
           </label>
         </>}
+        {kind === 'import' && <label className="inline-checkbox"><input type="checkbox" data-no-oof="" disabled /> Без OOF-фолдов (быстрое обучение)</label>}
         {kind === 'import' && <label className="inline-checkbox"><input type="checkbox" data-offline="" disabled /> Офлайн-режим</label>}
         <label className="inline-checkbox">
           <input type="checkbox" data-external-embeddings="" defaultChecked disabled aria-describedby={`${kind}-embeddings-help`} />
@@ -97,6 +102,27 @@ function TrainingJob({kind, title, action, href, review}) {
           <span data-curve="tuning" hidden>Подбор эпох</span>
         </div>
       </figure>
+    </Panel>
+  );
+}
+
+function ModelConcepts() {
+  return (
+    <Panel className="model-concepts" data-model-concepts="">
+      <div className="actions">
+        <Text as="h2" variant="subheader-2">Концепты из модели (без предустановок)</Text>
+        <SelectField data-concept-axis="" aria-label="Оценка модели для анализа">
+          <option value="import">Импорт (регрессор)</option>
+          <option value="x">X · Стиль</option>
+          <option value="y">Y · Картинка</option>
+          <option value="x-y">X − Y · Стиль − Картинка</option>
+        </SelectField>
+        <Action type="button" className="primary" data-discover-concepts="" aria-controls="concept-results">
+          Извлечь оси и слепые пятна
+        </Action>
+      </div>
+      <p className="status" role="status" data-concept-status=""></p>
+      <div id="concept-results" hidden></div>
     </Panel>
   );
 }
@@ -141,6 +167,7 @@ export default function Page() {
         <TrainingJob kind="import" title="Рекомендации к импорту" action="Переобучить рекомендатель"
           href="/import-outliers" review="Отчёт" />
       </div>
+      <ModelConcepts />
       <TasteVocabulary />
     </main>
   );

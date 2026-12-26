@@ -27,7 +27,7 @@ from import_model import (
 from import_regressor import (
     DEFAULT_MATCH_WEIGHT_ALPHA, DEFAULT_PAIRWISE_WEIGHT, DEFAULT_PLAYED_WEIGHT, DEFAULT_REGRESSOR_BATCH_SIZE,
     DEFAULT_REGRESSOR_DROPOUT, DEFAULT_REGRESSOR_ENSEMBLE, DEFAULT_REGRESSOR_LR, DEFAULT_REGRESSOR_WIDTHS,
-    DEFAULT_UNPLAYED_WEIGHT,
+    DEFAULT_UNPLAYED_WEIGHT, validate_oof_options,
 )
 from import_training import (
     IMPORT_ENSEMBLE_WIDTHS, IMPORT_EPOCHS, IMPORT_TRAIN_TAG_MULTIPLIER, recompute_arena_files, train_import,
@@ -146,6 +146,10 @@ def make_parser():
     )
     train_promotion.add_argument("--architecture", choices=("mlp", "rbf", "regressor"), default="mlp",
                                  help="Классификатор MLP, совместная полная RBF или регрессор оценок Арены.")
+    train_promotion.add_argument(
+        "--no-oof", action="store_true", default=False,
+        help="Пропустить OOF-фолды и обучить итоговый регрессор сразу с полными метриками по train и validation",
+    )
     train_promotion.add_argument(
         "--batch-size", type=positive_int, default=None,
         help=f"Размер мини-батча. По умолчанию {IMPORT_BATCH_SIZE}, для регрессора {DEFAULT_REGRESSOR_BATCH_SIZE}.",
@@ -291,6 +295,9 @@ def run_import_command(args, config, token):
     offline = uses_xy_checkpoint and args.offline
     offline_classifier = offline and training and not regression
     if training:
+        validate_oof_options(args)
+        if args.no_oof and not regression:
+            raise ValueError("--no-oof применяется с --architecture regressor.")
         if not math.isfinite(args.binary_aux_weight) or args.binary_aux_weight < 0:
             raise ValueError("Требуется конечный --binary-aux-weight >= 0.")
         if args.binary_aux_weight and not regression:

@@ -697,6 +697,92 @@ dialog .primary { justify-self: end; }
 .similar-size-note { margin-top: 6px; color: var(--muted); font-size: .8125rem; }
 .training-options .actions { align-items: end; margin-block: 10px; }
 .training-options p { color: var(--muted); font-size: .8125rem; }
+.training-options .inline-checkbox { max-width: 100%; white-space: normal; }
+.training-options .inline-checkbox input { flex: none; }
+.metrics-summary summary { cursor: pointer; font-weight: 600; }
+.metrics-summary [data-metrics] { overflow-x: auto; }
+.metrics-summary table {
+  width: 100%;
+  margin-top: 10px;
+  border-collapse: collapse;
+  text-align: right;
+  font-size: .8125rem;
+  font-variant-numeric: tabular-nums;
+}
+.metrics-summary caption { padding: 6px 0; text-align: left; font-weight: 600; }
+.metrics-summary th, .metrics-summary td { padding: 5px 6px; border-bottom: 1px solid var(--border); }
+.metrics-summary th { color: var(--muted); font-weight: 500; }
+.metrics-summary th:first-child { padding-left: 0; text-align: left; }
+.metrics-summary td { white-space: nowrap; }
+.metrics-summary tbody tr:hover { background: var(--sunken); }
+
+.model-concepts { container-type: inline-size; padding: 16px; font-variant-numeric: tabular-nums; }
+.model-concepts h2 { margin-right: auto; }
+.model-concepts .select-field { max-width: 100%; }
+.model-concepts .status { margin: 10px 0 0; }
+#concept-results { display: grid; gap: 12px; margin-top: 12px; }
+.concept-overview, .concept-header, .concept-tags, .concept-contribution {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: .8125rem;
+}
+.concept-overview {
+  justify-content: space-between;
+  gap: 14px 24px;
+  padding: 14px;
+  background: var(--sunken);
+  border-radius: 10px;
+}
+.concept-contribution { flex: 1 1 260px; max-width: 420px; }
+.concept-bar { display: flex; width: 100%; height: 7px; border-radius: 4px; background: var(--border); overflow: hidden; }
+.concept-bar span, .concept-key::before { background: var(--muted); }
+.concept-bar span:first-child, .concept-key:first-of-type::before { background: var(--model); }
+.concept-bar span:nth-child(2), .concept-key:nth-of-type(2)::before { background: var(--accent); }
+.concept-bar span:nth-child(3), .concept-key:nth-of-type(3)::before { background: #77b6ff; }
+.concept-key::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; }
+.concept-caption, .concept-stat, .concept-tags { color: var(--muted); }
+.concept-value { display: block; color: var(--text); font-size: 1.125rem; margin-top: 4px; }
+.concept-axis, .concept-cluster {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px 16px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.concept-axis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.concept-header { grid-column: 1 / -1; }
+.concept-title { margin: 0; font-size: .9375rem; }
+.concept-badge, .concept-tag { padding: 3px 7px; border-radius: 6px; background: var(--sunken); overflow-wrap: anywhere; }
+.concept-badge { border: 1px solid var(--border); font-size: .75rem; }
+.concept-tags { gap: 4px; }
+.concept-tag { color: var(--text); }
+.concept-sign { font: 600 1.125rem var(--mono); color: var(--model); margin-right: 4px; }
+.concept-direction:last-child .concept-sign { color: var(--accent); }
+.concept-strip { display: flex; gap: 6px; overflow-x: auto; padding: 5px; margin-inline: -5px; scrollbar-width: thin; }
+.concept-strip:empty, .concept-matches:empty { display: none; }
+.concept-tile {
+  display: grid;
+  place-items: center;
+  flex: 0 0 68px;
+  height: 68px;
+  overflow: hidden;
+  border-radius: 6px;
+  background: var(--sunken);
+  font: .75rem var(--mono);
+}
+.concept-tile[href]:hover { outline: 2px solid var(--accent); }
+.concept-tile img { width: 68px; height: 68px; object-fit: cover; }
+.concept-search { min-height: 32px; padding: 5px 10px; font-size: .8125rem; margin-top: 4px; }
+.concept-blind-spots { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; margin-top: 6px; }
+@container (max-width: 680px) {
+  .concept-axis { grid-template-columns: minmax(0, 1fr); }
+  .concept-direction:last-child { padding-top: 10px; border-top: 1px solid var(--border); }
+  .concept-contribution { flex-basis: 100%; max-width: none; }
+  .model-concepts .select-field { width: 100%; }
+}
 .taste-vocabulary { container-type: inline-size; padding: 16px; }
 .taste-vocabulary .actions { justify-content: space-between; }
 .taste-vocabulary .status { margin: 10px 0 0; font-variant-numeric: tabular-nums; }

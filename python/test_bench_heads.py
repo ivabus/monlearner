@@ -171,11 +171,18 @@ class BenchmarkTest(unittest.TestCase):
             bench.benchmark_regressor(items, matches, self.inputs, folds=2, configs=["reg-128-d0.3-b256"])
         grouping.assert_called_once_with(items)
         self.assertEqual(len(observed), 2 * 3 * 2)
-        self.assertTrue(any(1 in inner for inner in observed[::2]))
-        for inner, outer in zip(observed[::2], observed[1::2], strict=True):
-            self.assertLess(inner, outer)
+        inner_sets, outer_sets = [], []
+        for fold in (observed[:6], observed[6:]):
+            # All three members tune before any member refits on the full outer split.
+            inner_sets.extend(fold[:3])
+            outer = fold[3]
+            self.assertEqual(fold[3:], [outer] * 3)
+            for inner in fold[:3]:
+                self.assertLess(inner, outer)
             self.assertEqual(0 in outer, 1 in outer)
-        self.assertEqual(observed[1] ^ observed[-1], set(range(len(items))))
+            outer_sets.append(outer)
+        self.assertTrue(any(1 in inner for inner in inner_sets))
+        self.assertCountEqual([*outer_sets[0], *outer_sets[1]], range(len(items)))
 
     def test_fold_parity_and_grouping(self):
         self.assertEqual(bench.benchmark_folds(self.ratings, 10, 13),

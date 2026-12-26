@@ -1,9 +1,11 @@
 import { Buffer } from "node:buffer";
 import { join } from "node:path";
 import type {
+  ConceptAxisSearchResult, ConceptDiscoveryResult, PatchHeatmapResult, TrainingInfo,
   HeadLayers, ImportMode, InferenceHead, ModelCompareResult, ModelWeights, NeuronSide, SemanticSearchResult,
 } from "../client/contracts.d.ts";
 import { HttpError, type Point } from "./http.ts";
+import type { Tag } from "./monbooru.ts";
 import { exists } from "./storage.ts";
 
 export type ModelKind = "xy" | "import";
@@ -33,6 +35,7 @@ export interface ModelInfo {
   import_ensemble?: { members: number; hidden_widths: number[]; platt?: boolean } | null;
   uncertainty: [number, number] | null;
   validation_report_sha256?: string | null;
+  metrics?: TrainingInfo["metrics"];
 }
 type ModelSet = Record<ModelKind, ModelInfo | null>;
 type Outcome = "loaded" | "current" | "missing" | "failed";
@@ -84,6 +87,21 @@ interface NeighborQuery {
   top_k?: number;
   candidate_md5s?: string[];
   exclude_md5s?: string[];
+}
+interface DiscoveryQuery {
+  head: ConceptDiscoveryResult["head"];
+  axis: ConceptDiscoveryResult["axis"];
+  n_axes?: number;
+  candidate_md5s?: string[];
+  tags_by_md5?: Record<string, Tag[]>;
+  artists_by_md5?: Record<string, string[]>;
+  ratings_path?: string;
+}
+interface AxisQuery {
+  axis_id: string;
+  direction: 1 | -1;
+  candidate_md5s?: string[];
+  top_k?: number;
 }
 type Availability = { available: boolean; problem?: string | null };
 
@@ -425,6 +443,20 @@ export class Inference {
   }
   tasteVocabulary(concepts: [string, string][], options?: WorkOptions) {
     return this.call<Availability & { concepts: unknown[] }>({ op: "taste_vocabulary", concepts }, options);
+  }
+  discoverConcepts(params: DiscoveryQuery, options?: WorkOptions) {
+    return this.call<ConceptDiscoveryResult>({ op: "discover_concepts", n_axes: 12, ...params }, options);
+  }
+  searchConceptAxis(params: AxisQuery, options?: WorkOptions) {
+    return this.call<ConceptAxisSearchResult & { unknown_axis?: boolean }>(
+      { op: "search_concept_axis", top_k: 24, ...params }, options,
+    );
+  }
+  patchHeatmap(
+    params: { head: PatchHeatmapResult["head"]; data: string; expected_revision?: string },
+    options?: WorkOptions,
+  ) {
+    return this.call<PatchHeatmapResult>({ op: "patch_heatmap", ...params }, options);
   }
   predictXY(rows: ModelInput[], revision: string, options?: WorkOptions) {
     return this.predict("xy", rows, revision, options);
