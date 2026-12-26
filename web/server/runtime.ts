@@ -73,6 +73,8 @@ export function trainingHyperparameters(body: Record<string, unknown>, kind: Mod
     }
     return value;
   };
+  const unplayedWeight = readImportNumber("unplayed_weight", "Вес несыгравших");
+  if (unplayedWeight === 0) throw new HttpError(400, "Вес несыгравших должен быть положительным.");
   const dropout = readImportNumber("dropout", "Dropout");
   if (dropout !== undefined && dropout >= 1) throw new HttpError(400, "Dropout должен быть меньше единицы.");
   const batchSize = readImportNumber("batch_size", "Размер батча");
@@ -85,7 +87,7 @@ export function trainingHyperparameters(body: Record<string, unknown>, kind: Mod
     pairwiseWeight: readImportNumber("pairwise_weight", "Вес парного BT"),
     dropout,
     playedWeight: readImportNumber("played_weight", "Вес сыгравших"),
-    unplayedWeight: readImportNumber("unplayed_weight", "Вес несыгравших"),
+    unplayedWeight,
     batchSize,
     epochs: readEpochs("epochs", kind === "import"),
     epochsX: readEpochs("epochs_x", kind === "xy"),
@@ -372,9 +374,9 @@ export function registerRuntime(
     const candidateName = `.${kind}-candidate-${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
     const candidatePath = join(dirname(active), candidateName);
     await Deno.mkdir(dirname(active), { recursive: true });
-    await Deno.copyFile(trained, candidatePath);
     let after: ModelInfo | null;
     try {
+      await Deno.copyFile(trained, candidatePath);
       const outcomes = await reload([kind], candidateName);
       if (outcomes[kind] !== "loaded" && outcomes[kind] !== "current") {
         throw new HttpError(422, "Не удалось активировать обученный чекпойнт.");
@@ -679,7 +681,7 @@ export function registerRuntime(
 
   router.post("/api/runtime/deploy-models", async ({ request }) => {
     requireJson(request);
-    if (runtimeBusy || trainingBusy) {
+    if (runtimeBusy || trainingBusy || reloadBusy) {
       throw new HttpError(
         409,
         "Другая операция с рантаймом или обучение ещё выполняется.",

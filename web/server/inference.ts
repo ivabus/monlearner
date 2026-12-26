@@ -1,12 +1,16 @@
 import { Buffer } from "node:buffer";
 import { join } from "node:path";
-import type { HeadLayers, ImportMode, InferenceHead, ModelWeights, NeuronSide } from "../client/contracts.d.ts";
+import type {
+  HeadLayers, ImportMode, InferenceHead, ModelCompareResult, ModelWeights, NeuronSide, SemanticSearchResult,
+} from "../client/contracts.d.ts";
 import { HttpError, type Point } from "./http.ts";
 import { exists } from "./storage.ts";
 
 export type ModelKind = "xy" | "import";
 export interface ModelInfo {
   revision: string;
+  rating_revision?: string;
+  checkpoint_sha256?: string;
   trained_at?: string | null;
   activated_at?: string | null;
   smoke_ok?: boolean;
@@ -38,9 +42,98 @@ export interface ModelInput {
   sha256?: string;
   data?: string;
 }
-interface Prediction<T> {
+export interface Prediction<T> {
   values: Record<string, T>;
+  std?: Record<string, number>;
   problem: string | null;
+}
+interface ScorerSettings {
+  scorerUrl?: string;
+  scorerTokenFile?: string;
+  checkpoint?: string;
+  importCheckpoint?: string;
+}
+interface ScorerHealth {
+  status: string;
+  revision: string;
+  rating_revision: string;
+  python_checkpoint_sha256?: string;
+  import_score_mode?: ImportMode;
+  cache_batch_limit?: number;
+  embedding_store?: boolean;
+}
+interface ScorerItem extends Point {
+  error?: string;
+  cache_miss?: boolean;
+  revision: string;
+  md5?: string;
+  sha256?: string;
+  import_score: number;
+  import_score_mode?: ImportMode;
+  import_std?: number;
+}
+interface SemanticQuery {
+  query: string;
+  negative_query?: string;
+  negative_weight?: number;
+  candidate_md5s?: string[];
+  top_k?: number;
+}
+interface NeighborQuery {
+  model?: "fusion" | "siglip2_large_384_v1";
+  top_k?: number;
+  candidate_md5s?: string[];
+  exclude_md5s?: string[];
+}
+type Availability = { available: boolean; problem?: string | null };
+
+// Python's public revision identifies an inode and nanosecond mtime, whereas
+// Rust hashes the X/Y tensors and the entire exported safetensors file. For
+// workers without digest metadata, derive those identities once per loaded
+// checkpoint. The export header binds the combined head to its source .pt.
+const CHECKPOINT_DIGESTS = String.raw`
+import hashlib, json, os, sys
+kind, path, revision, export = sys.argv[1:]
+with open(path, "rb") as file:
+    def current():
+        s = os.fstat(file.fileno())
+        stamp = f"{s.st_dev}:{s.st_ino}:{s.st_mtime_ns}:{s.st_size}"
+        return hashlib.sha256(stamp.encode()).hexdigest()[:24] == revision
+    if not current():
+        sys.exit(1)
+    if kind == "xy":
+        import torch
+        head = torch.load(file, map_location="cpu", weights_only=True)["head"]
+        digest = hashlib.sha256()
+        for key in sorted(head):
+            if key.startswith(("x.", "y.", "head.")):
+                digest.update(key.encode() + b"\0")
+                digest.update(head[key].detach().contiguous().numpy().tobytes())
+        result = {"rating_revision": digest.hexdigest()}
+    else:
+        sha = hashlib.file_digest(file, "sha256").hexdigest()
+        result = {"checkpoint_sha256": sha}
+        if os.path.isfile(export):
+            with open(export, "rb") as asset:
+                size = int.from_bytes(asset.read(8), "little")
+                header = json.loads(asset.read(size)) if 0 < size <= 1024 * 1024 else {}
+                if header.get("__metadata__", {}).get("python_checkpoint_sha256") == sha:
+                    asset.seek(0)
+                    result["revision"] = hashlib.file_digest(asset, "sha256").hexdigest()
+    if current():
+        print(json.dumps(result))
+`;
+
+// Keep scalar values for legacy consumers, including the activation inspector.
+function normalizeImport<T extends Prediction<unknown>>(result: T): T {
+  for (const [md5, value] of Object.entries(result.values)) {
+    if (!value || typeof value !== "object" || !("score" in value)) continue;
+    result.values[md5] = value.score;
+    if ("std" in value && typeof value.std === "number" && Number.isFinite(value.std) && value.std >= 0) {
+      (result.std ??= {})[md5] = value.std;
+    }
+  }
+  return result;
 }
 export interface WorkOptions {
   background?: boolean;
@@ -64,9 +157,10 @@ export class Inference {
   private timings = new Map<string, { wait: number; work: number }[]>();
   private metadata?: ModelSet;
   private pendingInfo?: Promise<ModelSet>;
+  private readonly digests = new WeakMap<ModelInfo, Promise<Partial<ModelInfo>>>();
   private activatedAt: Record<ModelKind, string> = { xy: "", import: "" };
 
-  constructor(private readonly cwd: string, private args: string[]) {}
+  constructor(private readonly cwd: string, private args: string[], private readonly scorer: ScorerSettings = {}) {}
 
   configureMonEmbedDB(target: { url?: string; ssh?: string }) {
     const filtered: string[] = [];
@@ -309,21 +403,31 @@ export class Inference {
       revision,
     }, options);
   }
-  inspectImage<T>(kind: ModelKind, row: ModelInput, revision: string, options?: WorkOptions) {
-    return this.call<Prediction<T> & { activations: HeadLayers }>({
+  async inspectImage<T>(kind: ModelKind, row: ModelInput, revision: string, options?: WorkOptions) {
+    const result = await this.call<Prediction<T> & { activations: HeadLayers }>({
       op: "inspect",
       kind,
       rows: [row],
       revision,
     }, options);
+    return kind === "import" ? normalizeImport(result) : result;
+  }
+  compareModels(kind: ModelKind, candidatePath: string, limit = 20, options?: WorkOptions) {
+    return this.call<ModelCompareResult>({ op: "compare_models", kind, candidate_path: candidatePath, limit }, options);
+  }
+  neighbors(md5: string, query: NeighborQuery = {}, options?: WorkOptions) {
+    return this.call<Availability & { results: { md5: string; sha256?: string | null; similarity: number }[] }>(
+      { op: "neighbors", md5, model: "fusion", top_k: 8, ...query }, options,
+    );
+  }
+  semanticSearch(query: SemanticQuery, options?: WorkOptions) {
+    return this.call<SemanticSearchResult>({ op: "semantic_search", negative_weight: 0.5, top_k: 100, ...query }, options);
+  }
+  tasteVocabulary(concepts: [string, string][], options?: WorkOptions) {
+    return this.call<Availability & { concepts: unknown[] }>({ op: "taste_vocabulary", concepts }, options);
   }
   predictXY(rows: ModelInput[], revision: string, options?: WorkOptions) {
-    return this.call<Prediction<Point>>({
-      op: "predict",
-      kind: "xy",
-      rows,
-      revision,
-    }, options);
+    return this.predict("xy", rows, revision, options);
   }
   predictArenaInit(rows: ModelInput[], bootstrapPath?: string, options?: WorkOptions) {
     return this.call<Prediction<number>>({
@@ -333,12 +437,113 @@ export class Inference {
     }, options);
   }
   predictImport(rows: ModelInput[], revision: string, options?: WorkOptions) {
-    return this.call<Prediction<number>>({
-      op: "predict",
-      kind: "import",
-      rows,
-      revision,
-    }, options);
+    return this.predict("import", rows, revision, options);
+  }
+
+  private async compatible(kind: ModelKind, model: ModelInfo, health: ScorerHealth) {
+    const matches = (info: Partial<ModelInfo>) => kind === "xy"
+      ? health.rating_revision === (info.rating_revision ?? model.revision)
+      : health.revision === info.revision ||
+        (!!info.checkpoint_sha256 && info.checkpoint_sha256 === health.python_checkpoint_sha256);
+    if (kind === "import" && health.import_score_mode !== (model.import_mode ?? "classification")) return false;
+    if (matches(model)) return true;
+    const path = kind === "xy" ? this.scorer.checkpoint : this.scorer.importCheckpoint;
+    if (!path || !/^[a-f0-9]{24}$/.test(model.revision)) return false;
+    const asset = join(this.cwd, "rust-infer/dist/monlearner-head-import.safetensors");
+    if (kind === "import" && !health.python_checkpoint_sha256 && !exists(asset)) return false;
+    let pending = this.digests.get(model);
+    if (!pending) {
+      const python = join(this.cwd, ".venv/bin/python");
+      const venv = exists(python);
+      const args = ["-B", "-c", CHECKPOINT_DIGESTS, kind, path, model.revision, asset];
+      const command = new Deno.Command(venv ? python : "uv", {
+        cwd: this.cwd, args: venv ? args : ["run", "--locked", "--offline", "python", ...args],
+        stdin: "null", stderr: "null", signal: AbortSignal.timeout(30_000),
+      });
+      pending = command.output().then(result =>
+        result.success ? JSON.parse(new TextDecoder().decode(result.stdout)) : {}
+      ).catch(() => ({}));
+      this.digests.set(model, pending);
+    }
+    return matches(await pending);
+  }
+
+  private async scoreCached(kind: ModelKind, rows: ModelInput[], revision: string, signal?: AbortSignal) {
+    const { scorerUrl, scorerTokenFile } = this.scorer;
+    const lookups = rows.filter(row => !row.data);
+    if (!scorerUrl || !lookups.length || this.closed) return;
+    const model = (await this.info())[kind];
+    if (!model || model.revision !== revision) return;
+    const token = scorerTokenFile ? (await Deno.readTextFile(scorerTokenFile)).trim() : undefined;
+    const headers = new Headers({ "Content-Type": "application/json" });
+    if (token) headers.set("Authorization", `Bearer ${token}`);
+    const send = async <T>(path: string, body?: string): Promise<T> => {
+      const timeout = AbortSignal.timeout(body ? 10_000 : 2_000);
+      const response = await fetch(scorerUrl + path, {
+        method: body ? "POST" : "GET", headers, body, redirect: "error",
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      });
+      if (!response.ok) {
+        await response.body?.cancel();
+        throw new Error("Scorer HTTP " + response.status);
+      }
+      return await response.json();
+    };
+    const health = await send<ScorerHealth>("/health");
+    if (health.status !== "ok" || !health.revision || health.embedding_store === false) return;
+    if (!await this.compatible(kind, model, health)) return;
+    const limit = Math.min(health.cache_batch_limit ?? 512, 512);
+    if (!Number.isInteger(limit) || limit < 1) return;
+    const hits: Prediction<Point | number> = { values: {}, problem: null };
+    for (let start = 0; start < lookups.length; start += limit) {
+      const batch = lookups.slice(start, start + limit);
+      const reply = await send<{ revision: string; results: ScorerItem[] }>(
+        "/score-batch", JSON.stringify(batch.map(({ md5, sha256 }) => ({ md5, sha256 }))),
+      );
+      if (reply.revision !== health.revision || reply.results.length !== batch.length) return;
+      for (const [i, item] of reply.results.entries()) {
+        const { md5, sha256 } = batch[i];
+        if (item.cache_miss || item.error || item.revision !== health.revision ||
+          (item.md5 && item.md5 !== md5) || (sha256 && item.sha256 !== sha256)) continue;
+        if (kind === "xy") {
+          if (Math.abs(item.x) <= 10 && Math.abs(item.y) <= 10 && Number.isFinite(item.x) && Number.isFinite(item.y)) {
+            hits.values[md5] = { x: Number(item.x.toFixed(2)), y: Number(item.y.toFixed(2)) };
+          }
+        } else if (item.import_score_mode === health.import_score_mode && Number.isFinite(item.import_score)) {
+          const regression = item.import_score_mode === "regression";
+          if (item.import_score < (regression ? -10 : 0) || item.import_score > (regression ? 10 : 1)) continue;
+          hits.values[md5] = item.import_score;
+          if (regression && item.import_std !== undefined && Number.isFinite(item.import_std) && item.import_std >= 0) {
+            (hits.std ??= {})[md5] = item.import_std;
+          }
+        }
+      }
+    }
+    if (this.metadata?.[kind] === model && !this.closed) return hits;
+  }
+
+  private predict(kind: "xy", rows: ModelInput[], revision: string, options?: WorkOptions): Promise<Prediction<Point>>;
+  private predict(kind: "import", rows: ModelInput[], revision: string, options?: WorkOptions): Promise<Prediction<number>>;
+  private async predict(kind: ModelKind, rows: ModelInput[], revision: string, options?: WorkOptions) {
+    options?.signal?.throwIfAborted();
+    let hits: Prediction<Point | number> | undefined;
+    if (this.scorer.scorerUrl) {
+      try {
+        hits = await this.scoreCached(kind, rows, revision, options?.signal);
+      } catch {
+        options?.signal?.throwIfAborted();
+      }
+    }
+    const cached = hits?.values;
+    const missing = cached ? rows.filter(row => !Object.hasOwn(cached, row.md5)) : rows;
+    if (hits && !missing.length) return hits;
+    const local = await this.call<Prediction<Point | number>>({ op: "predict", kind, rows: missing, revision }, options);
+    if (kind === "import") normalizeImport(local);
+    if (hits) {
+      Object.assign(local.values, hits.values);
+      if (hits.std) Object.assign(local.std ??= {}, hits.std);
+    }
+    return local;
   }
   similarity<T extends ModelInput>(
     kind: ModelKind,

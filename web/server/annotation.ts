@@ -17,7 +17,8 @@ import {
   type Router,
 } from "./http.ts";
 import { imagePhash, type ImageRow, Monbooru, type MonbooruForward, parseConnection, searchQuery } from "./monbooru.ts";
-import { type ImportReviews, type Ratings, ratingTime, type SourceConfig } from "./storage.ts";
+import { assertSfwAllowed, isGeneralRating, withSfwQuery } from "./sfw.ts";
+import { type AuditIdentity, type ImportReviews, type Ratings, ratingTime, type SourceConfig } from "./storage.ts";
 
 const QUEUE_SIZE = 8;
 const PAGE_SIZE = 40;
@@ -52,13 +53,13 @@ export function ratingEntries(input: unknown, min = 2, max = 2) {
   return entries;
 }
 
-const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
 
 function savedRating(input: unknown) {
   const row = object(input);
   if (
     typeof row.timestamp !== "string" || typeof row.phash !== "string" ||
-    (row.timestamp && !ISO_TIMESTAMP.test(row.timestamp)) ||
+    (row.timestamp && (!ISO_TIMESTAMP.test(row.timestamp.trim()) || !Number.isFinite(ratingTime(row.timestamp)))) ||
     (row.phash && !PHASH.test(row.phash))
   ) {
     throw new HttpError(400, "Проверьте сохранённую оценку.");
@@ -68,6 +69,15 @@ function savedRating(input: unknown) {
     timestamp: row.timestamp,
     phash: row.phash.toLowerCase(),
   };
+}
+
+function auditIdentity(input: unknown): AuditIdentity {
+  const { source, position, md5, original_timestamp } = object(input);
+  if (
+    typeof source !== "string" || typeof position !== "number" || !Number.isSafeInteger(position) ||
+    position < 1 || typeof original_timestamp !== "string" || original_timestamp.length > 80
+  ) throw new HttpError(400, "Проверьте данные контрольной выборки.");
+  return { source, position, md5: checksum(md5), original_timestamp: original_timestamp.trim() };
 }
 
 function sameRating(
@@ -112,10 +122,11 @@ export class Annotation {
     private readonly sourceConfig = () => store.config,
     private readonly forward?: MonbooruForward,
     private readonly onSourceChange?: (url: string) => void,
+    private readonly isSfw: () => boolean = () => false,
   ) {}
 
   source(config = this.sourceConfig()) {
-    return new Monbooru(config, this.galleries, this.forward);
+    return new Monbooru(config, this.galleries, this.forward, this.isSfw);
   }
   groups(source: Monbooru) {
     return this.galleries.length ? this.galleries : [source.gallery];
@@ -131,7 +142,7 @@ export class Annotation {
       query,
       galleries: this.galleries,
       can_go_back: !!token &&
-        (!!this.store.previous(source) || this.store.read().size > 0),
+        (!!this.store.previous(source) || this.store.size > 0),
     };
   }
 
@@ -143,19 +154,22 @@ export class Annotation {
       point?: Point | [number, number] | null;
       lookup?: boolean;
       cursor?: string;
-      excludedMd5s?: Set<string>;
+      excluded?: (md5: string) => boolean;
     } = {},
   ) {
-    if (row.is_missing) return undefined;
+    if (row.is_missing || ((this.isSfw() || source.sfw) && !isGeneralRating(row))) return undefined;
     const image_id = String(row.id), reported = row.md5?.toLowerCase();
     if (
-      reported && (options.excludedMd5s?.has(reported) ||
+      reported && (options.excluded?.(reported) ||
         (options.md5 && reported !== options.md5))
     ) return undefined;
     try {
       const file = await source.file(row);
-      const md5 = digest(file.bytes), sha256 = digest(file.bytes, "sha256");
-      if ((options.md5 && options.md5 !== md5) || options.excludedMd5s?.has(md5)) return undefined;
+      assertSfwAllowed(isGeneralRating(row), this.isSfw() || source.sfw);
+      const md5 = digest(file.bytes);
+      if ((this.isSfw() || source.sfw) && reported !== md5) return undefined;
+      if ((options.md5 && options.md5 !== md5) || options.excluded?.(md5)) return undefined;
+      const sha256 = digest(file.bytes, "sha256");
       const isOriginal = IMAGE_MIMES.has(file.mime);
       const { bytes, mime } = isOriginal ? file : await source.file(row, true);
       if (!IMAGE_MIMES.has(mime)) return undefined;
@@ -186,6 +200,7 @@ export class Annotation {
         this.warmed.add(md5);
         void this.warm(md5, sha256, bytes).catch(() => {}).finally(() => this.warmed.delete(md5));
       }
+      assertSfwAllowed(isGeneralRating(row) && reported === md5, this.isSfw() || source.sfw);
       return new Response(bytes, { headers });
     } catch (error) {
       if (!(error instanceof HttpError && [404, 413].includes(error.status))) {
@@ -196,18 +211,15 @@ export class Annotation {
   }
 
   private async lookup(source: Monbooru, md5: string) {
-    const ratings = this.store.read();
+    const rating = this.store.getByMd5(md5);
     for (const gallery of this.groups(source)) {
       const indexed = (await source.search(gallery, `${searchQuery("")} AND md5:${md5}`, {
         limit: PAGE_SIZE,
         sort: "id",
       }, true)).results;
-      const seen = new Set(indexed.map((row) => String(row.id)));
-      const rated = [...ratings.values()].filter((row) => row.md5 === md5 && !seen.has(row.image_id));
-      for (let start = 0; start < rated.length; start += PAGE_SIZE) {
-        const ids = rated.slice(start, start + PAGE_SIZE).map((row) => `id:${row.image_id}`).join(" OR ");
+      if (rating && !indexed.some(row => String(row.id) === rating.image_id)) {
         indexed.push(
-          ...(await source.search(gallery, ids, {
+          ...(await source.search(gallery, `id:${rating.image_id}`, {
             limit: PAGE_SIZE,
             sort: "id",
           }, true)).results,
@@ -216,7 +228,7 @@ export class Annotation {
       for (const row of indexed) {
         const response = await this.imageResponse(source, row, {
           md5,
-          point: [...ratings.values()].find(rating => rating.md5 === md5),
+          point: rating,
           lookup: true,
         });
         if (response) return response;
@@ -262,7 +274,7 @@ export class Annotation {
         for (const row of candidates) {
           const response = await this.imageResponse(source, row, { md5: rating.md5, cursor: key(rating) });
           if (response) {
-            response.headers.set("X-Review-Timestamp", rating.timestamp);
+            response.headers.set("X-Review-Timestamp", rating.timestamp.trim());
             return response;
           }
         }
@@ -290,8 +302,10 @@ export class Annotation {
     for (let start = 0; start < pending.length; start += PAGE_SIZE) {
       const batch = pending.slice(start, start + PAGE_SIZE);
       const matches = await source.matches([...new Set(batch.map(({ image_id }) => image_id))], "id");
-      const matchedIds = new Set(matches.map((row) => String(row.id)));
-      const missingMd5s = [...new Set(batch.filter(e => !matchedIds.has(e.image_id)).map(e => e.md5))];
+      // Another gallery can already be using the sampled ID for different bytes.
+      const missingMd5s = batch.filter(entry => !matches.some(row =>
+        !row.is_missing && String(row.id) === entry.image_id && row.md5?.toLowerCase() === entry.md5
+      )).map(entry => entry.md5);
       const md5Matches = missingMd5s.length ? await source.matches(missingMd5s, "md5") : [];
       for (const entry of batch) {
         const candidates = [
@@ -303,6 +317,10 @@ export class Annotation {
           if (response) {
             response.headers.set("X-Review-Timestamp", entry.timestamp);
             response.headers.set("X-Audit-Review", "1");
+            const audit = JSON.stringify(entry.audit_identity).replace(
+              /[^\x20-\x7e]/g, char => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"),
+            );
+            response.headers.set("X-Audit-Identity", audit);
             response.headers.delete("X-Image-Page");
             return response;
           }
@@ -323,7 +341,8 @@ export class Annotation {
     }
     const lookup = MD5_QUERY.exec(query);
     if (lookup) return await this.lookup(source, lookup[2].toLowerCase());
-    const excludedMd5s = new Set([...this.store.read().values()].map(rating => rating.md5));
+    const excludedMd5s = new Set<string>();
+    const excluded = (md5: string) => excludedMd5s.has(md5) || !!this.store.getByMd5(md5);
     const images = params.getAll("exclude_image"),
       hashes = params.getAll("exclude_md5");
     if (images.length + hashes.length > QUEUE_SIZE) {
@@ -356,14 +375,14 @@ export class Annotation {
           more.push(group);
           continue;
         }
-        const { results } = await source.search(
+        const { results, rawCount = results.length } = await source.search(
           group.gallery,
           searchQuery(query),
           { page: n, sort: "random", seed: 42, limit: PAGE_SIZE, include_total: "false" },
           galleries.length > 1,
         );
         any ||= results.length > 0;
-        if (results.length === PAGE_SIZE) more.push(group);
+        if (rawCount >= PAGE_SIZE) more.push(group);
         const first = n === page && group.index === firstGallery ? firstOffset + 1 : 0;
         for (let offset = first; offset < results.length; offset++) {
           const row = results[offset], cursor = `${n}:${group.index}:${offset}`;
@@ -375,7 +394,7 @@ export class Annotation {
             continue;
           }
           const response = await this.imageResponse(source, row, {
-            excludedMd5s,
+            excluded,
             cursor,
           });
           if (response) return response;
@@ -393,7 +412,7 @@ export class Annotation {
     if (params.get("exclude_previous") !== "1") {
       for (const { row, cursor } of previous) {
         const response = await this.imageResponse(source, row, {
-          excludedMd5s,
+          excluded,
           cursor,
         });
         if (response) return response;
@@ -411,14 +430,13 @@ export class Annotation {
     if (!source.config.token) {
       throw new HttpError(400, "Сначала подключите monbooru.");
     }
-    const ratings = this.store.read();
     const step = !imageId ? this.store.previous(source.config) : null;
     const target = imageId && md5
       ? {
         image_id: imageId,
         md5,
         gallery,
-        point: [...ratings.values()].find(rating => rating.md5 === md5),
+        point: this.store.getByMd5(md5),
       }
       : step;
     if (
@@ -427,7 +445,7 @@ export class Annotation {
     ) {
       const ids = [String(target.image_id)];
       const candidates = target.gallery
-        ? await new Monbooru(source.config, [target.gallery], source.forward).matches(ids, "id")
+        ? await new Monbooru(source.config, [target.gallery], source.forward, () => source.sfw).matches(ids, "id")
         : await source.matches(ids, "id");
       const byMd5 = candidates.length || !target.md5
         ? []
@@ -441,7 +459,7 @@ export class Annotation {
       }
     }
     if (!imageId) {
-      const history = newest(ratings);
+      const history = newest(this.store.read());
       for (let start = 0; start < history.length; start += PAGE_SIZE) {
         const batch = history.slice(start, start + PAGE_SIZE);
         const indexed = await source.matches([
@@ -482,7 +500,8 @@ export class Annotation {
       periods = new Map();
       this.progressCache.set(source.config, periods);
     }
-    let pending = periods.get(q);
+    const cacheKey = withSfwQuery(q, source.sfw);
+    let pending = periods.get(cacheKey);
     let cached = await pending;
     if (!cached || Date.now() - cached.at >= 60_000) {
       const galleries = this.groups(source);
@@ -507,18 +526,17 @@ export class Annotation {
         tail: Promise.resolve(),
       }));
       if (periods.size >= 24) periods.delete(periods.keys().next().value!);
-      periods.set(q, pending);
+      periods.set(cacheKey, pending);
       try {
         cached = await pending;
       } catch (error) {
-        if (periods.get(q) === pending) periods.delete(q);
+        if (periods.get(cacheKey) === pending) periods.delete(cacheKey);
         throw error;
       }
     }
     const entry = cached;
     const run = entry.tail.catch(() => {}).then(async () => {
-      const ratings = this.store.read();
-      const ratedMd5s = new Set([...ratings.values()].map(row => row.md5));
+      const ratedMd5s = new Set(this.store.md5s());
       const unchecked = [...ratedMd5s].filter(md5 => !entry.checked.has(md5));
       for (let start = 0; start < unchecked.length; start += PAGE_SIZE) {
         const batch = unchecked.slice(start, start + PAGE_SIZE);
@@ -530,14 +548,14 @@ export class Annotation {
             const row of await (async () => {
               const matches: ImageRow[] = [];
               for (let page = 1;; page++) {
-                const { results } = await source.search(
+                const { results, rawCount = results.length } = await source.search(
                   gallery,
                   `${q} AND ( ${terms} )`,
                   { page, limit: 200, sort: "id" },
                   entry.galleries.length > 1,
                 );
                 matches.push(...results);
-                if (results.length < 200) return matches;
+                if (rawCount < 200) return matches;
               }
             })()
           ) {
@@ -552,7 +570,7 @@ export class Annotation {
     entry.tail = run;
     const rated = await run;
     if (rated > entry.total) {
-      if (periods.get(q) === pending) periods.delete(q);
+      if (periods.get(cacheKey) === pending) periods.delete(cacheKey);
       if (!retried) return this.progress(source, query, true);
       return { total: rated, rated };
     }
@@ -622,7 +640,7 @@ export class Annotation {
           byMd5.set(md5, phash);
         }
       }
-      this.store.update(ratings => {
+      this.store.updateWithAliases(ratings => {
         let changed = false;
         for (const [id, saved] of ratings) {
           const phash = byId.get(id) ?? byMd5.get(saved.md5);
@@ -647,7 +665,7 @@ export class Annotation {
           ...this.connection(),
           configured: !!this.sourceConfig().token,
           axes: store.config.axes,
-          count: store.read().size,
+          count: store.size,
           annotation_prefetch: true,
           annotation_queue_by_image: true,
         }),
@@ -664,9 +682,8 @@ export class Annotation {
           ),
         ).then(json),
     );
-    router.get(
-      "/api/random",
-      ({ url }) =>
+    for (const path of ["/api/random", "/api/queue"]) {
+      router.get(path, ({ url }) =>
         this.random(
           this.source(),
           boundedText(
@@ -675,8 +692,9 @@ export class Annotation {
             "Запрос monbooru",
           ),
           url.searchParams,
-        ),
-    );
+        )
+      );
+    }
     router.get("/api/blind-review", ({ url }) => {
       if (!this.sourceConfig().token) throw new HttpError(400, "Сначала подключите monbooru.");
       return this.blindReview(
@@ -697,12 +715,14 @@ export class Annotation {
       router.post("/api/blind-audit", async ({ request }) => {
         const body = await readJson(request);
         const source = this.source();
-        const originalTimestamp = body.review_timestamp;
+        const audit = body.audit_identity === undefined ? undefined : auditIdentity(body.audit_identity);
+        const originalTimestamp = body.review_timestamp === undefined
+          ? audit?.original_timestamp : body.review_timestamp;
         if (typeof originalTimestamp !== "string" || originalTimestamp.length > 80) {
           throw new HttpError(400, "Нужна исходная ревизия оценки.");
         }
         const row = { ...identity(body.image_id, body.md5), ...point(body), timestamp: new Date().toISOString() };
-        if (!reviews.reviewRatingAudit(source.url, row, originalTimestamp)) {
+        if (!reviews.reviewRatingAudit(source.url, row, originalTimestamp.trim(), audit)) {
           throw new HttpError(409, "Эта оценка уже записана. Загрузите следующую картинку.");
         }
         return json(reviews.ratingAuditMetrics(source.url));
@@ -710,15 +730,17 @@ export class Annotation {
       router.get("/api/blind-audit/metrics", () => json(reviews.ratingAuditMetrics(this.source().url)));
     }
     router.get("/api/previous", () => this.history(this.source()));
-    router.get("/api/previous/:image_id/:md5", ({ url, params }) => {
-      const id = identity(params.image_id, params.md5);
-      return this.history(
-        this.source(),
-        id.image_id,
-        id.md5,
-        boundedText(url.searchParams.get("gallery") ?? "", 256, "Имя галереи"),
-      );
-    });
+    for (const path of ["/api/previous/:image_id/:md5", "/api/image/:image_id/:md5"]) {
+      router.get(path, ({ url, params }) => {
+        const id = identity(params.image_id, params.md5);
+        return this.history(
+          this.source(),
+          id.image_id,
+          id.md5,
+          boundedText(url.searchParams.get("gallery") ?? "", 256, "Имя галереи"),
+        );
+      });
+    }
     router.get("/ratings.csv", () =>
       new Response(store.export(), {
         headers: {
@@ -737,7 +759,7 @@ export class Annotation {
           await source.search(gallery, searchQuery(""), {
             limit: 1,
             sort: "id",
-          });
+          }, false, request.signal, true);
           available = true;
         } catch (error) {
           if (
@@ -831,24 +853,27 @@ export class Annotation {
     router.post("/api/rating-restore", async ({ request }) => {
       const body = await readJson(request);
       const id = identity(body.image_id, body.md5);
-      const restored = new Map([[key(id), { ...id, ...savedRating(body) }]]);
+      const restored = { ...id, ...savedRating(body) };
       const aliases = body.aliases ?? [];
       if (!Array.isArray(aliases)) {
         throw new HttpError(400, "Проверьте оценки копий изображения.");
       }
-      for (const entry of aliases.map(object)) {
+      const copies = aliases.map(object).map(entry => {
         const candidate = identity(entry.image_id, entry.md5);
-        if (candidate.md5 !== id.md5 || restored.has(key(candidate))) {
+        const copy = { ...candidate, ...savedRating(entry) };
+        if (candidate.md5 !== id.md5 || ratingTime(copy.timestamp) > ratingTime(restored.timestamp)) {
           throw new HttpError(400, "Проверьте оценки копий изображения.");
         }
-        restored.set(key(candidate), { ...candidate, ...savedRating(entry) });
-      }
-      const ratings = store.update(ratings => {
-        if (
-          [...restored].some(([id, value]) => ratings.has(id) && !sameRating(ratings.get(id), value)) ||
-          ("aliases" in body &&
-            [...ratings.values()].some((row) => row.md5 === id.md5 && !restored.has(key(row))))
-        ) {
+        return copy;
+      });
+      const ratings = store.updateWithAliases((ratings, groups) => {
+        const existing = ratings.values().find(row => row.md5 === id.md5);
+        const oldCopies = groups.get(id.md5) ?? [];
+        if (existing && (
+          existing.image_id !== id.image_id || !sameRating(existing, restored) ||
+          oldCopies.length !== copies.length ||
+          copies.some((copy, i) => oldCopies[i].image_id !== copy.image_id || !sameRating(oldCopies[i], copy))
+        )) {
           throw new HttpError(409, "У изображения уже есть новая оценка.");
         }
         if (body.kept != null) {
@@ -873,7 +898,8 @@ export class Annotation {
           }
           ratings.set(key(other), { ...other, ...previous });
         }
-        for (const [id, rating] of restored) ratings.set(id, rating);
+        ratings.set(key(id), restored);
+        groups.set(id.md5, copies);
         return ratings;
       });
       return json({ count: ratings.size });
@@ -898,7 +924,7 @@ export class Annotation {
           );
         }
         const { md5 } = identity(queued.image_id, queued.md5);
-        if ([...store.read().values()].some(rating => rating.md5 === md5)) {
+        if (store.getByMd5(md5)) {
           throw new HttpError(
             409,
             "Следующее изображение уже размечено.",

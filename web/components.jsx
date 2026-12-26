@@ -45,9 +45,24 @@ export function AppLayout({page, children}) {
         ...reviewSections.map(menuItem),
       ]}
       renderFooter={() => (
-        <a className="checkpoint-badge" data-active-checkpoint="" href="/training" aria-live="polite">
-          Проверяю модель импорта…
-        </a>
+        <div className="sidebar-footer">
+          <button
+            type="button"
+            className="sfw-toggle"
+            data-sfw-toggle=""
+            aria-pressed="false"
+            title="Глобальный SFW: показывать только rating:general на всех страницах"
+          >
+            <span className="sfw-toggle-track" aria-hidden="true">
+              <span className="sfw-toggle-thumb"></span>
+            </span>
+            <span className="sfw-toggle-label">Только SFW</span>
+            <span className="sfw-toggle-state" data-sfw-state="">выкл</span>
+          </button>
+          <a className="checkpoint-badge" data-active-checkpoint="" href="/training" aria-live="polite">
+            Проверяю модель импорта…
+          </a>
+        </div>
       )}
       renderContent={() => children}
     />

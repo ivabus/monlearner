@@ -1,5 +1,6 @@
 import { type Annotation, type ImageSize, partialPoint, ratingEntries } from "./annotation.ts";
 import {
+  digest,
   equalPoint,
   HttpError,
   identity,
@@ -11,8 +12,10 @@ import {
   type Router,
 } from "./http.ts";
 import type { Inference } from "./inference.ts";
-import { snapshot } from "./maps.ts";
+import { generalMatches, snapshot } from "./maps.ts";
+import type { Monbooru } from "./monbooru.ts";
 import { galleryName, type Labelled, type Recommendations } from "./recommendations.ts";
+import { assertSfwAllowed, isGeneralRating } from "./sfw.ts";
 
 const PAGE_SIZE = 12;
 type Item = (Rating | Labelled) & { sha256?: string };
@@ -223,6 +226,15 @@ function smaller(left?: ImageSize | null, right?: ImageSize | null) {
     : null;
 }
 
+function removalInfo(row: Rating, aliases: Rating[] = []) {
+  if (!aliases.length) return { affected_count: 1 };
+  // A changed hidden row can leave both the visible point and the count intact.
+  const values = [row, ...aliases].map(({ image_id, md5, x, y, timestamp, phash }) =>
+    [image_id, md5, x, y, timestamp, phash]
+  );
+  return { affected_count: values.length, affected_revision: digest(JSON.stringify(values), "sha256") };
+}
+
 function distinct(rows: Rating[]) {
   const unique = new Map<string, Rating>();
   for (const row of rows) {
@@ -263,34 +275,57 @@ export function registerSimilar(
   annotation: Annotation,
   recommendations: Recommendations,
   worker: Inference,
+  isSfw: () => boolean = () => false,
 ) {
   const phashPageWindow = pairWindows<Labelled>(), embeddingPage = pairWindows<Labelled>();
   const xyPage = pairWindows<Rating>();
 
+  async function candidates<T extends Item>(source: Monbooru, items: T[], sfw: boolean, signal: AbortSignal) {
+    if (!sfw || !items.length) return items;
+    const matches = await generalMatches(source, items.map(row => row.md5), signal);
+    const allowed = new Set(matches.map(row => row.md5?.toLowerCase()));
+    return items.filter(row => allowed.has(row.md5));
+  }
+
   router.get(
-    "/api/similar/original/:image_id/:md5",
-    async ({ url, params }) => {
+    "/api/similar/:asset(original|image)/:image_id/:md5",
+    async ({ url, params, request }) => {
       const id = identity(params.image_id, params.md5);
-      const gallery = url.searchParams.get("gallery");
-      const file = gallery === null ? await annotation.source().original(id.md5) : await recommendations.file(
-        recommendations.source(),
-        galleryName(gallery),
+      const gallery = url.searchParams.has("gallery") ? galleryName(url.searchParams.get("gallery")) : null;
+      const source = gallery === null ? annotation.source() : recommendations.source();
+      async function generalRow() {
+        const rows = await generalMatches(source, [id.md5], request.signal);
+        const row = rows.find(row => row.md5?.toLowerCase() === id.md5 &&
+          (gallery === null || (String(row.id) === id.image_id && source.galleryFor(row) === gallery)));
+        assertSfwAllowed(!!row, true);
+        return row;
+      }
+      const checked = isSfw() ? await generalRow() : undefined;
+      const file = gallery === null ? await source.original(id.md5) : await recommendations.file(
+        source,
+        gallery,
         id.image_id,
         id.md5,
       );
+      if (isSfw()) {
+        // A cached direct original may only contain an ID and gallery.
+        const row = file.row.rating != null || file.row.tags ? file.row : checked ?? await generalRow();
+        assertSfwAllowed(!!row && isGeneralRating(row), true);
+      }
       return new Response(file.bytes, {
         headers: {
           "Content-Type": IMAGE_MIMES.has(file.mime) || file.mime === "image/jxl"
             ? file.mime
             : "application/octet-stream",
-          "Cache-Control": "private, max-age=3600",
+          "Cache-Control": "private, no-cache",
         },
       });
     },
   );
 
-  router.get("/api/similar", async ({ url }) => {
+  router.get("/api/similar", async ({ url, request }) => {
     const params = url.searchParams;
+    const sfw = isSfw();
     const mode = params.get("mode") ?? "xy",
       metric = params.get("metric") ?? "phash",
       axis = params.get("axis") ?? "both";
@@ -308,23 +343,32 @@ export function registerSimilar(
     ) {
       throw new HttpError(400, "Проверьте ось, пороги и номер страницы.");
     }
+    // A window computed without filtering cannot be exposed after a live toggle.
+    const hiddenPage = () => json({
+      pairs: [], page: 1, pages: 1, count: 0, covered: 0, rated: 0, hashed: 0, metric,
+      ...(mode === "xy" ? { axes: annotation.store.config.axes, warning: null } : {}),
+    });
     if (mode === "recommender") {
-      const rows = await recommendations.trainingImages(
+      const training = await recommendations.trainingImages(
         "",
         params.get("refresh") === "1",
         metric === "embedding" && params.get("continuation") === "1",
+        sfw,
       );
+      const source = recommendations.source();
+      const rows = await candidates(source, training, sfw, request.signal);
+      const visibility = sfw ? rows.map(row => row.md5) : false;
       const models = metric === "embedding" ? await worker.info() : undefined;
       const kind = models?.import ? "import" : "xy";
       const model = models?.[kind];
       const result = metric === "phash"
-        ? await phashPageWindow(rows, [maxBits], page, 0,
+        ? await phashPageWindow(training, [visibility, maxBits], page, 0,
           (w, size) => phashPage(rows, mode, axis, maxBits, minGap, w, size))
         : model
-        ? await embeddingPage(rows, [kind, model.revision, minSimilarity], page, rows.length,
+        ? await embeddingPage(training, [visibility, kind, model.revision, minSimilarity], page, rows.length,
           (w, size) => worker.similarity(kind, rows, null, minSimilarity / 100, w, 0, size))
         : phashPairs([], mode, axis, maxBits, minGap, page);
-      const source = recommendations.source();
+      if (!sfw && isSfw()) return hiddenPage();
       const label = ({ image_id, gallery, md5, label, sha256 }: Labelled) => ({
         image_id,
         gallery,
@@ -352,7 +396,9 @@ export function registerSimilar(
     if (metric === "phash") await annotation.fillPhashes();
     const { ratings, warning } = snapshot(annotation);
     const ratingsRevision = annotation.store.snapshotRevision;
-    const rows = [...distinct(ratings).values()];
+    const aliases = annotation.store.snapshotAliases;
+    const source = annotation.source();
+    const rows = await candidates(source, [...distinct(ratings).values()], sfw, request.signal);
     const xy = metric === "embedding" && rows.length ? (await worker.info()).xy : null;
     let result;
     if (metric === "phash") {
@@ -360,13 +406,14 @@ export function registerSimilar(
     } else if (!xy) {
       result = phashPairs<Rating>([], mode, axis, maxBits, minGap, page);
     } else {
-      const source = annotation.source();
-      result = await xyPage(source.config, [ratingsRevision, xy.revision, axis, minSimilarity, minGap], page, rows.length, async (w, size) => {
+      const visibility = sfw ? rows.map(row => row.md5) : false;
+      result = await xyPage(source.config, [visibility, ratingsRevision, xy.revision, axis, minSimilarity, minGap], page, rows.length, async (w, size) => {
         let found = await worker.similarity("xy", rows, axis, minSimilarity / 100, w, minGap, size);
         if (found.missing?.length && source.config.token) {
           const hashes = new Map<string, string>();
           try {
-            for (const row of await source.matches(found.missing)) {
+            const matches = sfw ? await generalMatches(source, found.missing, request.signal) : await source.matches(found.missing);
+            for (const row of matches) {
               if (row.md5 && row.sha256) hashes.set(row.md5.toLowerCase(), row.sha256);
             }
           } catch (error) {
@@ -388,6 +435,7 @@ export function registerSimilar(
         return pageResult;
       });
     }
+    if (!sfw && isSfw()) return hiddenPage();
     let details;
     try {
       details = await annotation.details(
@@ -397,6 +445,7 @@ export function registerSimilar(
       if (!(error instanceof HttpError)) throw error;
       details = new Map<string, { name: string; size: ImageSize | null }>();
     }
+    if (!sfw && isSfw()) return hiddenPage();
     const display = (row: Rating & { sha256?: string }) => {
       const { sha256: _, ...fields } = row;
       return {
@@ -407,7 +456,10 @@ export function registerSimilar(
     };
     const pairs = result.pairs.map(({ left, right, ...fields }) => {
       const l = display(left), r = display(right);
-      return { ...fields, left: l, right: r, smaller: smaller(l.size, r.size) };
+      const chosen = smaller(l.size, r.size);
+      const target = chosen === 0 ? left : chosen === 1 ? right : null;
+      const affected = target ? removalInfo(target, aliases.get(target.md5)) : { affected_count: 0 };
+      return { ...fields, left: l, right: r, smaller: chosen, ...affected };
     });
     return json({
       ...result,
@@ -444,14 +496,23 @@ export function registerSimilar(
           "Не удалось подтвердить, какое изображение меньше. Обновите список пар.",
         );
       }
-      return annotation.store.update(ratings => {
+      return annotation.store.updateWithAliases((ratings, groups) => {
         if (entries.some(entry => !equalPoint(ratings.get(key(entry)), entry))) {
           throw new HttpError(409, "Оценки пары изменились. Обновите список пар.");
         }
         const removed = ratings.get(key(entries[chosen]))!;
+        const aliases = groups.get(removed.md5) ?? [];
+        const affected = removalInfo(removed, aliases);
+        if (aliases.length && (body.affected_count === undefined || body.affected_revision === undefined)) {
+          throw new HttpError(409, `Нужно подтвердить удаление всех оценок с этим MD5 (${affected.affected_count}).`);
+        }
+        if (
+          (body.affected_count !== undefined && body.affected_count !== affected.affected_count) ||
+          body.affected_revision !== affected.affected_revision
+        ) {
+          throw new HttpError(409, "Состав оценок изображения изменился. Обновите список пар.");
+        }
         ratings.delete(key(removed));
-        const aliases = [...ratings.values()].filter((row) => row.md5 === removed.md5);
-        for (const row of aliases) ratings.delete(key(row));
         let kept;
         if (changes) {
           const previous = ratings.get(key(entries[1 - chosen]))!;
@@ -466,6 +527,7 @@ export function registerSimilar(
         }
         return json({
           removed,
+          affected_count: affected.affected_count,
           ...(aliases.length ? { aliases } : {}),
           ...(kept ? { kept } : {}),
         });

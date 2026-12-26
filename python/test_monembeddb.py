@@ -1,7 +1,11 @@
+from collections import OrderedDict
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from io import StringIO
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import struct
+import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 from types import SimpleNamespace
@@ -10,8 +14,14 @@ from unittest.mock import Mock, patch
 
 import torch
 
+if __package__ == "python":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from inference import EmbeddingCache, Inference, LoadedModel
-from monembeddb import ARCH, FUSION_F32, MODELS, MonEmbedDBClient, fetch_embeddings, parse_fusion_batch
+from monembeddb import (
+    ARCH, FUSION_F32, MODELS, SIGLIP_MODEL, MonEmbedDBClient, fetch_embeddings, fetch_siglip_embeddings,
+    parse_fusion_batch, search_similar,
+)
 from train import collect_fusion_embeddings, fusion_cache_dir
 
 
@@ -32,7 +42,130 @@ def fusion_record(md5_hex, tag, values=None, sha_hex=None):
     return b''.join(parts)
 
 
+@contextmanager
+def json_server(respond):
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            data = json.dumps(respond(self.path, payload)).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *_args):
+            pass
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, args=(.01,))
+        thread.start()
+        try:
+            yield f'http://127.0.0.1:{server.server_port}'
+        finally:
+            server.shutdown()
+            thread.join()
+
+
 class MonEmbedDBTest(unittest.TestCase):
+    def test_search_similar_sends_filters_clamps_top_k_and_requires_one_query(self):
+        query, neighbor = row(1).md5, row(2).md5
+        response = {'model': 'fusion', 'indexed': 7, 'results': [{'md5': neighbor, 'similarity': .9}]}
+        respond = Mock(return_value=response)
+        with json_server(respond) as url:
+            self.assertEqual(search_similar(url, md5=query, top_k=999, min_similarity=.5,
+                                            candidate_md5s=[neighbor], exclude_md5s=[]), response)
+            respond.assert_called_once_with('/v1/search/similar', {
+                'md5': query, 'model': 'fusion', 'top_k': 200, 'min_similarity': .5,
+                'candidate_md5s': [neighbor], 'exclude_md5s': [],
+            })
+            respond.return_value = dict(response, model=SIGLIP_MODEL)
+            search_similar({'url': url}, vector=torch.ones(1024), model=SIGLIP_MODEL, top_k=0, candidate_md5s=[])
+            respond.assert_called_with('/v1/search/similar', {
+                'vector': [1.] * 1024, 'model': SIGLIP_MODEL, 'top_k': 1, 'candidate_md5s': [],
+            })
+            for args in ({}, {'md5': query, 'vector': [1.]}):
+                with self.assertRaises(ValueError):
+                    search_similar(url, **args)
+            self.assertEqual(respond.call_count, 2)
+            client = MonEmbedDBClient(url=url)
+            try:
+                respond.return_value = response
+                self.assertEqual(search_similar(client, md5=query), response)
+                respond.assert_called_with('/v1/search/similar', {'md5': query, 'model': 'fusion', 'top_k': 10})
+            finally:
+                client.close()
+
+    def test_search_and_siglip_share_the_client_ssh_tunnel(self):
+        key = row(1).md5
+        response = {'model': 'fusion', 'indexed': 1, 'results': []}
+        batch = {'results': [{'md5': key, 'embeddings': {SIGLIP_MODEL: [1.] * 1024}}]}
+        conn = Mock()
+        client = MonEmbedDBClient(ssh='test@host')
+        self.addCleanup(client.close)
+        with (patch('monembeddb._open_ssh_tunnel', return_value=(None, None, conn)) as tunnel,
+              patch('monembeddb._post', side_effect=[(json.dumps(data), False) for data in (response, batch)]) as post):
+            self.assertEqual(search_similar(client, md5=key), response)
+            torch.testing.assert_close(fetch_siglip_embeddings([key], client)[key], torch.ones(1024))
+            tunnel.assert_called_once()
+            self.assertEqual([call.args[0] for call in post.call_args_list], [conn, conn])
+            conn.close.assert_not_called()
+        client.close()
+        conn.close.assert_called_once()
+
+    def test_search_failure_backs_off_all_reads_until_cooldown_expires(self):
+        client = MonEmbedDBClient(url='http://127.0.0.1:1')
+        self.addCleanup(client.close)
+        key = row(1).md5
+        response = {'model': 'fusion', 'indexed': 1, 'results': []}
+        replies = [OSError('offline'), (json.dumps(response), False)]
+        with (patch('monembeddb.time.monotonic', return_value=100.) as clock,
+              patch.object(client, '_read_with_retry', side_effect=replies) as read):
+            with self.assertRaisesRegex(OSError, 'offline'):
+                search_similar(client, md5=key)
+            clock.return_value = 129.9
+            with self.assertRaises(OSError):
+                search_similar(client, md5=key)
+            self.assertEqual(fetch_siglip_embeddings([key], client), {})
+            self.assertEqual(client.fetch([row(1)], json.loads(ARCH.read_text())['encoder_signature']), {})
+            self.assertEqual(read.call_count, 1)
+            clock.return_value = 130.
+            self.assertEqual(search_similar(client, md5=key), response)
+            self.assertEqual(read.call_count, 2)
+
+    def test_siglip_client_keeps_earlier_batches_and_backs_off_on_invalid_response(self):
+        client = MonEmbedDBClient(ssh='test@host')
+        self.addCleanup(client.close)
+        keys = [row(i).md5 for i in range(2)]
+        batch = {'results': [{'md5': keys[0], 'embeddings': {SIGLIP_MODEL: [1.] * 1024}}]}
+        replies = [(json.dumps(batch), False), ('{}', False)]
+        with (patch('monembeddb.BATCH_SIZE', 1), redirect_stderr(StringIO()),
+              patch.object(client, '_read_with_retry', side_effect=replies) as read):
+            self.assertEqual(list(fetch_siglip_embeddings(keys, client)), keys[:1])
+            with self.assertRaises(OSError):
+                search_similar(client, md5=keys[1])
+            self.assertEqual(read.call_count, 2)
+
+    def test_siglip_only_chunks_and_rejects_bad_vectors(self):
+        keys = [row(i).md5 for i in range(1025)]
+        seen = []
+
+        def respond(path, payload):
+            seen.append((path, payload['items']))
+            items = [{'status': 404} for _ in payload['items']]
+            items[0] = {'md5': payload['items'][0], 'embeddings': {SIGLIP_MODEL: [1.] * 1024}}
+            if len(items) > 1:
+                items[1] = {'md5': keys[1], 'embeddings': {SIGLIP_MODEL: [float('nan')] * 1024}}
+                items[2] = {'md5': keys[2], 'embeddings': {SIGLIP_MODEL: [1.]}}
+            return {'results': items}
+
+        with json_server(respond) as url:
+            features = fetch_siglip_embeddings(keys, url, None)
+        path = f'/v1/embeddings/batch?model={SIGLIP_MODEL}'
+        self.assertEqual(seen, [(path, keys[:1024]), (path, keys[1024:])])
+        self.assertEqual(set(features), {keys[0], keys[-1]})
+        torch.testing.assert_close(features[keys[0]], torch.ones(1024))
+
     def test_http_response_filters_misses_and_wrong_originals(self):
         rows = [row(1, 'a' * 64), row(2, 'b' * 64), row(3), row(4)]
         good = lambda item, sha: {'md5': item.md5, 'sha256': sha, 'embeddings': vectors()}
@@ -61,7 +194,8 @@ class MonEmbedDBTest(unittest.TestCase):
             thread.start()
             try:
                 encoder = SimpleNamespace(signature=json.loads(ARCH.read_text())['encoder_signature'])
-                result = fetch_embeddings(rows, encoder, f'http://127.0.0.1:{server.server_port}')
+                with redirect_stdout(StringIO()):
+                    result = fetch_embeddings(rows, encoder, f'http://127.0.0.1:{server.server_port}')
             finally:
                 server.shutdown()
                 thread.join()
@@ -121,9 +255,10 @@ class MonEmbedDBTest(unittest.TestCase):
         # Reject NaN, bad tags, truncated and trailing bytes.
         self.assertEqual(parse_fusion_batch(fusion_record(rows[2].md5, 1, v_nan), [rows[2]]), {})
         for corrupt in (
+            fusion_record(rows[1].md5, 0),
             fusion_record(rows[2].md5, 9),
             fusion_record(rows[2].md5, 1, v_no_sha)[:-4],
-            fusion_record(rows[3].md5, 0) + b'\x00',
+            fusion_record(rows[2].md5, 0) + b'\x00',
         ):
             with self.assertRaises(ValueError):
                 parse_fusion_batch(corrupt, [rows[2]])
@@ -179,7 +314,8 @@ class MonEmbedDBTest(unittest.TestCase):
                     m.id = f'{kind}-rev'
                     m.encoder = encoder
                     m.blocks = (12,)
-                    m.predictions = {}
+                    m.predictions = OrderedDict()
+                    m.prediction_shas = {}
                     m.size = 384
                     m.evaluate = lambda feats: (
                         [{'x': 1.0, 'y': 2.0}] * len(feats) if kind == 'xy' else [0.75] * len(feats)
@@ -236,6 +372,7 @@ class MonEmbedDBTest(unittest.TestCase):
                     ],
                 })
                 self.assertEqual(sim_with_runtime.get('missing'), [md5_miss])
+                (Path(tmp) / 'runtime-metal-embeddings.bin').unlink()
 
                 # 5. inspect hits RAM cache without running vision encoder.
                 worker.models['xy'].head = torch.nn.Identity()
@@ -248,6 +385,9 @@ class MonEmbedDBTest(unittest.TestCase):
                     })
                 self.assertEqual(inspected['values'], {md5_a: {'x': 1.0, 'y': 2.0}})
                 worker.models['xy'].compute.assert_not_called()
+                wrong = worker.predict(worker.models['xy'], [{'md5': md5_a, 'sha256': 'c' * 64}])
+                self.assertEqual(wrong['values'], {})
+                self.assertEqual(requests_seen[-1], [md5_a])
             finally:
                 client.close()
                 server.shutdown()
@@ -257,9 +397,12 @@ class MonEmbedDBTest(unittest.TestCase):
         signature = json.loads(ARCH.read_text())['encoder_signature']
         client = MonEmbedDBClient(url='http://127.0.0.1:1', timeout=1, cooldown=60.0)
         try:
-            with patch.object(client, '_read_with_retry', side_effect=OSError('unreachable')) as read:
+            with (patch.object(client, '_read_with_retry', side_effect=OSError('unreachable')) as read,
+                  redirect_stderr(StringIO())):
                 self.assertEqual(client.fetch([row(1)], signature), {})
                 self.assertEqual(client.fetch([row(1)], signature), {})
+                with self.assertRaises(OSError):
+                    search_similar(client, md5=row(1).md5)
                 self.assertEqual(read.call_count, 1)
                 client.configure(url='http://127.0.0.1:2')
                 self.assertEqual(client.fetch([row(1)], signature), {})
@@ -274,7 +417,8 @@ class MonEmbedDBTest(unittest.TestCase):
                                   blocks=(12,), siglip_signature='siglip', prepare=None)
         v1, v2 = torch.zeros(768), torch.zeros(1024)
         shared = torch.ones(1792)
-        with (TemporaryDirectory() as tmp, patch('train.cached_dino_features', return_value={local.md5: v1}),
+        with (TemporaryDirectory() as tmp, redirect_stdout(StringIO()),
+              patch('train.cached_dino_features', return_value={local.md5: v1}),
               patch('train.cached_siglip_features', return_value={local.md5: v2}),
               patch('train.fetch_embeddings', return_value={remote.md5: shared}) as fetch,
               patch('train.embedding_batches', return_value=[]) as encode):

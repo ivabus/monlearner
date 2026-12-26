@@ -1,6 +1,6 @@
 import type { request } from "./api.js";
 import { readJsonLines } from "./api.js";
-import type { Axes, ImportBand, ImportMode, ImportPrediction, MapData, MapImport, MapRating, MapUpdate, Point } from "./contracts.js";
+import type { Axes, ImportBand, ImportMode, ImportPrediction, MapData, MapImport, MapRating, MapUpdate, Point, SemanticSearchResult } from "./contracts.js";
 
 type Dataset = "manual" | "recommender" | "default";
 type View = Point & { zoom: number };
@@ -38,6 +38,9 @@ const importLabels = {
 const importNumber = new Intl.NumberFormat("ru", { maximumFractionDigits: 3 });
 const MAX_TRANSITION_HALF_WIDTH = 0.02;
 const pageSize = 60;
+// Keep JSON below the server's 1 MiB request limit, including the query.
+const semanticBatchSize = 25_000;
+const semanticGradient: ColorStop[] = [[0, "#526582"], [0.6, "#3095bc"], [0.9, "#20d8ac"], [1, "#ffcb45"]];
 const datasetAriaLabels = {
   manual: "Точки ручных оценок от −10 до +10 по каждой оси",
   recommender: "Прогнозы X/Y для датасета рекомендателя",
@@ -85,9 +88,17 @@ function colorAt(score: number, stops: ColorStop[]) {
 
 export function createMap({ request, formatScore, count, edit }: MapActions) {
   const canvas = get("map-canvas", "canvas");
-  const ctx = canvas.getContext("2d")!;
+  const screen = canvas.getContext("2d")!;
+  const layer = document.createElement("canvas");
+  const ctx = layer.getContext("2d")!;
   const results = get("map-results");
   const search = get("map-search", "input");
+  const semanticInput = get("map-semantic", "input");
+  const semanticStatus = get("map-semantic-status");
+  let semanticRequest: AbortController | null = null;
+  let semanticQuery = "";
+  const semanticCandidates = new Set<string>();
+  const semantic = new Map<string, { score: number; color: string }>();
   const datasetInputs = [...document.querySelectorAll<HTMLInputElement>('input[name="map-dataset"]')];
   const queryInput = get("map-query", "input");
   const applyQueryButton = get("apply-map-query", "button");
@@ -120,11 +131,13 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
   let selectionToRestore: string | null = null;
   let dataset: Dataset = "manual";
   let total = 0;
+  let pointsPending = false;
   let galleryQuery = "";
   let importModel: { revision: string; mode: ImportMode; threshold: number } | null = null;
   let importPending = false;
   let importPredictions: Record<string, ImportPrediction> = {};
-  let nearby: Set<string> | null = null;
+  let scoredCount = 0;
+  let nearby: MapRating[] | null = null;
   let selected: MapRating | null = null;
   let selectionBlob: Blob | null = null;
   let selectionPage: string | null = null;
@@ -141,7 +154,10 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
   let hover: MapRating | null = null;
   let hoverRequest: AbortController | null = null;
   let hoverURL: string | null = null;
+  let hoverEvent: PointerEvent | null = null;
   let drawPending = false;
+  let layerDirty = true;
+  let filterPending = false;
   let urlTimer: number | undefined;
   let editorBusy = false;
   const buttons = new Map<string, HTMLButtonElement>();
@@ -214,16 +230,9 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
     };
   }
 
-  function draw() {
-    drawPending = false;
-    const width = canvas.clientWidth;
-    const height = canvas.clientHeight;
-    if (width < 100 || height < 100) return;
-    const ratio = window.devicePixelRatio || 1;
-    const pixelWidth = Math.round(width * ratio);
-    const pixelHeight = Math.round(height * ratio);
-    if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
-    if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
+  function drawLayer(width: number, height: number, ratio: number) {
+    if (layer.width !== canvas.width) layer.width = canvas.width;
+    if (layer.height !== canvas.height) layer.height = canvas.height;
     ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
     ctx.clearRect(0, 0, width, height);
 
@@ -264,31 +273,28 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
     }
 
     const showColors = color.checked && importModel !== null;
-    ctx.globalAlpha = showColors ? 0.9 : 0.65;
+    ctx.globalAlpha = semantic.size || showColors ? 0.9 : 0.65;
+    ctx.fillStyle = palette.point;
+    ctx.strokeStyle = palette.hover;
+    ctx.lineWidth = 1;
     const low = unproject(left - 6, bottom + 6);
     const high = unproject(right + 6, top - 6);
     for (const point of inBounds(low.x, high.x, low.y, high.y)) {
       const { x, y } = project(point.x, point.y);
       if (x < left - 6 || x > right + 6 || y < top - 6 || y > bottom + 6) continue;
-      ctx.fillStyle = showColors ? (importPredictions[point.md5]?.color ?? colors.unknown) : palette.point;
+      if (semantic.size) ctx.fillStyle = semantic.get(point.md5)?.color ?? colors.unknown;
+      else if (showColors) ctx.fillStyle = importPredictions[point.md5]?.color ?? colors.unknown;
       ctx.beginPath();
       ctx.arc(x, y, 3.3, 0, 2 * Math.PI);
       ctx.fill();
-    }
-    ctx.globalAlpha = 1;
-    for (const [point, color] of [[hover, palette.hover], [selected, palette.selected]] as const) {
-      if (!point) continue;
-      const { x, y } = project(point.x, point.y);
-      ctx.strokeStyle = color;
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.arc(x, y, 7, 0, 2 * Math.PI);
-      ctx.stroke();
+      if (point.manual_rating || dataset === "manual") {
+        ctx.beginPath();
+        ctx.arc(x, y, 4.8, 0, 2 * Math.PI);
+        ctx.stroke();
+      }
     }
     ctx.restore();
 
-    ctx.strokeStyle = palette.frame;
-    ctx.strokeRect(left, top, frame.width, frame.height);
     ctx.font = `12px ${colorToken("--mono")}`;
     ctx.fillStyle = palette.tick;
     ctx.textAlign = "center";
@@ -303,10 +309,67 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
     ctx.translate(left - 43, top + frame.height / 2);
     ctx.rotate(-Math.PI / 2);
     ctx.fillText(labels.y, 0, 0, frame.height);
+  }
+
+  function draw() {
+    const event = hoverEvent;
+    if (filterPending) {
+      applyFilter();
+      restoreSelection();
+    }
+    const width = canvas.clientWidth;
+    const height = canvas.clientHeight;
+    if (width < 100 || height < 100) {
+      drawPending = false;
+      hoverEvent = null;
+      return;
+    }
+    const ratio = window.devicePixelRatio || 1;
+    const pixelWidth = Math.round(width * ratio);
+    const pixelHeight = Math.round(height * ratio);
+    if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+      canvas.width = pixelWidth;
+      canvas.height = pixelHeight;
+      layerDirty = true;
+    }
+    if (layerDirty) {
+      drawLayer(width, height, ratio);
+      layerDirty = false;
+    }
+    if (event) {
+      const { x, y } = pointerLocation(event);
+      setHover(inside(x, y) ? matches(x, y)[0] ?? null : null);
+    }
+    drawPending = false;
+    screen.resetTransform();
+    screen.clearRect(0, 0, pixelWidth, pixelHeight);
+    screen.drawImage(layer, 0, 0);
+    screen.setTransform(ratio, 0, 0, ratio, 0, 0);
+    screen.save();
+    screen.beginPath();
+    screen.rect(frame.left, frame.top, frame.width, frame.height);
+    screen.clip();
+    screen.lineWidth = 2;
+    for (const [point, color] of [[hover, palette.hover], [selected, palette.selected]] as const) {
+      if (!point) continue;
+      const { x, y } = project(point.x, point.y);
+      screen.strokeStyle = color;
+      screen.beginPath();
+      screen.arc(x, y, 7, 0, 2 * Math.PI);
+      screen.stroke();
+    }
+    screen.restore();
+    screen.strokeStyle = palette.frame;
+    screen.strokeRect(frame.left, frame.top, frame.width, frame.height);
     if (!hoverCard.hidden) positionHoverCard();
   }
 
   function redraw() {
+    layerDirty = true;
+    redrawOverlay();
+  }
+
+  function redrawOverlay() {
     if (drawPending) return;
     drawPending = true;
     requestAnimationFrame(draw);
@@ -347,6 +410,7 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
   }
 
   async function setHover(entry: MapRating | null) {
+    hoverEvent = null;
     if (entry === hover) return;
     hover = entry;
     canvas.dataset.hover = String(Boolean(entry));
@@ -356,7 +420,7 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
     hoverImage.removeAttribute("src");
     if (hoverURL) URL.revokeObjectURL(hoverURL);
     hoverURL = null;
-    redraw();
+    redrawOverlay();
     if (!entry) return;
 
     const controller = new AbortController();
@@ -379,8 +443,7 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
   }
 
   function renderResults() {
-    const nearbyPoints = nearby;
-    const items = nearbyPoints ? visible.filter(point => nearbyPoints.has(key(point))) : visible;
+    const items = nearby ?? visible;
     const quantity = visible.length === ratings.length ? String(ratings.length) : `${visible.length} из ${ratings.length}`;
     const fromModel = dataset !== "manual";
     const coverage = fromModel && total > ratings.length ? ` · без X/Y — ${total - ratings.length}` : "";
@@ -423,7 +486,8 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
       const scores = document.createElement("span");
       scores.textContent = `${formatScore(entry.x)} / ${formatScore(entry.y)}`;
       const digest = document.createElement("code");
-      digest.textContent = entry.md5;
+      const match = semantic.get(entry.md5);
+      digest.textContent = match ? `Сходство ${importNumber.format(match.score)} · ${entry.md5}` : entry.md5;
       button.append(title, scores, digest);
       button.addEventListener("click", () => {
         const { x, y } = project(entry.x, entry.y);
@@ -443,7 +507,9 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
     const forecast = importLabel(selected);
     const datasetLabel = dataset === "recommender" ? `Метка: ${selected.label ? "импорт" : "оставить"}` : "";
     const source = dataset === "manual" ? "Ручная оценка" : selected.xy_source === "tags" ? "X/Y из тегов monbooru" : "Прогноз X/Y";
+    const match = semantic.get(selected.md5);
     get("map-selected-label").textContent = [name(selected), `${source} · ${label(selected)}`,
+      match && `Сходство · ${importNumber.format(match.score)}`,
       forecast && `Прогноз импорта · ${forecast}`, datasetLabel].filter(Boolean).join("\n");
   }
 
@@ -451,7 +517,7 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
     if (selected && entry && key(selected) === key(entry) && (selectionBlob || previewRequest)) {
       selected = entry;
       updateSelectionLabel();
-      redraw();
+      redrawOverlay();
       return;
     }
     if (selected) buttons.get(key(selected))?.setAttribute("aria-pressed", "false");
@@ -465,7 +531,7 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
     preview.hidden = true;
     preview.removeAttribute("src");
     updateSelectionLabel();
-    redraw();
+    redrawOverlay();
     if (!entry) return;
 
     buttons.get(key(entry))?.setAttribute("aria-pressed", "true");
@@ -497,21 +563,119 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
     }
   }
 
+  function resetSemantic() {
+    semanticRequest?.abort();
+    semanticRequest = null;
+    semanticQuery = "";
+    semanticCandidates.clear();
+    semantic.clear();
+    semanticStatus.hidden = true;
+    semanticStatus.textContent = "";
+    semanticStatus.title = "";
+    get("map-import-legend").hidden = !importModel || !color.checked;
+  }
+
+  function searchSemantic() {
+    resetSemantic();
+    semanticQuery = semanticInput.value.trim();
+    nearby = null;
+    listPage = results.scrollTop = 0;
+    if (semanticQuery) {
+      semanticStatus.hidden = false;
+      semanticStatus.dataset.error = "false";
+      semanticStatus.textContent = "Нет точек для поиска в текущей выборке.";
+    }
+    applyFilter();
+  }
+
+  async function scoreSemantic(query: string, candidates: string[]) {
+    const controller = new AbortController();
+    semanticRequest = controller;
+    semanticStatus.textContent = "Сравниваю текст с изображениями…";
+    try {
+      const scores = new Map<string, number>();
+      for (let start = 0; start < candidates.length; start += semanticBatchSize) {
+        const batch = candidates.slice(start, start + semanticBatchSize);
+        const response = await request("/api/search/semantic", {
+          method: "POST", headers: { "Content-Type": "application/json" }, signal: controller.signal,
+          body: JSON.stringify({ query, candidate_md5s: batch, top_k: 100 }),
+        });
+        const data: SemanticSearchResult = await response.json();
+        if (controller.signal.aborted) return;
+        if (!data.available) {
+          semanticQuery = "";
+          semanticStatus.title = data.problem ?? "";
+          semanticStatus.textContent = "Поиск недоступен. Для работы офлайн нужны текстовые веса и токенизатор SigLIP 2.";
+          return;
+        }
+        for (const [md5, score] of Object.entries(data.scores)) scores.set(md5, score);
+        for (const hit of data.ranked) scores.set(hit.md5, hit.score);
+      }
+      for (const [md5, score] of scores) semantic.set(md5, { score, color: colors.unknown });
+      // Match the server's average rank for ties across batches and beyond the top hits.
+      const sorted = [...semantic.values()].sort((a, b) => a.score - b.score);
+      for (let first = 0; first < sorted.length;) {
+        const score = sorted[first].score;
+        let end = first + 1;
+        while (end < sorted.length && sorted[end].score === score) end++;
+        const rank = sorted.length === 1 ? 1 : (first + end - 1) / (2 * (sorted.length - 1));
+        const color = colorAt(rank, semanticGradient);
+        for (let i = first; i < end; i++) sorted[i].color = color;
+        first = end;
+      }
+      semanticStatus.textContent = semantic.size
+        ? `Оценено ${semantic.size} из ${semanticCandidates.size}. Сходство растёт от синего к жёлтому.`
+        : "Для этой выборки нет эмбеддингов.";
+      if (semantic.size) get("map-import-legend").hidden = true;
+      // The next filter pass also picks up points that arrived during this request.
+      scheduleFilter();
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      semanticQuery = "";
+      semanticStatus.dataset.error = "true";
+      semanticStatus.textContent = `Поиск недоступен. ${errorMessage(error)}`;
+    } finally {
+      if (semanticRequest === controller) semanticRequest = null;
+    }
+  }
+
+  function scheduleFilter() {
+    filterPending = true;
+    redraw();
+  }
+
   function applyFilter() {
+    filterPending = false;
     const query = search.value.trim().toLowerCase().replace(/^(?:md5:\s*|#)/, "");
+    const filter = color.checked ? category.value : "";
     visible = ratings.filter(point => {
       const matchesSearch = point.image_id.includes(query) || point.md5.includes(query) || point.name?.toLowerCase().includes(query);
-      if (!matchesSearch || !color.checked || !category.value) return matchesSearch;
+      if (!matchesSearch || !filter) return matchesSearch;
       const forecast = importPredictions[point.md5];
-      return forecast ? forecast.category === category.value : !importPending && category.value === "unknown";
+      return forecast ? forecast.category === filter : !importPending && filter === "unknown";
     });
+    if (semantic.size) {
+      const similarity = (point: MapRating) => semantic.get(point.md5)?.score ?? -Infinity;
+      visible.sort((a, b) => similarity(b) - similarity(a));
+    }
+    if (nearby) {
+      const shown = new Set(visible);
+      nearby = nearby.filter(point => shown.has(point));
+      if (!nearby.length) nearby = null;
+    }
     cells.clear();
+    const candidates: string[] | null = semanticQuery && !semanticRequest ? [] : null;
     for (const point of visible) {
+      if (candidates && !semanticCandidates.has(point.md5)) {
+        semanticCandidates.add(point.md5);
+        candidates.push(point.md5);
+      }
       const location = cellKey(point.x, point.y);
       const cell = cells.get(location);
       if (cell) cell.push(point);
       else cells.set(location, [point]);
     }
+    if (candidates?.length) void scoreSemantic(semanticQuery, candidates);
     if (selected) {
       const selectedKey = key(selected);
       const updated = visible.find(point => key(point) === selectedKey);
@@ -522,7 +686,7 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
     redraw();
   }
 
-  function restoreSelection(pointsPending = false) {
+  function restoreSelection() {
     if (!selectionToRestore) return;
     const index = visible.findIndex(point => key(point) === selectionToRestore);
     if (index >= 0) {
@@ -549,12 +713,12 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
     applyQueryButton.disabled = true;
     get("reload-map", "button").disabled = true;
     let mapReady = false;
-    let pointsPending = false;
     let pointsFrame = 0;
     let pointsWarning: string | null = null;
 
     function renderPoints() {
       pointsFrame = 0;
+      if (controller.signal.aborted) return;
       status.textContent = [
         galleryQuery && `Фильтр галереи: ${galleryQuery}.`,
         galleryQuery && !fromModel && "Локальные файлы исключены.",
@@ -565,10 +729,12 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
         pointsWarning,
       ].filter(Boolean).join(" ");
       applyFilter();
-      restoreSelection(pointsPending);
+      restoreSelection();
     }
 
     function renderMap(data: MapData, loading = false) {
+      resetSemantic();
+      nearby = null;
       mapReady = true;
       pointsPending = loading;
       pointsWarning = data.warning;
@@ -664,6 +830,7 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
     importModel = null;
     importPending = pending;
     importPredictions = {};
+    scoredCount = 0;
     get("map-import-legend").hidden = true;
     const status = get("map-import-status");
     status.dataset.error = "false";
@@ -685,10 +852,10 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
   function renderImport(data: MapImport, append = false) {
     const mode = data.mode ?? "classification";
     importPending = data.available && (data.pending ?? 0) > 0;
-    const predictions = data.available ? data.predictions : {};
-    if (append && data.available && importModel && importModel.revision === data.model_revision && importModel.mode === mode) {
-      Object.assign(importPredictions, predictions);
-    } else importPredictions = predictions;
+    if (!append || !data.available || !importModel || importModel.revision !== data.model_revision || importModel.mode !== mode) {
+      importPredictions = {};
+      scoredCount = 0;
+    }
     importModel = data.available ? { revision: data.model_revision, mode, threshold: data.threshold } : null;
     if (data.available) {
       let range = data.score_range;
@@ -697,12 +864,16 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
       }
       const [min, max] = range;
       const stops = importGradient(colors, data.threshold, data.uncertainty, range);
-      for (const forecast of Object.values(predictions)) forecast.color = colorAt(forecast.score, stops);
+      for (const [md5, forecast] of Object.entries(data.predictions)) {
+        if (!Object.hasOwn(importPredictions, md5)) scoredCount++;
+        forecast.color = colorAt(forecast.score, stops);
+        importPredictions[md5] = forecast;
+      }
       const gradient = stops.map(([offset, color]) => `${color} ${(offset - min) * 100 / (max - min)}%`).join(", ");
       get("map-import-gradient").style.background = `linear-gradient(to right, ${gradient})`;
       get("map-import-range").textContent = `${formatImportScore(min)} · Порог ${formatImportScore(data.threshold)} · ${formatImportScore(max)}`;
     }
-    get("map-import-legend").hidden = !data.available || !color.checked;
+    get("map-import-legend").hidden = Boolean(semantic.size) || !data.available || !color.checked;
     const uncertain = get("map-import-uncertain");
     uncertain.hidden = !data.available || !data.uncertainty;
     const hadFilter = Boolean(category.value);
@@ -718,19 +889,18 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
       uncertain.textContent = `Сомнительно · ${low}–${high}`;
     }
     const status = get("map-import-status");
-    const scored = Object.keys(importPredictions).length;
     status.dataset.error = "false";
     status.textContent = data.available
-      ? importPending ? `Рекомендации к импорту · ${scored} из ${data.total}. Расчёт продолжается…` : data.problem ?? ""
+      ? importPending ? `Рекомендации к импорту · ${scoredCount} из ${data.total}. Расчёт продолжается…` : data.problem ?? ""
       : "Модель импорта не загружена.";
     status.hidden = !status.textContent;
     if (hover) get("map-hover-import").textContent = importLabel(hover);
-    if (hadFilter) applyFilter();
+    if (hadFilter || filterPending) scheduleFilter();
     else {
       updateSelectionLabel();
-      redraw();
+      if (!semantic.size) redraw();
+      restoreSelection();
     }
-    restoreSelection();
   }
 
   function setDataset(value: string | null) {
@@ -743,6 +913,16 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
     if (dataset === next) return;
     dataset = next;
     canvas.setAttribute("aria-label", datasetAriaLabels[dataset]);
+    clearPoints();
+  }
+
+  function clearPoints() {
+    filterPending = false;
+    pointsPending = false;
+    resetSemantic();
+    refreshRequest?.abort();
+    selectionToRestore = null;
+    setHover(null);
     ratings = [];
     visible = [];
     cells.clear();
@@ -753,9 +933,11 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
     capturedAxes = null;
     resetImport(false);
     get("map-count").textContent = "";
+    get("map-pages").hidden = true;
     select(null);
     results.replaceChildren();
     buttons.clear();
+    redraw();
   }
 
   function pointerLocation(event: Pick<MouseEvent, "clientX" | "clientY">) {
@@ -819,12 +1001,13 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
     canvas.setPointerCapture(event.pointerId);
   });
   canvas.addEventListener("pointermove", event => {
-    const { x, y } = pointerLocation(event);
     if (pointer?.id !== event.pointerId) {
-      const entry = !gesture && event.pointerType !== "touch" && inside(x, y) ? matches(x, y)[0] : null;
-      setHover(entry || null);
+      if (pointer || gesture || event.pointerType === "touch") return;
+      hoverEvent = event;
+      redrawOverlay();
       return;
     }
+    const { x, y } = pointerLocation(event);
     const dx = x - pointer.x;
     const dy = y - pointer.y;
     if (!pointer.dragged && Math.hypot(dx, dy) < 4) return;
@@ -843,7 +1026,7 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
     if (!inside(x, y)) return;
     const hits = matches(x, y);
     if (!hits.length) return;
-    nearby = hits.length > 1 ? new Set(hits.map(key)) : null;
+    nearby = hits.length > 1 ? hits : null;
     listPage = nearby ? 0 : Math.floor(visible.indexOf(hits[0]) / pageSize);
     selectionToRestore = null;
     select(hits[0]);
@@ -857,7 +1040,24 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
     canvas.dataset.dragging = "false";
   });
   canvas.addEventListener("pointerleave", () => setHover(null));
+  get("map-semantic-form", "form").addEventListener("submit", event => {
+    event.preventDefault();
+    searchSemantic();
+  });
+  semanticInput.addEventListener("input", () => {
+    if (semantic.size || semanticRequest || !semanticStatus.hidden) {
+      resetSemantic();
+      listPage = 0;
+      applyFilter();
+    }
+  });
+  get("map-semantic-clear", "button").addEventListener("click", () => {
+    semanticInput.value = "";
+    searchSemantic();
+    semanticInput.focus();
+  });
   search.addEventListener("input", () => {
+    resetSemantic();
     nearby = null;
     listPage = 0;
     applyFilter();
@@ -899,9 +1099,10 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
     refresh();
   });
   category.addEventListener("change", () => {
+    resetSemantic();
     nearby = null;
     listPage = 0;
-    applyFilter();
+    scheduleFilter();
     updateUrl();
   });
   get("reload-map", "button").addEventListener("click", () => refresh());
@@ -919,6 +1120,10 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
 
   return {
     refresh,
+    reset() {
+      clearPoints();
+      updateUrl();
+    },
     url,
     remember: updateUrl,
     open() {

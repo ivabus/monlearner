@@ -16,14 +16,18 @@ import {
   ELO_CENTER,
   ELO_LOGIT_SCALE,
   eloExpected,
+  MATCH_MODES,
   normalizeEloScores,
   outcomeValue,
   PHASH_GROUP_MAX_BITS,
   recomputeArenaRatings,
 } from "./arena-storage.ts";
-import { type ArenaDeps, phashDistance, registerArena, selectPairs } from "./arena.ts";
+import { type ArenaDeps, type ChallengerScores, phashDistance, registerArena, selectPairs } from "./arena.ts";
 import { HttpError, Router } from "./http.ts";
+import { Inference } from "./inference.ts";
+import { challengerScorer } from "./main.ts";
 import { Monbooru } from "./monbooru.ts";
+import { isGeneralRating, SfwState } from "./sfw.ts";
 import { DEFAULT_SOURCE } from "./storage.ts";
 
 function item(id: number, init_elo = ELO_CENTER): ArenaItem {
@@ -69,6 +73,14 @@ function match(a: number, b: number, outcome: ArenaOutcome = "left", undone = fa
   };
 }
 
+function comparison(...values: [number, number][]): ChallengerScores {
+  return {
+    available: true, active_revision: "active", candidate_revision: "candidate",
+    active: Object.fromEntries(values.map(([active], i) => [item(i + 1).md5, active])),
+    candidate: Object.fromEntries(values.map(([, candidate], i) => [item(i + 1).md5, candidate])),
+  };
+}
+
 function temporaryStore() {
   const dir = Deno.makeTempDirSync();
   return {
@@ -79,6 +91,69 @@ function temporaryStore() {
     },
   };
 }
+
+Deno.test("SFW only defaults off for a missing file and rejects invalid or unreadable state", () => {
+  using temp = temporaryStore();
+  const path = join(temp.dir, "sfw.json");
+  assert.equal(new SfwState(temp.dir).enabled(), false);
+  for (
+    const invalid of [
+      "{",
+      "null",
+      "{}",
+      '{"sfw":"true"}',
+      '{"sfw":true,"revision":-1}',
+      '{"sfw":false,"revision":null}',
+      '{"sfw":true,"revision":1.5}',
+    ]
+  ) {
+    Deno.writeTextFileSync(path, invalid);
+    assert.throws(() => new SfwState(temp.dir), /sfw\.json/);
+  }
+  Deno.removeSync(path);
+  Deno.mkdirSync(path);
+  assert.throws(() => new SfwState(temp.dir), /sfw\.json/);
+});
+
+Deno.test({
+  name: "SFW refuses to start without read permission",
+  permissions: { read: false },
+  fn() {
+    assert.throws(() => new SfwState("."), /sfw\.json/);
+  },
+});
+
+Deno.test("SFW migrates legacy state, persists revisions and changes epoch on restart", () => {
+  using temp = temporaryStore();
+  const path = join(temp.dir, "sfw.json");
+  Deno.writeTextFileSync(path, '{"sfw":true}');
+  const first = new SfwState(temp.dir), epoch = first.epoch();
+  assert(epoch);
+  assert(first.enabled());
+  assert.equal(first.version(), 0);
+  first.set(false);
+  first.set(false);
+  assert.equal(first.epoch(), epoch);
+  assert.equal(JSON.parse(Deno.readTextFileSync(path)).revision, 2);
+  const next = new SfwState(temp.dir);
+  assert.notEqual(next.epoch(), epoch);
+  assert.equal(next.version(), 2);
+  assert.equal(next.enabled(), false);
+  next.set(true);
+  assert.equal(new SfwState(temp.dir).version(), 3);
+});
+
+Deno.test("SFW requires every available rating to agree on general", () => {
+  const general = { category: "rating", name: " General " };
+  const explicit = { category: "rating", name: "explicit" };
+  assert(isGeneralRating({ rating: "GENERAL", tags: [general] }));
+  assert(isGeneralRating({ rating: "general", tags: [{ category: "artist", name: "someone" }] }));
+  assert(isGeneralRating({ tags: [general] }));
+  assert(!isGeneralRating({}));
+  assert(!isGeneralRating({ rating: "general", tags: [general, explicit] }));
+  assert(!isGeneralRating({ rating: "general", tags: [explicit] }));
+  assert(!isGeneralRating({ rating: "explicit", tags: [general] }));
+});
 
 Deno.test("Arena uses the median, population standard deviation, and symmetric score limits", () => {
   assert.deepEqual(normalizeEloScores([]), { center: 1500, std: 150, sigma_span: 3 });
@@ -428,8 +503,11 @@ Deno.test("ArenaStore reloads externally edited CSV and paginates filtered leade
   assert.equal(store.leaderboard({ label: "unlabelled" }).total, 3);
   assert.equal(store.leaderboard({ q: "0003" }).items[0].image_id, "3");
   const path = join(dir, "arena-items.csv");
+  assert.equal(store.ratingByMd5(item(2).md5), "general");
+  assert.equal(store.ratingByMd5(item(99).md5), undefined);
   const csv = Deno.readTextFileSync(path).replace(",general,", ",explicit,");
   Deno.writeTextFileSync(path, csv);
+  assert.equal(store.ratingByMd5(item(2).md5), "explicit");
   assert.equal(store.leaderboard({ rating: "explicit" }).total, 1);
   Deno.writeTextFileSync(path, csv.replace(",explicit,", ",bad,"));
   assert.throws(() => store.readItems(), { status: 500 });
@@ -442,7 +520,7 @@ Deno.test("Arena pair selection handles small pools, filters and unordered exclu
   const [pair] = selectPairs([a, b], []);
   assert.equal(selectPairs([a, b], []).length, 1);
   assert.equal(selectPairs([a, b], [], { exclude: [pair.pair_id] }).length, 0);
-  assert.equal(selectPairs([a, b], [match(2, 1)]).length, 0);
+  assert.equal(selectPairs([a, b], [match(2, 1)]).length, 1);
   assert.equal(selectPairs([a, b], [match(2, 1, "draw", true)]).length, 1);
   const filters = { source: "inbox", gallery: "streaming", rating: "sensitive", label: 1 } as const;
   const rows = [a, b, item(3), item(4), item(5), item(6)].map((row) => ({ ...row, ...filters } as ArenaItem));
@@ -453,7 +531,88 @@ Deno.test("Arena pair selection handles small pools, filters and unordered exclu
   assert.deepEqual(selectPairs(rows, [], filters).map((row) => row.pair_id), [pair.pair_id]);
 });
 
-for (const mode of ["mixed", "balanced", "random"] as const) {
+Deno.test("Arena relaxes cooldown oldest first after exhausting fresh pairs and preserves hard exclusions", () => {
+  const pool = [item(1), item(2), item(3), item(4)];
+  const [a, b, c, d] = pool.map((row) => row.md5);
+  const recent = [match(2, 1), match(1, 3), match(1, 2), match(3, 2), match(3, 1, "draw", true)];
+  for (const mode of MATCH_MODES) {
+    const options = { mode, challengerScores: comparison([1, 3], [2, 2], [3, 1]) };
+    const pairs = selectPairs(pool, recent, { ...options, exclude_md5: d, exclude: [[b, c]] });
+    assert.deepEqual(pairs.map((pair) => pair.pair_id), mode === "challenger" ? [] : [`${a}:${c}`, `${a}:${b}`]);
+    assert.deepEqual(selectPairs([clone(1), clone(2)], recent, options), []);
+    assert.deepEqual(
+      selectPairs(pool.slice(0, 3), recent.slice(0, 2), { ...options, count: 1 })
+        .map((pair) => pair.pair_id),
+      [`${b}:${c}`],
+    );
+  }
+  assert.deepEqual(selectPairs([item(1), item(2, 1800)], recent, { mode: "balanced" }), []);
+});
+
+function seededRandom() {
+  const original = Math.random;
+  let seed = 42;
+  Math.random = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 2 ** 32;
+  return {
+    [Symbol.dispose]() {
+      Math.random = original;
+    },
+  };
+}
+
+Deno.test("Arena explore samples the full Elo range inside quintiles", () => {
+  using _random = seededRandom();
+  const pool = Array.from({ length: 26 }, (_, i) => ({ ...item(i + 1, 1200 + i * 10), matches: i ? 1 : 0 }));
+  const opponents = new Set<string>();
+  for (let i = 0; i < 300; i++) {
+    const [pair] = selectPairs(pool, [], { mode: "explore", count: 1 });
+    opponents.add(pair.left.matches ? pair.left.md5 : pair.right.md5);
+  }
+  assert.equal(opponents.size, 25);
+});
+
+Deno.test("Arena smart counts active edges and provisionally updates precision within a batch", () => {
+  const original = Math.random;
+  Math.random = () => 0.5;
+  try {
+    const pool = [item(1), item(2), item(3), item(4), { ...item(5), rating: "explicit" as const }];
+    const history = [match(1, 5), match(5, 2), match(3, 5, "draw", true)];
+    const pairs = selectPairs(pool, history, { mode: "smart", count: 2, rating: "general" });
+    assert.deepEqual(pairs.map(pair => pair.pair_id), [
+      `${pool[2].md5}:${pool[3].md5}`,
+      `${pool[0].md5}:${pool[1].md5}`,
+    ]);
+    assert(pool.every(row => row.matches === 0));
+    const large = Array.from({ length: 130 }, (_, i) => item(i + 1, 1200 + i));
+    large[0].elo = large[1].elo = 800; // Perfectly even, outside the threshold shortlist.
+    const [pair] = selectPairs(large, [], { mode: "smart", count: 1, thresholdElo: 1329 });
+    assert.equal(pair.pair_id, `${large[128].md5}:${large[129].md5}`);
+  } finally {
+    Math.random = original;
+  }
+});
+
+Deno.test("Arena smart favors first matches, threshold proximity, uncertainty and played anchors", () => {
+  using _random = seededRandom();
+  const pool = Array.from({ length: 16 }, (_, i) => ({ ...item(i + 1, 1800), matches: 1 }));
+  pool[0].matches = 0;
+  pool[1].elo = 1200;
+  pool[2].matches = 3;
+  const uncertaintyByMd5 = new Map([[pool[3].md5, 4], [pool[4].md5, NaN]]);
+  const counts = pool.map(() => 0);
+  for (let i = 0; i < 1000; i++) {
+    const [pair] = selectPairs(pool, [], { mode: "smart", count: 1, thresholdElo: 1800, uncertaintyByMd5 });
+    assert.equal(pair.mode, "smart");
+    for (const row of [pair.left, pair.right]) counts[pool.indexOf(row)]++;
+  }
+  const baseline = counts.slice(4).reduce((sum, n) => sum + n, 0) / 12;
+  assert(counts[0] > 2 * baseline);
+  assert(counts[1] > 0 && counts[1] < baseline / 2);
+  assert(counts[2] > 2 * baseline);
+  assert(counts[3] > 2 * baseline);
+});
+
+for (const mode of ["mixed", "balanced", "random", "smart"] as const) {
   Deno.test(`Arena ${mode} pairs are unique and honor recent matches and exclusions`, () => {
     const pool = Array.from({ length: 15 }, (_, i) => item(i + 1, 1200 + i * 50));
     const pairs = selectPairs(pool, [match(1, 2)], {
@@ -511,6 +670,174 @@ function api(temp: ReturnType<typeof temporaryStore>, overrides: Partial<ArenaDe
   };
 }
 
+Deno.test("Challenger ranks only reversals, randomizes sides and never falls back to regular pairs", async () => {
+  using _random = seededRandom();
+  using temp = temporaryStore();
+  const rows = [clone(1), clone(2), clone(3), item(4), item(5), item(6), item(7)];
+  temp.store.upsertItems(rows);
+  const scores = comparison([0, 5], [5, -5], [4, 1], [1, 2], [6, 6], [NaN, 10]);
+  await using client = api(temp, {
+    getChallengerScores: signal => {
+      assert(signal);
+      return Promise.resolve(scores);
+    },
+  });
+  const [a, b, c, d] = rows.map(row => row.md5);
+  const url = "pairs?mode=challenger";
+  const { pairs } = await client.request(url);
+  assert.deepEqual(pairs.map((pair: { pair_id: string }) => pair.pair_id), [
+    `${b}:${d}`, `${a}:${c}`, `${a}:${d}`, `${c}:${d}`,
+  ]);
+  assert.equal((await client.request("challenger-summary")).reversals, 4);
+  for (const pair of pairs) {
+    assert.equal(pair.mode, "challenger");
+    assert.doesNotMatch(JSON.stringify(pair), /candidate|active_score|delta/);
+  }
+  const sides = new Set();
+  for (let i = 0; i < 20; i++) sides.add((await client.request(url + "&count=1")).pairs[0].left.md5);
+  assert.deepEqual(sides, new Set([b, d]));
+  await client.request("vote", { left_md5: d, right_md5: b, mode: "mixed", outcome: "draw" });
+  assert.deepEqual((await client.request(url + `&exclude=${c}:${a}&exclude_md5=${a}`)).pairs
+    .map((pair: { pair_id: string }) => pair.pair_id), [`${c}:${d}`]);
+  scores.available = false;
+  scores.problem = "No candidate";
+  assert.deepEqual((await client.request(url)).pairs, []);
+  assert.deepEqual(await client.request("challenger-summary"), {
+    available: false, problem: "No candidate", active_revision: "active", candidate_revision: "candidate",
+    reversals: 0, votes: 0, candidate_wins: 0, active_wins: 0, draws: 0, candidate_win_rate: null,
+  });
+});
+
+Deno.test("Challenger tallies current disagreements only, excluding undo, hidden rows and other modes", async () => {
+  using temp = temporaryStore();
+  let sfw = false;
+  const rows = [item(1), item(2), item(3), { ...item(4), rating: "explicit" as const }, item(5)];
+  temp.store.upsertItems(rows);
+  const scores = comparison([1, 3], [2, 1], [3, 2], [4, 0]);
+  await using client = api(temp, { isSfw: () => sfw, getChallengerScores: () => Promise.resolve(scores) });
+  const vote = (a: number, b: number, outcome: ArenaOutcome, mode = "challenger") =>
+    client.request("vote", { left_md5: item(a).md5, right_md5: item(b).md5, outcome, mode });
+  await vote(2, 1, "draw");
+  assert.equal((await client.request("challenger-summary")).candidate_win_rate, null);
+  await vote(1, 2, "left");
+  await vote(3, 1, "right");
+  await vote(2, 1, "left");
+  await vote(2, 3, "left"); // Both models agree.
+  await vote(1, 5, "right"); // Missing predictions.
+  await vote(1, 3, "right", "smart");
+  await vote(4, 1, "left");
+  await vote(1, 2, "right");
+  await client.request("undo", {});
+  assert.equal((await client.request("challenger-summary")).votes, 5);
+  sfw = true;
+  await assert.rejects(vote(1, 4, "left"), { status: 403 });
+  assert.deepEqual(await client.request("challenger-summary"), {
+    available: true, problem: null, active_revision: "active", candidate_revision: "candidate",
+    reversals: 2, votes: 4, candidate_wins: 2, active_wins: 1, draws: 1, candidate_win_rate: 2 / 3,
+  });
+  assert.deepEqual((await client.request("pairs?mode=challenger")).pairs, []);
+  assert.equal(new ArenaStore(temp.dir).readMatches()[0].mode, "challenger");
+});
+
+Deno.test("Challenger treats a tie in only one model as a disagreement and honors the batch limit", () => {
+  const rows = Array.from({ length: 60 }, (_, i) => item(i + 1));
+  const scores = comparison(...rows.map((_, i): [number, number] => [i % 7, (i * 3) % 8]));
+  const expected: number[] = [];
+  for (const [i, a] of rows.entries()) {
+    for (const b of rows.slice(0, i)) {
+      const active = scores.active[a.md5] - scores.active[b.md5];
+      const candidate = scores.candidate[a.md5] - scores.candidate[b.md5];
+      if (Math.sign(active) !== Math.sign(candidate)) expected.push(Math.abs(candidate - active));
+    }
+  }
+  const pairs = selectPairs(rows, [], { mode: "challenger", challengerScores: scores, count: 100 });
+  assert.deepEqual(pairs.map(({ left, right }) => Math.abs(
+    (scores.active[left.md5] - scores.active[right.md5]) -
+    (scores.candidate[left.md5] - scores.candidate[right.md5]),
+  )), expected.sort((a, b) => b - a).slice(0, 12));
+  assert.deepEqual(selectPairs(rows, [], { mode: "challenger" }), []);
+});
+
+Deno.test("Challenger scorer reads all movers and invalidates scores when the candidate changes", async () => {
+  using temp = temporaryStore();
+  const worker = new Inference(temp.dir, []);
+  const path = join(temp.dir, "candidate.pt"), getScores = challengerScorer(worker, path);
+  assert.equal((await getScores()).available, false);
+  Deno.writeTextFileSync(path, "first");
+  worker.info = () => Promise.resolve({
+    xy: null,
+    import: {
+      revision: "active", encoder_name: "test", image_size: 384, fusion: true, backbone: "test",
+      axes: { x: "X", y: "Y" }, oof_available: true, threshold: 0, uncertainty: null, import_mode: "regression",
+    },
+  });
+  let calls = 0;
+  worker.compareModels = (kind, candidate, limit) => {
+    assert.equal(kind, "import");
+    assert.equal(candidate, path);
+    assert(limit && limit > 20);
+    calls++;
+    return Promise.resolve({
+      kind, available: true, active_revision: "active", candidate_revision: String(calls),
+      compared: 1, active_metrics: {}, candidate_metrics: {}, delta_metrics: {},
+      top_movers: [{ md5: item(1).md5, active_score: 0, candidate_score: calls, delta: calls }],
+    });
+  };
+  assert.equal((await getScores()).active[item(1).md5], 0);
+  assert.equal((await getScores()).candidate[item(1).md5], 1);
+  Deno.writeTextFileSync(path, "second");
+  assert.equal((await getScores()).candidate[item(1).md5], 2);
+});
+
+Deno.test("Arena excludes validation MD5s and pHash groups unless opted in and keeps SFW active", async () => {
+  using temp = temporaryStore();
+  const scores = comparison([1, 7], [2, 6], [3, 5], [4, 4], [5, 3], [6, 2], [7, 1]);
+  await using client = api(temp, { isSfw: () => true, getChallengerScores: () => Promise.resolve(scores) });
+  const path = join(temp.dir, "arena-validation.json");
+  const rows = [clone(1), clone(2), clone(3), item(4), item(5), item(6), {
+    ...item(7),
+    rating: "explicit" as const,
+  }];
+  temp.store.upsertItems(rows);
+  Deno.writeTextFileSync(
+    path,
+    JSON.stringify({
+      validation_md5s: [item(4).md5],
+      validation_samples: [[item(99).md5, chain[0]]],
+    }),
+  );
+  const onlyPair = `${item(5).md5}:${item(6).md5}`;
+  for (const mode of MATCH_MODES) {
+    const { pairs } = await client.request(`pairs?mode=${mode}`);
+    assert.equal(pairs.length, 1);
+    assert.equal(pairs[0].pair_id, onlyPair);
+  }
+  const blind = await client.request("pairs?mode=challenger&include_validation=1&rating=explicit");
+  assert.deepEqual(blind.pairs.map((pair: { pair_id: string }) => pair.pair_id), [onlyPair]);
+  assert.equal((await client.request("challenger-summary")).reversals, 1);
+  const { pairs } = await client.request("pairs?mode=smart&include_validation=1&count=12");
+  assert.equal(pairs.length, 12);
+  assert(
+    pairs.every(({ left, right }: { left: ArenaItem; right: ArenaItem }) =>
+      left.rating === "general" && right.rating === "general"
+    ),
+  );
+  await assert.rejects(client.request("pairs?include_validation=true"), { status: 400 });
+  Deno.writeTextFileSync(path, JSON.stringify({ validation_md5s: [item(4).md5, item(5).md5] }));
+  assert.equal((await client.request("pairs?include_validation=0")).pairs.length, 4);
+  Deno.writeTextFileSync(path, "{");
+  await assert.rejects(client.request("pairs"), { status: 500 });
+  Deno.removeSync(path);
+  assert.equal((await client.request("pairs?mode=smart")).pairs.length, 6);
+  await client.request("vote", {
+    left_md5: item(5).md5,
+    right_md5: item(6).md5,
+    outcome: "draw",
+    mode: "smart",
+  });
+  assert.equal(new ArenaStore(temp.dir).readMatches()[0].mode, "smart");
+});
+
 Deno.test("Arena HTTP ingests explicit items, serves pairs and leaderboard, votes, replays and undoes", async () => {
   using temp = temporaryStore();
   const a = item(1), b = item(2);
@@ -557,7 +884,7 @@ Deno.test("Arena HTTP ingests explicit items, serves pairs and leaderboard, vote
   assert(vote.left.elo_after > 1540);
   assert.equal(vote.right.matches, 1);
   assert.equal(vote.match.mode, "balanced");
-  assert.deepEqual((await request("pairs")).pairs, []);
+  assert.equal((await request("pairs")).pairs.length, 1);
   const board = await request("leaderboard?sort=score_desc&source=inbox&label=unlabelled&query=1&limit=1");
   assert.equal(board.total, 1);
   assert.equal(board.items[0].rank, 1);
@@ -612,14 +939,14 @@ Deno.test("Arena inbox skips existing images, reads rating tags and falls back w
     override open(endpoint: string, gallery: string, params: Record<string, string | number> = {}) {
       assert.equal(endpoint, "images/search");
       assert.equal(gallery, "streaming");
-      assert.match(String(params.q), /inbox:true -meta:import -meta:no_import/);
+      assert.match(String(params.q), /inbox:true -meta:import -meta:no_import -meta:validation/);
       searched = true;
       return Promise.resolve(Response.json({
-        results: [5, 4, 3].map((id) => ({
+        results: [6, 5, 4, 3].map((id) => ({
           id,
           md5: item(id).md5,
           sha256: item(id).sha256,
-          tags: [{ category: "rating", name: "sensitive" }],
+          tags: [{ category: "rating", name: "sensitive" }, ...(id === 6 ? [{ category: "meta", name: "validation" }] : [])],
         })),
       }));
     }
@@ -851,7 +1178,16 @@ Deno.test("ArenaStore repairs empty, truncated and invalid metadata even with a 
     const stale = Deno.readTextFileSync(items).replace(`,${expected[0].elo},`, ",9999,");
     Deno.writeTextFileSync(items, stale);
     Deno.writeTextFileSync(path, invalid);
-    const reopened = new ArenaStore(dir);
+    const warn = console.warn, warnings: string[] = [];
+    let reopened: ArenaStore;
+    try {
+      console.warn = (message) => warnings.push(message);
+      reopened = new ArenaStore(dir);
+    } finally {
+      console.warn = warn;
+    }
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /arena-meta\.json/);
     const [winner] = reopened.readItems();
     assert(Math.abs(winner.elo - expected[0].elo) < 1e-3);
     assert.equal(winner.wins, 1);
@@ -937,7 +1273,10 @@ Deno.test("ArenaStore recouples a clean legacy checkpoint with active matches on
   assert.deepEqual(reopened.readItems(), migrated.readItems());
   assert.equal(reopened.stats().spring_linked_items, 1);
   assert.equal(reopened.recompute("bt-map", BT_PRIOR_STD, 0).state.spring_linked_items, 0);
-  assert.equal(reopened.recompute("elo-replay", BT_PRIOR_STD, BT_GROUP_PRIOR_STD).state.spring_linked_items, 0);
+  assert.equal(
+    reopened.recompute("elo-replay", BT_PRIOR_STD, BT_GROUP_PRIOR_STD).state.spring_linked_items,
+    0,
+  );
 });
 
 Deno.test("Arena preserves prior_std across pending recovery, clean reopen and omitted HTTP options", async () => {
@@ -950,6 +1289,7 @@ Deno.test("Arena preserves prior_std across pending recovery, clean reopen and o
   await client.request("recompute", { prior_std: prior });
   assert.equal(meta().prior_std, prior);
   assert.equal(new ArenaStore(dir).stats().prior_std, prior);
+  assert.equal(store.readSnapshot().priorStd, prior);
   await client.request("vote", httpVote);
   assert.equal(meta().prior_std, prior);
   assert.equal(meta().pending_bt_matches, 1);
@@ -1151,16 +1491,17 @@ Deno.test("pHash cutoff and failed-preview exclusions apply in every pairing mod
   assert.equal(phashDistance(a.phash, "FFFFFFFFFFFFFFFF"), 64);
   assert.equal(phashDistance("", a.phash), null);
   assert.equal(phashDistance("x".repeat(16), a.phash), null);
-  for (const mode of ["mixed", "random", "balanced", "explore", "inbox"] as const) {
+  for (const mode of MATCH_MODES) {
+    const options = { mode, challengerScores: comparison([1, 3], [2, 2], [3, 1]) };
     for (let distance = 0; distance <= 10; distance++) {
       const phash = ((1n << BigInt(distance)) - 1n).toString(16).padStart(16, "0");
       const b = { ...item(2), phash };
       assert.equal(phashDistance(a.phash, phash), distance);
-      assert.equal(selectPairs([a, b], [], { mode }).length, Number(distance === 10));
+      assert.equal(selectPairs([a, b], [], options).length, Number(distance === 10));
     }
     const b = { ...item(2), phash: "0000000000000001" }, c = item(3);
-    assert.equal(selectPairs([a, b, c], [], { mode }).length, 2);
-    assert.deepEqual(selectPairs([a, b, c], [], { mode, exclude_md5: new Set([c.md5]) }), []);
+    assert.equal(selectPairs([a, b, c], [], options).length, 2);
+    assert.deepEqual(selectPairs([a, b, c], [], { ...options, exclude_md5: new Set([c.md5]) }), []);
   }
 });
 
@@ -1291,4 +1632,83 @@ Deno.test("Arena counts active matches by server-local day and repairs a missing
   assert.equal(restarted.recordVote(vote).state.today_matches, 1);
   assert.equal(new ArenaStore(dir).readMatches().length, 2);
   assert.equal(restarted.undoLastVote().state.today_matches, 0);
+});
+
+Deno.test("SFW rechecks the indexed rating after an Arena image download without scanning items", async () => {
+  using temp = temporaryStore();
+  const row = item(1);
+  temp.store.upsertItems([row]);
+  temp.store.readItems = () => assert.fail("Image requests must not copy the full Arena");
+  const source = new Monbooru(DEFAULT_SOURCE, ["default"]);
+  source.open = (path) => {
+    if (path === "images/1") return Promise.resolve(Response.json({ ...row, id: "1" }));
+    temp.store.upsertItems([{ ...row, rating: "explicit" }]);
+    return Promise.resolve(new Response("bytes", { headers: { "Content-Type": "image/jpeg" } }));
+  };
+  await using client = api(temp, { isSfw: () => true, getMonbooru: () => source });
+  await assert.rejects(client.respond(`image?gallery=default&image_id=1&md5=${row.md5}`), { status: 403 });
+});
+
+Deno.test("global SFW overrides Arena filters, restricts inbox and checks stored and live image ratings", async () => {
+  using temp = temporaryStore();
+  temp.store.upsertItems([item(1), item(2), { ...item(3), rating: "explicit" }, {
+    ...item(4),
+    rating: "unknown",
+  }]);
+  const source = new Monbooru(DEFAULT_SOURCE, ["default", "streaming"]);
+  source.scan = async function* (gallery, query) {
+    assert.equal(gallery, "streaming");
+    assert.match(query, /rating:general/);
+    for (const [id, name] of [[7, "sensitive"], [6, ""], [5, "general"]] as const) {
+      yield { id, gallery, md5: item(id).md5, sha256: item(id).sha256, tags: [{ category: "rating", name }] };
+    }
+  };
+  source.open = (path, gallery) => {
+    const [, id, asset] = path.split("/");
+    assert(["1", "2"].includes(id), "hidden stored items must not reach Monbooru");
+    if (asset) {
+      assert.equal(id, "1");
+      return Promise.resolve(new Response("bytes", { headers: { "Content-Type": "image/jpeg" } }));
+    }
+    return Promise.resolve(Response.json({
+      id,
+      gallery,
+      md5: item(Number(id)).md5,
+      rating: "general",
+      tags: [{ category: "rating", name: id === "1" ? "general" : "explicit" }],
+    }));
+  };
+  let sfw = false;
+  await using client = api(temp, { isSfw: () => sfw, getMonbooru: () => source });
+  assert.equal((await client.request("leaderboard")).total, 4);
+  sfw = true;
+  assert.equal((await client.request("state")).sfw, true);
+  for (const rating of ["all", "explicit", "unknown"]) {
+    const { pairs } = await client.request("pairs?rating=" + rating);
+    assert.equal(pairs.length, 1);
+    assert.deepEqual([pairs[0].left.image_id, pairs[0].right.image_id].sort(), ["1", "2"]);
+    const board = await client.request("leaderboard?rating=" + rating);
+    assert.equal(board.total, 2);
+    assert.deepEqual(board.items.map((row: ArenaItem) => row.rating), ["general", "general"]);
+  }
+  for (const kind of ["thumb", "original"]) {
+    const get = (id: number) =>
+      client.respond(`image?gallery=default&image_id=${id}&md5=${item(id).md5}&kind=${kind}`);
+    for (const id of [2, 3, 4]) await assert.rejects(get(id), { status: 403 });
+    assert.equal(await (await get(1)).text(), "bytes");
+  }
+  assert.equal((await client.request("ingest", { from: "inbox" })).added, 1);
+  assert.deepEqual(temp.store.leaderboard({ source: "inbox" }).items.map((row) => row.image_id), ["5"]);
+  const metadata = source.open;
+  source.open = (path, gallery) => {
+    if (path === "images/2") return metadata(path, gallery);
+    sfw = true;
+    return Promise.resolve(new Response("bytes", { headers: { "Content-Type": "image/jpeg" } }));
+  };
+  for (const kind of ["thumb", "original"]) {
+    sfw = false;
+    await assert.rejects(client.respond(`image?gallery=default&image_id=2&md5=${item(2).md5}&kind=${kind}`), {
+      status: 403,
+    });
+  }
 });

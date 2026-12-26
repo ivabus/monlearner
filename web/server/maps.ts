@@ -1,3 +1,4 @@
+import type { TasteVocabularyResult } from "../client/contracts.d.ts";
 import { type Annotation, newest } from "./annotation.ts";
 import {
   boundedText,
@@ -13,8 +14,8 @@ import {
   readJson,
   type Router,
 } from "./http.ts";
-import type { ModelInfo } from "./inference.ts";
-import { searchQuery } from "./monbooru.ts";
+import type { Inference, ModelInfo } from "./inference.ts";
+import { type Monbooru, searchQuery } from "./monbooru.ts";
 import {
   type Candidate,
   candidate,
@@ -23,6 +24,7 @@ import {
   recommendationUpdates,
 } from "./predict.ts";
 import { coordinates, type Recommendations } from "./recommendations.ts";
+import { assertSfwAllowed, isGeneralRating, SFW_QUERY, withSfwQuery } from "./sfw.ts";
 
 type MapRow = Point & Candidate & {
   name?: string;
@@ -54,11 +56,72 @@ function publicRow<T extends Candidate>(row: T) {
   return rest;
 }
 
+export async function generalMatches(source: Monbooru, hashes: string[], signal: AbortSignal) {
+  const rows = await source.matches(hashes, "md5", SFW_QUERY, signal);
+  return rows.filter(row => !row.is_missing && isGeneralRating(row));
+}
+
+async function generalCandidates(source: Monbooru, signal: AbortSignal) {
+  const allowed = new Set<string>();
+  const galleries = source.galleries.length ? source.galleries : [source.gallery];
+  for (const gallery of galleries) {
+    try {
+      for await (const row of source.scan(gallery, searchQuery(SFW_QUERY), "asc", undefined, 200, signal)) {
+        if (!row.is_missing && isGeneralRating(row) && row.md5) allowed.add(checksum(row.md5));
+      }
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!(error instanceof HttpError) || galleries.length === 1) throw error;
+      if (error.code !== "invalid_gallery" && !(gallery === "streaming" && error.status === 404)) throw error;
+    }
+  }
+  return [...allowed];
+}
+
+// Keep the prompt pairs aligned with semantic_search.DEFAULT_TASTE_CONCEPTS.
+const TASTE_CONCEPTS: [string, string][] = [
+  ["warm golden lighting", "cold blue lighting"],
+  ["minimalist clean composition", "intricate dense detail"],
+  ["soft painterly watercolor", "sharp digital cel shading"],
+  ["muted pastel colors", "bold saturated colors"],
+  ["dramatic high contrast", "soft even lighting"],
+  ["close-up portrait", "wide panoramic scene"],
+  ["symmetrical composition", "dynamic diagonal composition"],
+  ["quiet still scene", "energetic motion"],
+  ["natural landscape", "urban architecture"],
+  ["realistic photograph", "stylized illustration"],
+];
+
+type TasteReply = Awaited<ReturnType<Inference["tasteVocabulary"]>> & { coverage?: number };
+
+function tasteResult(result: TasteReply): TasteVocabularyResult {
+  const { available, problem = null } = result;
+  const count = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : 0;
+  const corr = (n: unknown) => typeof n === "number" && Number.isFinite(n) ? n : null;
+  let coverage = 0;
+  const concepts = available ? result.concepts.flatMap(value => {
+    if (!value || typeof value !== "object") return [];
+    const row = value as Record<string, unknown>;
+    const { positive, negative } = row;
+    if (typeof positive !== "string" || typeof negative !== "string") return [];
+    // Older workers report only import Spearman and per-concept coverage.
+    // Do not forward their top/bottom example hashes to the browser.
+    const support = count(row.support ?? row.coverage);
+    coverage = Math.max(coverage, support);
+    return [{
+      positive, negative, support, x_corr: corr(row.x_corr), y_corr: corr(row.y_corr),
+      import_corr: corr(row.import_corr ?? row.spearman),
+    }];
+  }) : [];
+  return { available, problem, coverage: available ? count(result.coverage ?? coverage) : 0, concepts };
+}
+
 export function registerMaps(
   router: Router,
   annotation: Annotation,
   recommendations: Recommendations,
   predictions: Predictions,
+  isSfw: () => boolean = () => false,
 ) {
   const worker = predictions.worker;
   const filterCache = new Map<
@@ -66,13 +129,80 @@ export function registerMaps(
     { at: number; rows: Map<string, Candidate> }
   >();
 
-  async function manual(params: URLSearchParams) {
-    const sfw = !params.has("query") && params.get("sfw") === "1";
-    const query = boundedText(
-      sfw ? "rating:general" : params.get("query") ?? "",
+  router.get("/api/search/taste-vocabulary", async ({ request }) => {
+    const { signal } = request;
+    const sfw = isSfw();
+    const candidates = sfw ? await generalCandidates(recommendations.source(), signal) : undefined;
+    if (candidates?.length === 0) {
+      return json({ available: true, problem: null, coverage: 0, concepts: [] });
+    }
+    let result: TasteReply;
+    try {
+      // The public tasteVocabulary wrapper only forwards concepts. Send the
+      // allowlist through the same worker queue before aggregating in Python.
+      result = candidates
+        ? await worker["call"]<TasteReply>({
+          op: "taste_vocabulary", concepts: TASTE_CONCEPTS, candidate_md5s: candidates,
+        }, { signal })
+        : await worker.tasteVocabulary(TASTE_CONCEPTS, { signal });
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!(error instanceof HttpError) || error.status === 403) throw error;
+      result = { available: false, problem: error.message, concepts: [] };
+    }
+    assertSfwAllowed(sfw, isSfw());
+    return json(tasteResult(result));
+  });
+
+  router.post("/api/search/semantic", async ({ request }) => {
+    const body = await readJson(request);
+    const query = boundedText(body.query, 1024, "Поисковый запрос");
+    const negative_query = boundedText(body.negative_query ?? "", 1024, "Исключающий запрос") || undefined;
+    const negative_weight = body.negative_weight ?? 0.5;
+    const top_k = body.top_k ?? 100;
+    if (!query || typeof negative_weight !== "number" || !Number.isFinite(negative_weight) || negative_weight < 0 ||
+      typeof top_k !== "number" || !Number.isSafeInteger(top_k) || top_k < 1 ||
+      (body.candidate_md5s !== undefined && !Array.isArray(body.candidate_md5s))) {
+      throw new HttpError(400, "Проверьте запрос, вес исключения и параметры поиска.");
+    }
+    const { signal } = request;
+    let candidates = body.candidate_md5s?.map(checksum);
+    const sfw = isSfw();
+    if (sfw) {
+      const source = recommendations.source();
+      if (candidates) {
+        const allowed = new Set<string>();
+        for (const row of await generalMatches(source, candidates, signal)) {
+          if (row.md5) allowed.add(row.md5.toLowerCase());
+        }
+        candidates = candidates.filter(md5 => allowed.has(md5));
+      } else {
+        candidates = await generalCandidates(source, signal);
+      }
+    }
+    // An empty allowlist must never become an unrestricted cache search.
+    const allowed = candidates && new Set<string>(candidates);
+    if (allowed?.size === 0) {
+      return json({ available: true, query, negative_query, scores: {}, ranked: [], coverage: 0 });
+    }
+    const result = await worker.semanticSearch({
+      query, negative_query, negative_weight, top_k, candidate_md5s: allowed && [...allowed],
+    }, { signal });
+    assertSfwAllowed(sfw, isSfw());
+    if (!allowed) return json(result);
+    const scores = Object.fromEntries(Object.entries(result.scores).filter(([md5]) => allowed.has(md5)));
+    const ranked = result.ranked.filter(row => allowed.has(row.md5)).slice(0, top_k);
+    return json({ ...result, scores, ranked, coverage: Object.keys(scores).length });
+  });
+
+  async function manual(params = new URLSearchParams()) {
+    const globalSfw = isSfw();
+    const sfw = globalSfw || (!params.has("query") && params.get("sfw") === "1");
+    const query = withSfwQuery(boundedText(
+      params.get("query") ?? "",
       1024,
       "Запрос monbooru",
-    );
+    ), sfw);
     const all = snapshot(annotation);
     if (!query || !all.ratings.length) return all;
     const source = annotation.source(),
@@ -80,6 +210,7 @@ export function registerMaps(
     const cacheKey = JSON.stringify([
       source.config.url,
       source.config.token,
+      globalSfw,
       sfw,
       query,
       hashes,
@@ -88,11 +219,7 @@ export function registerMaps(
     if (!filtered || Date.now() - filtered.at > 30_000) {
       const byMd5 = new Map<string, Candidate>();
       for (const row of await source.matches(hashes, "md5", query)) {
-        if (
-          row.is_missing ||
-          (sfw &&
-            !row.tags?.some(({ category, name }) => category === "rating" && name === "general"))
-        ) continue;
+        if (row.is_missing || (sfw && !isGeneralRating(row))) continue;
         const id = identity(row.id, row.md5);
         byMd5.set(id.md5, candidate(row, id.md5));
       }
@@ -106,7 +233,12 @@ export function registerMaps(
       const asset = filtered.rows.get(row.md5);
       return asset ? [{ ...row, sha256: asset.sha256 }] : [];
     });
-    return { ...all, ratings };
+    return { ...all, ratings, gallery_count: globalSfw ? ratings.length : all.gallery_count };
+  }
+
+  async function generalHashes(ratings: Rating[], signal: AbortSignal) {
+    const rows = await generalMatches(annotation.source(), ratings.map(row => row.md5), signal);
+    return new Set(rows.map(row => row.md5?.toLowerCase()));
   }
 
   function stream<T extends { ratings: Candidate[] }>(
@@ -151,13 +283,19 @@ export function registerMaps(
   router.get("/api/map/import", async ({ url, request }) => {
     const model = (await worker.info()).import;
     if (!model) return json(importFrame(null));
+    const sfw = isSfw();
     const { ratings } = await manual(url.searchParams);
-    const result = await predictions.run("import", ratings, request.signal, model);
-    return json(importFrame(model, result.values, result.problem));
+    let { values, problem, std } = await predictions.run("import", ratings, request.signal, model);
+    if (!sfw && isSfw()) {
+      const allowed = await generalHashes(ratings, request.signal);
+      values = Object.fromEntries(Object.entries(values).filter(([md5]) => allowed.has(md5)));
+    }
+    return json(importFrame(model, values, problem, std));
   });
 
   for (const collection of ["recommender", "default"]) {
     router.get(`/api/map/${collection}`, async ({ url, request }) => {
+      const sfw = isSfw();
       const query = boundedText(
         url.searchParams.get("query") ?? "",
         1024,
@@ -169,14 +307,14 @@ export function registerMaps(
       async function* candidates(signal: AbortSignal): AsyncGenerator<Row> {
         if (collection === "default") {
           for await (const row of source.scan(
-            "default", searchQuery(query, "type:image -mime:gif"), "asc", undefined, 200, signal,
+            "default", searchQuery(withSfwQuery(query, sfw), "type:image -mime:gif"), "asc", undefined, 200, signal,
           )) {
-            if (row.is_missing) continue;
+            if (row.is_missing || (sfw && !isGeneralRating(row))) continue;
             const { md5 } = identity(row.id, row.md5);
             yield { ...candidate(row, md5), label: null, tagged: coordinates(row.tags) };
           }
         } else {
-          for (const { image_id, md5, gallery, sha256, label } of await recommendations.trainingImages(query)) {
+          for (const { image_id, md5, gallery, sha256, label } of await recommendations.trainingImages(query, false, false, sfw)) {
             signal.throwIfAborted();
             yield { image_id, md5, gallery, sha256, label };
           }
@@ -208,7 +346,7 @@ export function registerMaps(
       const missingHead = "Чекпойнт модели X/Y отсутствует.";
       if (url.searchParams.get("stream") === "1") {
         return ndjson(async function* (signal) {
-          const ratings: MapRow[] = [];
+          const ratings: MapRow[] | undefined = url.searchParams.get("colors") === "0" ? undefined : [];
           let total = 0;
           let warning = xy ? null : missingHead;
           const pageSize = collection === "recommender" ? 1024 : 200;
@@ -224,7 +362,7 @@ export function registerMaps(
           };
           yield { kind: "map", ...meta, ratings: [], total, warning, loading: true };
           function frame(batch: MapRow[]) {
-            ratings.push(...batch);
+            ratings?.push(...batch);
             return { kind: "map-points", ratings: batch.map(publicRow), total, warning, loading: true };
           }
           try {
@@ -233,11 +371,19 @@ export function registerMaps(
               yield frame(points(page));
               if (!xy) continue;
               const missing = page.filter((row) => !row.tagged);
+              const order = new Map<Row, number>();
+              const byMd5 = Map.groupBy(missing, (row, index) => {
+                order.set(row, index);
+                return row.md5;
+              });
               for await (const result of predictions.batches(
                 missing, (inputs) => worker.predictXY(inputs, xy.revision, { background: true, signal }), 4, signal,
               )) {
                 warning ??= result.problem;
-                const batch = points(missing, result.values);
+                const scored = Object.keys(result.values).flatMap(md5 => byMd5.get(md5) ?? []);
+                // A score can cover several non-adjacent rows. Keep the original page order.
+                scored.sort((a, b) => order.get(a)! - order.get(b)!);
+                const batch = points(scored, result.values);
                 if (batch.length) yield frame(batch);
               }
             }
@@ -250,7 +396,7 @@ export function registerMaps(
             }
           }
           yield { kind: "map-points", ratings: [], total, warning, loading: false };
-          if (url.searchParams.get("colors") === "0") return;
+          if (!ratings) return;
           try {
             for await (const result of recommendationUpdates(predictions, model, ratings, 4, signal)) {
               yield { ...result, kind: "import" };
@@ -280,27 +426,34 @@ export function registerMaps(
       return json({
         ...data,
         ratings: ratings.map(publicRow),
-        recommendations: importFrame(model, scores?.values, scores?.problem),
+        recommendations: importFrame(model, scores?.values, scores?.problem, scores?.std),
       });
     });
   }
 
   router.get("/api/outliers", async ({ url, request }) => {
-    const mode = url.searchParams.get("prediction") ?? "final";
-    if (mode !== "final" && mode !== "oof") {
-      throw new HttpError(400, "Выберите источник прогнозов: final или oof.");
+    const requested = url.searchParams.get("prediction_source") ?? url.searchParams.get("prediction") ?? "auto";
+    if (requested !== "auto" && requested !== "final" && requested !== "oof") {
+      throw new HttpError(400, "Выберите источник прогнозов: auto, final или oof.");
     }
     const model = (await worker.info()).xy;
     if (!model) throw new HttpError(409, "Чекпойнт модели X/Y отсутствует.");
-    const { ratings, ...data } = snapshot(annotation);
+    const mode = requested === "auto" ? (model.oof_available ? "oof" : "final") : requested;
+    const sfw = isSfw();
+    let { ratings, ...data } = await manual();
     const result = mode === "oof"
       ? { values: await worker.oof(), problem: null }
       : await predictions.run("xy", ratings, request.signal, model);
+    if (!sfw && isSfw()) {
+      const allowed = await generalHashes(ratings, request.signal);
+      ratings = ratings.filter(row => allowed.has(row.md5));
+      data.gallery_count = ratings.length;
+    }
     const ranked = ratings.flatMap((row) => {
       const prediction = result.values[row.md5];
       return prediction
         ? [{
-          ...row,
+          ...publicRow(row),
           prediction,
           distance: Math.hypot(row.x - prediction.x, row.y - prediction.y),
         }]
@@ -327,19 +480,28 @@ export function registerMaps(
     async ({ params, request }) => {
       const { md5 } = identity(params.image_id, params.md5);
       const source = annotation.source();
+      async function checkThumbnail() {
+        const rows = await generalMatches(source, [md5], request.signal);
+        assertSfwAllowed(rows.some(row => row.md5?.toLowerCase() === md5), true);
+      }
+      const checked = isSfw();
+      if (checked) await checkThumbnail();
       const thumbnail = params.asset === "thumbnail";
       if (thumbnail) {
         const cached = await source.thumbnail(md5, request.signal);
         if (cached) {
+          if (isSfw() && !checked) await checkThumbnail();
           return jpeg(cached, {
-            "Cache-Control": "private, max-age=3600",
+            "Cache-Control": "private, no-cache",
           });
         }
       }
       const file = await source.original(checksum(md5), undefined, undefined, request.signal);
+      const preview = await worker.preview(file.bytes, thumbnail ? 240 : 1440, { signal: request.signal });
+      assertSfwAllowed(isGeneralRating(file.row), isSfw());
       return jpeg(
-        await worker.preview(file.bytes, thumbnail ? 240 : 1440, { signal: request.signal }),
-        thumbnail ? { "Cache-Control": "private, max-age=3600" } : { "X-Image-Page": file.page },
+        preview,
+        thumbnail ? { "Cache-Control": "private, no-cache" } : { "X-Image-Page": file.page },
       );
     },
   );

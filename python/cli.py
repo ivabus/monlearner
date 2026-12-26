@@ -157,6 +157,8 @@ def make_parser():
     train_promotion.add_argument("--ensemble-size", type=positive_int, default=DEFAULT_REGRESSOR_ENSEMBLE)
     train_promotion.add_argument("--dropout", type=float, default=DEFAULT_REGRESSOR_DROPOUT)
     train_promotion.add_argument("--pairwise-weight", type=float, default=DEFAULT_PAIRWISE_WEIGHT)
+    train_promotion.add_argument("--binary-aux-weight", type=float, default=0.0,
+                                 help="Вес дополнительной бинарной задачи для --architecture regressor.")
     train_promotion.add_argument("--match-weight-alpha", type=float, default=DEFAULT_MATCH_WEIGHT_ALPHA)
     train_promotion.add_argument("--recompute-arena", choices=("none", "bt-map", "elo-replay"), default="bt-map")
     train_promotion.add_argument("--output", type=Path, default=DEFAULT_IMPORT_MODEL)
@@ -229,6 +231,16 @@ def make_parser():
     )
     train.add_argument("--workers", type=positive_int, default=4)
     train.add_argument("--lr", type=float, help="Шаг обучения MLP (0.0002 для separate-mlp, 0.00005 для прежней MLP).")
+    train.add_argument("--shared-trunk", action="store_true", help="Общий первый скрытый слой для X и Y.")
+    train.add_argument("--gap-loss-weight", type=float, default=0.0,
+                       help="Вес ошибки разности X − Y при совместном обучении.")
+    train.add_argument("--cosine-lr", action="store_true", help="Снижать шаг обучения по косинусу до 5%% от --lr.")
+    train.add_argument("--input-dropout", type=float, default=0.0, help="Dropout входных признаков separate-mlp.")
+    averaging = train.add_mutually_exclusive_group()
+    averaging.add_argument("--swa-epochs", type=positive_int, default=0,
+                           help="Усреднять веса за последние N запланированных эпох separate-mlp.")
+    averaging.add_argument("--ema-decay", type=float, default=0.0,
+                           help="Коэффициент экспоненциального усреднения весов separate-mlp после каждой эпохи.")
     widths = train.add_mutually_exclusive_group()
     widths.add_argument(
         "--hidden-width", type=positive_int, metavar="N",
@@ -279,6 +291,10 @@ def run_import_command(args, config, token):
     offline = uses_xy_checkpoint and args.offline
     offline_classifier = offline and training and not regression
     if training:
+        if not math.isfinite(args.binary_aux_weight) or args.binary_aux_weight < 0:
+            raise ValueError("Требуется конечный --binary-aux-weight >= 0.")
+        if args.binary_aux_weight and not regression:
+            raise ValueError("--binary-aux-weight применяется с --architecture regressor.")
         if args.batch_size is None:
             args.batch_size = DEFAULT_REGRESSOR_BATCH_SIZE if regression else IMPORT_BATCH_SIZE
         if args.epochs is None and not regression:
@@ -419,6 +435,18 @@ def main():
         is_separate_mlp = args.head == SEPARATE_MLP_HEAD_KIND
         if not is_separate_mlp and (args.epochs_x is not None or args.epochs_y is not None):
             raise ValueError("--epochs-x и --epochs-y доступны только для separate-mlp.")
+        if not math.isfinite(args.gap_loss_weight) or args.gap_loss_weight < 0:
+            raise ValueError("Требуется конечный --gap-loss-weight >= 0.")
+        if not 0 <= args.input_dropout < 1 or not 0 <= args.ema_decay < 1:
+            raise ValueError("--input-dropout и --ema-decay должны быть в диапазоне [0, 1).")
+        if not is_separate_mlp and (
+            args.shared_trunk or args.gap_loss_weight or args.input_dropout or args.swa_epochs or args.ema_decay
+        ):
+            raise ValueError("Совместное обучение, входной dropout и усреднение весов требуют --head separate-mlp.")
+        if (args.shared_trunk or args.gap_loss_weight) and args.epochs_x != args.epochs_y:
+            raise ValueError("Для совместного обучения укажите одинаковые --epochs-x и --epochs-y.")
+        if args.cosine_lr and args.head in ("ridge", "huber"):
+            raise ValueError("--cosine-lr применяется только с MLP.")
         if args.embed_batch_size is None:
             base_batch_size = 4 if spec.block_count > BLOCK_COUNT else 8
             args.embed_batch_size = max(1, min(base_batch_size, base_batch_size * IMAGE_SIZE**2 // image_size**2))
@@ -440,6 +468,8 @@ def main():
                 args.hidden_widths = [width] * depth
             elif args.hidden_depth is not None:
                 raise ValueError("При --hidden-widths число слоёв определяется длиной списка.")
+            if args.shared_trunk and len(args.hidden_widths) < 2:
+                raise ValueError("--shared-trunk требует хотя бы два скрытых слоя.")
             if args.dropout is None:
                 args.dropout = DEFAULT_SEPARATE_MLP_DROPOUT
             if not 0 <= args.dropout < 1:

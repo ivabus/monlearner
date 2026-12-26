@@ -1,20 +1,82 @@
+import io
 import os
 import random
 import unittest
+from contextlib import redirect_stdout
 from itertools import combinations
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 from PIL import Image
 
-from model import FusionEncoder
+import train
+from model import FusionEncoder, SeparateMLPHead, denormalize
 from similar import close_phash_pairs
 from training_pool import ResidentXYBatches, tensor_loader, training_workers, xy_training_batches
 
 
 class TrainingPerformanceTest(unittest.TestCase):
+    def test_twenty_lanes_match_scalar_folds_and_normalize_only_once(self):
+        # Nine singleton groups and one large pHash cluster give both short
+        # minibatches and a missing optimizer step in the first fold.
+        groups = [list(range(6))] + [[i] for i in range(6, 15)]
+        rng = torch.Generator().manual_seed(7)
+        x, y = torch.randn(15, 7, generator=rng), torch.rand(15, 2, generator=rng)
+        args = SimpleNamespace(
+            head="separate-mlp", backbone="fusion-v03", layers=[12], val_fraction=.2, seed=13,
+            hidden_widths=[9, 4], dropout=0., epochs_x=2, epochs_y=3, lr=.002, cosine_lr=True,
+            batch_size=4, output="unused",
+        )
+        encoder = SimpleNamespace(device=torch.device("cpu"), signature="test", backbone=args.backbone, image_size=384)
+        md5s = [f"{i:032x}" for i in range(len(x))]
+        with (patch("train.atomic_save") as save, redirect_stdout(io.StringIO()),
+              patch("train.F.layer_norm", wraps=train.F.layer_norm) as normalize,
+              patch("train.torch.bmm", wraps=torch.bmm) as bmm,
+              patch("train.parallel_training", side_effect=AssertionError("unexpected worker pool"))):
+            train.fit_evaluated_head(args, encoder, {}, (x, y), groups, md5s)
+        normalize.assert_called_once()
+        self.assertEqual(normalize.call_args.args[0].shape, x.shape)
+        self.assertEqual({call.args[0].size(0) for call in bmm.call_args_list}, {2, 20})
+        self.assertLessEqual(max(call.args[0].size(1) for call in bmm.call_args_list), args.batch_size)
+        saved = save.call_args.args[0]
+        self.assertEqual(saved["evaluation"]["oof_mae"]["folds"], 10)
+        self.assertEqual(saved["epochs"], {"x": 2, "y": 3})
+        for fold in [*train.grouped_folds(groups, args.seed), []]:
+            held_out = [i for group in fold for i in group]
+            rows = sorted(set(range(len(x))) - set(held_out))
+            reference = SeparateMLPHead(x.shape[1], hidden_widths=args.hidden_widths, dropout=0.)
+            for axis, model in enumerate((reference.x, reference.y)):
+                train.train_mlp_axis(
+                    model, x[rows], y[rows, axis:axis + 1], args, encoder.device,
+                    args.seed + 1000 * axis, (args.epochs_x, args.epochs_y)[axis], fixed_epochs=True,
+                )
+            if held_out:
+                actual = torch.tensor([saved["oof_predictions"][md5s[i]] for i in held_out])
+                torch.testing.assert_close(actual, denormalize(reference.eval()(x[held_out])), atol=1e-5, rtol=1e-5)
+            else:
+                torch.testing.assert_close(saved["head"], reference.state_dict())
+
+    def test_lane_selection_stops_independently_and_refits_on_all_rows(self):
+        args = SimpleNamespace(
+            backbone="fusion-v03", seed=5, hidden_widths=[4], dropout=0., lr=.001, batch_size=3,
+            epochs=9, patience=1, epochs_x=None, epochs_y=None,
+        )
+        data = torch.randn(8, 3), torch.rand(8, 2)
+        groups = [[i, i + 1] for i in range(0, 8, 2)]
+        # X stops at epoch 3. Its later (lower) MAE must be ignored.
+        scores = [torch.tensor(pair)[:, None] for pair in ((.1, .4), (.2, .3), (.3, .2), (.01, .1), (.02, .2))]
+        with (patch("train.MIN_SEPARATE_MLP_EPOCHS", 3),
+              patch("train.F.l1_loss", side_effect=scores) as validation):
+            head, settings = train.fit_separate_head(args, data, groups, .25, torch.device("cpu"), refit=True)
+        self.assertEqual(validation.call_count, 5)
+        self.assertEqual(settings["epochs"], {"x": 1, "y": 3})
+        args.epochs_x, args.epochs_y = 1, 3
+        fixed, _ = train.fit_separate_head(args, data, groups, .25, torch.device("cpu"))
+        torch.testing.assert_close(head.state_dict(), fixed.state_dict())
+
     def test_mps_worker_limit_and_override(self):
         mps = torch.device("mps")
         with patch.dict(os.environ), patch("training_pool.os.cpu_count", return_value=16) as cpu_count:

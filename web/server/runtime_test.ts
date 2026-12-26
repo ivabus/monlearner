@@ -7,12 +7,26 @@ import { registerModels } from "./model-routes.ts";
 import { Monbooru } from "./monbooru.ts";
 import { options, ROOT } from "./options.ts";
 import { importTrainingArgs, registerRuntime, scorerBinary, trainingHyperparameters, TrainingJob, trainingOutput } from "./runtime.ts";
+import { SfwState } from "./sfw.ts";
 import { DEFAULT_SOURCE, Ratings } from "./storage.ts";
 
 const xy: ModelInfo = {
   revision: "xy", encoder_name: "test", image_size: 384, fusion: true, backbone: "fusion-v03",
   axes: { x: "X", y: "Y" }, oof_available: false, threshold: null, uncertainty: null,
 };
+
+async function expectTrainingError(label: string, run: () => void | Promise<void>) {
+  const log = console.error, errors: unknown[][] = [];
+  try {
+    console.error = (...args) => errors.push(args);
+    await run();
+  } finally {
+    console.error = log;
+  }
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0][0], label);
+  assert(errors[0][1] instanceof Error);
+}
 
 Deno.test("training archives every line live, keeps a bounded preview and preserves earlier runs", async () => {
   const dir = await Deno.makeTempDir();
@@ -47,8 +61,11 @@ Deno.test("training archives every line live, keeps a bounded preview and preser
       return Promise.reject(new Error("код выхода 1"));
     });
     assert.equal(restarted.status(false).log_path, live.log_path);
-    const second = restarted.status(true);
-    await restarted.finished;
+    await expectTrainingError("Обучение", async () => {
+      restarted.status(true);
+      await restarted.finished;
+    });
+    const second = restarted.status(false);
     assert.notEqual(second.log_path, live.log_path);
     assert.equal(restarted.status(false).status, "failed");
     assert.match(Deno.readTextFileSync(second.log_path!), /ошибка тренера\n.*failed: код выхода 1\n$/);
@@ -63,7 +80,9 @@ Deno.test("training does not start without a writable archive", async () => {
     Deno.writeTextFileSync(notDir, "");
     let called = false;
     const job = new TrainingJob(join(dir, "state.json"), notDir, () => { called = true; return Promise.resolve(""); });
-    assert.throws(() => job.status(true), { status: 503 });
+    await expectTrainingError("Начало журнала обучения", () => {
+      assert.throws(() => job.status(true), { status: 503 });
+    });
     assert.equal(job.status(false).status, "failed");
     assert.equal(called, false);
   } finally { await Deno.remove(dir, { recursive: true }); }
@@ -127,10 +146,10 @@ Deno.test("regressor tuning validates ranges and forwards explicit zeros to trai
     "--played-weight", "4", "--unplayed-weight", "0.5", "--batch-size", "256",
   ]);
   const minimum = trainingHyperparameters({
-    dropout: 0, played_weight: 0, unplayed_weight: 0, batch_size: 1,
+    dropout: 0, played_weight: 0, unplayed_weight: 0.01, batch_size: 1,
   }, "import");
   assert.deepEqual(importTrainingArgs("arena", minimum).slice(4), [
-    "--dropout", "0", "--played-weight", "0", "--unplayed-weight", "0", "--batch-size", "1",
+    "--dropout", "0", "--played-weight", "0", "--unplayed-weight", "0.01", "--batch-size", "1",
   ]);
   assert.equal(trainingHyperparameters({ dropout: 0.99999 }, "import").dropout, 0.99999);
   for (const key of ["dropout", "played_weight", "unplayed_weight", "batch_size"]) {
@@ -139,7 +158,7 @@ Deno.test("regressor tuning validates ranges and forwards explicit zeros to trai
       assert.throws(() => trainingHyperparameters({ [key]: value }, "import"), { status: 400 });
     }
   }
-  for (const body of [{ dropout: 1 }, { dropout: 2 }, { batch_size: 0 }, { batch_size: 1.5 }, { batch_size: 2 ** 53 }]) {
+  for (const body of [{ unplayed_weight: 0 }, { dropout: 1 }, { dropout: 2 }, { batch_size: 0 }, { batch_size: 1.5 }, { batch_size: 2 ** 53 }]) {
     assert.throws(() => trainingHyperparameters(body, "import"), { status: 400 });
   }
 });
@@ -390,4 +409,94 @@ Deno.test("MonEmbedDB resolution honors explicit flags, env and runtime host def
   assert.equal(options(["--monembeddb-ssh", "box.local"]).monembeddbSsh, "box.local");
   assert.throws(() => options(["--monembeddb-url", "http://127.0.0.1:18458", "--no-monembeddb"]));
   assert.throws(() => options(["--monembeddb-url", "http://127.0.0.1:18458", "--monembeddb-ssh", "box.local"]));
+});
+
+Deno.test("scorer options accept HTTP endpoints and resolve token files", () => {
+  const settings = options(["--scorer-url", "https://scorer.test/", "--scorer-token-file", "/tmp/scorer.token"]);
+  assert.equal(settings.scorerUrl, "https://scorer.test");
+  assert.equal(settings.scorerTokenFile, "/tmp/scorer.token");
+  for (const url of ["file:///tmp", "https://u:p@scorer.test", "invalid"]) {
+    assert.throws(() => options(["--scorer-url", url]));
+  }
+});
+
+Deno.test("deployment cannot start while a checkpoint reload is in flight", async () => {
+  const dir = await Deno.makeTempDir();
+  const worker = new Inference(dir, []);
+  const gate = Promise.withResolvers<void>();
+  worker.reload = async () => {
+    await gate.promise;
+    return { xy: "current", import: "missing" };
+  };
+  worker.info = () => Promise.resolve({ xy, import: null });
+  const router = new Router();
+  const stop = registerRuntime(router, options(["--reviews-db", join(dir, "reviews")]), new Ratings(dir), worker,
+    () => DEFAULT_SOURCE);
+  const post = (path: string) => router.respond(new Request("http://localhost/api/" + path, {
+    method: "POST", headers: { "content-type": "application/json" }, body: "{}",
+  }));
+  const pending = post("models/reload");
+  try {
+    await assert.rejects(post("runtime/deploy-models"), { status: 409 });
+  } finally {
+    gate.resolve();
+    await pending;
+    await stop();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("model comparison requires a staged candidate and verifies movers against live SFW", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const sfw = new SfwState(dir);
+    const worker = new Inference(dir, []);
+    const source = new Monbooru({ ...DEFAULT_SOURCE, token: "test" }, ["default"]);
+    const router = new Router();
+    const paths = { xy: join(dir, "xy.pt"), import: join(dir, "import.pt") };
+    registerModels(router, worker, () => source, () => source, sfw, paths);
+    const compare = (kind: string) => router.respond(new Request("http://localhost/api/models/compare?kind=" + kind));
+    await assert.rejects(compare("invalid"), { status: 400 });
+    assert.equal((await (await compare("xy")).json()).available, false);
+    await Deno.writeTextFile(paths.import, "staged");
+    const rows = ["general", "explicit", null].map((rating, i) => ({
+      rating, md5: String(i + 1).repeat(32), id: i + 1, gallery: "default",
+    }));
+    source.matches = (_ids, _field, query) => {
+      assert.match(query!, /rating:general/);
+      return Promise.resolve(rows);
+    };
+    worker.compareModels = (kind, path, limit) => {
+      assert.equal(path, paths.import);
+      assert.equal(limit, 20);
+      sfw.set(true);
+      return Promise.resolve({
+        kind, available: true, active_revision: "a", candidate_revision: "b", compared: 3,
+        active_metrics: {}, candidate_metrics: {}, delta_metrics: {},
+        top_movers: rows.map(({ md5 }) => ({ md5, active_score: 1, candidate_score: 2, delta: 1 })),
+      });
+    };
+    const result = await (await compare("import")).json();
+    assert.equal(result.compared, 3);
+    assert.deepEqual(result.top_movers.map((row: { md5: string }) => row.md5), [rows[0].md5]);
+  } finally { await Deno.remove(dir, { recursive: true }); }
+});
+
+Deno.test("inference obtains dispersion when the regressor activation trace only contains a scalar", async () => {
+  const worker = new Inference(".", []);
+  const source = () => new Monbooru(DEFAULT_SOURCE, []);
+  const router = new Router();
+  registerModels(router, worker, source, source);
+  worker.info = () => Promise.resolve({ xy, import: { ...xy, revision: "reg", import_mode: "regression" } });
+  Object.assign(worker, { call: ({ op, kind, rows }: { op: string; kind: string; rows: { md5: string }[] }) => {
+    if (op === "preview") return Promise.resolve("preview");
+    const value = kind === "xy" ? { x: 0, y: 1 } : op === "inspect" ? -2 : { score: -2, std: 0.4 };
+    return Promise.resolve({ values: { [rows[0].md5]: value }, activations: {} });
+  } });
+  const response = await router.respond(new Request("http://localhost/api/inference/file", {
+    method: "POST", headers: { "content-type": "application/octet-stream" }, body: new Uint8Array([0]),
+  }));
+  const { recommendation } = await response.json();
+  assert.equal(recommendation.std, 0.4);
+  assert.equal(recommendation.score, -2);
 });

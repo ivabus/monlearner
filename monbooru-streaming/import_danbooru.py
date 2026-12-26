@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import atexit
 import base64
 from collections import Counter
 from contextlib import aclosing, closing, contextmanager
@@ -10,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import fcntl
 import hashlib
-from http.client import IncompleteRead
+from http.client import BadStatusLine, IncompleteRead, RemoteDisconnected
 import json
 import logging
 from math import isfinite
@@ -20,10 +21,12 @@ import shutil
 import sqlite3
 from ssl import SSLError
 import tempfile
+import threading
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
+from urllib.response import addclosehook
 from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -56,8 +59,85 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-HTTP = build_opener(NoRedirect())
-SCORER_HTTP = build_opener(ProxyHandler({}), NoRedirect())
+class KeepAliveHandler(HTTPHandler, HTTPSHandler):
+    """Keep urllib's proxy, TLS and error handling, but lease http.client sockets exclusively."""
+
+    def __init__(self):
+        super().__init__()
+        self.lock = threading.Lock()
+        self.idle = []
+
+    def close(self):
+        with self.lock:
+            idle, self.idle = self.idle, []
+        for _, connection in idle:
+            connection.close()
+
+    def take(self, key):
+        with self.lock:
+            for index in range(len(self.idle) - 1, -1, -1):
+                if self.idle[index][0] == key:
+                    return self.idle.pop(index)[1]
+        return None
+
+    def release(self, key, connection, response):
+        # addclosehook runs before response.close(), so an unread body is still detectable.
+        if response.will_close or not response.isclosed() or response.length:
+            connection.close()
+            return
+        with self.lock:
+            self.idle.append((key, connection))
+            if len(self.idle) <= 16:
+                return
+            _, oldest = self.idle.pop(0)
+        oldest.close()
+
+    def do_open(self, http_class, req, **kwargs):
+        # urllib supplies HTTPConnection or HTTPSConnection and resolves any proxy first.
+        origin = urlsplit(req.full_url)
+        key = (origin.scheme, origin.hostname, origin.port, req.type, req.host)
+        headers = {name.title(): value for name, value in req.header_items()}
+        tunnel_headers = {}
+        if req._tunnel_host and "Proxy-Authorization" in headers:
+            tunnel_headers["Proxy-Authorization"] = headers.pop("Proxy-Authorization")
+        connection = self.take(key)
+        while True:
+            reused = connection is not None
+            if not reused:
+                connection = http_class(req.host, timeout=req.timeout, **kwargs)
+            try:
+                if reused:
+                    connection.timeout = req.timeout
+                    connection.sock.settimeout(req.timeout)
+                elif req._tunnel_host:
+                    connection.set_tunnel(req._tunnel_host, headers=tunnel_headers)
+                connection.request(req.get_method(), req.selector, req.data, headers,
+                                   encode_chunked=req.has_header("Transfer-encoding"))
+                response = connection.getresponse()
+                break
+            except (RemoteDisconnected, BadStatusLine, BrokenPipeError, ConnectionResetError) as error:
+                connection.close()
+                if not reused:
+                    raise URLError(error) from error
+                # Retry a stale lease exactly once, always on a fresh socket.
+                connection = None
+            except OSError as error:
+                connection.close()
+                raise URLError(error) from error
+            except BaseException:
+                connection.close()
+                raise
+        response.url = req.full_url
+        response.msg = response.reason
+        return addclosehook(response, self.release, key, connection, response)
+
+
+HTTP_POOL = KeepAliveHandler()
+SCORER_POOL = KeepAliveHandler()
+atexit.register(HTTP_POOL.close)
+atexit.register(SCORER_POOL.close)
+HTTP = build_opener(HTTP_POOL, NoRedirect())
+SCORER_HTTP = build_opener(SCORER_POOL, ProxyHandler({}), NoRedirect())
 
 
 class SkipPost(Exception):
@@ -138,6 +218,13 @@ class State:
                 attempts INTEGER NOT NULL DEFAULT 0,
                 retry_at INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS dead_letter (
+                id INTEGER PRIMARY KEY,
+                post TEXT NOT NULL,
+                attempts INTEGER NOT NULL,
+                error TEXT NOT NULL,
+                failed_at INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS rescore_pending (
                 id INTEGER PRIMARY KEY,
                 attempts INTEGER NOT NULL DEFAULT 0,
@@ -187,14 +274,28 @@ class State:
                 ))
                 self.db.execute("UPDATE cursor SET last_id = ?", (posts[-1]["id"],))
 
-    def due(self, now, limit):
+    def due(self, now, limit, *, fresh=None):
+        condition = ""
+        if fresh is not None:
+            condition = "AND attempts = 0" if fresh else "AND attempts > 0"
         return [(json.loads(post), attempts) for post, attempts in self.db.execute(
-            "SELECT post, attempts FROM pending WHERE retry_at <= ? ORDER BY id LIMIT ?", (now, limit),
+            f"SELECT post, attempts FROM pending WHERE retry_at <= ? {condition} ORDER BY id LIMIT ?", (now, limit),
         )]
 
     def complete(self, job):
         table = "rescore_pending" if job.rescore else "pending"
         with self.db:
+            self.db.execute(f"DELETE FROM {table} WHERE id = ?", (job.id,))
+
+    def dead_letter(self, job, error):
+        # Gallery IDs and Danbooru IDs can overlap. Keep the original ID in the payload.
+        key = -job.id if job.rescore else job.id
+        post = dict(job.post, rescore=True) if job.rescore else job.post
+        table = "rescore_pending" if job.rescore else "pending"
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO dead_letter VALUES (?, ?, ?, ?, ?)", (
+                key, json.dumps(post), job.attempts + 1, str(error), int(time.time()),
+            ))
             self.db.execute(f"DELETE FROM {table} WHERE id = ?", (job.id,))
 
     def retry(self, job):
@@ -394,14 +495,16 @@ def multipart(fields, path):
     ).encode()
     suffix = f"\r\n--{boundary}--\r\n".encode()
 
-    def body():
-        yield prefix
-        with path.open("rb") as file:
-            while chunk := file.read(256 * 1024):
-                yield chunk
-        yield suffix
+    class Body:
+        # Each attempt must stream the entire original, including after a stale socket.
+        def __iter__(self):
+            yield prefix
+            with path.open("rb") as file:
+                while chunk := file.read(256 * 1024):
+                    yield chunk
+            yield suffix
 
-    return body(), {
+    return Body(), {
         "Content-Type": f"multipart/form-data; boundary={boundary}",
         "Content-Length": str(len(prefix) + path.stat().st_size + len(suffix)),
     }
@@ -422,6 +525,7 @@ class Monbooru:
                             method=method)
 
     def search_images(self, **params):
+        params["include_total"] = "false"
         _, response = self.request(f"images/search?{urlencode(params)}")
         return response["results"]
 
@@ -454,16 +558,24 @@ class Monbooru:
             "retention_recommended_before": recommended_before.isoformat(),
         }
         try:
-            self.write_json(f"images/{image_id}/guarded", guard, method="DELETE")
+            status, body = self.write_json(f"images/{image_id}/guarded", guard, method="DELETE")
         except HTTPError as error:
             code = error.api_code
             if error.code == 412 and code == "image_protected":
                 return "protected"
             if error.code == 412 and code == "image_changed":
-                raise RetryPost("image changed since it was checked") from error
+                return "changed"
             if error.code == 404 and code == "not_found":
                 return "gone"
             raise
+        if status == 204:
+            return "deleted"
+        if status != 200 or not isinstance(body, dict):
+            raise RetryPost("unexpected guarded deletion response")
+        if body.get("kept_changed_files", 0) > 0:
+            LOG.warning("Streaming cleanup removed image %s but kept %d changed files",
+                        image_id, body["kept_changed_files"])
+            return "kept_changed_files"
         return "deleted"
 
     def check_retention_api(self):
@@ -571,8 +683,10 @@ class Monbooru:
             raise RetryPost(f"monbooru did not confirm {STREAMING_TAG} for image {image_id}")
         if status == 200:
             wanted = set(model_tags(job.scores))
-            obsolete = score_forms(image.get("tags", ())) - wanted
-            if obsolete:
+            existing = score_forms(image.get("tags", ()))
+            if wanted - existing:
+                raise RetryPost("monbooru did not accept both new scores")
+            if obsolete := existing - wanted:
                 self.write_json(f"images/{image_id}/tags", {"tags": sorted(obsolete)}, method="DELETE")
         return image_id, "imported" if status == 201 else "merged"
 
@@ -591,6 +705,10 @@ class Job:
     def id(self):
         return self.post["id"]
 
+    @property
+    def is_video(self):
+        return self.path.suffix[1:] in VIDEO_EXTENSIONS
+
 
 def score_forms(tags):
     if isinstance(tags, dict):
@@ -602,10 +720,12 @@ def download_file(request, path, digest, *, terminal_statuses=TERMINAL_CDN_STATU
     size = 0
     try:
         with HTTP.open(request, timeout=30) as response, path.open("wb") as file:
-            while chunk := response.read(256 * 1024):
-                size += len(chunk)
+            buf = memoryview(bytearray(256 * 1024))
+            while count := response.readinto(buf):
+                size += count
                 if size > MAX_FILE:
                     raise SkipPost("original exceeds 64 MiB")
+                chunk = buf[:count]
                 digest.update(chunk)
                 file.write(chunk)
     except HTTPError as error:
@@ -682,13 +802,19 @@ class Predictor:
         self.cache_batch_limit = revision.cache_batch_limit if args.scorer_url and revision else 1
         self.process = None
         self.lock = asyncio.Lock()
+        # Imports and rescoring share this predictor, including the local stream.
+        self.video_slots = asyncio.Semaphore(2)
+
+    async def extract_frame(self, job):
+        async with self.video_slots:
+            return await video_frame(job, self.ffmpeg)
 
     async def predict(self, job):
         path = job.path
         frame = None
         try:
-            if job.path.suffix[1:] in VIDEO_EXTENSIONS:
-                frame = await video_frame(job, self.ffmpeg)
+            if job.is_video:
+                frame = await self.extract_frame(job)
                 path = frame
             if self.args.scorer_url:
                 digest = job.sha256 if job.rescore and frame is None else None
@@ -756,8 +882,8 @@ class Predictor:
         return results
 
     async def predict_batches(self, jobs, monbooru):
-        cache_jobs = [job for job in jobs if job.rescore and job.path.suffix[1:] not in VIDEO_EXTENSIONS]
-        remaining = [job for job in jobs if not job.rescore or job.path.suffix[1:] in VIDEO_EXTENSIONS]
+        cache_jobs = [job for job in jobs if job.rescore and not job.is_video]
+        remaining = [job for job in jobs if not job.rescore or job.is_video]
         if cache_jobs:
             try:
                 hits = await self.request_batch([
@@ -778,52 +904,84 @@ class Predictor:
                     else:
                         yield job, self.batch_scores(answer, None, self.import_score_mode)
 
-        # Bound downloads and video-frame extraction even for a large cache lookup.
-        for offset in range(0, len(remaining), self.batch_limit):
-            group = remaining[offset:offset + self.batch_limit]
-            async with aclosing(self.predict_files(group, monbooru)) as results:
+        if remaining:
+            async with aclosing(self.predict_files(remaining, monbooru)) as results:
                 async for result in results:
                     yield result
 
     async def predict_files(self, jobs, monbooru):
-        frames = []
-        try:
-            async def prepare(job):
-                if job.rescore:
-                    await asyncio.to_thread(retry_read, monbooru.download_for_rescore, job)
-                path = job.path
-                if path.suffix[1:] in VIDEO_EXTENSIONS:
-                    path = await video_frame(job, self.ffmpeg)
-                    frames.append(path)
-                payload = {"file": str(path.absolute())}
-                if job.rescore and path == job.path:
-                    payload["sha256"] = job.sha256
-                    if job.md5:
-                        payload["md5"] = job.md5
-                return payload
+        async def prepare(job, frames):
+            if job.rescore:
+                await asyncio.to_thread(retry_read, monbooru.download_for_rescore, job)
+            path = job.path
+            if job.is_video:
+                path = await self.extract_frame(job)
+                frames.append(path)
+            payload = {"file": str(path.absolute())}
+            if job.rescore and not job.is_video:
+                payload["sha256"] = job.sha256
+                if job.md5:
+                    payload["md5"] = job.md5
+            return payload
 
-            prepared = await asyncio.gather(*(prepare(job) for job in jobs), return_exceptions=True)
-            ready = []
-            for job, item in zip(jobs, prepared, strict=True):
-                if isinstance(item, Exception):
-                    yield job, item
-                else:
-                    ready.append((job, item))
-            if ready:
+        # Never gather a ready image and a slow ffmpeg invocation in the same group.
+        def file_groups():
+            for video in (False, True):
+                lane = [job for job in jobs if job.is_video == video]
+                for i in range(0, len(lane), self.batch_limit):
+                    yield lane[i:i + self.batch_limit]
+
+        groups = file_groups()
+
+        def start_group():
+            group = next(groups, None)
+            if group is None:
+                return None
+            frames = []
+            pending = asyncio.gather(*(prepare(job, frames) for job in group), return_exceptions=True)
+            return group, frames, pending
+
+        # Prepare at most one group ahead while the scorer handles the current files.
+        upcoming = start_group()
+        try:
+            while upcoming:
+                group, frames, pending = upcoming
+                prepared = await asyncio.shield(pending)
+                upcoming = start_group()
                 try:
-                    scores = await self.request_batch([item for _, item in ready])
-                except RetryPost as error:
-                    for job, _ in ready:
-                        yield job, error
-                else:
-                    for (job, item), answer in zip(ready, scores, strict=True):
-                        if not answer.get("error") and "sha256" in item and item["sha256"] != answer.get("sha256"):
-                            yield job, RetryPost("Rust HTTP scorer returned another image digest")
-                        else:
-                            yield job, self.batch_scores(answer, item["file"], self.import_score_mode)
+                    async with aclosing(self.score_prepared(group, prepared)) as results:
+                        async for result in results:
+                            yield result
+                finally:
+                    for frame in frames:
+                        frame.unlink(missing_ok=True)
         finally:
-            for frame in frames:
-                frame.unlink(missing_ok=True)
+            # Threaded downloads must finish before the temporary directory goes away.
+            if upcoming:
+                _, frames, pending = upcoming
+                await pending
+                for frame in frames:
+                    frame.unlink(missing_ok=True)
+
+    async def score_prepared(self, jobs, prepared):
+        ready = []
+        for job, item in zip(jobs, prepared, strict=True):
+            if isinstance(item, BaseException):
+                yield job, item
+            else:
+                ready.append((job, item))
+        if ready:
+            try:
+                scores = await self.request_batch([item for _, item in ready])
+            except RetryPost as error:
+                for job, _ in ready:
+                    yield job, error
+            else:
+                for (job, item), answer in zip(ready, scores, strict=True):
+                    if not answer.get("error") and "sha256" in item and item["sha256"] != answer.get("sha256"):
+                        yield job, RetryPost("Rust HTTP scorer returned another image digest")
+                    else:
+                        yield job, self.batch_scores(answer, item["file"], self.import_score_mode)
 
     @classmethod
     def batch_scores(cls, answer, path, expected_mode=None):
@@ -866,9 +1024,12 @@ class Predictor:
 
 async def pipeline(args, monbooru, state, pending, directory, user_agent, predictor):
     downloads = asyncio.Queue(maxsize=8)
+    # Only metadata waits here. A run of videos cannot fill the download queue
+    # with originals on disk or prevent later static images from reaching it.
+    videos = asyncio.Queue(maxsize=len(pending))
     predictions = asyncio.Queue(maxsize=4)
     uploads = asyncio.Queue(maxsize=4)
-    downloader_count, uploader_count = 4, 2
+    downloader_count, video_count, uploader_count = 4, 2, 2
     counts = Counter()
 
     def finish(job, result):
@@ -885,10 +1046,12 @@ async def pipeline(args, monbooru, state, pending, directory, user_agent, predic
         except (OSError, IncompleteRead, RetryPost) as error:
             if job.attempts + 1 >= MAX_RETRY_ATTEMPTS:
                 LOG.warning(
-                    "%s %s exceeded %s retry attempts at %s; skipping: %s",
+                    "%s %s reached %s attempts at %s; archiving in dead_letter: %s",
                     "Image" if job.rescore else "Post", job.id, MAX_RETRY_ATTEMPTS, name, error,
                 )
-                finish(job, "skipped")
+                state.dead_letter(job, error)
+                job.path.unlink(missing_ok=True)
+                counts["dead_letter"] += 1
             else:
                 LOG.warning("%s %s will retry %s: %s", "Image" if job.rescore else "Post", job.id, name, error)
                 job.path.unlink(missing_ok=True)
@@ -902,14 +1065,20 @@ async def pipeline(args, monbooru, state, pending, directory, user_agent, predic
     async def feed():
         for item, attempts, rescore in pending:
             prefix = "monbooru" if rescore else "danbooru"
-            await downloads.put(Job(item, attempts, directory / f"{prefix}-{item['id']}", rescore=rescore))
+            job = Job(item, attempts, directory / f"{prefix}-{item['id']}", rescore=rescore)
+            queue = videos if not rescore and item.get("file_ext") in VIDEO_EXTENSIONS else downloads
+            await queue.put(job)
         for _ in range(downloader_count):
             await downloads.put(None)
 
     async def fetch(job):
         if job.rescore:
-            read = monbooru.rescore_original if predictor.batch_limit > 1 else monbooru.download_for_rescore
-            await asyncio.to_thread(retry_read, read, job)
+            await asyncio.to_thread(retry_read, monbooru.rescore_original, job)
+            if job.is_video:
+                await videos.put(job)
+                return
+            if predictor.batch_limit == 1:
+                await asyncio.to_thread(retry_read, monbooru.download_for_rescore, job)
         else:
             await asyncio.to_thread(retry_read, download, job, user_agent)
         await predictions.put(job)
@@ -919,6 +1088,8 @@ async def pipeline(args, monbooru, state, pending, directory, user_agent, predic
             for _ in range(downloader_count):
                 group.create_task(worker("download", downloads, fetch))
         await predictions.put(None)
+        for _ in range(video_count):
+            await videos.put(None)
 
     async def scored(job, result):
         if isinstance(result, BaseException):
@@ -928,6 +1099,22 @@ async def pipeline(args, monbooru, state, pending, directory, user_agent, predic
 
     async def score(job):
         await scored(job, await predictor.predict(job))
+
+    async def score_group(jobs):
+        async with aclosing(predictor.predict_batches(jobs, monbooru)) as results:
+            async for job, result in results:
+                await handle_job("predict", job, lambda current: scored(current, result))
+
+    async def prepare_video(job):
+        if not job.rescore:
+            await asyncio.to_thread(retry_read, download, job, user_agent)
+        if predictor.batch_limit > 1:
+            # The batch path fetches rescore originals after checking cache eligibility.
+            await score_group([job])
+        else:
+            if job.rescore:
+                await asyncio.to_thread(retry_read, monbooru.download_for_rescore, job)
+            await score(job)
 
     async def score_batches():
         ended = False
@@ -946,15 +1133,16 @@ async def pipeline(args, monbooru, state, pending, directory, user_agent, predic
                     ended = True
                     break
                 jobs.append(job)
-            async with aclosing(predictor.predict_batches(jobs, monbooru)) as results:
-                async for job, result in results:
-                    await handle_job("predict", job, lambda current: scored(current, result))
+            await score_group(jobs)
 
     async def score_all():
-        if predictor.batch_limit > 1:
-            await score_batches()
-        else:
-            await worker("predict", predictions, score)
+        async with asyncio.TaskGroup() as group:
+            for _ in range(video_count):
+                group.create_task(worker("video", videos, prepare_video))
+            if predictor.batch_limit > 1:
+                group.create_task(score_batches())
+            else:
+                group.create_task(worker("predict", predictions, score))
         for _ in range(uploader_count):
             await uploads.put(None)
 
@@ -1030,6 +1218,8 @@ def retention_pass(monbooru, now, *, after=0, budget=None):
     exclude_protected = " ".join(f"-meta:{tag}" for tag in sorted(RETENTION_TAGS))
 
     def query(after):
+        # ID-sorted results omit recommendation fields. Require a saved
+        # recommendation in every search branch, including for MP4/WebM.
         return " OR ".join(
             f"id:>{after} recommended:{value} date:<={cutoff.date()} {exclude_protected}"
             for value, cutoff in (("false", rejected_before), ("true", recommended_before),
@@ -1038,13 +1228,14 @@ def retention_pass(monbooru, now, *, after=0, budget=None):
 
     counts = Counter()
     deadline = None if budget is None else time.monotonic() + budget
-    while images := monbooru.search_images(q=query(after), sort="id", order="asc", limit=50, include_total="false"):
+    while images := monbooru.search_images(q=query(after), sort="id", order="asc", limit=50):
         ids = [image["id"] for image in images]
         if len(ids) > 50 or ids != sorted(set(ids)) or ids[0] <= after:
             raise ValueError("unexpected image IDs from monbooru")
         candidates = [
             image for image in images
-            if not any(tag["category"] == "meta" and tag["name"] in RETENTION_TAGS for tag in image["tags"])
+            if ("recommended" not in image or image["recommended"] is not None)
+            and not any(tag["category"] == "meta" and tag["name"] in RETENTION_TAGS for tag in image["tags"])
         ]
         for image in candidates:
             if deadline is not None and time.monotonic() >= deadline:
@@ -1089,8 +1280,12 @@ async def import_batch(args, monbooru, state, headers, predictor):
     now = int(time.time())
     failed = False
     limit = args.limit if args.limit is not None else MAX_POSTS
-    due = state.due(now, limit)
-    if remaining := limit - len(due):
+    retries = state.due(now, limit, fresh=False)
+    # A single slot goes to a due retry. Larger batches reserve a quarter for discovery.
+    reserved = (limit + 3) // 4 if limit >= 2 else 0
+    fresh_limit = max(reserved, limit - len(retries))
+    fresh = state.due(now, fresh_limit, fresh=True)
+    if remaining := fresh_limit - len(fresh):
         try:
             posts = await asyncio.to_thread(danbooru_posts, state.last_id, remaining, headers)
         except (OSError, IncompleteRead, ValueError) as error:
@@ -1099,7 +1294,8 @@ async def import_batch(args, monbooru, state, headers, predictor):
         else:
             state.enqueue(posts)
             LOG.info("Discovered %s posts, last ID %s", len(posts), state.last_id)
-            due = state.due(now, limit)
+            fresh.extend((post, 0) for post in posts)
+    due = retries[:limit - len(fresh)] + fresh
     if not due:
         return Counter(), failed
     if monbooru:
@@ -1109,7 +1305,7 @@ async def import_batch(args, monbooru, state, headers, predictor):
             LOG.error("Import setup failed: %s", error)
             return Counter(), True
     jobs = [(post, attempts, False) for post, attempts in due]
-    LOG.info("Queued %d new posts", len(jobs))
+    LOG.info("Queued %d new posts and %d retries", len(fresh), len(jobs) - len(fresh))
     return await process_batch(args, monbooru, state, jobs, headers["User-Agent"], predictor), failed
 
 
@@ -1187,7 +1383,7 @@ async def run_streaming(args, monbooru, state, revision):
     counts = imports_done + rescored
     if counts:
         LOG.info("Cycle completed, %s", ", ".join(f"{key}={value}" for key, value in sorted(counts.items())))
-    return int(imports_failed or rescore_failed or retention.result() or counts["retry"] > 0)
+    return int(imports_failed or rescore_failed or retention.result() or counts["retry"] > 0 or counts["dead_letter"] > 0)
 
 
 def run(args):

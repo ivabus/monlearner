@@ -1,15 +1,18 @@
 import csv
 import hashlib
 import json
+import logging
 import math
 import os
+import pickle
 import random
 import re
+import struct
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from itertools import islice
+from itertools import groupby, islice
 from time import monotonic
 
 import torch
@@ -32,6 +35,7 @@ from model import (
     SEPARATE_MLP_HEAD_KIND,
     TOKEN_DIM,
     SeparateMLPHead,
+    SharedTrunkMLPHead,
     atomic_save,
     denormalize,
     fuse_features,
@@ -88,6 +92,7 @@ def rating_time(value):
 
 def read_ratings(path):
     ratings = {}
+    latest_phashes = {}
     with path.open(encoding="utf-8-sig", newline="") as stream:
         reader = csv.DictReader(stream)
         if not {"image_id", "md5", "x", "y"}.issubset(reader.fieldnames or ()):
@@ -107,11 +112,16 @@ def read_ratings(path):
             except (ValueError, TypeError, AttributeError) as error:
                 raise ValueError(f"Некорректная строка {reader.line_num} в {path}.") from error
             rating = Rating(image_id, md5, x, y, phash, row.get("timestamp") or "")
+            stamp = rating_time(rating.timestamp)
             previous = ratings.get(md5)
-            if previous is None or rating_time(rating.timestamp) >= rating_time(previous.timestamp):
-                if previous is not None and not rating.phash and previous.phash:
-                    rating = Rating(rating.image_id, rating.md5, rating.x, rating.y, previous.phash, rating.timestamp)
+            if previous is None or stamp >= rating_time(previous.timestamp):
                 ratings[md5] = rating
+            # Keep the hash's own timestamp even when a newer rating lacks one.
+            if phash and (md5 not in latest_phashes or (stamp, phash) > latest_phashes[md5]):
+                latest_phashes[md5] = (stamp, phash)
+    for md5, (_, phash) in latest_phashes.items():
+        if ratings[md5].phash != phash:
+            ratings[md5] = replace(ratings[md5], phash=phash)
     return list(ratings.values())
 
 
@@ -138,10 +148,16 @@ def find_local_images(root, hashes):
 
 
 def read_embedding(path, dim):
-    if path.is_file():
+    try:
+        if not path.is_file():
+            return None
         feature = torch.load(path, map_location="cpu", weights_only=True)
         if isinstance(feature, torch.Tensor) and feature.shape == (dim,) and torch.isfinite(feature).all():
             return feature
+    except (
+        OSError, RuntimeError, EOFError, ValueError, pickle.UnpicklingError, struct.error, IndexError, KeyError,
+    ) as error:
+        logging.getLogger(__name__).warning("Пропуск повреждённого эмбеддинга %s: %s", path, error)
     return None
 
 
@@ -285,6 +301,16 @@ def fusion_cache_dir(cache, signature):
     return cache / "normalized-fusion" / hashlib.sha256(signature.encode()).hexdigest()
 
 
+def fused_feature_items(dino, siglip):
+    common = (md5 for md5 in dino if md5 in siglip)
+    while hashes := list(islice(common, 1024)):
+        fused = fuse_features(
+            torch.stack([dino[md5] for md5 in hashes]),
+            torch.stack([siglip[md5] for md5 in hashes]),
+        )
+        yield from zip(hashes, fused.unbind(), strict=True)
+
+
 def collect_fusion_embeddings(
     ratings, encoder, cache, images_dir, source, batch_size, workers, *, original=None,
     runtime=None, cache_only=False, external=(None, None),
@@ -315,7 +341,8 @@ def collect_fusion_embeddings(
                 "Синхронизируйте кеши или запустите онлайн-обучение."
             )
         print(f"Офлайн · эмбеддинги найдены для всех {len(ratings)} изображений.", flush=True)
-        return reused | {md5: fuse_features(dino[md5], siglip[md5]) for md5 in dino.keys() & siglip.keys()}
+        reused.update(fused_feature_items(dino, siglip))
+        return reused
     remote = fetch_embeddings(missing, encoder, *external)
     reused.update(remote)
     missing = [row for row in missing if row.md5 not in remote]
@@ -333,7 +360,7 @@ def collect_fusion_embeddings(
             stored = store_embeddings(
                 dino_bank(cache, encoder.dino), [hashes[i] for i in missing_dino], vectors, len(blocks) * dino_dim,
             )
-            dino.update({md5: vector[-dino_dim:] for md5, vector in stored.items()})
+            dino.update({md5: vector[-dino_dim:].clone() for md5, vector in stored.items()})
         if missing_siglip:
             tensors = torch.stack([pixels[i][1] for i in missing_siglip])
             vectors = encoder.encode_siglip(tensors)
@@ -343,7 +370,8 @@ def collect_fusion_embeddings(
         processed += count
         if processed % (8 * batch_size) == 0 or processed == len(missing):
             print(f"Обработано {processed}/{len(missing)}.", flush=True)
-    return reused | {md5: fuse_features(dino[md5], siglip[md5]) for md5 in dino.keys() & siglip.keys()}
+    reused.update(fused_feature_items(dino, siglip))
+    return reused
 
 
 def rating_groups(ratings):
@@ -424,6 +452,7 @@ def fit(args, encoder, source, axes):
         torch.stack([features[row.md5] for row in available]),
         normalize(torch.tensor([(row.x, row.y) for row in available], dtype=torch.float32)),
     )
+    del features
     print(f'▶ X/Y · {len(available):,}/{len(ratings):,} эмбеддингов · '
           f'{data[0].shape[1]:,} признаков · {encoder.device}', flush=True)
     groups = rating_groups(available)
@@ -482,30 +511,75 @@ def axis_mae(predictions, targets):
     return {"x": x, "y": y}
 
 
+def xy_loss(predictions, targets, gap_loss_weight=0.0):
+    beta = 1.5 / (SCORE_MAX - SCORE_MIN)
+    loss = F.smooth_l1_loss(predictions, targets, beta=beta)
+    if gap_loss_weight:
+        gaps = predictions[:, 0] - predictions[:, 1]
+        target_gaps = targets[:, 0] - targets[:, 1]
+        loss = loss + gap_loss_weight * F.smooth_l1_loss(gaps, target_gaps, beta=beta)
+    return loss
+
+
+def mlp_refit_epochs(best_epoch, train_size, full_size, batch_size):
+    # Match optimizer steps, including the last partial batch in each split.
+    steps = best_epoch * math.ceil(train_size / batch_size)
+    matched = max(1, round(steps / math.ceil(full_size / batch_size)))
+    cap = max(best_epoch + FINAL_MLP_EXTRA_EPOCHS, round(best_epoch * 1.5))
+    return min(cap, matched)
+
+
+def _epoch_lr(args, epoch, planned_epochs):
+    if not getattr(args, "cosine_lr", False) or planned_epochs == 1:
+        return args.lr
+    phase = math.pi * (epoch - 1) / (planned_epochs - 1)
+    return args.lr * (.05 + .475 * (1 + math.cos(phase)))
+
+
+@torch.no_grad()
+def _average_weights(args, parameters, average, epoch, planned_epochs):
+    """Return evaluation weights without changing the optimizer's live parameters."""
+    decay = getattr(args, "ema_decay", 0.0)
+    window = getattr(args, "swa_epochs", 0)
+    start = max(1, planned_epochs - window + 1)
+    if not decay and epoch < start:
+        return None
+    if average is None:
+        return [p.detach().clone() for p in parameters]
+    fraction = 1 - decay if decay else 1 / (epoch - start + 1)
+    for avg, p in zip(average, parameters, strict=True):
+        avg.lerp_(p, fraction)
+    return average
+
+
 def train_mlp_axis(
     model, inputs, targets, args, device, seed, epochs, validation=None, *, series="Обучение X/Y", chart_epochs=None,
-    fixed_epochs=False,
+    fixed_epochs=False, restore_best=True,
 ):
     if not fixed_epochs:
         epochs = max(epochs, MIN_SEPARATE_MLP_EPOCHS)
     torch.manual_seed(seed)
     model.cpu()
-    for layer in model:
+    for layer in model.modules():
         if isinstance(layer, torch.nn.Linear):
             layer.reset_parameters()
     model.to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
+    gap_weight = getattr(args, "gap_loss_weight", 0.0)
     loader = xy_training_batches(inputs, targets, device, args.batch_size)
     if validation is not None:
         valid_inputs, valid_targets = (tensor.to(device) for tensor in validation)
     best_mae, best_epoch, best_state = float("inf"), 0, None
+    names = tuple(name for name, _ in model.named_parameters())
+    average = None
     for epoch in range(1, epochs + 1):
+        optimizer.param_groups[0]["lr"] = _epoch_lr(args, epoch, epochs)
         model.train()
         loss_sum = torch.zeros((), device=device) if REPORT_TRAINING_LOSS else None
         for batch, labels in loader:
             optimizer.zero_grad(set_to_none=True)
             prediction = model(batch.to(device))
-            loss = F.smooth_l1_loss(prediction, labels.to(device), beta=1.5 / (SCORE_MAX - SCORE_MIN))
+            loss = xy_loss(prediction, labels.to(device), gap_weight)
             loss.backward()
             optimizer.step()
             if loss_sum is not None:
@@ -513,61 +587,37 @@ def train_mlp_axis(
         if loss_sum is not None:
             report_training_loss(series, "Smooth L1", epoch, loss_sum.item() / len(inputs), chart_epochs or epochs)
 
-        if validation is not None and epoch >= MIN_SEPARATE_MLP_EPOCHS:
+        average = _average_weights(args, model.parameters(), average, epoch, epochs)
+        if validation is not None:
             model.eval()
             with torch.no_grad():
-                mae = F.l1_loss(model(valid_inputs), valid_targets).item()
+                if average is None:
+                    prediction = model(valid_inputs)
+                else:
+                    state = dict(zip(names, average, strict=True))
+                    prediction = torch.func.functional_call(model, state, (valid_inputs,))
+                mae = F.l1_loss(prediction, valid_targets).item()
             if mae < best_mae:
                 best_mae, best_epoch = mae, epoch
-                best_state = {key: value.detach().clone() for key, value in model.state_dict().items()}
-            elif best_state is not None and epoch - best_epoch >= args.patience:
+                if restore_best:
+                    weights = model.state_dict() if average is None else state
+                    best_state = {key: value.detach().clone() for key, value in weights.items()}
+            elif (epoch >= MIN_SEPARATE_MLP_EPOCHS and best_epoch > 0
+                  and args.patience and epoch - best_epoch >= args.patience):
                 break
 
     if validation is None:
+        if average is not None:
+            model.load_state_dict(dict(zip(names, average, strict=True)))
         return epochs
-    if best_state is None:
+    if best_epoch == 0:
         raise RuntimeError("Не удалось получить конечную MAE для раздельной MLP.")
-    model.load_state_dict(best_state)
+    if restore_best:
+        model.load_state_dict(best_state)
     return best_epoch
 
 
-def fit_separate_head(args, data, groups, val_fraction, device, *, refit=False, stage="Итоговая модель"):
-    inputs, targets = data
-    indices = sorted(index for group in groups for index in group)
-    requested_epochs = {name: getattr(args, f"epochs_{name}", None) for name in ("x", "y")}
-    tune_axes = val_fraction > 0 and any(value is None for value in requested_epochs.values())
-    train, valid = split_groups(groups, val_fraction, args.seed) if tune_axes else (indices, indices)
-    if any(value is None for value in requested_epochs.values()):
-        train_inputs = inputs[train]
-        valid_inputs = inputs[valid] if tune_axes else train_inputs
-    head = SeparateMLPHead(inputs.shape[1], hidden_widths=args.hidden_widths, dropout=args.dropout)
-    epochs = {}
-    refit_axes = refit and tune_axes
-    base_chart = max(args.epochs, MIN_SEPARATE_MLP_EPOCHS)
-    for axis, name in enumerate(("x", "y")):
-        model = getattr(head, name)
-        labels = targets[:, axis:axis + 1]
-        seed = args.seed + axis * 1000
-        series = f"{stage} · {name.upper()}"
-        requested = requested_epochs[name]
-        if requested is not None:
-            epochs[name] = train_mlp_axis(
-                model, inputs[indices], labels[indices], args, device, seed, requested,
-                series=series, fixed_epochs=True,
-            )
-            continue
-        epochs[name] = train_mlp_axis(
-            model, train_inputs, labels[train], args, device, seed, args.epochs,
-            validation=(valid_inputs, labels[valid]),
-            series=f"{series} · подбор эпох" if refit_axes else series,
-            chart_epochs=base_chart if refit_axes else None,
-        )
-        if refit_axes:
-            refit_epochs = max(epochs[name], round(epochs[name] * len(indices) / len(train)))
-            epochs[name] = train_mlp_axis(
-                model, inputs[indices], labels[indices], args, device, seed, refit_epochs,
-                series=series,
-            )
+def _mlp_settings(args, epochs):
     settings = {
         "architecture_version": FUSION_PRESETS[args.backbone].version,
         "learning_rate": args.lr, "epochs": epochs,
@@ -575,6 +625,268 @@ def fit_separate_head(args, data, groups, val_fraction, device, *, refit=False, 
     }
     if len(set(args.hidden_widths)) == 1:
         settings.update(hidden_width=args.hidden_widths[0], hidden_depth=len(args.hidden_widths))
+    for key in ("cosine_lr", "input_dropout", "swa_epochs", "ema_decay"):
+        if value := getattr(args, key, None):
+            settings[key] = value
+    return settings
+
+
+@dataclass
+class _XYLane:
+    model: torch.nn.Sequential
+    axis: int
+    series: str
+    rows: torch.Tensor
+    epochs: int
+    validation: torch.Tensor | None = None
+    refit_rows: torch.Tensor | None = None
+    best_epoch: int = 0
+    generator: torch.Generator | None = None
+
+
+def _shuffled_rows(rows, generator):
+    # Match the scalar DataLoader's base seed and RandomSampler seed without
+    # constructing a loader (or a copy of the embeddings) for each fold.
+    _, seed = torch.empty(2, dtype=torch.int64).random_(generator=generator).tolist()
+    return rows[torch.randperm(len(rows), generator=torch.Generator().manual_seed(seed))]
+
+
+def _padded_rows(rows, device):
+    width = max(map(len, rows))
+    indices = torch.empty((len(rows), width), dtype=torch.long)
+    for dest, source in zip(indices, rows, strict=True):
+        dest[:len(source)] = source
+        dest[len(source):] = source[0]
+    return indices.to(device)
+
+
+def _lane_forward(bank, rows, parameters, dropout=0., input_dropout=0.):
+    h = bank.index_select(0, rows.reshape(-1)).view(*rows.shape, -1)
+    if input_dropout:
+        h = F.dropout(h, p=input_dropout)
+    for i in range(0, len(parameters), 2):
+        h = torch.bmm(h, parameters[i].transpose(1, 2)) + parameters[i + 1].unsqueeze(1)
+        if i + 2 < len(parameters):
+            h = F.gelu(h)
+            if dropout:
+                h = F.dropout(h, p=dropout)
+    return h.squeeze(-1).sigmoid()
+
+
+@torch.no_grad()
+def _lane_optimizer(args, lanes, device):
+    # All layers share a lane dimension. Give AdamW disjoint views with their
+    # own step counters so a missing tail batch cannot advance momentum/decay.
+    # A constant LR lets unequal refit durations share the same optimizer group.
+    horizon = max(lane.epochs for lane in lanes)
+    per_lane = getattr(args, "cosine_lr", False) or getattr(args, "swa_epochs", 0)
+
+    def schedule(lane):
+        return math.ceil(len(lane.rows) / args.batch_size), lane.epochs if per_lane else horizon
+
+    lanes.sort(key=schedule)
+    parameters = [
+        torch.nn.Parameter(torch.stack(tensors).to(device))
+        for tensors in zip(*(lane.model.parameters() for lane in lanes), strict=True)
+    ]
+    groups = []
+    start = 0
+    for (steps, epochs), members in groupby(lanes, key=schedule):
+        stop = start + len(list(members))
+        span = slice(start, stop)
+        groups.append(dict(params=[p[span].detach() for p in parameters], span=span, steps=steps,
+                           epochs=epochs, average=None))
+        start = stop
+    return parameters, torch.optim.AdamW(groups, lr=args.lr)
+
+
+@torch.no_grad()
+def _lane_maes(bank, targets, axes, parameters, valid, mask):
+    errors = torch.zeros(len(axes), device=bank.device)
+    for rows, weights in zip(valid.split(256, dim=1), mask.split(256, dim=1)):
+        diff = F.l1_loss(_lane_forward(bank, rows, parameters), targets[rows, axes], reduction="none")
+        errors.add_((diff * weights).sum(1))
+    return (errors / mask.sum(1)).tolist()
+
+
+def _train_xy_lanes(args, bank, targets, lanes):
+    """Run one tuning or fixed-length pass over independent fold/axis models."""
+    device = bank.device
+    tuning = lanes[0].validation is not None
+    for lane in lanes:
+        torch.manual_seed(args.seed + 1000 * lane.axis)
+        for layer in lane.model:
+            if isinstance(layer, torch.nn.Linear):
+                layer.reset_parameters()
+        lane.generator = torch.Generator().set_state(torch.get_rng_state())
+
+    parameters, optimizer = _lane_optimizer(args, lanes, device)
+    axes = torch.tensor([lane.axis for lane in lanes], device=device)[:, None]
+    sizes = torch.tensor([len(lane.rows) for lane in lanes], device=device)[:, None]
+    mask = torch.arange(max(len(lane.rows) for lane in lanes), device=device) < sizes
+    if tuning:
+        valid = _padded_rows([lane.validation for lane in lanes], device)
+        counts = torch.tensor([len(lane.validation) for lane in lanes], device=device)
+        valid_mask = torch.arange(valid.shape[1], device=device) < counts[:, None]
+    best_mae = [math.inf] * len(lanes)
+    snapshots = [None] * len(lanes)
+    finished = [False] * len(lanes)
+    input_dropout = getattr(args, "input_dropout", 0.)
+    average = None
+    for epoch in range(1, max(lane.epochs for lane in lanes) + 1):
+        for group in optimizer.param_groups:
+            group["lr"] = _epoch_lr(args, epoch, group["epochs"])
+        order = _padded_rows([_shuffled_rows(lane.rows, lane.generator) for lane in lanes], device)
+        totals = torch.zeros(len(lanes), device=device) if REPORT_TRAINING_LOSS else None
+        batches = zip(order.split(args.batch_size, dim=1), mask.split(args.batch_size, dim=1))
+        for step, (rows, weights) in enumerate(batches):
+            for p in parameters:
+                p.grad = None
+            prediction = _lane_forward(bank, rows, parameters, args.dropout, input_dropout)
+            errors = F.smooth_l1_loss(prediction, targets[rows, axes], reduction="none",
+                                      beta=1.5 / (SCORE_MAX - SCORE_MIN))
+            sums = (errors * weights).sum(1)
+            (sums / weights.sum(1).clamp_min(1)).sum().backward()
+            for group in optimizer.param_groups:
+                span = group["span"]
+                active = step < group["steps"] and not all(finished[span])
+                for view, p in zip(group["params"], parameters):
+                    view.grad = p.grad[span] if active else None
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+            if totals is not None:
+                totals.add_(sums.detach())
+
+        if totals is not None:
+            for i, loss in enumerate((totals / sizes.flatten()).tolist()):
+                if not finished[i]:
+                    lane = lanes[i]
+                    series = lane.series + " · подбор эпох" if tuning and lane.refit_rows is not None else lane.series
+                    report_training_loss(series, "Smooth L1", epoch, loss, lane.epochs)
+
+        if tuning:
+            # Every tuning lane has the same planned duration, even when
+            # patience stops some lanes earlier than others.
+            average = _average_weights(args, parameters, average, epoch, lanes[0].epochs)
+            evaluation = average or parameters
+            maes = _lane_maes(bank, targets, axes, evaluation, valid, valid_mask)
+            for i, lane in enumerate(lanes):
+                if finished[i]:
+                    continue
+                if maes[i] < best_mae[i]:
+                    best_mae[i], lane.best_epoch = maes[i], epoch
+                    if lane.refit_rows is None:
+                        snapshots[i] = [p[i].detach().clone() for p in evaluation]
+                elif (epoch >= MIN_SEPARATE_MLP_EPOCHS and lane.best_epoch and args.patience
+                      and epoch - lane.best_epoch >= args.patience):
+                    finished[i] = True
+        else:
+            for group in optimizer.param_groups:
+                span = group["span"]
+                if all(finished[span]):
+                    continue
+                group["average"] = _average_weights(args, group["params"], group["average"], epoch, group["epochs"])
+                weights = group["average"] or group["params"]
+                for i in range(span.start, span.stop):
+                    if epoch == lanes[i].epochs:
+                        snapshots[i] = [p[i - span.start].clone() for p in weights]
+                        finished[i] = True
+        if all(finished):
+            break
+
+    with torch.no_grad():
+        for lane, snapshot in zip(lanes, snapshots):
+            if tuning and not lane.best_epoch:
+                raise RuntimeError("Не удалось получить конечную MAE для раздельной MLP.")
+            if snapshot is not None:
+                for p, value in zip(lane.model.parameters(), snapshot, strict=True):
+                    p.copy_(value)
+
+
+def _fit_separate_mlp_batched(args, bank, targets, partitions, *, refit=True):
+    """Train two lanes per partition using a single, already normalized feature bank."""
+    tuning, fixed, results = [], [], []
+    for groups, fraction, stage in partitions:
+        full = torch.tensor(sorted(index for group in groups for index in group))
+        requested = (getattr(args, "epochs_x", None), getattr(args, "epochs_y", None))
+        split = fraction > 0 and len(groups) > 1 and None in requested
+        train, valid = map(torch.tensor, split_groups(groups, fraction, args.seed)) if split else (full, full)
+        head = SeparateMLPHead(bank.shape[1], hidden_widths=args.hidden_widths, dropout=args.dropout)
+        axes = {}
+        for axis, name in enumerate(("x", "y")):
+            series = f"{stage} · {name.upper()}"
+            epochs = requested[axis] or max(args.epochs, MIN_SEPARATE_MLP_EPOCHS)
+            lane = _XYLane(getattr(head, name), axis, series, full, epochs)
+            axes[name] = lane
+            if requested[axis] is not None:
+                fixed.append(lane)
+            else:
+                lane.rows, lane.validation = train, valid
+                if split and refit:
+                    lane.refit_rows = full
+                tuning.append(lane)
+        results.append((head, axes))
+    if tuning:
+        _train_xy_lanes(args, bank, targets, tuning)
+        for lane in tuning:
+            lane.epochs = lane.best_epoch
+            if lane.refit_rows is not None:
+                lane.epochs = mlp_refit_epochs(lane.best_epoch, len(lane.rows), len(lane.refit_rows), args.batch_size)
+                lane.rows, lane.validation = lane.refit_rows, None
+                fixed.append(lane)
+    if fixed:
+        _train_xy_lanes(args, bank, targets, fixed)
+    return [(head.eval(), _mlp_settings(args, {name: lane.epochs for name, lane in axes.items()}))
+            for head, axes in results]
+
+
+def _independent_axes(args):
+    return not getattr(args, "shared_trunk", False) and getattr(args, "gap_loss_weight", 0.) == 0
+
+
+def fit_separate_head(args, data, groups, val_fraction, device, *, refit=False, stage="Итоговая модель"):
+    inputs, targets = data
+    if _independent_axes(args):
+        bank = F.layer_norm(inputs.to(device), (inputs.shape[1],))
+        return _fit_separate_mlp_batched(
+            args, bank, targets.to(device), [(groups, val_fraction, stage)], refit=refit,
+        )[0]
+
+    shared = getattr(args, "shared_trunk", False)
+    gap_weight = getattr(args, "gap_loss_weight", 0.0)
+    if not math.isfinite(gap_weight) or gap_weight < 0:
+        raise ValueError("gap_loss_weight must be finite and non-negative.")
+    requested = getattr(args, "epochs_x", None)
+    if requested != getattr(args, "epochs_y", None):
+        raise ValueError("Joint X/Y training requires matching epoch counts for both axes.")
+    head_type = SharedTrunkMLPHead if shared else SeparateMLPHead
+    head = head_type(inputs.shape[1], hidden_widths=args.hidden_widths, dropout=args.dropout)
+    input_dropout = getattr(args, "input_dropout", 0.)
+    if input_dropout:
+        for layer in head.modules():
+            if isinstance(layer, torch.nn.LayerNorm):
+                layer.register_forward_hook(lambda module, _, output: F.dropout(output, input_dropout, module.training))
+    indices = sorted(index for group in groups for index in group)
+    series = f"{stage} · XY"
+    if requested is None:
+        train, valid = split_groups(groups, val_fraction, args.seed) if val_fraction else (indices, indices)
+        refit = refit and val_fraction > 0
+        epochs = train_mlp_axis(
+            head, inputs[train], targets[train], args, device, args.seed, args.epochs,
+            validation=(inputs[valid], targets[valid]),
+            series=f"{series} · подбор эпох" if refit else series, restore_best=not refit,
+        )
+        if refit:
+            requested = mlp_refit_epochs(epochs, len(train), len(indices), args.batch_size)
+    if requested is not None:
+        epochs = train_mlp_axis(
+            head, inputs[indices], targets[indices], args, device, args.seed, requested,
+            series=series, fixed_epochs=True,
+        )
+    if shared:
+        head = head.cpu().to_separate_mlp_head()
+    settings = _mlp_settings(args, {"x": epochs, "y": epochs})
+    settings.update(shared_trunk=shared, gap_loss_weight=gap_weight)
     return head.cpu().eval(), settings
 
 
@@ -585,18 +897,33 @@ def fit_xy_head(args, data, groups, device, stage, *, refit=False):
     return fit_linear_head(args, data, groups, fraction)
 
 
-def evaluate_xy_fold(data, folds, number, args, device):
-    train_groups = [group for partition in folds[:number] + folds[number + 1:] for group in partition]
-    valid = [index for group in folds[number] for index in group]
+def _fold_partition(folds, number, args):
+    groups = [group for partition in folds[:number] + folds[number + 1:] for group in partition]
+    count = sum(map(len, folds[number]))
     stage = f"OOF, фолд {number + 1}/{len(folds)}"
-    print(f"{stage} · проверка {len(valid)} изображений.", flush=True)
-    head, _ = fit_xy_head(args, data, train_groups, device, stage, refit=True)
+    print(f"{stage} · проверка {count} изображений.", flush=True)
+    return groups, args.val_fraction if len(groups) > 1 else 0, stage
+
+
+@torch.inference_mode()
+def _predict_normalized(head, inputs):
+    return torch.cat((head.x[1:](inputs), head.y[1:](inputs)), dim=1)
+
+
+@torch.inference_mode()
+def _fold_predictions(head, data, fold, stage, *, normalized=False):
     inputs, targets = data
-    with torch.inference_mode():
-        predictions = head(inputs[valid])
-        mae = axis_mae(predictions, targets[valid])
+    valid = [index for group in fold for index in group]
+    predictions = _predict_normalized(head, inputs[valid]) if normalized else head(inputs[valid])
+    mae = axis_mae(predictions, targets[valid])
     print(f"{stage} · MAE X {mae['x']:.2f} · MAE Y {mae['y']:.2f}", flush=True)
-    return number, predictions.tolist()
+    return predictions
+
+
+def evaluate_xy_fold(data, folds, number, args, device):
+    train_groups, _, stage = _fold_partition(folds, number, args)
+    head, _ = fit_xy_head(args, data, train_groups, device, stage, refit=True)
+    return number, _fold_predictions(head, data, folds[number], stage).tolist()
 
 
 def fit_evaluated_head(args, encoder, axes, data, groups, md5s, *, phashes=None):
@@ -604,7 +931,14 @@ def fit_evaluated_head(args, encoder, axes, data, groups, md5s, *, phashes=None)
     device = encoder.device
 
     print(f"Обучение итоговой головы на {len(inputs)} изображениях.", flush=True)
-    head, settings = fit_xy_head(args, data, groups, device, "Итоговая модель", refit=True)
+    batched = args.head == SEPARATE_MLP_HEAD_KIND and _independent_axes(args)
+    if batched:
+        bank = F.layer_norm(inputs.to(device), (inputs.shape[1],))
+        labels = targets.to(device)
+        final = (groups, args.val_fraction, "Итоговая модель")
+        head, settings = _fit_separate_mlp_batched(args, bank, labels, [final])[0]
+    else:
+        head, settings = fit_xy_head(args, data, groups, device, "Итоговая модель", refit=True)
     if args.head == SEPARATE_MLP_HEAD_KIND:
         hidden_layers = " → ".join(map(str, args.hidden_widths))
         print(
@@ -613,23 +947,38 @@ def fit_evaluated_head(args, encoder, axes, data, groups, md5s, *, phashes=None)
             flush=True,
         )
     folds = grouped_folds(groups, args.seed)
-    oof_predictions = torch.empty_like(targets)
-    workers = training_workers(device, len(folds))
-    jobs = [(folds, number, args, device) for number in range(len(folds))]
-    if workers > 1:
-        print(f"OOF X/Y · Metal · {workers} фолдов одновременно", flush=True)
-        results = parallel_training(data, evaluate_xy_fold, jobs, workers)
-    else:
-        results = (evaluate_xy_fold(data, *job) for job in jobs)
+    oof_predictions = torch.full_like(targets, torch.nan)
     started = monotonic()
+    if batched:
+        workers = int(bool(folds))
+        partitions = [_fold_partition(folds, number, args) for number in range(len(folds))]
+        models = _fit_separate_mlp_batched(args, bank, labels, partitions) if folds else []
+        normalized = bank.cpu()
+        results = (
+            (number, _fold_predictions(model, (normalized, targets), folds[number], partitions[number][2], normalized=True))
+            for number, (model, _) in enumerate(models)
+        )
+    else:
+        workers = training_workers(device, len(folds))
+        jobs = [(folds, number, args, device) for number in range(len(folds))]
+        if workers > 1:
+            print(f"OOF X/Y · Metal · {workers} фолдов одновременно", flush=True)
+            results = parallel_training(data, evaluate_xy_fold, jobs, workers)
+        else:
+            results = (evaluate_xy_fold(data, *job) for job in jobs)
     for done, (number, predictions) in enumerate(results, 1):
         valid = [index for group in folds[number] for index in group]
-        oof_predictions[valid] = torch.tensor(predictions, dtype=targets.dtype)
+        oof_predictions[valid] = torch.as_tensor(predictions, dtype=targets.dtype)
         print(f'✓ OOF X/Y {done}/{len(folds)} · фолд {number + 1} · {len(valid):,} прогнозов · '
               f'прошло {monotonic() - started:.1f} с', flush=True)
 
+    if folds and not torch.isfinite(oof_predictions).all():
+        raise RuntimeError("Missing or non-finite X/Y OOF predictions.")
     with torch.inference_mode():
-        train_mae = axis_mae(head(inputs), targets)
+        predictions = _predict_normalized(head, normalized) if batched else head(inputs)
+        if not torch.isfinite(predictions).all():
+            raise RuntimeError("Non-finite X/Y training predictions.")
+        train_mae = axis_mae(predictions, targets)
         oof_mae = axis_mae(oof_predictions, targets) if folds else None
     atomic_save(
         {
@@ -681,6 +1030,7 @@ def fit_mlp(args, encoder, axes, train_data, valid_data, evaluation):
     best = None
 
     for epoch in range(1, args.epochs + 1):
+        optimizer.param_groups[0]["lr"] = _epoch_lr(args, epoch, args.epochs)
         head.train()
         train_loss = 0.0
         for inputs, targets in loader:

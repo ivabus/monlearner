@@ -1,4 +1,4 @@
-import type { Axes, GalleryPrediction, ModelConfig, Point, ScorerSource, ScorerState } from "./contracts.js";
+import type { AuditIdentity, Axes, GalleryPrediction, ModelConfig, Point, ScorerSource, ScorerState } from "./contracts.js";
 
 type ViewName = "annotation" | "map" | "axis-view";
 
@@ -17,6 +17,7 @@ interface AnnotationImage extends GalleryImageKey {
   review?: boolean;
   reviewTimestamp?: string | null;
   audit?: boolean;
+  auditIdentity?: AuditIdentity;
   reference?: Point | null;
 }
 
@@ -35,7 +36,7 @@ import { createMap } from "./map.js";
 import { createAxisView } from "./axis.js";
 import { createScorePlane } from "./score-plane.js";
 import { HttpError, json, request, writeRating } from "./api.js";
-import { annotationQueueSize, guardDraft, renderQueueProgress, setActionLabel, setupModelReload } from "./ui.js";
+import { annotationQueueSize, guardDraft, isEnablingSfw, onHistoryShortcut, onSfwChange, renderQueueProgress, setActionLabel, setupModelReload } from "./ui.js";
 
 const formatter = new Intl.NumberFormat("ru", {
   maximumFractionDigits: 2,
@@ -53,17 +54,34 @@ let invalidManual = false;
 let predicted: Point | null = null;
 let predictionRequest: object | null = null;
 let busy = false;
+let galleryScope = new AbortController();
 let blindReview = false;
 let auditReview = false;
-const scorePlane = createScorePlane(get("plot"), {
-  getPoint: () => manual,
-  change(point) {
-    manual = point;
-    invalidManual = false;
-    renderScores();
-  },
+type ManualEdit = { point: Point | null; invalidFields?: string[] };
+type SuspendedDraft = {
+  source: string;
+  image: Omit<GalleryImageKey, "cursor">;
+  edit: ManualEdit;
+  undo: ManualEdit[];
+  redo: ManualEdit[];
+  fromMap: boolean;
+  review: boolean;
+  blind: boolean;
+};
+const suspended = new Map<string, SuspendedDraft>();
+const undo: ManualEdit[] = [];
+const redo: ManualEdit[] = [];
+const plot = get("plot");
+const scorePlane = createScorePlane(plot, {
+  getPoint: () => invalidManual ? null : manual,
+  change: editPoint,
   submit: save,
 });
+let draggingScore = false;
+plot.addEventListener("pointerdown", event => {
+  if (plot.hasPointerCapture(event.pointerId)) draggingScore = true;
+});
+plot.addEventListener("lostpointercapture", () => { draggingScore = false; });
 let galleryCount: number | null = null;
 let activeView: ViewName = "annotation";
 let queryProgressRequest: AbortController | null = null;
@@ -83,6 +101,39 @@ let annotationQueueError: unknown = null;
 const humanFields = ["x", "y"].map(axis => get(`human-${axis}`, "input"));
 const hasDraft = () => invalidManual || Boolean(current && (manual?.x !== savedPoint?.x || manual?.y !== savedPoint?.y));
 const mayReplace = guardDraft(() => hasDraft() || busy);
+window.addEventListener("beforeunload", event => {
+  if (suspended.size) event.preventDefault();
+});
+
+function draftKey(image: AnnotationImage) {
+  return JSON.stringify(image.auditIdentity ?? [state?.url, image.id, image.md5, image.reviewTimestamp]);
+}
+
+function currentEdit(): ManualEdit {
+  return { point: manual, invalidFields: invalidManual ? humanFields.map(field => field.value) : undefined };
+}
+
+function applyEdit({ point, invalidFields }: ManualEdit) {
+  manual = point;
+  invalidManual = Boolean(invalidFields);
+  if (invalidFields) humanFields.forEach((field, index) => field.value = invalidFields[index]);
+  renderScores({ updateFields: !invalidManual });
+}
+
+function editPoint(point: Point, continuingDrag = false) {
+  if (!continuingDrag) undo.push(currentEdit());
+  redo.length = 0;
+  applyEdit({ point });
+}
+
+onHistoryShortcut(get("annotation"), forward => {
+  if (busy || draggingScore || !current) return false;
+  const edit = (forward ? redo : undo).pop();
+  if (!edit) return false;
+  (forward ? undo : redo).push(currentEdit());
+  applyEdit(edit);
+  return true;
+});
 
 const map = createMap({
   request,
@@ -108,10 +159,15 @@ const map = createMap({
 
 async function saveRating(image: AnnotationImage, point: Point) {
   if (image.audit) {
-    const summary = await json<{ reviewed: number; sampled: number; mae_x: number; mae_y: number }>("/api/blind-audit", {
+    const summary = await json<{
+      reviewed: number; sampled: number; mae_x: number; mae_y: number; drift_x?: number; drift_y?: number;
+    }>("/api/blind-audit", {
       image_id: image.id, md5: image.md5, ...point, review_timestamp: image.reviewTimestamp,
+      audit_identity: image.auditIdentity,
     });
-    return `Контроль X/Y · ${summary.reviewed} из ${summary.sampled} · MAE X ${formatScore(summary.mae_x)} · Y ${formatScore(summary.mae_y)}`;
+    const drift = summary.drift_x != null && summary.drift_y != null
+      ? ` · Сдвиг X ${formatScore(summary.drift_x)} · Y ${formatScore(summary.drift_y)}` : "";
+    return `Контроль X/Y · ${summary.reviewed} из ${summary.sampled} · MAE X ${formatScore(summary.mae_x)} · Y ${formatScore(summary.mae_y)}${drift}`;
   }
   if (image.reviewTimestamp != null && !savedPoint) {
     await json("/api/rating", {
@@ -127,7 +183,7 @@ async function saveRating(image: AnnotationImage, point: Point) {
     return;
   }
   const result = await writeRating(image.id, image.md5, point, image.phash);
-  if (state) state.can_go_back = true;
+  if (state && current === image) state.can_go_back = true;
   setCount(result.count);
 }
 
@@ -142,17 +198,19 @@ const axisView = createAxisView({
   },
   ratingsSaved(entries) {
     const entry = entries.find(item => current?.id === item.image_id && current.md5 === item.md5);
-    if (entry && savedPoint) {
-      const dirty = hasDraft();
-      if (!dirty) manual = { x: entry.x, y: entry.y };
-      savedPoint = { x: entry.x, y: entry.y };
-      renderScores({ updateFields: !dirty });
+    if (entry && savedPoint && !hasDraft()) {
+      manual = savedPoint = { x: entry.x, y: entry.y };
+      undo.length = redo.length = 0;
+      renderScores();
     }
   },
 });
 
 function status(message: string, error = false, id = "status") {
   const output = get(id);
+  if (id === "status" && suspended.size) {
+    message = [message, `Скрытых черновиков — ${suspended.size}.`].filter(Boolean).join(" ");
+  }
   output.textContent = message;
   output.dataset.error = String(error);
   if (id === "status") output.title = message;
@@ -272,7 +330,7 @@ function renderControls() {
 }
 
 function renderScores({ updateFields = true } = {}) {
-  scorePlane.render(manual, predicted);
+  scorePlane.render(invalidManual ? null : manual, predicted);
   for (const axis of ["x", "y"] as const) {
     get(`model-${axis}`).textContent = predicted ? formatScore(predicted[axis]) : "—";
     if (updateFields) get(`human-${axis}`, "input").value = manual ? String(manual[axis]) : "";
@@ -284,6 +342,7 @@ function showImage(image: AnnotationImage | null, point: Point | null = null, { 
   if (!keepQueue) clearAnnotationQueue();
   if (current?.preview.startsWith("blob:")) URL.revokeObjectURL(current.preview);
   current = image;
+  undo.length = redo.length = 0;
   manual = point;
   savedPoint = point;
   invalidManual = false;
@@ -305,6 +364,7 @@ function showImage(image: AnnotationImage | null, point: Point | null = null, { 
     get("preview", "img").alt = image.name;
   } else {
     get("preview", "img").removeAttribute("src");
+    get("preview", "img").alt = "";
   }
   get("image-reference").textContent = image?.reference
     ? `X/Y из тегов monbooru · ${formatScore(image.reference.x)} / ${formatScore(image.reference.y)}` : "";
@@ -312,29 +372,39 @@ function showImage(image: AnnotationImage | null, point: Point | null = null, { 
     if (image?.page) link.href = image.page;
     else link.removeAttribute("href");
   }
-  renderScores();
+  const draft = image && suspended.get(draftKey(image));
+  if (draft && image) {
+    suspended.delete(draftKey(image));
+    fromMap = draft.fromMap;
+    for (const edit of draft.undo) undo.push(edit);
+    for (const edit of draft.redo) redo.push(edit);
+    applyEdit(draft.edit);
+  } else renderScores();
 }
 
-async function perform(message: string, operation: () => Promise<string | void>) {
+async function perform(message: string, operation: (signal: AbortSignal) => Promise<string | void>) {
   if (busy) return;
+  const { signal } = galleryScope;
   busy = true;
   get("stage").setAttribute("aria-busy", "true");
   renderControls();
   status(message);
   try {
-    status((await operation()) || "");
+    const result = await operation(signal);
+    if (!signal.aborted) status(result || "");
   } catch (error) {
-    status(errorMessage(error), true);
+    if (!signal.aborted) status(errorMessage(error), true);
   } finally {
     busy = false;
     get("stage").setAttribute("aria-busy", "false");
     renderControls();
-    fillAnnotationQueue();
+    if (signal.aborted) openAnnotation();
+    else fillAnnotationQueue();
   }
 }
 
-async function fetchGallery(path: string, options?: RequestInit): Promise<GalleryImageResult> {
-  const response = await request(path, options);
+async function fetchGallery(path: string, signal = galleryScope.signal, priority: RequestPriority = "auto"): Promise<GalleryImageResult> {
+  const response = await request(path, { signal, priority });
   const headers = response.headers;
   const id = headers.get("X-Image-Id");
   const md5 = headers.get("X-Image-MD5");
@@ -342,14 +412,18 @@ async function fetchGallery(path: string, options?: RequestInit): Promise<Galler
   const x = headers.get("X-Rating-X");
   const y = headers.get("X-Rating-Y");
   const gallery = decodeURIComponent(headers.get("X-Image-Gallery") || "");
+  const audit = headers.get("X-Audit-Identity");
+  const auditIdentity: AuditIdentity | undefined = audit ? JSON.parse(audit) : undefined;
   const point = x !== null && y !== null ? { x: Number(x), y: Number(y) } : null;
   const preview = URL.createObjectURL(await response.blob());
   const image = new Image();
   image.src = preview;
   try {
     await image.decode();
-  } catch {
+    signal.throwIfAborted();
+  } catch (error) {
     URL.revokeObjectURL(preview);
+    if (signal.aborted) throw error;
     throw new Error("Браузер не смог открыть изображение.");
   }
   return {
@@ -359,6 +433,7 @@ async function fetchGallery(path: string, options?: RequestInit): Promise<Galler
       cursor: headers.get("X-Image-Queue-Cursor"),
       reviewTimestamp: headers.get("X-Review-Timestamp"),
       audit: headers.get("X-Audit-Review") === "1",
+      auditIdentity,
       review: headers.get("X-Image-MD5-Lookup") === "1",
     },
     point,
@@ -419,7 +494,7 @@ function fillAnnotationQueue() {
   annotationQueueError = null;
   renderAnnotationQueue();
   const queued = annotationQueue.map(entry => entry.image);
-  pending.promise = fetchGallery(nextImagePath({ ...current, id: current.id }, state, queued), { signal: controller.signal, priority: "low" })
+  pending.promise = fetchGallery(nextImagePath({ ...current, id: current.id }, state, queued), controller.signal, "low")
     .then(next => {
       if (controller.signal.aborted) {
         URL.revokeObjectURL(next.image.preview);
@@ -440,6 +515,7 @@ function fillAnnotationQueue() {
 }
 
 async function advance(image: AnnotationImage, point: Point | null) {
+  const { signal } = galleryScope;
   const scorer = state;
   if (!image.id || !scorer) return;
   const { id, md5, gallery, cursor } = image;
@@ -455,6 +531,7 @@ async function advance(image: AnnotationImage, point: Point | null) {
   }
   const previous = { image_id: id, md5, gallery, point };
   if (!annotationQueue.length) await annotationRequest?.promise;
+  signal.throwIfAborted();
   let next = annotationQueue.shift();
   renderAnnotationQueue();
   while (next) {
@@ -464,20 +541,23 @@ async function advance(image: AnnotationImage, point: Point | null) {
     };
     try {
       await json("/api/previous", { ...previous, queued });
+      signal.throwIfAborted();
       break;
     } catch (error) {
       URL.revokeObjectURL(next.image.preview);
       if (error instanceof HttpError && error.code === "queue_scope") clearAnnotationQueue();
       if (!(error instanceof HttpError) || error.code !== "queue_stale") throw error;
       if (!annotationQueue.length) await annotationRequest?.promise;
+      signal.throwIfAborted();
       next = annotationQueue.shift();
       renderAnnotationQueue();
     }
   }
   if (!next) {
     await json("/api/previous", previous);
+    signal.throwIfAborted();
     scorer.can_go_back = true;
-    next = await fetchGallery(nextImagePath({ id, md5, gallery, cursor }, scorer));
+    next = await fetchGallery(nextImagePath({ id, md5, gallery, cursor }, scorer), signal);
   }
   scorer.can_go_back = true;
   previousImages.push({ id, md5, gallery, cursor });
@@ -552,22 +632,25 @@ get("source", "form").addEventListener("submit", event => {
   const query = get("query", "input").value;
   const scorer = state;
   if (scorer?.configured) {
-    perform("Загружаю изображение…", async () => {
+    perform("Загружаю изображение…", async signal => {
       let next;
       let message = "";
       try {
-        next = await fetchGallery(annotationImagePath(query));
+        next = await fetchGallery(annotationImagePath(query), signal);
       } catch (error) {
         if (!(error instanceof HttpError) || (error.code !== "empty_query" && error.code !== "exhausted")) throw error;
         message = errorMessage(error);
       }
       try {
-        Object.assign(scorer, await json<Pick<ScorerState, "query" | "can_go_back">>("/api/query", { query }));
+        signal.throwIfAborted();
+        const updated = await json<Pick<ScorerState, "query" | "can_go_back">>("/api/query", { query });
+        scorer.query = get("query", "input").value = updated.query;
+        signal.throwIfAborted();
+        scorer.can_go_back = updated.can_go_back;
       } catch (error) {
         if (next) URL.revokeObjectURL(next.image.preview);
         throw error;
       }
-      get("query", "input").value = scorer.query;
       previousImages.length = 0;
       clearAnnotationQueue();
       if (next) {
@@ -617,20 +700,21 @@ get("predict", "button").addEventListener("click", async () => {
 
 get("use-prediction", "button").addEventListener("click", () => {
   if (!busy && canRate() && predicted) {
-    manual = { x: predicted.x, y: predicted.y };
-    invalidManual = false;
-    renderScores();
+    editPoint({ x: predicted.x, y: predicted.y });
   }
 });
 
 function save() {
   if (get("save", "button").disabled) return;
-  perform("Сохраняю оценку…", async () => {
+  perform("Сохраняю оценку…", async signal => {
     const image = current;
     const point = manual;
     if (!point || !image) return;
     const auditSummary = await saveRating(image, point);
+    suspended.delete(draftKey(image));
+    if (signal.aborted) return;
     savedPoint = point;
+    undo.length = redo.length = 0;
     if (!image.audit) {
       refreshQueryProgress({ keepCount: true });
       if (!get("map").hidden) map.refresh();
@@ -639,6 +723,7 @@ function save() {
       try {
         await advance(image, point);
       } catch (error) {
+        if (signal.aborted) return;
         nextPending = true;
         throw new Error(`Оценка #${image.id} сохранена. ${errorMessage(error)}`);
       }
@@ -685,8 +770,10 @@ get("back", "button").addEventListener("click", () => {
 
 for (const field of humanFields) {
   field.addEventListener("input", () => {
+    if (!invalidManual) undo.push({ point: manual });
+    redo.length = 0;
     invalidManual = humanFields.some(input => !input.validity.valid || input.value === "");
-    if (!invalidManual) manual = { x: humanFields[0].valueAsNumber, y: humanFields[1].valueAsNumber };
+    manual = invalidManual ? null : { x: humanFields[0].valueAsNumber, y: humanFields[1].valueAsNumber };
     renderScores({ updateFields: false });
   });
 }
@@ -754,9 +841,11 @@ get("axes-form", "form").addEventListener("submit", event => {
 });
 
 async function init() {
+  const { signal } = galleryScope;
   const [model, scorer] = await Promise.allSettled([json<ModelConfig>("/api/config"), json<ScorerState>("/api/state")]);
   if (model.status === "fulfilled") config = model.value;
   if (scorer.status === "fulfilled") state = scorer.value;
+  if (state && signal.aborted) state.can_go_back = false;
   setCount(state?.count ?? null);
   renderSource();
   if (scorer.status === "rejected") {
@@ -768,13 +857,55 @@ async function init() {
 }
 
 function openAnnotation() {
-  if (activeView !== "annotation" || !state?.configured) return;
+  if (activeView !== "annotation" || !state?.configured || isEnablingSfw()) return;
   refreshQueryProgress();
   fillAnnotationQueue();
   if (initialLoad || current || busy) return;
   initialLoad = true;
-  perform("Загружаю изображение…", () => loadGallery(annotationImagePath()));
+  perform("Загружаю изображение…", async signal => {
+    // Revalidate the preview through the server. Blind reviews must use their own queue.
+    const draft = !blindReview && [...suspended.values()].reverse().find(item => !item.blind && item.source === state?.url);
+    if (draft) {
+      const { id, md5, gallery } = draft.image;
+      try {
+        const params = new URLSearchParams({ gallery: gallery ?? "" });
+        const next = await fetchGallery(`/api/image/${id}/${md5}?${params}`, signal);
+        if (next.image.id === id && next.image.md5 === md5) {
+          showImage({ ...next.image, review: draft.review }, next.point);
+          return "Черновик восстановлен.";
+        }
+        URL.revokeObjectURL(next.image.preview);
+      } catch {
+        signal.throwIfAborted();
+      }
+    }
+    await loadGallery(annotationImagePath());
+  });
 }
+
+onSfwChange(() => {
+  galleryScope.abort();
+  galleryScope = new AbortController();
+  queryProgressRequest?.abort();
+  previousImages.length = 0;
+  if (state) state.can_go_back = false;
+  initialLoad = false;
+  if (current && state && hasDraft()) {
+    // Queue cursors are specific to the old SFW filter. Revalidate the rating on restore.
+    const { id, md5, gallery } = current;
+    suspended.set(draftKey(current), {
+      source: state.url, image: { id, md5, gallery }, edit: currentEdit(),
+      fromMap, review: Boolean(current.review), blind: blindReview, undo: undo.slice(), redo: redo.slice(),
+    });
+  }
+  showImage(null);
+  status("");
+  map.reset();
+  axisView.reset();
+  if (activeView === "map") map.refresh();
+  if (activeView === "axis-view") axisView.open();
+  if (activeView === "annotation" && !busy) openAnnotation();
+});
 
 setupModelReload(async ({ model_revision }) => {
   if (model_revision !== config?.model_revision) {

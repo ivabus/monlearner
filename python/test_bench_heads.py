@@ -3,6 +3,7 @@ import io
 import json
 import math
 import os
+import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -12,6 +13,9 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import torch
+
+if __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import arena_data
 import bench_heads as bench
@@ -66,12 +70,33 @@ class BenchmarkTest(unittest.TestCase):
 
     def test_xy_grid(self):
         rows = bench.benchmark_xy(self.ratings, self.embeddings, epochs=2, folds=2)
-        self.assertEqual(len(rows), 7)
+        self.assertEqual(len(rows), len(bench.XY_CONFIGS))
         self.check_grid(rows, bench.XY_CONFIGS, (
             "oof_mae_x", "oof_mae_y", "oof_mae_mean", "spearman_x", "spearman_y", "kendall_x", "kendall_y",
+            "opposite_sign_mae", "residual_correlation",
         ), "oof_mae_mean")
         for row in rows:
             self.assertAlmostEqual(row["oof_mae_mean"], (row["oof_mae_x"] + row["oof_mae_y"]) / 2)
+
+    def test_signed_diagnostics_exclude_zero_and_handle_constant_residuals(self):
+        targets = torch.tensor([[-2., 2.], [1., -1.], [0., 1.], [-1., -1.]])
+        errors = torch.tensor([[2., -2.], [1., -1.], [0., 0.], [6., -6.]])
+        stats = bench.xy_diagnostics(targets + errors, targets)
+        self.assertEqual(stats["opposite_sign_count"], 2)
+        self.assertEqual(stats["opposite_sign_mae"], 1.5)
+        self.assertAlmostEqual(stats["residual_correlation"], -1.)
+        empty = bench.xy_diagnostics(targets[2:], targets[2:])
+        self.assertIsNone(empty["opposite_sign_mae"])
+        self.assertIsNone(empty["residual_correlation"])
+
+    def test_bootstrap_resamples_whole_groups_and_pairs(self):
+        losses = [2., 2., 2., 2.]
+        alternative = [0., 6., 1., 5.]
+        groups = [[0, 1], [2, 3]]
+        self.assertEqual(bench.paired_group_bootstrap_ci(losses, alternative, groups), (1., 1.))
+        self.assertEqual(bench.paired_group_bootstrap_ci(alternative, losses, groups), (-1., -1.))
+        with self.assertRaises(ValueError):
+            bench.paired_group_bootstrap_ci(losses, alternative, [[0, 1], [1, 2]])
 
     def test_regressor_grid(self):
         rows = bench.benchmark_regressor(self.items, self.matches, self.inputs, epochs=2, folds=2)
@@ -321,7 +346,8 @@ class BenchmarkTest(unittest.TestCase):
         torch.save(torch.ones(dim + 1), cache / f"{rows[1].md5}.pt")
         (cache / f"{rows[2].md5}.pt").write_bytes(b"broken torch archive")
         torch.save(torch.full((dim,), torch.nan), cache / f"{rows[3].md5}.pt")
-        with patch.object(bench, "fetch_embeddings", return_value={rows[1].md5: torch.zeros(dim)}) as fetch:
+        with (patch.object(bench, "fetch_embeddings", return_value={rows[1].md5: torch.zeros(dim)}) as fetch,
+              self.assertLogs("train", "WARNING")):
             available, embeddings = bench.load_embeddings(rows, encoder, args)
         fetch.assert_called_once_with(rows[1:], encoder, None, "host")
         self.assertEqual(available, rows[:2])
@@ -343,7 +369,8 @@ class BenchmarkTest(unittest.TestCase):
         for row in rows[1:]:
             (dino / f"{row.md5}.pt").write_bytes(b"broken")
         torch.save(torch.ones(encoder.spec.token_dim), fused / f"{rows[1].md5}.pt")
-        available, embeddings = bench.load_embeddings(rows, encoder, args)
+        with self.assertLogs("train", "WARNING"):
+            available, embeddings = bench.load_embeddings(rows, encoder, args)
         self.assertEqual(available, rows[:2])
         torch.testing.assert_close(embeddings[0], torch.zeros(encoder.spec.token_dim))
         torch.testing.assert_close(embeddings[1], torch.ones(encoder.spec.token_dim))

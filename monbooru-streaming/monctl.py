@@ -69,8 +69,11 @@ def inspect_local(args):
 def compare(local, remote):
     model_changed = local['model_fingerprint'] != remote['model_fingerprint']
     binary_changed = local['binary_sha256'] is not None and local['binary_sha256'] != remote['binary_sha256']
-    restart = ['scorer', 'monbooru', 'monstream'] if model_changed else ['scorer'] if binary_changed else []
-    return {'model_changed': model_changed, 'binary_changed': binary_changed, 'restart': restart}
+    hot_reload = model_changed and not binary_changed and remote.get('hot_reload') is True
+    restart = ['scorer'] if binary_changed or (model_changed and not hot_reload) else []
+    if model_changed:
+        restart.extend(['monbooru', 'monstream'])
+    return {'model_changed': model_changed, 'binary_changed': binary_changed, 'hot_reload': hot_reload, 'restart': restart}
 
 
 def blocking_issues(remote, local=None):
@@ -100,7 +103,7 @@ def unpromoted_trained_warnings(args):
     warnings = []
     for label, active in (('X/Y', args.checkpoint), ('рекомендатель', args.import_checkpoint)):
         trained = active.parent / '.trained' / active.name
-        if trained.is_file() and (not active.is_file() or release.sha256(trained) != release.sha256(active)):
+        if release.trained_checkpoint_differs(trained, active):
             warnings.append(f'Есть неактивированный чекпойнт {label} в {trained} (monctl использует {active}).')
     return warnings
 
@@ -139,6 +142,7 @@ def render(console, data):
         console.row('Бинарник', brief(remote['binary_sha256']))
         runtime = f'v{remote["architecture"] or "?"} · {remote["live_device"] or "—"}'
         console.row('Скорер', runtime, ok=remote['scorer']['ready'])
+        console.row('Горячая замена головы', 'доступна' if remote.get('hot_reload') else 'недоступна')
         console.row('Режим импорта', remote.get('import_score_mode'))
         console.row('Monbooru', f'PID {remote["monbooru"]["pid"] or "—"}', ok=remote['monbooru']['ready'])
         configured = remote['embedding_store_configured']
@@ -154,6 +158,8 @@ def render(console, data):
         console.group('План выкладки')
         console.row('Голова', 'обновится' if plan['model_changed'] else 'без изменений')
         console.row('Бинарник', 'обновится' if plan['binary_changed'] else 'без изменений')
+        if plan['hot_reload']:
+            console.row('Скорер', 'горячая замена головы, при ошибке — перезапуск')
         console.row('Перезапуск', ' → '.join(plan['restart']) or 'не требуется')
         if 'monstream' in plan['restart']:
             console.row('monstream', 'запускается заново без ожидания цикла')
@@ -174,7 +180,7 @@ def export_csv(args):
                 export_gallery.write_rows(args.data, rows)
             else:
                 with Path(export_gallery.__file__).open('rb') as worker:
-                    subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', release.HOST, 'python3 -'],
+                    subprocess.run([*release.ssh_args(), 'python3 -'],
                                    stdin=worker, stdout=rows, check=True)
             rows.seek(0)
             reader = csv.DictReader(rows)

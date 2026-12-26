@@ -1,8 +1,9 @@
+import { statSync } from "node:fs";
 import { extname, join } from "node:path";
 import { Annotation } from "./annotation.ts";
 import { ArenaStore } from "./arena-storage.ts";
-import { registerArena } from "./arena.ts";
-import { HttpError, json, Router } from "./http.ts";
+import { type ChallengerScores, registerArena } from "./arena.ts";
+import { HttpError, json, readJson, Router } from "./http.ts";
 import { base64, Inference } from "./inference.ts";
 import { registerMaps } from "./maps.ts";
 import { registerModels } from "./model-routes.ts";
@@ -10,7 +11,8 @@ import { Monbooru } from "./monbooru.ts";
 import { type Options, options, ROOT, STATIC } from "./options.ts";
 import { Predictions } from "./predict.ts";
 import { Recommendations } from "./recommendations.ts";
-import { registerRuntime, RUNTIME_HOST } from "./runtime.ts";
+import { registerRuntime, RUNTIME_HOST, trainingOutput } from "./runtime.ts";
+import { SfwState } from "./sfw.ts";
 import { registerSimilar } from "./similar.ts";
 import { DEFAULT_SOURCE, exists, ImportReviews, Ratings, readConfig } from "./storage.ts";
 
@@ -77,6 +79,49 @@ export function resolveMonEmbedDB(
   return {};
 }
 
+export function registerSfw(router: Router, sfw: SfwState) {
+  const state = () => json({ sfw: sfw.enabled(), version: sfw.version(), epoch: sfw.epoch() });
+  router.get("/api/sfw", state);
+  router.post("/api/sfw", async ({ request }) => {
+    const body = await readJson(request);
+    if (typeof body.sfw !== "boolean") {
+      throw new HttpError(400, "Поле sfw должно быть логическим значением.");
+    }
+    sfw.set(body.sfw);
+    return state();
+  });
+}
+
+export function challengerScorer(worker: Inference, path: string) {
+  let cached: { key: string; scores: ChallengerScores } | undefined;
+  return async (signal?: AbortSignal): Promise<ChallengerScores> => {
+    const unavailable = (problem: string): ChallengerScores => ({
+      available: false, problem, active_revision: worker.cachedInfo()?.import?.revision ?? null,
+      candidate_revision: null, active: {}, candidate: {},
+    });
+    const file = statSync(path, { bigint: true, throwIfNoEntry: false });
+    if (!file?.isFile()) return unavailable("Нет обученного чекпойнта для сравнения.");
+    const model = (await worker.info()).import;
+    if (model?.import_mode !== "regression") return unavailable("Нужна активная регрессионная модель импорта.");
+    const key = `${model.revision}:${file.dev}:${file.ino}:${file.mtimeNs}:${file.ctimeNs}:${file.size}`;
+    if (cached?.key === key) return cached.scores;
+    // The usual top 20 movers can omit either side of the strongest reversal.
+    const result = await worker.compareModels("import", path, Number.MAX_SAFE_INTEGER, { signal });
+    const { available, problem, active_revision, candidate_revision } = result;
+    const scores: ChallengerScores = {
+      available, problem, active_revision, candidate_revision, active: {}, candidate: {},
+    };
+    if (available) {
+      for (const { md5, active_score, candidate_score } of result.top_movers) {
+        scores.active[md5] = active_score;
+        scores.candidate[md5] = candidate_score;
+      }
+      if (active_revision === model.revision) cached = { key, scores };
+    }
+    return scores;
+  };
+}
+
 export function createApp(settings: Options) {
   const store = new Ratings(settings.store);
   store.recoverLegacyEdit();
@@ -103,7 +148,9 @@ export function createApp(settings: Options) {
       : explicit?.token
       ? explicit
       : store.config;
-  const getMonbooru = () => new Monbooru(source(), settings.galleries, settings.forward);
+  const sfw = new SfwState(settings.arenaDir);
+  const isSfw = () => sfw.enabled();
+  const getMonbooru = () => new Monbooru(source(), settings.galleries, settings.forward, isSfw);
   const initialMonEmbedDB = resolveMonEmbedDB(settings, source().url, envMonEmbedDB);
   const worker = new Inference(ROOT, [
     "--checkpoint",
@@ -119,7 +166,7 @@ export function createApp(settings: Options) {
     ...(settings.weights ? ["--weights", settings.weights] : []),
     ...(initialMonEmbedDB.url ? ["--monembeddb-url", initialMonEmbedDB.url] : []),
     ...(initialMonEmbedDB.ssh ? ["--monembeddb-ssh", initialMonEmbedDB.ssh] : []),
-  ]);
+  ], settings);
   const annotation = new Annotation(
     store,
     settings.galleries,
@@ -142,6 +189,7 @@ export function createApp(settings: Options) {
     (url) => {
       void worker.configureMonEmbedDB(resolveMonEmbedDB(settings, url, envMonEmbedDB));
     },
+    isSfw,
   );
   const predictions = new Predictions(
     worker,
@@ -155,16 +203,24 @@ export function createApp(settings: Options) {
     settings.report,
     settings.importCheckpoint,
     settings.importReportOverride,
+    isSfw,
+    store,
   );
   recommendations.startOperations();
   const router = new Router();
+  registerSfw(router, sfw);
   annotation.register(router);
   recommendations.register(router);
   const arenaStore = new ArenaStore(settings.arenaDir);
+  const importCandidate = trainingOutput(settings.importCheckpoint);
   const stopArena = registerArena(router, {
     store: arenaStore,
     arenaDir: settings.arenaDir,
     getMonbooru,
+    getChallengerScores: challengerScorer(worker, importCandidate),
+    get thresholdElo() {
+      return recommendations.getThresholdElo();
+    },
     scoreBootstrap: async (items, signal) =>
       (await worker.predictArenaInit(items, settings.arenaBootstrap, { signal })).values,
     bootstrapCheckpointPath: settings.arenaBootstrap,
@@ -176,10 +232,14 @@ export function createApp(settings: Options) {
     monbooruForward: settings.forward,
     reportPath: settings.report,
     importDataset: settings.importDataset,
+    isSfw,
   });
-  registerMaps(router, annotation, recommendations, predictions);
-  registerSimilar(router, annotation, recommendations, worker);
-  registerModels(router, worker, getMonbooru, () => annotation.source());
+  registerMaps(router, annotation, recommendations, predictions, isSfw);
+  registerSimilar(router, annotation, recommendations, worker, isSfw);
+  registerModels(router, worker, getMonbooru, () => annotation.source(), sfw, {
+    xy: trainingOutput(settings.checkpoint),
+    import: importCandidate,
+  });
   const stopRuntime = registerRuntime(router, settings, store, worker, source, envMonEmbedDB);
   for (const page of PAGES) {
     router.get(
@@ -255,7 +315,7 @@ export function createApp(settings: Options) {
 if (import.meta.main) {
   if (Deno.args.includes("--help")) {
     console.log(
-      "deno task serve [--port 8766] [--checkpoint PATH] [--device auto|cpu|mps|cuda] [--monbooru-config PATH] [--monbooru-url URL --monbooru-forward-port PORT] [--import-dataset PATH] [--arena-dir PATH]",
+      "deno task serve [--port 8766] [--checkpoint PATH] [--device auto|cpu|mps|cuda] [--monbooru-config PATH] [--monbooru-url URL --monbooru-forward-port PORT] [--import-dataset PATH] [--arena-dir PATH] [--scorer-url URL] [--scorer-token-file PATH]",
     );
   } else {
     const settings = options(Deno.args);

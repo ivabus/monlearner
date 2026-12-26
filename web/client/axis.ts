@@ -1,8 +1,10 @@
-import type { json } from "./api.js";
+import { type json, request } from "./api.js";
+import { onHistoryShortcut } from "./ui.js";
 import type { Axes, Axis, ImageKey, MapData, Point, Rating, RatingEdit } from "./contracts.js";
 
 type PlotPoint = { id: string; x: number };
 type MoveValues = { values: Map<string, number>; shift: number };
+type MoveEdit = { id: string; before?: RatingEdit; after?: RatingEdit };
 type AxisPointer = { id: number; startX: number; moved: boolean } & (
   | { kind: "pan"; cameraMin: number }
   | { kind: "select"; extend: boolean; highlighted?: Set<string> }
@@ -75,7 +77,10 @@ export function createAxisView({ json, count, ratingsSaved, setNavigationBusy }:
   let camera = { min, span: max - min };
   let frame = { left: plotInset, width: 1, y: 1 };
   let ratings = new Map<string, Rating>();
-  const draft = new Map<string, Partial<Point>>();
+  const draft = new Map<string, RatingEdit>();
+  const undo: MoveEdit[][] = [];
+  const redo: MoveEdit[][] = [];
+  const availableEdits = () => [...draft].filter(([id]) => ratings.has(id)).map(([, edit]) => edit);
   const thumbnails = new Map<string, HTMLDivElement>();
   let visible: string[] = [];
   let selection = new Set<string>();
@@ -85,7 +90,8 @@ export function createAxisView({ json, count, ratingsSaved, setNavigationBusy }:
   let tooltipTimer: number | undefined;
   let tooltipInline = false;
   let nearbyRevision = "";
-  let loading = false;
+  let loadRequest: AbortController | null = null;
+  let needsReload = false;
   let saving = false;
   let editorBusy = false;
   let pointer: AxisPointer | null = null;
@@ -98,8 +104,9 @@ export function createAxisView({ json, count, ratingsSaved, setNavigationBusy }:
   }
 
   function controls() {
+    const loading = Boolean(loadRequest);
     for (const element of [scale, from, to, get("axis-apply", "button")]) element.disabled = loading || saving;
-    saveButton.disabled = loading || saving || editorBusy || !draft.size;
+    saveButton.disabled = loading || saving || needsReload || editorBusy || !availableEdits().length;
     reload.disabled = loading || saving;
     dragEdit.disabled = deltaField.disabled = get("axis-shift", "button").disabled = loading || saving || !selection.size;
     get("axis-discard", "button").disabled = saving || !draft.size;
@@ -111,7 +118,7 @@ export function createAxisView({ json, count, ratingsSaved, setNavigationBusy }:
   }
 
   function shiftedScore(value: number, shift: number) {
-    return clamp(Number((value + shift).toPrecision(15)), -10, 10);
+    return shift === 0 ? value : Number((value + shift).toPrecision(15));
   }
 
   function score(id: string, name = axis) {
@@ -264,7 +271,7 @@ export function createAxisView({ json, count, ratingsSaved, setNavigationBusy }:
       if (!onCamera(value)) continue;
       const x = project(value);
       points.push({ id, x });
-      if (!highlighted.has(id)) point(x, draft.get(id)?.[axis] === undefined ? palette.point : palette.revised, 3);
+      if (!highlighted.has(id)) point(x, value === ratings.get(id)![axis] ? palette.point : palette.revised, 3);
     }
     for (const { id, x } of points) {
       if (highlighted.has(id)) {
@@ -390,7 +397,9 @@ export function createAxisView({ json, count, ratingsSaved, setNavigationBusy }:
   function showCount() {
     const range = `[${format(min)}, ${format(max)}]`;
     const chosen = selection.size ? ` · Выбрано — ${selection.size}` : "";
-    const changes = draft.size ? ` · К сохранению — ${draft.size}` : "";
+    const available = availableEdits().length;
+    const changes = (available ? ` · К сохранению — ${available}` : "") +
+      (draft.size > available ? ` · Скрытых черновиков — ${draft.size - available}` : "");
     get("axis-count").textContent = `${axes[axis]} ${range} · Изображений — ${visible.length}${chosen}${changes}`;
   }
 
@@ -408,29 +417,62 @@ export function createAxisView({ json, count, ratingsSaved, setNavigationBusy }:
     controls();
   }
 
-  async function fetchRatings() {
-    const data = await json<MapData>("/api/map");
-    count(data.gallery_count);
-    return { latest: new Map(data.ratings.map(entry => [key(entry), entry])), warning: data.warning };
+  function reset() {
+    loadRequest?.abort();
+    loadRequest = null;
+    // Drop all previews immediately. Drafts contain only identities and coordinates.
+    needsReload = true;
+    pointer = null;
+    marquee.hidden = true;
+    ratings.clear();
+    thumbnails.clear();
+    thumbnailLayer.replaceChildren();
+    nearbyRevision = "";
+    get("axis-nearby").hidden = true;
+    get("axis-nearby-list").replaceChildren();
+    render();
+  }
+
+  // Carry only the axes the user changed onto the latest server rating, including on undo/redo.
+  function restoreEdit(id: string, edit?: RatingEdit) {
+    const rating = ratings.get(id);
+    if (!rating) return;
+    if (edit) {
+      const { x, y } = rating;
+      const nextX = edit.x === edit.previous.x ? x : edit.x;
+      const nextY = edit.y === edit.previous.y ? y : edit.y;
+      if (nextX !== x || nextY !== y) {
+        draft.set(id, { ...edit, previous: { x, y }, x: nextX, y: nextY });
+        return;
+      }
+    }
+    draft.delete(id);
   }
 
   async function open(rebase = false) {
-    if ((!rebase && draft.size) || loading || saving) return;
-    loading = true;
+    if ((!rebase && !needsReload && draft.size) || loadRequest || saving) return;
+    const controller = new AbortController();
+    loadRequest = controller;
     controls();
     status("Загружаю оценки…");
     try {
-      const { latest, warning } = await fetchRatings();
-      const missing = [...draft.keys()].filter(id => !latest.has(id));
-      for (const id of missing) draft.delete(id);
-      ratings = latest;
-      status([missing.length && `Правки для ${missing.length} удалённых изображений сняты.`, warning].filter(Boolean).join(" "),
-        Boolean(warning || missing.length));
+      const response = await request("/api/map", { signal: controller.signal });
+      const { ratings: entries, gallery_count, warning }: MapData = await response.json();
+      if (controller.signal.aborted) return;
+      count(gallery_count);
+      ratings = new Map(entries.map(entry => [key(entry), entry]));
+      for (const [id, edit] of draft) restoreEdit(id, edit);
+      needsReload = Boolean(warning);
+      const hidden = draft.size - availableEdits().length;
+      status([warning, hidden && `Скрытые черновики (${hidden}) сохранены до возвращения изображений.`]
+        .filter(Boolean).join(" "), Boolean(warning));
     } catch (error) {
-      status(errorMessage(error), true);
+      if (!controller.signal.aborted) status(errorMessage(error), true);
     } finally {
-      loading = false;
-      render();
+      if (loadRequest === controller) {
+        loadRequest = null;
+        render();
+      }
     }
   }
 
@@ -439,20 +481,19 @@ export function createAxisView({ json, count, ratingsSaved, setNavigationBusy }:
     saving = true;
     setNavigationBusy(true);
     controls();
-    const total = draft.size;
+    const entries = availableEdits();
+    const total = entries.length;
     status(`Сохраняю изменения для ${total} изображений…`);
     try {
-      const entries: RatingEdit[] = [...draft].map(([id, values]) => {
-        const { image_id, md5, x, y } = ratings.get(id)!;
-        return { image_id, md5, previous: { x, y }, x, y, ...values };
-      });
       await json("/api/map/ratings", { entries });
+      for (const entry of entries) draft.delete(key(entry));
+      undo.length = redo.length = 0;
+      if (needsReload) return;
       for (const entry of entries) {
         const id = key(entry);
         const { x, y } = entry;
         ratings.set(id, { ...ratings.get(id)!, x, y });
       }
-      draft.clear();
       ratingsSaved(entries);
       status(`Сохранено изображений — ${total}.`);
     } catch (error) {
@@ -461,6 +502,7 @@ export function createAxisView({ json, count, ratingsSaved, setNavigationBusy }:
       saving = false;
       setNavigationBusy(false);
       render();
+      if (needsReload && !view.hidden) open();
     }
   }
 
@@ -537,17 +579,44 @@ export function createAxisView({ json, count, ratingsSaved, setNavigationBusy }:
   }
 
   function commitMove({ values, shift }: MoveValues) {
+    const edits: MoveEdit[] = [];
     for (const [id, initial] of values) {
       const value = shiftedScore(initial, shift);
       if (value === initial) continue;
-      const changes = draft.get(id) ?? {};
-      if (value === ratings.get(id)![axis]) delete changes[axis];
-      else changes[axis] = value;
-      if (Object.keys(changes).length) draft.set(id, changes);
-      else draft.delete(id);
+      const before = draft.get(id);
+      const { image_id, md5, x, y } = ratings.get(id)!;
+      const previous = before?.previous ?? { x, y };
+      const edit = { image_id, md5, previous, x, y, ...before, [axis]: value };
+      const after = edit.x === previous.x && edit.y === previous.y ? undefined : edit;
+      edits.push({ id, before, after });
     }
+    if (!edits.length) return;
+    applyMove(edits, "after");
+    undo.push(edits);
+    redo.length = 0;
     status("");
   }
+
+  function applyMove(edits: MoveEdit[], side: "before" | "after") {
+    for (const change of edits) restoreEdit(change.id, change[side]);
+  }
+
+  onHistoryShortcut(view, forward => {
+    if (pointer || saving || loadRequest || needsReload) return false;
+    const stack = forward ? redo : undo;
+    const edits = stack.at(-1);
+    if (!edits) return false;
+    if (edits.some(({ id }) => !ratings.has(id))) {
+      status("Часть правки скрыта. Повторите после возвращения изображений.");
+      return true;
+    }
+    stack.pop();
+    applyMove(edits, forward ? "after" : "before");
+    (forward ? undo : redo).push(edits);
+    status(forward ? "Правка повторена." : "Правка отменена.");
+    render();
+    return true;
+  });
 
   function endPointer(event: PointerEvent) {
     if (pointer?.id !== event.pointerId) return;
@@ -569,7 +638,7 @@ export function createAxisView({ json, count, ratingsSaved, setNavigationBusy }:
   }
 
   canvas.addEventListener("pointerdown", event => {
-    if (pointer || loading || saving || event.button !== 0 || !event.isPrimary) return;
+    if (pointer || loadRequest || saving || event.button !== 0 || !event.isPrimary) return;
     const position = location(event);
     const gesture = { id: event.pointerId, startX: position.x, moved: false };
     const point = event.shiftKey ? null : hit(position);
@@ -599,7 +668,7 @@ export function createAxisView({ json, count, ratingsSaved, setNavigationBusy }:
     if (!pointer) showTooltip(null);
   });
   canvas.addEventListener("keydown", event => {
-    if (loading || saving || !["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+    if (event.ctrlKey || event.metaKey || event.altKey || loadRequest || saving || !["ArrowLeft", "ArrowRight"].includes(event.key)) return;
     const points = [...visible].sort((a, b) => score(a) - score(b));
     if (!points.length) return;
     event.preventDefault();
@@ -614,13 +683,15 @@ export function createAxisView({ json, count, ratingsSaved, setNavigationBusy }:
     if (!selected || deltaField.disabled) return;
     const move = startMove(selected);
     const shift = deltaField.valueAsNumber;
-    if (shift < move.lower || shift > move.upper) {
+    // Compare the rounded result, since e.g. 10 - 9.9 is slightly less than 0.1.
+    if (!Number.isFinite(shift) || [...move.values.values()].some(value => Math.abs(shiftedScore(value, shift)) > 10)) {
       status("Сдвиг выводит часть выбранных оценок за пределы −10…+10.", true);
       return;
     }
     commitMove({ values: move.values, shift });
     deltaField.value = "";
     render();
+    canvas.focus({ preventScroll: true });
   });
   canvas.addEventListener("wheel", event => {
     if (pointer || min === max) return;
@@ -639,6 +710,7 @@ export function createAxisView({ json, count, ratingsSaved, setNavigationBusy }:
     positionTooltip(tooltipKey);
   });
   preview.addEventListener("load", () => {
+    if (!previewKey) return;
     preview.hidden = false;
     get("axis-preview-status").textContent = "";
   });
@@ -667,6 +739,7 @@ export function createAxisView({ json, count, ratingsSaved, setNavigationBusy }:
   get("axis-discard", "button").addEventListener("click", () => {
     if (draft.size && !window.confirm(`Сбросить правки для ${draft.size} изображений?`)) return;
     draft.clear();
+    undo.length = redo.length = 0;
     status("");
     render();
   });
@@ -681,6 +754,7 @@ export function createAxisView({ json, count, ratingsSaved, setNavigationBusy }:
 
   return {
     open,
+    reset,
     setEditorBusy(value: boolean) {
       editorBusy = value;
       controls();

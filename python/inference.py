@@ -4,7 +4,10 @@ import argparse
 import base64
 import binascii
 from collections import OrderedDict
+from copy import copy
+import csv
 import hashlib
+import http.client
 import io
 import json
 import math
@@ -20,7 +23,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import torch
+from torch.nn import functional as F
 
+import monembeddb
 from arena_bootstrap import load_bootstrap_model, logits_to_init_elo
 from arena_data import ARENA_BOOTSTRAP_FILENAME
 from images import MAX_BYTES, ImageError, decode_image, md5_bytes
@@ -28,11 +33,12 @@ from import_model import (
     ENSEMBLE_SIZE, KIND, LEGACY_HIDDEN_WIDTHS, RATING_ENSEMBLE, ImportMapHead,
     KernelRidgeImportHead, import_features, is_regression_checkpoint, resolve_import_threshold, runtime_embeddings,
 )
-from import_regressor import DEFAULT_REGRESSOR_ENSEMBLE, DEFAULT_REGRESSOR_WIDTHS
+from import_regressor import DEFAULT_REGRESSOR_ENSEMBLE, DEFAULT_REGRESSOR_WIDTHS, ImportRegressorEnsemble
 from inference_graph import model_graphs
 from inference_inspection import activation_view, capture_head, connection_matrix, weight_tensors, weight_views
 from model import (
-    BACKBONES, FUSION_PRESETS, IMAGE_SIZE, checkpoint_file_revision, checkpoint_settings,
+    ALL_BLOCKS, BACKBONES, FEATURE_DIM, FUSION_BLOCKS, FUSION_PRESETS, IMAGE_SIZE, LEGACY_BLOCKS,
+    checkpoint_file_revision, checkpoint_settings,
     denormalize, fuse_features, load_head, make_encoder, pick_device,
 )
 from monembeddb import MonEmbedDBClient
@@ -41,6 +47,8 @@ from train import cached_dino_features, cached_siglip_features, fusion_cache_dir
 
 
 EMBEDDING_CACHE_LIMIT = 30_000
+MAX_PREDICTION_CACHE = 25_000
+MD5 = re.compile(r"[a-f0-9]{32}")
 SHA256 = re.compile(r"[a-fA-F0-9]{64}")
 
 
@@ -59,16 +67,19 @@ class EmbeddingCache:
         if entry is None:
             return None
         vector, stored_sha = entry
-        if sha256 and stored_sha is not None and stored_sha != sha256:
+        if sha256 and stored_sha != sha256:
             return None
         self._entries.move_to_end(key)
         return vector
 
+    def sha256(self, signature, md5):
+        return self._entries.get((signature, md5), (None, None))[1]
+
+    def keys(self, signature):
+        return {md5 for key, md5 in self._entries if key == signature}
+
     def put(self, signature, md5, vector, sha256=None):
         key = (signature, md5)
-        existing = self._entries.get(key)
-        if existing is not None and sha256 is None:
-            sha256 = existing[1]
         self._entries[key] = (vector, sha256)
         self._entries.move_to_end(key)
         while len(self._entries) > self.limit:
@@ -94,8 +105,65 @@ def image_bytes(encoded):
 
 
 def validate_rows(rows):
-    if any(not re.fullmatch(r"[0-9a-f]{32}", row["md5"]) for row in rows):
+    if any(not MD5.fullmatch(row["md5"]) for row in rows):
         raise ValueError("Некорректный MD5.")
+
+
+def _md5s(keys):
+    if keys is None:
+        return None
+    if not isinstance(keys, list) or any(not isinstance(key, str) or not MD5.fullmatch(key) for key in keys):
+        raise ValueError("Некорректный список MD5.")
+    return set(keys)
+
+
+def _cached_keys(directory):
+    return {path.stem for path in directory.glob("*.pt") if MD5.fullmatch(path.stem)}
+
+
+def _comparison_data(model, path):
+    predictions = dict(model.saved.get("validation_predictions") or {})
+    predictions.update(model.saved.get("oof_predictions") or {})
+    details = {}
+    digest = model.saved.get("validation_report_sha256")
+    if model.kind == "import" and isinstance(digest, str) and SHA256.fullmatch(digest):
+        report = path.parent / ".import-reports" / f"{digest}.csv"
+        if report.is_file():
+            raw = report.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != digest:
+                raise ValueError("Отчёт не соответствует чекпойнту модели.")
+            validation = {key for key, _ in model.saved.get("validation_samples", [])}
+            for row in csv.DictReader(io.StringIO(raw.decode("utf-8-sig"))):
+                key = row["md5"]
+                if key not in predictions and not (row.get("oof_fold") or row.get("meta_validation") == "1"
+                                                   or key in validation or "oof_fold" not in row):
+                    continue
+                predictions.setdefault(key, float(row["import_score"]))
+                details[key] = {"image_id": row.get("image_id"), "gallery": row.get("gallery"),
+                                "label": int(row["label"]) if row.get("label") in ("0", "1") else None}
+    return predictions, details
+
+
+def _comparison_metrics(model, scores):
+    # Keep the original metric names and qualify nested checkpoint metrics by split.
+    metrics = {}
+
+    def flatten(values, prefix=""):
+        for key, value in values.items():
+            if isinstance(value, dict):
+                flatten(value, f"{prefix}{key}_")
+            elif value is None or (type(value) in (float, int) and math.isfinite(value)):
+                metrics[prefix + key] = value
+
+    flatten(model.saved.get("metrics") or {})
+    if model.kind == "import":
+        threshold = resolve_import_threshold(model.saved)
+        metrics.update(mean_score=math.fsum(scores) / len(scores),
+                       recommended_rate=sum(score >= threshold for score in scores) / len(scores))
+    else:
+        for i, axis in enumerate(("x", "y")):
+            metrics[f"mean_{axis}"] = math.fsum(score[i] for score in scores) / len(scores)
+    return metrics
 
 
 def preview(data, size):
@@ -117,13 +185,13 @@ def _validate_import_metadata(saved, low, high):
         return (isinstance(value, (int, float)) and not isinstance(value, bool)
                 and low <= value <= high and math.isfinite(value))
 
-    threshold = resolve_import_threshold(saved) if saved.get("threshold") is not None else None
+    threshold = resolve_import_threshold(saved)
     band = saved.get("uncertainty_band")
     if band is not None:
         if (not isinstance(band, (list, tuple)) or len(band) != 2
                 or not all(map(valid_score, band)) or band[0] > band[1]):
             raise ValueError(f"Для uncertainty_band нужны две упорядоченные границы от {low} до {high}.")
-        if threshold is not None and not band[0] <= threshold <= band[1]:
+        if not band[0] <= threshold <= band[1]:
             raise ValueError("Порог threshold должен находиться внутри uncertainty_band.")
 
 
@@ -141,7 +209,8 @@ class LoadedModel:
         self.backbone, self.size = checkpoint_settings(self.score)
         self.axes = self.score.get("axes", {"x": "X", "y": "Y"})
         self.encoder = self.head = self.blocks = None
-        self.predictions = {}
+        self.predictions = OrderedDict()
+        self.prediction_shas = {}
         self.activated_at = datetime.now(UTC).isoformat()
 
     @cached_property
@@ -228,6 +297,17 @@ class LoadedModel:
             return outputs.tolist()
         return [{"x": round(x, 2), "y": round(y, 2)} for x, y in denormalize(outputs).tolist()]
 
+    def predict_batch(self, features):
+        regressor = getattr(getattr(self, "head", None), "regressor", None)
+        if not isinstance(regressor, ImportRegressorEnsemble):
+            return self.evaluate(features)
+        embeddings = features.to(self.encoder.device, dtype=torch.float32)
+        inputs = import_features(embeddings, self.head.score_head(embeddings))
+        ratings = regressor.rating_codes(inputs, None)
+        scores = regressor(inputs, ratings).flatten().tolist()
+        stds = regressor.member_std(inputs, ratings).flatten().tolist()
+        return [{"score": score, "std": std} for score, std in zip(scores, stds, strict=True)]
+
     @torch.inference_mode()
     def smoke_test(self):
         if self.encoder is None or self.head is None:
@@ -263,8 +343,11 @@ class LoadedModel:
 
     def cached(self, rows, cache, *, monembeddb=None, memory=None):
         md5s = {row["md5"] for row in rows}
+        # A conflicting digest must never fall through to an MD5-only disk entry.
+        conflicts = {row["md5"] for row in rows if row.get("sha256") and row["md5"] in self.predictions
+                     and self.prediction_shas.get(row["md5"]) != row["sha256"].lower()}
         if not self.fusion:
-            return cached_dino_features(md5s, self.encoder, cache, self.blocks)
+            return cached_dino_features(md5s - conflicts, self.encoder, cache, self.blocks)
         signature = self.encoder.signature
         dim = self.encoder.spec.token_dim
         sha_by_md5 = {}
@@ -278,17 +361,19 @@ class LoadedModel:
                 vector = memory.get(signature, md5, sha_by_md5.get(md5))
                 if vector is not None:
                     features[md5] = vector
+                elif md5 in sha_by_md5 and memory.sha256(signature, md5):
+                    conflicts.add(md5)
         remaining = md5s - features.keys()
         if not remaining:
             return features
         directory = self.feature_dir(cache)
-        for md5 in list(remaining):
+        for md5 in remaining - conflicts:
             vector = read_embedding(directory / f"{md5}.pt", dim)
             if vector is not None:
                 features[md5] = vector
                 if memory is not None:
                     memory.put(signature, md5, vector)
-        remaining = md5s - features.keys()
+        remaining = md5s - features.keys() - conflicts
         if remaining:
             dino = cached_dino_features(remaining, self.encoder.dino, cache, self.blocks)
             if dino:
@@ -327,6 +412,7 @@ class ArenaBootstrapModel(LoadedModel):
         for field in ("logit_mean", "logit_std", "elo_center", "elo_scale", "clip_z"):
             value = self.saved.get(field)
             if (type(value) not in (int, float) or not math.isfinite(value)
+                    or (field == "logit_std" and value < 0)
                     or (field in ("elo_scale", "clip_z") and value <= 0)):
                 raise ValueError(f"Некорректное значение {field} в начальной модели арены.")
         self.score_head, _, self.blocks = load_head(self.score, encoder)
@@ -425,19 +511,34 @@ class Inference:
         return result
 
     def predict(self, model, rows, *, use_predictions=True):
-        values = {row["md5"]: model.predictions[row["md5"]] for row in rows
-                  if use_predictions and row["md5"] in model.predictions}
+        shas = {}
+        for row in rows:
+            if sha := row.get("sha256"):
+                if not isinstance(sha, str) or not SHA256.fullmatch(sha):
+                    raise ValueError("Некорректный SHA-256.")
+                if shas.setdefault(row["md5"], sha.lower()) != sha.lower():
+                    raise ValueError("Для одного MD5 указаны разные SHA-256.")
+        values = {md5: model.predictions[md5] for row in rows if use_predictions
+                  and (md5 := row["md5"]) in model.predictions
+                  and (md5 not in shas or model.prediction_shas.get(md5) == shas[md5])}
         missing = [row for row in rows if row["md5"] not in values]
         if not missing:
             return {"values": values, "problem": None}
         self.initialize(model)
+        evaluate = model.predict_batch if use_predictions else model.evaluate
         monembeddb = getattr(self, "monembeddb", None)
         memory = getattr(self, "embeddings", None)
+        # A requested SHA is not proof of identity for an MD5-only disk hit.
+        verified_shas = {}
         if features := model.cached(missing, self.cache, monembeddb=monembeddb, memory=memory):
             hashes = list(features)
             for start in range(0, len(hashes), 128):
                 batch = hashes[start:start + 128]
-                values.update(zip(batch, model.evaluate(torch.stack([features[md5] for md5 in batch]))))
+                values.update(zip(batch, evaluate(torch.stack([features[md5] for md5 in batch]))))
+            if model.fusion and memory is not None:
+                for md5 in hashes:
+                    if sha := memory.sha256(model.encoder.signature, md5):
+                        verified_shas[md5] = sha
         problem = None
         pending = []
         for row in missing:
@@ -447,8 +548,11 @@ class Inference:
                 raw = image_bytes(row["data"])
                 if md5_bytes(raw) != row["md5"]:
                     raise ImageError("MD5 изображения не совпадает с запросом.")
-                sha = row.get("sha256")
-                pending.append((row["md5"], sha.lower() if isinstance(sha, str) and SHA256.fullmatch(sha) else None, decode_image(raw)))
+                sha = hashlib.sha256(raw).hexdigest()
+                if shas.setdefault(row["md5"], sha) != sha:
+                    raise ImageError("SHA-256 изображения не совпадает с запросом.")
+                pending.append((row["md5"], sha, decode_image(raw)))
+                verified_shas[row["md5"]] = sha
             except ImageError as error:
                 problem = problem or str(error)
         batch_size = max(1, min(4, 4 * IMAGE_SIZE ** 2 // model.size ** 2))
@@ -456,7 +560,7 @@ class Inference:
             batch = pending[start:start + batch_size]
             hashes = [md5 for md5, _, _ in batch]
             features = model.compute([image for _, _, image in batch])
-            values.update(zip(hashes, model.evaluate(features)))
+            values.update(zip(hashes, evaluate(features)))
             if model.fusion:
                 cpu_features = features.cpu()
                 if memory is not None:
@@ -467,20 +571,288 @@ class Inference:
                     store_embeddings(model.feature_dir(self.cache), hashes, cpu_features, model.encoder.spec.token_dim)
                 except OSError as error:
                     print(f"Не удалось сохранить кеш эмбеддингов: {error}", file=sys.stderr)
-        model.predictions.update(values)
-        overflow = len(model.predictions) - 25_000
-        for md5 in list(model.predictions)[:max(0, overflow)]:
-            del model.predictions[md5]
+        if use_predictions:
+            model.predictions.update(values)
+            model.prediction_shas.update(verified_shas)
+            while len(model.predictions) > MAX_PREDICTION_CACHE:
+                md5, _ = model.predictions.popitem(last=False)
+                model.prediction_shas.pop(md5, None)
         return {"values": values, "problem": problem}
+
+    def _local_vectors(self, candidates, *, siglip=False, signature=None, dim=monembeddb.FUSION_DIM):
+        """Read the embedding cache without loading either vision tower."""
+        signature = signature or monembeddb.compatible_signature()
+        fusion_sources = {signature: (fusion_cache_dir(self.cache, signature), dim)}
+        sources = []
+        if signature == monembeddb.compatible_signature():
+            weights = signature.rsplit("-", 1)[-1]
+            sources = sorted(self.cache.glob(f"siglip2-attention-v1-*-{weights}"))
+            if siglip:
+                # The two v0.3 presets share a SigLIP tower but have different DINO widths.
+                for model in self.models.values():
+                    if model is None or model.backbone not in ("fusion-v03", "fusion-v03-large"):
+                        continue
+                    other = model.score.get("encoder")
+                    if other and other.endswith(f"-{weights}") and other not in fusion_sources:
+                        width = BACKBONES[model.backbone].token_dim
+                        fusion_sources[other] = (fusion_cache_dir(self.cache, other), width)
+        if candidates is None:
+            candidates = set()
+            for encoder, (directory, _) in fusion_sources.items():
+                candidates.update(self.embeddings.keys(encoder))
+                candidates.update(_cached_keys(directory))
+            if siglip:
+                candidates.update(self.embeddings.keys(monembeddb.SIGLIP_MODEL))
+            for source in sources:
+                candidates.update(_cached_keys(source))
+        vectors = {}
+        for key in candidates:
+            if not MD5.fullmatch(key):
+                raise ValueError("Некорректный MD5.")
+            if siglip:
+                vector = self.embeddings.get(monembeddb.SIGLIP_MODEL, key)
+                for source in sources:
+                    if vector is not None:
+                        break
+                    vector = read_embedding(source / f"{key}.pt", monembeddb.SIGLIP_DIM)
+                    if vector is not None:
+                        # Standalone files contain raw attention outputs. Fusion and DB vectors are normalized.
+                        vector = F.layer_norm(vector, (vector.shape[-1],))
+                        self.embeddings.put(monembeddb.SIGLIP_MODEL, key, vector)
+                if vector is not None:
+                    vectors[key] = vector
+                    continue
+            for encoder, (directory, width) in fusion_sources.items():
+                vector = self.embeddings.get(encoder, key)
+                if vector is None:
+                    vector = read_embedding(directory / f"{key}.pt", width)
+                    if vector is not None:
+                        self.embeddings.put(encoder, key, vector)
+                if vector is not None:
+                    vectors[key] = vector[-monembeddb.SIGLIP_DIM:] if siglip else vector
+                    break
+        # Training can leave the two towers in separate caches without a fused .pt file.
+        if not siglip and sources and (remaining := candidates - vectors.keys()):
+            dino = SimpleNamespace(signature=signature.removeprefix("fusion-v1-").rsplit("-", 1)[0],
+                                   spec=BACKBONES["base"], all_blocks=ALL_BLOCKS,
+                                   legacy_blocks=LEGACY_BLOCKS, legacy_dim=FEATURE_DIM)
+            features = cached_dino_features(remaining, dino, self.cache, FUSION_BLOCKS)
+            for key, vector in self._local_vectors(features.keys(), siglip=True).items():
+                dino_vector = features[key]
+                vectors[key] = torch.cat((F.layer_norm(dino_vector, (dino_vector.shape[-1],)), vector))
+                self.embeddings.put(signature, key, vectors[key])
+        return vectors
+
+    def neighbors(self, request):
+        query = request["md5"]
+        validate_rows([request])
+        model = request.get("model", "fusion")
+        if model not in ("fusion", monembeddb.SIGLIP_MODEL):
+            raise ValueError("Неизвестная модель поиска.")
+        candidates = _md5s(request.get("candidate_md5s"))
+        excluded = _md5s(request.get("exclude_md5s")) or set()
+        top_k = max(1, min(200, int(request.get("top_k", 8))))
+        if self.monembeddb.ready:
+            try:
+                response = monembeddb.search_similar(
+                    self.monembeddb, md5=query, model=model, top_k=top_k,
+                    candidate_md5s=request.get("candidate_md5s"), exclude_md5s=request.get("exclude_md5s"),
+                )
+                results = [row for row in response["results"] if row["md5"] != query and row["md5"] not in excluded
+                           and (candidates is None or row["md5"] in candidates)]
+                return {"available": True, "problem": None, "results": results[:top_k]}
+            except (OSError, ValueError, http.client.HTTPException) as error:
+                print(f"MonEmbedDB · {error}", file=sys.stderr)
+        keys = None if candidates is None else (candidates - excluded) | {query}
+        signature = monembeddb.compatible_signature()
+        vectors = self._local_vectors(keys, siglip=model == monembeddb.SIGLIP_MODEL)
+        if query not in vectors and model == "fusion":
+            for loaded in self.models.values():
+                if loaded is None or loaded.backbone not in FUSION_PRESETS:
+                    continue
+                other = loaded.score.get("encoder")
+                if not other or other == signature:
+                    continue
+                signature = other
+                vectors = self._local_vectors(keys, signature=signature, dim=BACKBONES[loaded.backbone].token_dim)
+                if query in vectors:
+                    break
+        target = vectors.pop(query, None)
+        if target is None or not torch.isfinite(target).all() or not target.norm():
+            return {"available": False, "problem": "Нет эмбеддинга исходного изображения.", "results": []}
+        keys = sorted(vectors.keys() - excluded)
+        scores = []
+        for start in range(0, len(keys), 1024):
+            batch = keys[start:start + 1024]
+            features = torch.stack([vectors[key] for key in batch]).float()
+            values = F.cosine_similarity(features, target.float()).clamp(-1, 1)
+            values.masked_fill_(values >= 1 - 1e-6, 1)
+            usable = (features.norm(dim=1) > 0) & torch.isfinite(values)
+            scores.extend((score, key) for key, score, valid in zip(batch, values.tolist(), usable.tolist()) if valid)
+        scores.sort(key=lambda item: (-item[0], item[1]))
+        results = [{"md5": key, "sha256": self.embeddings.sha256(signature, key) or None, "similarity": score}
+                   for score, key in scores[:top_k]]
+        return {"available": True, "problem": None, "results": results}
+
+    def _siglip_vectors(self, candidates):
+        vectors = self._local_vectors(candidates, siglip=True)
+        if self.monembeddb.ready:
+            if candidates is None:
+                # The batch endpoint needs explicit keys, even for an unrestricted search.
+                candidates = set()
+                for model in self.models.values():
+                    if model:
+                        candidates.update(model.saved.get("oof_predictions") or {})
+                        candidates.update(key for key, _ in model.saved.get("validation_samples", []))
+            missing = sorted(candidates - vectors.keys())
+            if missing:
+                remote = monembeddb.fetch_siglip_embeddings(missing, self.monembeddb)
+                for key, vector in remote.items():
+                    self.embeddings.put(monembeddb.SIGLIP_MODEL, key, vector)
+                vectors.update(remote)
+        keys = sorted(vectors)
+        if not keys:
+            raise ValueError("Нет доступных эмбеддингов SigLIP 2.")
+        return keys, torch.stack([vectors[key] for key in keys])
+
+    def semantic(self, request):
+        taste = request["op"] == "taste_vocabulary"
+        query = request.get("query")
+        negative = request.get("negative_query") or None
+        result = {"concepts": []} if taste else {
+            "query": query, "negative_query": negative, "scores": {}, "ranked": [], "coverage": 0,
+        }
+        try:
+            import semantic_search
+
+            candidates = _md5s(request.get("candidate_md5s"))
+            if taste:
+                pairs = request.get("concepts", semantic_search.DEFAULT_TASTE_CONCEPTS)
+                if any(not isinstance(pair, (list, tuple)) or len(pair) != 2 for pair in pairs):
+                    raise ValueError("Для каждой концепции нужны два описания.")
+                prompts = [text for pair in pairs for text in pair]
+                model = self.models["import"]
+                targets = model.saved.get("oof_predictions") if model else None
+                if not targets:
+                    raise ValueError("Для анализа предпочтений нужны OOF-прогнозы модели импорта.")
+                candidates = set(targets) if candidates is None else candidates.intersection(targets)
+            else:
+                prompts = [query, negative] if negative else [query]
+                if candidates is not None and not candidates:
+                    return {**result, "available": True, "problem": None}
+            encoded = semantic_search.encode_texts(prompts, local_files_only=True)
+            keys, matrix = self._siglip_vectors(candidates)
+            if taste:
+                concepts = {tuple(pair): encoded[2 * i:2 * i + 2] for i, pair in enumerate(pairs)}
+                result["concepts"] = semantic_search.probe_taste_vocabulary(concepts, keys, matrix, targets)
+            else:
+                result.update(semantic_search.rank_vectors(
+                    encoded[0], keys, matrix, top_k=int(request.get("top_k", 100)),
+                    negative_vec=encoded[1] if negative else None, negative_weight=float(request.get("negative_weight", .5)),
+                ))
+        except (ImportError, OSError, RuntimeError, ValueError) as error:
+            return {**result, "available": False, "problem": str(error)}
+        return {**result, "available": True, "problem": None}
+
+    def _compare_cached(self, active, candidate):
+        signature = active.score.get("encoder")
+        if not signature or signature != candidate.score.get("encoder") or active.backbone not in FUSION_PRESETS:
+            return {}, {}
+        spec = BACKBONES[active.backbone]
+        vectors = self._local_vectors(None, signature=signature, dim=spec.token_dim)
+        if not vectors:
+            return {}, {}
+        # Both heads can run directly on cached features, even without local encoder weights.
+        encoder = SimpleNamespace(signature=signature, backbone=active.backbone, image_size=active.size,
+                                  spec=spec, device=self.device)
+        keys = sorted(vectors)
+
+        def evaluate(model):
+            model.initialize(encoder)
+            predictions = {}
+            for start in range(0, len(keys), 128):
+                batch = keys[start:start + 128]
+                outputs = model.head(torch.stack([vectors[key] for key in batch]).to(self.device))
+                if model.kind == "xy":
+                    outputs = denormalize(outputs)
+                predictions.update(zip(batch, outputs.tolist(), strict=True))
+            return predictions
+
+        return evaluate(copy(active)), evaluate(candidate)
+
+    def compare_models(self, request):
+        kind = request["kind"]
+        active = self.models[kind]
+        result = {"kind": kind, "available": False, "problem": None, "active_revision": active.id if active else None,
+                  "candidate_revision": None, "compared": 0, "active_metrics": {}, "candidate_metrics": {},
+                  "delta_metrics": {}, "threshold_flips": None, "top_movers": []}
+        try:
+            if active is None or not request.get("candidate_path"):
+                raise ValueError("Для сравнения нужны активная модель и кандидат.")
+            path = Path(request["candidate_path"])
+            candidate = LoadedModel(path, kind)
+            result["candidate_revision"] = candidate.id
+            if kind == "xy" and candidate.saved.get("kind") == KIND:
+                raise ValueError("Для сравнения X/Y нужен чекпойнт X/Y.")
+            if kind == "import" and is_regression_checkpoint(active.saved) != is_regression_checkpoint(candidate.saved):
+                raise ValueError("Шкалы оценок моделей импорта не совпадают.")
+            before, details = _comparison_data(active, self.paths[kind])
+            after, extra = _comparison_data(candidate, path)
+            if before.keys().isdisjoint(after):
+                before, after = self._compare_cached(active, candidate)
+            keys = sorted(before.keys() & after.keys())
+            if not keys:
+                raise ValueError("Нет общих прогнозов или кешированных эмбеддингов для сравнения.")
+            flips = None
+            if kind == "import":
+                old_threshold, new_threshold = (resolve_import_threshold(m.saved) for m in (active, candidate))
+                flips = {"total": 0, "to_recommended": 0, "to_rejected": 0}
+            movers = []
+            for key in keys:
+                old, new = before[key], after[key]
+                if kind == "xy":
+                    if not all(math.isfinite(value) for value in (*old, *new)):
+                        raise ValueError("Неконечная оценка модели.")
+                    # The mover contract has one signed score. Show the largest axis change.
+                    axis = max((0, 1), key=lambda i: abs(new[i] - old[i]))
+                    old, new = old[axis], new[axis]
+                elif (old >= old_threshold) != (new >= new_threshold):
+                    flips["total"] += 1
+                    flips["to_recommended" if new >= new_threshold else "to_rejected"] += 1
+                if not math.isfinite(old) or not math.isfinite(new):
+                    raise ValueError("Неконечная оценка модели.")
+                movers.append({"md5": key, "active_score": old, "candidate_score": new, "delta": new - old,
+                               **details.get(key, extra.get(key, {}))})
+            movers.sort(key=lambda row: -abs(row["delta"]))
+            left = _comparison_metrics(active, [before[key] for key in keys])
+            right = _comparison_metrics(candidate, [after[key] for key in keys])
+            old_scale, new_scale = ((m.saved.get("evaluation") or {}).get("oof_metrics_scale")
+                                    for m in (active, candidate))
+            delta = {}
+            for key in left.keys() | right.keys():
+                if (left.get(key) is None or right.get(key) is None
+                        or (old_scale != new_scale and key in ("oof_bce", "oof_logloss"))):
+                    delta[key] = None
+                else:
+                    delta[key] = right[key] - left[key]
+            limit = max(0, int(request.get("limit", 20)))
+            result.update(available=True, compared=len(keys), active_metrics=left, candidate_metrics=right,
+                          delta_metrics=delta, threshold_flips=flips, top_movers=movers[:limit])
+        except Exception as error:
+            result["problem"] = str(error)
+        return result
 
     @torch.inference_mode()
     def reload(self, kinds, candidate=None, offline=False):
-        outcomes = {}
-        smoke = {}
-        for kind in kinds:
-            path, current = self.paths[kind], self.models[kind]
-            pending = path
+        outcomes, smoke, staged, revisions = {}, {}, {}, {}
+        # Share staged encoders without publishing the replacement heads.
+        staging = copy(self)
+        staging.models = self.models.copy()
+        release_cache = False
+        for kind in dict.fromkeys(kinds):
+            path = self.paths[kind]
             try:
+                pending = path
                 if candidate:
                     if not re.fullmatch(rf"\.{kind}-candidate-[a-zA-Z0-9]+", candidate):
                         raise ValueError("Некорректное имя кандидата.")
@@ -489,6 +861,8 @@ class Inference:
                     outcomes[kind] = "missing"
                     continue
                 revision = checkpoint_file_revision(pending)
+                revisions[kind] = (pending, revision)
+                current = self.models[kind]
                 if current and current.revision == revision and self.validated_revisions.get(kind) == current.id:
                     outcomes[kind] = "current"
                     continue
@@ -501,30 +875,45 @@ class Inference:
                     with report.open("rb") as stream:
                         if hashlib.file_digest(stream, "sha256").hexdigest() != sha256:
                             raise ValueError("Отчёт не соответствует чекпойнту кандидата.")
-                smoke_result = self.initialize(replacement, local_files_only=offline, smoke_test=True)
+                smoke_result = staging.initialize(replacement, local_files_only=offline, smoke_test=True)
                 replacement.activated_at = datetime.now(UTC).isoformat()
                 json.dumps({"info": replacement.info(), "smoke": smoke_result}, allow_nan=False)
-                if checkpoint_file_revision(pending) != revision:
-                    raise OSError("Чекпойнт изменился во время проверки.")
-                old_encoder = getattr(current, "encoder", None)
-                release_cache = (old_encoder is not None and old_encoder is not replacement.encoder
-                                 and self.device.type == "mps")
-                if pending != path:
-                    pending.replace(path)
-                self.models[kind] = replacement
-                self.validated_revisions[kind] = replacement.id
+                if current and current.encoder is not None and current.encoder is not replacement.encoder:
+                    release_cache = self.device.type == "mps"
+                staging.models[kind] = staged[kind] = replacement
                 smoke[kind] = smoke_result
-                outcomes[kind] = "loaded"
-                if release_cache:
-                    del current, old_encoder
-                    try:
-                        torch.mps.empty_cache()
-                    except Exception as error:
-                        print(f"Не удалось очистить кеш MPS: {error}", file=sys.stderr)
             except Exception as error:
                 print(f"Не удалось загрузить {path.name}: {error}", file=sys.stderr)
                 outcomes[kind] = "failed"
                 smoke[kind] = {"ok": False, "error": str(error)}
+
+        if staged and "failed" not in outcomes.values():
+            try:
+                # A later smoke test may have taken long enough for an earlier file to change.
+                for kind, (pending, revision) in revisions.items():
+                    if checkpoint_file_revision(pending) != revision:
+                        raise OSError("Чекпойнт изменился во время проверки.")
+                if candidate:
+                    # Candidate names are kind-specific, so only one file can be published.
+                    kind, = staged
+                    revisions[kind][0].replace(self.paths[kind])
+            except Exception as error:
+                outcomes[kind] = "failed"
+                smoke[kind] = {"ok": False, "error": str(error)}
+            else:
+                self.models.update(staged)
+                self.validated_revisions.update({k: model.id for k, model in staged.items()})
+                outcomes.update(dict.fromkeys(staged, "loaded"))
+                if release_cache:
+                    del current
+                    try:
+                        torch.mps.empty_cache()
+                    except Exception as error:
+                        print(f"Не удалось очистить кеш MPS: {error}", file=sys.stderr)
+        for kind in staged:
+            if kind not in outcomes:
+                outcomes[kind] = "failed"
+                smoke[kind] = {"ok": False, "error": "Совместная загрузка моделей отменена."}
         return {"outcomes": outcomes, "smoke": smoke, "info": self.execute({"op": "info"})}
 
     @torch.inference_mode()
@@ -547,6 +936,15 @@ class Inference:
             return self.reload(request["kinds"], request.get("candidate"), request.get("offline", False))
         if operation == "predict_arena_init":
             return self.predict_arena_init(request)
+        if operation == "neighbors":
+            return self.neighbors(request)
+        if operation == "compare_models":
+            return self.compare_models(request)
+        if operation in ("semantic_search", "taste_vocabulary"):
+            return self.semantic(request)
+        if operation == "predict_import":
+            operation = "predict"
+            request = {**request, "kind": "import"}
         model = self.models[request.get("kind", "xy")]
         if model is None:
             raise ValueError("Чекпойнт модели отсутствует.")

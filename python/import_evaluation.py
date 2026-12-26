@@ -15,7 +15,7 @@ import torch
 
 from import_model import (
     RATINGS, RatingImportHead, gallery_images, import_inputs, import_scores,
-    is_regression_checkpoint, load_import_regressor, ranking_metrics, validation_metrics,
+    is_regression_checkpoint, load_import_regressor, validation_metrics,
 )
 from train import TRAINING_PHASH_MAX_BITS
 
@@ -70,6 +70,26 @@ def sample_import(args, saved, source, revision):
                 writer.writerow((row.image_id, row.md5, row.sha256, "", preview, source.url, revision, sampled_at))
         os.link(staged, args.report)
     print(f"Зафиксировано {len(selected)} из {len(pool)} новых входящих · {args.report}", flush=True)
+
+
+def ranking_metrics(scores, targets, budgets=(50, 100)):
+    """Expected hits when a review budget splits a group of tied predictions."""
+    ordered = scores.sort(descending=True).values
+    positives = int(targets.sum())
+    result = {}
+    for k in budgets:
+        reviewed = min(k, len(targets))
+        if reviewed <= 0:
+            raise ValueError("Для расчёта точности нужна положительная квота и непустая выборка.")
+        boundary = ordered[reviewed - 1]
+        above = scores > boundary
+        tied = scores == boundary
+        remaining = reviewed - int(above.sum())
+        hits = float(targets[above].sum()) + remaining * float(targets[tied].double().mean())
+        result[str(k)] = {
+            "reviewed": reviewed, "precision": hits / reviewed, "recall": hits / positives if positives else None,
+        }
+    return result
 
 
 def _signed_score_metrics(scores, targets, threshold):
@@ -152,6 +172,9 @@ def evaluate_import(args, encoder, saved, source, revision):
     if "no_rating_model" in saved:
         no_rating = load_import_regressor({**saved, "model": saved["no_rating_model"], "image_rating": None}, encoder)
         scores["without_rating"] = import_scores(no_rating, inputs, encoder.device, torch.full_like(ratings, len(RATINGS) - 1))
+    for mode, values in scores.items():
+        if not torch.isfinite(values).all():
+            raise ValueError(f"{mode}: прогнозы импорта должны быть конечными.")
     threshold = saved["threshold"]
     metrics = _signed_score_metrics if is_regression_checkpoint(saved) else validation_metrics
     result = {
@@ -170,7 +193,7 @@ def evaluate_import(args, encoder, saved, source, revision):
             for mode, values in scores.items()
         },
     }
-    encoded = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
+    encoded = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
     args.report.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.report.parent) as work:
         staged = Path(work) / "evaluation.json"

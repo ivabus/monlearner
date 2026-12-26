@@ -11,11 +11,19 @@ export interface Image {
   aliases?: string[];
   is_inbox: boolean;
   ingested_at?: string;
+  recommended?: string | null;
   tags: Tag[];
   source?: string;
   url?: string;
   original_source?: string;
   sources?: { site: string; url: string; post_id: string; original?: string }[];
+}
+
+export function matchesRating(image: Image, rating: string) {
+  if (rating === "all") return true;
+  const ratings = image.tags.filter((tag) => tag.category === "rating");
+  if (rating === "unrated") return ratings.length === 0;
+  return ratings.length > 0 && ratings.every((tag) => tag.name === rating);
 }
 
 export interface Score {
@@ -24,8 +32,56 @@ export interface Score {
   sha256?: string;
   revision?: string;
   import_score?: number;
+  import_std?: number;
+  recommendation?: RankedRecommendation;
   import_threshold?: number;
   import_band?: [number, number];
+}
+
+const savedRecommendations = {
+  recommended: "true",
+  uncertain: "maybe",
+  rejected: "false",
+} as const;
+const savedValues = new Set<string>(Object.values(savedRecommendations));
+
+export function hasSavedRecommendation(image: Image) {
+  return savedValues.has(image.recommended ?? "");
+}
+
+type RankedRecommendation = keyof typeof savedRecommendations;
+type Recommendation = RankedRecommendation | "unavailable" | "all";
+
+export function recommendationStatus(
+  score?: Score,
+): Exclude<Recommendation, "all"> {
+  if (score?.recommendation) return score.recommendation;
+  if (score?.import_score == null || score.import_threshold == null) {
+    return "unavailable";
+  }
+  const {
+    import_score: value,
+    import_threshold: threshold,
+    import_band: band,
+  } = score;
+  if (band && value >= band[0] && value <= band[1]) return "uncertain";
+  return value >= threshold ? "recommended" : "rejected";
+}
+
+export function compareScores(a: { score?: Score }, b: { score?: Score }) {
+  const left = a.score?.import_score ?? -Infinity;
+  const right = b.score?.import_score ?? -Infinity;
+  return left === right ? 0 : right - left;
+}
+
+export function formatImportScore(score: Score) {
+  const format = (value: number) =>
+    value.toLocaleString("ru-RU", { maximumFractionDigits: 2 });
+  const std = score.import_std;
+  const spread = typeof std === "number" && Number.isFinite(std) && std >= 0
+    ? ` ±${format(std)}`
+    : "";
+  return format(score.import_score!) + spread;
 }
 
 export type Decision =
@@ -55,7 +111,11 @@ const IMPORT_METADATA = [
 export class Monbooru {
   private verifiedTransfer?: { supported: boolean; until: number };
 
-  constructor(private url: string, private token: string) {}
+  constructor(
+    private url: string,
+    private token: string,
+    private fetcher = fetch,
+  ) {}
 
   private async request(
     path: string,
@@ -65,7 +125,7 @@ export class Monbooru {
     const headers = new Headers(init.headers);
     headers.set("Authorization", `Bearer ${this.token}`);
     headers.set("X-Monbooru-Gallery", gallery);
-    const response = await fetch(endpoint(this.url, `api/v1/${path}`), {
+    const response = await this.fetcher(endpoint(this.url, `api/v1/${path}`), {
       ...init,
       headers,
       redirect: "error",
@@ -96,25 +156,28 @@ export class Monbooru {
     q: string,
     limit: number,
     gallery = "streaming",
-    sort = "id",
   ) {
     const params = new URLSearchParams({
       q,
       limit: String(limit),
-      sort,
+      sort: "id",
       order: "desc",
     });
     const response = await this.request(`images/search?${params}`, gallery);
     return ((await response.json()) as { results: Image[] }).results;
   }
 
-  private inboxFilters(rating: string) {
+  private inboxFilters(rating: string, unavailableOnly = false) {
     return [
       "inbox:true",
       IMAGE_QUERY,
       "-meta:import",
       "-meta:no_import",
       "-meta:train_import",
+      // ID-sorted search can omit the saved recommendation from its response.
+      ...(unavailableOnly
+        ? [...savedValues].map((v) => `-recommended:${v}`)
+        : []),
       rating === "all"
         ? ""
         : rating === "unrated"
@@ -123,22 +186,61 @@ export class Monbooru {
     ];
   }
 
-  inbox(rating: string, limit: number, before?: number) {
-    const terms = this.inboxFilters(rating);
+  inbox(
+    rating: string,
+    limit: number,
+    before?: number,
+    unavailableOnly = false,
+  ) {
+    const terms = this.inboxFilters(rating, unavailableOnly);
     if (before !== undefined) terms.push(`id:<${before}`);
     return this.search(terms.filter(Boolean).join(" "), limit);
   }
 
-  randomInbox(rating: string, excluded: Set<number>, indexedOnly: boolean) {
-    const terms = this.inboxFilters(rating);
-    if (indexedOnly) terms.push("recommended:false");
-    for (const id of excluded) terms.push(`-id:${id}`);
-    return this.search(
-      terms.filter(Boolean).join(" "),
-      indexedOnly ? 8 : 24,
-      "streaming",
-      "random",
-    );
+  async rankedInbox(
+    rating: string,
+    recommendation: RankedRecommendation,
+    limit: number,
+    after?: ImportCursor,
+  ) {
+    const category = savedRecommendations[recommendation];
+    const terms = [...this.inboxFilters(rating), `recommended:${category}`];
+    const params = new URLSearchParams({
+      q: terms.filter(Boolean).join(" "),
+      sort: "import_score",
+      order: "desc",
+      limit: String(limit),
+      include_total: "false",
+    });
+    if (after) {
+      params.set("after_import_score", `${after.import_score}~${after.id}`);
+    }
+    let response: Response;
+    try {
+      response = await this.request(`images/search?${params}`);
+    } catch (error) {
+      if (error instanceof HttpError && [400, 501].includes(error.status)) {
+        return;
+      }
+      throw error;
+    }
+    const { results } = await response.json() as {
+      results: (Image & ImportCursor & { recommended: string })[];
+    };
+    // Older servers can silently ignore the sort or cursor.
+    let previous = after;
+    for (const row of results) {
+      if (
+        row.recommended !== category || !Number.isFinite(row.import_score) ||
+        Math.abs(row.import_score) > 10 || (previous &&
+          (row.import_score > previous.import_score ||
+            (row.import_score === previous.import_score &&
+              row.id >= previous.id)))
+      ) return;
+      previous = row;
+    }
+    if (!after && !results.length) return;
+    return results;
   }
 
   async relatedIds(id: number): Promise<number[]> {
@@ -166,9 +268,9 @@ export class Monbooru {
     ];
   }
 
-  relatedInbox(rating: string, ids: number[]) {
+  relatedInbox(rating: string, ids: number[], unavailableOnly = false) {
     const query = [
-      ...this.inboxFilters(rating),
+      ...this.inboxFilters(rating, unavailableOnly),
       `( ${ids.map((id) => `id:${id}`).join(" OR ")} )`,
     ];
     return this.search(query.filter(Boolean).join(" "), ids.length);
@@ -312,17 +414,15 @@ export class Monbooru {
     return IMPORT_METADATA.filter((tag) => present.has(tag));
   }
 
-  private async copy(image: Image, train: boolean): Promise<Image> {
+  private async copy(image: Image): Promise<Image> {
     if (!/^[a-f0-9]{64}$/.test(image.sha256)) {
       throw new Error("Некорректный SHA-256");
     }
-    const carry = this.carriedMetadata(image);
     const [existing] = await this.search(`hash:${image.sha256}`, 1, "default");
     if (existing) {
       if (existing.sha256 !== image.sha256) {
         throw new Error("Monbooru вернул другой файл");
       }
-      await this.setLabel(existing, true, train, "default", true, carry);
       return existing;
     }
     if (
@@ -334,7 +434,7 @@ export class Monbooru {
       for (;;) {
         try {
           const response = await this.request(
-            `images/${image.id}/transfer-copy`,
+            `images/${image.id}/transfer-copy?gallery=streaming`,
             "streaming",
             {
               method: "POST",
@@ -359,7 +459,6 @@ export class Monbooru {
       if (saved.sha256 !== image.sha256 || saved.md5 !== image.md5) {
         throw new Error("Monbooru не подтвердил копию в default");
       }
-      await this.setLabel(saved, true, train, "default", true, carry);
       return saved;
     }
     const original = await this.request(`images/${image.id}/file`);
@@ -370,12 +469,9 @@ export class Monbooru {
     if (digest !== image.sha256) throw new Error("Оригинал изменился");
     const tagSet = new Set(
       image.tags.filter(({ category, name }) =>
-        category !== "meta" || name !== "no_import"
+        category !== "meta" || (name !== "no_import" && name !== "import")
       ).map(({ category, name }) => category ? `${category}:${name}` : name),
     );
-    tagSet.add("meta:streaming");
-    tagSet.add("meta:import");
-    if (train) tagSet.add("meta:train");
     const form = new FormData();
     form.set(
       "file",
@@ -399,17 +495,9 @@ export class Monbooru {
     });
     const result = await response.json() as { image?: Image } & Partial<Image>;
     const copy = (result.image ?? result) as Image;
-    const applied = new Set(
-      (copy.tags ?? []).map(({ category, name }) =>
-        category ? `${category}:${name}` : name
-      ),
-    );
-    if (
-      copy.sha256 !== image.sha256 || !applied.has("meta:streaming") ||
-      !applied.has("meta:import") ||
-      carry.some((tag) => !applied.has(tag)) ||
-      (train && !applied.has("meta:train"))
-    ) throw new Error("Monbooru не подтвердил копию в default");
+    if (copy.sha256 !== image.sha256) {
+      throw new Error("Monbooru не подтвердил копию в default");
+    }
     return copy;
   }
 
@@ -426,7 +514,12 @@ export class Monbooru {
         `images/${copy.id}/verify-file?${params}`,
         "default",
       );
-      await response.body?.cancel();
+      const proof = await response.json();
+      if (
+        proof.verified !== true || proof.gallery !== "default" ||
+        proof.id !== String(copy.id) || proof.md5 !== expected.md5 ||
+        proof.sha256 !== expected.sha256
+      ) throw new Error("Не удалось проверить копию в default");
       return;
     }
     const response = await this.request(`images/${copy.id}/file`, "default");
@@ -438,60 +531,89 @@ export class Monbooru {
     }
   }
 
+  private async guardedDelete(
+    image: Image,
+    protectedTag: "import" | "no_import",
+    protectedNames: string[],
+  ) {
+    try {
+      const removed = await this.request(
+        `images/${image.id}/guarded`,
+        "streaming",
+        {
+          method: "DELETE",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            sha256: image.sha256,
+            tag_category: "meta",
+            tag_name: protectedTag,
+            protected_tag_names: protectedNames,
+          }),
+        },
+      );
+      if (removed.status === 200) {
+        const result = await removed.json();
+        if (Number(result.kept_changed_files) > 0) return false;
+      } else {
+        await removed.body?.cancel();
+        if (removed.status !== 204) {
+          throw new Error("Monbooru не подтвердил удаление");
+        }
+      }
+      return true;
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 412) return false;
+      if (error instanceof HttpError && error.status === 404) {
+        // A server without the guarded route can also return 404.
+        try {
+          await this.image(image.id);
+          return false;
+        } catch (checkError) {
+          if (checkError instanceof HttpError && checkError.status === 404) {
+            return true;
+          }
+          throw checkError;
+        }
+      }
+      throw error;
+    }
+  }
+
+  private checkSeparateFiles(image: Image, copies: Image[]) {
+    const paths = new Set([image.canonical_path, ...image.aliases ?? []]);
+    if (
+      copies.some((copy) =>
+        [copy.canonical_path, ...copy.aliases ?? []].some((path) =>
+          paths.has(path)
+        )
+      )
+    ) throw new HttpError(409, "Оригинал используется обеими галереями");
+  }
+
   async decide(expected: Image, decision: Decision) {
     const image = await this.image(expected.id);
     if (!image.is_inbox || image.sha256 !== expected.sha256) return false;
     if (decision === "remove") {
-      const paths = new Set([image.canonical_path, ...image.aliases ?? []]);
       const copies = await this.search(`hash:${image.sha256}`, 8, "default");
-      if (
-        copies.some((copy) =>
-          [copy.canonical_path, ...copy.aliases ?? []].some((path) =>
-            paths.has(path)
-          )
-        )
-      ) throw new HttpError(409, "Оригинал используется обеими галереями");
-      try {
-        const removed = await this.request(
-          `images/${image.id}/guarded`,
-          "streaming",
-          {
-            method: "DELETE",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              sha256: image.sha256,
-              protected_tag_names: ["import"],
-            }),
-          },
-        );
-        await removed.body?.cancel();
-        return true;
-      } catch (error) {
-        if (error instanceof HttpError && error.status === 412) return false;
-        throw error;
-      }
+      this.checkSeparateFiles(image, copies);
+      return await this.guardedDelete(image, "import", [
+        "no_import",
+        "train_import",
+        "validation",
+      ]);
     }
     const importing = decision === "import" || decision === "import_train";
     const train = decision.endsWith("_train");
     if (importing) {
-      await this.setLabel(image, true, train, "streaming");
-      const copy = await this.copy(image, train);
+      const copy = await this.copy(image);
+      this.checkSeparateFiles(image, [copy]);
       await this.verifyDefaultCopy(copy, image);
-      try {
-        const removed = await this.request(
-          `images/${image.id}/guarded`,
-          "streaming",
-          {
-            method: "DELETE",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ sha256: image.sha256, sha256_only: true }),
-          },
-        );
-        await removed.body?.cancel();
-      } catch (error) {
-        if (!(error instanceof HttpError && error.status === 404)) throw error;
-      }
-      return true;
+      const carried = this.carriedMetadata(image);
+      await this.setLabel(copy, true, train, "default", true, carried);
+      // Block training tags added after the snapshot used for the copy.
+      const uncarried = IMPORT_METADATA.filter((tag) => !carried.includes(tag))
+        .map((tag) => tag.slice("meta:".length));
+      return await this.guardedDelete(image, "no_import", uncarried);
     }
     await this.setLabel(image, false, train, "streaming");
     const [existing] = await this.search(`hash:${image.sha256}`, 1, "default");
@@ -508,6 +630,22 @@ export class Monbooru {
   }
 }
 
+export class RevisionChanged extends Error {
+  constructor() {
+    super("Версия Rust-оценщика изменилась во время разбора");
+  }
+}
+
+export class ScoreRevision {
+  constructor(public value?: string) {}
+
+  pin(revision?: string) {
+    if (typeof revision !== "string" || !revision) return;
+    if (this.value && this.value !== revision) throw new RevisionChanged();
+    this.value = revision;
+  }
+}
+
 export class Scorer {
   revision?: string;
 
@@ -517,21 +655,12 @@ export class Scorer {
     private request = fetch,
   ) {}
 
-  async scores(images: Image[]) {
-    const pending = images.flatMap(({ md5, sha256 }, index) =>
-      md5 && /^[a-f0-9]{32}$/.test(md5) && /^[a-f0-9]{64}$/.test(sha256)
-        ? [{ index, md5, sha256 }]
-        : []
-    );
-    const scores: (Score | undefined)[] = images.map(() => undefined);
-    if (!pending.length) return scores;
-    const response = await this.request(endpoint(this.url, "score-batch"), {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${this.token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(pending.map(({ md5, sha256 }) => ({ md5, sha256 }))),
+  private async fetchResponse(path: string, init: RequestInit = {}) {
+    const headers = new Headers(init.headers);
+    headers.set("Authorization", `Bearer ${this.token}`);
+    const response = await this.request(endpoint(this.url, path), {
+      ...init,
+      headers,
       redirect: "error",
       signal: AbortSignal.timeout(10_000),
     });
@@ -539,6 +668,32 @@ export class Scorer {
       await response.body?.cancel();
       throw new HttpError(response.status, "Rust-оценщик");
     }
+    return response;
+  }
+
+  async checkRevision(scan: ScoreRevision) {
+    const response = await this.fetchResponse("health");
+    const { revision } = await response.json();
+    if (typeof revision !== "string" || !revision) {
+      throw new Error("Некорректный ответ Rust-оценщика");
+    }
+    this.revision = revision;
+    scan.pin(revision);
+  }
+
+  async scores(images: Image[], scan?: ScoreRevision) {
+    const pending = images.flatMap(({ md5, sha256 }, index) =>
+      md5 && /^[a-f0-9]{32}$/.test(md5) && /^[a-f0-9]{64}$/.test(sha256)
+        ? [{ index, md5, sha256 }]
+        : []
+    );
+    const scores: (Score | undefined)[] = images.map(() => undefined);
+    if (!pending.length) return scores;
+    const response = await this.fetchResponse("score-batch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(pending.map(({ md5, sha256 }) => ({ md5, sha256 }))),
+    });
     const { revision, results } = (await response.json()) as {
       revision?: string;
       results: (Score & { cache_miss?: boolean })[];
@@ -546,15 +701,165 @@ export class Scorer {
     if (!Array.isArray(results) || results.length !== pending.length) {
       throw new Error("Некорректный ответ Rust-оценщика");
     }
-    if (typeof revision === "string" && revision) this.revision = revision;
+    const batch = new ScoreRevision();
+    batch.pin(revision);
+    for (const score of results) batch.pin(score?.revision);
+    if (batch.value) this.revision = batch.value;
+    scan?.pin(batch.value);
     pending.forEach(({ index, sha256 }, position) => {
       const score = results[position];
       if (score?.sha256 === sha256 && !score.cache_miss) {
-        scores[index] = revision && !score.revision
-          ? { ...score, revision }
-          : score;
+        scores[index] = { ...score, revision: batch.value };
       }
     });
     return scores;
+  }
+}
+
+interface ImportCursor {
+  id: number;
+  import_score: number;
+}
+
+export interface RankedImage {
+  id: number;
+  sha256: string;
+  score?: Score;
+}
+
+export class RankedFeed {
+  private revision = new ScoreRevision();
+  private entries: RankedImage[] = [];
+  private index = 0;
+  private after?: ImportCursor;
+  private done = false;
+  private seen = new Set<number>();
+
+  constructor(
+    private gallery: Monbooru,
+    private scorer: Scorer | undefined,
+    private rating: string,
+    private recommendation: Recommendation,
+    private expiring?: (revision: ScoreRevision) => Promise<RankedImage[]>,
+  ) {}
+
+  private async scan() {
+    if (!this.scorer && this.recommendation !== "unavailable") return [];
+    const limit = 64;
+    let before: number | undefined;
+    const ranked: RankedImage[] = [];
+    while (true) {
+      const images = await this.gallery.inbox(
+        this.rating,
+        limit,
+        before,
+        !this.scorer,
+      );
+      if (!images.length) break;
+      const scores = await this.scorer?.scores(images, this.revision);
+      for (const [index, image] of images.entries()) {
+        if (!this.scorer && hasSavedRecommendation(image)) continue;
+        const { id, sha256 } = image;
+        const score = scores?.[index];
+        if (recommendationStatus(score) === this.recommendation) {
+          ranked.push({ id, sha256, score });
+        }
+      }
+      if (images.length < limit) break;
+      before = images.at(-1)!.id;
+    }
+    return ranked.sort((a, b) => compareScores(a, b) || b.id - a.id);
+  }
+
+  private async load() {
+    const recommendation = this.recommendation;
+    if (
+      !this.expiring && recommendation !== "all" &&
+      recommendation !== "unavailable"
+    ) {
+      const limit = 16;
+      const page = await this.gallery.rankedInbox(
+        this.rating,
+        recommendation,
+        limit,
+        this.after,
+      );
+      if (page) {
+        if (!page.length && this.after) {
+          await this.scorer?.checkRevision(this.revision);
+          this.entries = [];
+          this.done = true;
+          return;
+        }
+        // Keep the saved score and category together. Only enrich a matching prediction.
+        const scores = await this.scorer?.scores(page, this.revision).catch(
+          (error) => {
+            if (error instanceof RevisionChanged) throw error;
+            return undefined;
+          },
+        );
+        this.entries = page.map(({ id, sha256, import_score }, index) => {
+          const live = scores?.[index];
+          const score = live?.import_score === import_score
+            ? live
+            : { import_score };
+          return { id, sha256, score: { ...score, recommendation } };
+        });
+        const last = page.at(-1);
+        if (last) this.after = { id: last.id, import_score: last.import_score };
+        this.done = page.length < limit;
+        return;
+      }
+    }
+    this.entries = await (this.expiring?.(this.revision) ?? this.scan());
+    this.done = true;
+  }
+
+  private reset() {
+    this.revision = new ScoreRevision();
+    this.entries = [];
+    this.index = 0;
+    this.after = undefined;
+    this.done = false;
+  }
+
+  async next() {
+    let restarted = false;
+    while (true) {
+      try {
+        // A different session may have observed a reload since the last card.
+        if (this.revision.value) this.revision.pin(this.scorer?.revision);
+        if (this.index >= this.entries.length) {
+          if (this.done) return;
+          await this.load();
+          this.index = 0;
+          continue;
+        }
+      } catch (error) {
+        if (!(error instanceof RevisionChanged)) throw error;
+        this.reset();
+        if (restarted) throw error;
+        restarted = true;
+        continue;
+      }
+      const entry = this.entries[this.index];
+      if (this.seen.has(entry.id)) {
+        this.index++;
+        continue;
+      }
+      const image = await this.gallery.image(entry.id).catch((error) => {
+        if (!(error instanceof HttpError && error.status === 404)) throw error;
+        return undefined;
+      });
+      this.index++;
+      if (
+        image?.sha256 !== entry.sha256 || !image.is_inbox ||
+        !matchesRating(image, this.rating) ||
+        (!this.scorer && this.recommendation === "unavailable" &&
+          hasSavedRecommendation(image))
+      ) continue;
+      this.seen.add(entry.id);
+      return { image, score: entry.score };
+    }
   }
 }

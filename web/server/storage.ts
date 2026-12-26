@@ -115,11 +115,25 @@ export function ratingTime(value: string) {
   return Number.isFinite(stamp) ? stamp : -Infinity;
 }
 
-function latestByMD5(ratings: Iterable<Rating>) {
+function latestByMD5(ratings: Rating[], aliases = new Map<string, Rating[]>()) {
   const newest = new Map<string, Rating>();
   for (const row of ratings) {
     const previous = newest.get(row.md5);
     if (!previous || ratingTime(row.timestamp) >= ratingTime(previous.timestamp)) newest.set(row.md5, row);
+  }
+  if (newest.size !== ratings.length) {
+    for (const row of ratings) {
+      if (newest.get(row.md5) === row) continue;
+      const group = aliases.get(row.md5) ?? [];
+      group.push(row);
+      aliases.set(row.md5, group);
+    }
+    for (const [md5, group] of aliases) {
+      const latest = newest.get(md5)!;
+      if (latest.phash) continue;
+      const previous = group.findLast(row => row.phash && PHASH.test(row.phash));
+      if (previous) newest.set(md5, { ...latest, phash: previous.phash });
+    }
   }
   return new Map([...newest.values()].map((row) => [key(row), row]));
 }
@@ -131,7 +145,12 @@ export class Ratings {
   private readonly journalPath: string;
   config: SourceConfig;
   private currentFormat = false;
-  private cached?: { version: string; rows: Map<string, Rating>; byMd5: Map<string, Rating> };
+  private cached?: {
+    version: string;
+    rows: Map<string, Rating>;
+    byMd5: Map<string, Rating>;
+    aliases: Map<string, Rating[]>;
+  };
 
   private version(path: string) {
     const s = statSync(path, { bigint: true, throwIfNoEntry: false });
@@ -203,15 +222,30 @@ export class Ratings {
     return this.cached?.version;
   }
 
+  // Keep the discarded CSV rows from the same read as the visible ratings.
+  get snapshotAliases() {
+    return this.cached ? structuredClone(this.cached.aliases) : new Map<string, Rating[]>();
+  }
+
   private snapshot() {
     const version = this.version(this.csvPath);
     if (this.cached?.version === version) return this.cached;
-    const rows = this.parse();
-    return this.cached = { version, rows, byMd5: new Map([...rows.values()].map((row) => [row.md5, row])) };
+    const aliases = new Map<string, Rating[]>();
+    const rows = this.parse(aliases);
+    const byMd5 = new Map([...rows.values()].map((row) => [row.md5, row]));
+    return this.cached = { version, rows, aliases, byMd5 };
   }
 
   read(): Map<string, Rating> {
     return new Map([...this.snapshot().rows].map(([id, row]) => [id, { ...row }]));
+  }
+
+  get size() {
+    return this.snapshot().rows.size;
+  }
+
+  md5s() {
+    return this.snapshot().byMd5.keys();
   }
 
   getByMd5(md5: string) {
@@ -241,11 +275,23 @@ export class Ratings {
     return result;
   }
 
+  // Similar-pair edits and undo must account for every physical row, including
+  // repeated IDs, without compacting unrelated groups in an imported CSV.
+  updateWithAliases<T>(edit: (ratings: Map<string, Rating>, aliases: Map<string, Rating[]>) => T) {
+    using _lock = this.lock();
+    const ratings = this.read();
+    const aliases = this.snapshotAliases;
+    const result = edit(ratings, aliases);
+    if (result instanceof Promise) throw new TypeError("Ratings.updateWithAliases requires a synchronous edit");
+    if (result !== false) this.writeRows(ratings.values(), aliases);
+    return result;
+  }
+
   saveOne(row: Rating, expectedTimestamp?: string) {
     using _lock = this.lock();
     const snap = this.snapshot();
     const previous = snap.byMd5.get(row.md5);
-    if (expectedTimestamp !== undefined && previous?.timestamp !== expectedTimestamp) {
+    if (expectedTimestamp !== undefined && previous?.timestamp.trim() !== expectedTimestamp.trim()) {
       throw new HttpError(409, "Оценка уже изменилась. Загрузите картинку заново.");
     }
     if (!row.phash && previous?.phash) row = { ...row, phash: previous.phash };
@@ -286,7 +332,7 @@ export class Ratings {
     return rows.size;
   }
 
-  private parse(): Map<string, Rating> {
+  private parse(aliases: Map<string, Rating[]>): Map<string, Rating> {
     const ratings: Rating[] = [];
     if (!exists(this.csvPath)) return new Map();
     const text = Deno.readTextFileSync(this.csvPath).replace(/^\uFEFF/, "");
@@ -314,17 +360,26 @@ export class Ratings {
         throw new HttpError(500, `Некорректная строка ${i + 2} в ratings.csv.`);
       }
     }
-    const latest = latestByMD5(ratings);
+    const latest = latestByMD5(ratings, aliases);
     this.currentFormat &&= latest.size === ratings.length;
     return latest;
   }
 
-  private write(ratings: Map<string, Rating>) {
-    const latest = latestByMD5(ratings.values());
-    const lines = [...latest.values()].map((
-      { image_id, md5, x, y, timestamp, phash },
-    ) => csvRow([image_id, md5, x, y, timestamp, phash]));
+  private writeRows(rows: Iterable<Rating>, aliases?: Map<string, Rating[]>) {
+    const line = ({ image_id, md5, x, y, timestamp, phash }: Rating) =>
+      csvRow([image_id, md5, x, y, timestamp, phash]);
+    const lines = [];
+    for (const row of rows) {
+      // The visible rating wins timestamp ties by appearing last.
+      for (const alias of aliases?.get(row.md5) ?? []) lines.push(line(alias));
+      lines.push(line(row));
+    }
     overwrite(this.csvPath, [COLUMNS, ...lines, ""].join("\r\n"));
+  }
+
+  private write(ratings: Map<string, Rating>) {
+    const latest = latestByMD5([...ratings.values()]);
+    this.writeRows(latest.values());
     ratings.clear();
     for (const [id, rating] of latest) ratings.set(id, rating);
   }
@@ -432,8 +487,26 @@ interface AuditItem extends Rating {
   position: number;
 }
 
+export interface AuditIdentity {
+  source: string;
+  position: number;
+  md5: string;
+  original_timestamp: string;
+}
+
 export class ImportReviews {
   private db: DatabaseSync;
+  private readonly statements = new Map<string, ReturnType<DatabaseSync["prepare"]>>();
+
+  // Only cache fixed SQL. Variable-length IN lists must not grow this map.
+  private statement(sql: string) {
+    let statement = this.statements.get(sql);
+    if (!statement) {
+      statement = this.db.prepare(sql);
+      this.statements.set(sql, statement);
+    }
+    return statement;
+  }
 
   constructor(path: string) {
     Deno.mkdirSync(dirname(path), { recursive: true });
@@ -466,6 +539,10 @@ export class ImportReviews {
           ON import_operations(source, md5) WHERE status = 'pending';
         CREATE INDEX IF NOT EXISTS saved_import_hashes
           ON import_operations(source, md5) WHERE status = 'saved';
+        CREATE INDEX IF NOT EXISTS saved_by_source
+          ON import_operations(source) WHERE status = 'saved';
+        CREATE INDEX IF NOT EXISTS unsaved_by_source
+          ON import_operations(source) WHERE status != 'saved';
         CREATE TABLE IF NOT EXISTS import_review_events (
           id INTEGER PRIMARY KEY, at TEXT NOT NULL, visit_id TEXT, event TEXT NOT NULL, details TEXT NOT NULL,
           client_sequence INTEGER, client_at TEXT, UNIQUE(visit_id, client_sequence)
@@ -517,6 +594,7 @@ export class ImportReviews {
   }
 
   close() {
+    this.statements.clear();
     this.db.close();
   }
   reviews(report: string) {
@@ -550,7 +628,7 @@ export class ImportReviews {
   }
 
   operations(source: string): ImportOperation[] {
-    return this.db.prepare(`
+    return this.statement(`
       SELECT id, source, image_id, md5, decision, expected, report, step, status, error,
         CASE WHEN status='failed' AND step=-1 THEN (
           SELECT saved.decision FROM import_operations AS saved
@@ -559,9 +637,12 @@ export class ImportReviews {
             AND saved.status='saved' AND saved.rowid<operation.rowid
           ORDER BY saved.rowid DESC LIMIT 1
         ) END AS previous_decision
-      FROM import_operations AS operation WHERE source=? AND (
-        status!='saved' OR rowid IN (
-          SELECT rowid FROM import_operations WHERE source=? AND status='saved' ORDER BY rowid DESC LIMIT 10
+      FROM import_operations AS operation WHERE rowid IN (
+        SELECT rowid FROM import_operations WHERE source=? AND status!='saved'
+        UNION ALL
+        SELECT saved_id FROM (
+          SELECT rowid AS saved_id FROM import_operations WHERE source=? AND status='saved'
+          ORDER BY rowid DESC LIMIT 10
         )
       ) ORDER BY rowid DESC
     `).all(source, source).map((row) =>
@@ -578,7 +659,7 @@ export class ImportReviews {
     details: object,
     client?: { sequence: number; at: string },
   ) {
-    this.db.prepare(`
+    this.statement(`
       INSERT INTO import_review_events(at,visit_id,event,details,client_sequence,client_at)
       VALUES(?,?,?,?,?,?) ON CONFLICT(visit_id,client_sequence) DO NOTHING
     `).run(
@@ -602,7 +683,7 @@ export class ImportReviews {
     return this.transaction(() => {
       const { id, source, image_id, md5, decision, report } = operation;
       const expected = JSON.stringify(operation.expected);
-      const inserted = this.db.prepare(`
+      const inserted = this.statement(`
         INSERT INTO import_operations(id,source,image_id,md5,decision,expected,report,visit_id)
         VALUES(?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING
       `).run(id, source, image_id, md5, decision, expected, report, visitId);
@@ -617,7 +698,7 @@ export class ImportReviews {
         });
         return true;
       }
-      const saved = this.db.prepare(
+      const saved = this.statement(
         "SELECT source,image_id,md5,decision,expected FROM import_operations WHERE id=?",
       ).get(id);
       return saved?.source === source && saved.image_id === image_id &&
@@ -627,7 +708,7 @@ export class ImportReviews {
 
   retry(source: string, id: string) {
     return this.transaction(() => {
-      const row = this.db.prepare(`
+      const row = this.statement(`
         UPDATE OR IGNORE import_operations SET status='pending',error=NULL
         WHERE source=? AND id=? AND status='failed' RETURNING visit_id,image_id,md5,decision
       `).get(source, id);
@@ -646,7 +727,7 @@ export class ImportReviews {
 
   claim(source: string, owner: string) {
     const now = Date.now();
-    const row = this.db.prepare(`
+    const row = this.statement(`
       UPDATE import_operations SET owner=?, lease_until=? WHERE rowid=(
         SELECT rowid FROM import_operations
         WHERE source=? AND status='pending' AND lease_until<=? ORDER BY rowid LIMIT 1
@@ -656,20 +737,20 @@ export class ImportReviews {
   }
 
   renew(id: string, owner: string) {
-    return this.db.prepare(
+    return this.statement(
       "UPDATE import_operations SET lease_until=? WHERE id=? AND owner=? AND status='pending'",
     ).run(Date.now() + 30_000, id, owner).changes === 1;
   }
 
   advanceOperation(id: string, owner: string, step: number) {
-    return this.db.prepare(
+    return this.statement(
       "UPDATE import_operations SET step=? WHERE id=? AND owner=? AND status='pending'",
     ).run(step, id, owner).changes === 1;
   }
 
   finishOperation(id: string, owner: string, error: string | null) {
     this.transaction(() => {
-      const row = this.db.prepare(`
+      const row = this.statement(`
         UPDATE import_operations SET status=?,error=?,owner=NULL,lease_until=0
         WHERE id=? AND owner=? RETURNING visit_id,image_id,md5,decision
       `).get(error === null ? "saved" : "failed", error, id, owner);
@@ -697,37 +778,52 @@ export class ImportReviews {
         INSERT INTO rating_audit(source,position,image_id,md5,x,y,timestamp,phash) VALUES(?,?,?,?,?,?,?,?)
       `);
       for (const [index, row] of rows.entries()) {
-        add.run(source, index + 1, row.image_id, row.md5, row.x, row.y, row.timestamp, row.phash ?? null);
+        add.run(source, index + 1, row.image_id, row.md5, row.x, row.y, row.timestamp.trim(), row.phash ?? null);
       }
     });
   }
 
   ratingAuditItems(source: string, after: number) {
-    return this.db.prepare(`
+    const items = this.db.prepare(`
       SELECT position,image_id,md5,x,y,timestamp,phash FROM rating_audit
       WHERE source=? AND position>? AND reviewed_at IS NULL ORDER BY position
     `).all(source, after) as unknown as AuditItem[];
+    return items.map(row => {
+      const timestamp = row.timestamp.trim();
+      return {
+        ...row,
+        timestamp,
+        audit_identity: { source, position: row.position, md5: row.md5, original_timestamp: timestamp },
+      };
+    });
   }
 
-  reviewRatingAudit(source: string, row: Rating, originalTimestamp: string) {
+  reviewRatingAudit(source: string, row: Rating, originalTimestamp: string, audit?: AuditIdentity) {
+    originalTimestamp = originalTimestamp.trim();
+    if (
+      audit && (audit.source !== source || audit.md5 !== row.md5 || audit.original_timestamp.trim() !== originalTimestamp)
+    ) return false;
     return this.transaction(() => {
-      const keys = [source, row.image_id, row.md5, originalTimestamp];
-      const change = this.db.prepare(`
-        UPDATE rating_audit SET repeat_x=?,repeat_y=?,reviewed_at=?
-        WHERE source=? AND image_id=? AND md5=? AND timestamp=? AND reviewed_at IS NULL
-      `).run(row.x, row.y, row.timestamp, ...keys);
-      if (change.changes) return true;
+      // Older samples may contain whitespace stripped by HTTP headers.
+      const where = `source=? AND ${audit ? "position" : "image_id"}=? AND md5=?`;
+      const keys = [source, audit ? audit.position : row.image_id, row.md5];
       const previous = this.db.prepare(`
-        SELECT repeat_x,repeat_y FROM rating_audit WHERE source=? AND image_id=? AND md5=? AND timestamp=?
+        SELECT timestamp,reviewed_at,repeat_x,repeat_y FROM rating_audit WHERE ${where}
       `).get(...keys);
-      return previous?.repeat_x === row.x && previous.repeat_y === row.y;
+      if (!previous || String(previous.timestamp).trim() !== originalTimestamp) return false;
+      if (previous.reviewed_at !== null) return previous.repeat_x === row.x && previous.repeat_y === row.y;
+      return this.db.prepare(`
+        UPDATE rating_audit SET repeat_x=?,repeat_y=?,reviewed_at=?
+        WHERE ${where} AND reviewed_at IS NULL
+      `).run(row.x, row.y, row.timestamp, ...keys).changes === 1;
     });
   }
 
   ratingAuditMetrics(source: string) {
     return this.db.prepare(`
       SELECT count(*) AS sampled, count(reviewed_at) AS reviewed,
-        avg(abs(x-repeat_x)) AS mae_x, avg(abs(y-repeat_y)) AS mae_y
+        avg(abs(x-repeat_x)) AS mae_x, avg(abs(y-repeat_y)) AS mae_y,
+        avg(repeat_x-x) AS drift_x, avg(repeat_y-y) AS drift_y
       FROM rating_audit WHERE source=?
     `).get(source);
   }

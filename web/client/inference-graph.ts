@@ -550,7 +550,7 @@ export function setupModelGraph(
   });
 
   viewport.addEventListener("keydown", event => {
-    if (!graph) return;
+    if (!graph || event.ctrlKey || event.metaKey || event.altKey) return;
     switch (event.key) {
       case "ArrowLeft": move(camera.x + 45, camera.y); break;
       case "ArrowRight": move(camera.x - 45, camera.y); break;

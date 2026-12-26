@@ -1,7 +1,7 @@
 import type { ImportDecisionResult, ImportOutlier, ImportReport, ImportTags, PredictionSource } from "./contracts.js";
 import { get, errorMessage } from "./dom.js";
 import { HttpError, json, request } from "./api.js";
-import { setActionLabel, setupModelReload } from "./ui.js";
+import { guardDraft, onSfwChange, setActionLabel, setupModelReload } from "./ui.js";
 
 const prediction = get("prediction", "select");
 const filter = get("filter", "select");
@@ -22,6 +22,13 @@ let selected: ImportOutlier | undefined;
 let previewRequest: AbortController | undefined;
 let previewUrl: string | null = null;
 let saving = false;
+const pendingLabels = new Set<string>();
+const notices = document.createElement("div");
+notices.className = "decision-notices";
+notices.setAttribute("aria-live", "polite");
+document.body.append(notices);
+guardDraft(() => saving || pendingLabels.size > 0);
+let writes = Promise.resolve();
 let reportRequest = 0;
 let currentTags: ImportTags | null = null;
 let previewReady = false;
@@ -125,7 +132,8 @@ async function loadTags(row: ImportOutlier, signal: AbortSignal) {
 }
 
 function filteredErrors() {
-  return (report?.sources[prediction.value as PredictionSource].errors ?? []).filter(row => !filter.value || String(row.predicted) === filter.value);
+  return (report?.sources[prediction.value as PredictionSource].errors ?? []).filter(row =>
+    !pendingLabels.has(decisionKey(row)) && (!filter.value || String(row.predicted) === filter.value));
 }
 
 function render(following?: ReadonlySet<string>) {
@@ -190,7 +198,6 @@ function render(following?: ReadonlySet<string>) {
 }
 
 async function reload() {
-  if (saving) return;
   const requestId = ++reportRequest;
   clearConfirmation();
   const status = get("status");
@@ -211,8 +218,8 @@ async function reload() {
     if (!report) get("placeholder").textContent = "Отчёт недоступен.";
   } finally {
     if (requestId === reportRequest) {
-      get("reload", "button").disabled = false;
-      prediction.disabled = filter.disabled = !report;
+      get("reload", "button").disabled = saving;
+      prediction.disabled = filter.disabled = saving || !report;
       renderDecision();
     }
   }
@@ -266,7 +273,7 @@ document.addEventListener("keydown", event => {
 decisions.addEventListener("keydown", event => {
   if (event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault();
 });
-decisions.addEventListener("click", async event => {
+decisions.addEventListener("click", event => {
   const button = event.target instanceof Element ? event.target.closest<HTMLButtonElement>("button[data-decision]") : null;
   if (!button || button.disabled || !selected || saving || get("reload", "button").disabled) return;
   const row = selected;
@@ -275,7 +282,8 @@ decisions.addEventListener("click", async event => {
   if (!tags || !decision) return;
   const training = decision.endsWith("_train");
   const importing = decision === "import" || decision === "import_train";
-  if (pendingDecision?.button !== button || pendingDecision.row !== row || pendingDecision.tags !== tags) {
+  if (row.gallery !== "default" &&
+      (pendingDecision?.button !== button || pendingDecision.row !== row || pendingDecision.tags !== tags)) {
     const action = importing ? "Одобрить импорт" : "Отклонить импорт";
     const effects = [];
     if (training && !tags.training) effects.push("Оригинал получит тег train для обучения модели X/Y.");
@@ -294,10 +302,43 @@ decisions.addEventListener("click", async event => {
   const before = filteredErrors();
   const index = before.indexOf(row);
   const following = new Set(before.slice(index + 1).map(decisionKey));
+  if (row.gallery === "default") {
+    const key = decisionKey(row);
+    pendingLabels.add(key);
+    const notice = document.createElement("div");
+    const undo = document.createElement("button");
+    undo.type = "button";
+    undo.textContent = "Отменить";
+    notice.append(`${name(row)} · ${button.textContent} · через 5 с`, undo);
+    notices.prepend(notice);
+    render(following);
+    // Delay the write so Undo also preserves the original training tag.
+    const timer = window.setTimeout(() => {
+      notice.textContent = `${name(row)} · Сохраняю решение…`;
+      writes = writes.then(() => saveDecision(row, tags, decision, undefined, notice));
+    }, 5000);
+    undo.addEventListener("click", () => {
+      clearTimeout(timer);
+      notice.remove();
+      pendingLabels.delete(key);
+      // Resolve the selection against the current, SFW-filtered report.
+      render(new Set([key]));
+    });
+  } else {
+    writes = writes.then(() => saveDecision(row, tags, decision, following));
+  }
+});
+
+async function saveDecision(row: ImportOutlier, tags: ImportTags, decision: string,
+    following?: ReadonlySet<string>, notice?: HTMLElement) {
+  const training = decision.endsWith("_train");
+  const importing = decision === "import" || decision === "import_train";
+  // An older report fetch must not replace the report returned by this write.
+  const requestId = ++reportRequest;
   saving = true;
   get("reload", "button").disabled = prediction.disabled = filter.disabled = true;
   renderDecision();
-  decisionStatus.textContent = "Сохраняю решение…";
+  if (!notice) decisionStatus.textContent = "Сохраняю решение…";
   let failure;
   try {
     const result = await json<ImportDecisionResult>(`/api/import-outliers/decision/${row.image_id}/${row.md5}`, {
@@ -307,7 +348,9 @@ decisions.addEventListener("click", async event => {
     });
     const outcome = importing ? "импорт одобрен" : "импорт отклонён";
     get("saved-status").textContent = `${name(row)} · ${outcome}${training ? " · тег train установлен" : ""}.`;
+    if (requestId !== reportRequest) return;
     if (result.report) {
+      pendingLabels.delete(decisionKey(row));
       report = result.report;
       render(following);
     } else {
@@ -318,17 +361,44 @@ decisions.addEventListener("click", async event => {
       ? "У токена недостаточно прав. Проверьте права на изменение тегов и запись в default в настройках monbooru."
       : `${errorMessage(error)} Проверьте текущие теги перед повтором.`;
   } finally {
+    pendingLabels.delete(decisionKey(row));
     saving = false;
-    get("reload", "button").disabled = prediction.disabled = filter.disabled = false;
-    renderDecision();
-    if (failure) {
-      select(selected);
-      decisionStatus.dataset.error = "true";
-      decisionStatus.textContent = failure;
+    if (notice) {
+      if (failure) {
+        notice.dataset.error = "true";
+        const dismiss = document.createElement("button");
+        dismiss.type = "button";
+        dismiss.textContent = "Скрыть";
+        dismiss.addEventListener("click", () => notice.remove());
+        notice.replaceChildren(`${name(row)} · ${failure}`, dismiss);
+      } else notice.remove();
+    }
+    if (requestId !== reportRequest || !report) {
+      // The SFW reload may have finished before the decision was committed.
+      if (failure) get("saved-status").textContent = failure;
+      void reload();
+    } else {
+      get("reload", "button").disabled = prediction.disabled = filter.disabled = false;
+      renderDecision();
+      if (failure && notice) render();
+      else if (failure) {
+        select(selected);
+        decisionStatus.dataset.error = "true";
+        decisionStatus.textContent = failure;
+      }
     }
   }
-});
+}
 get("import-retry-preview", "button").addEventListener("click", () => select(selected));
 get("reload", "button").addEventListener("click", reload);
-setupModelReload(reload);
+setupModelReload(() => { if (!saving) return reload(); });
+onSfwChange(() => {
+  report = undefined;
+  void select();
+  get("results").replaceChildren();
+  get("pagination").hidden = true;
+  get("report-info").textContent = "";
+  get("placeholder").textContent = "Загружаю отчёт…";
+  void reload();
+});
 reload();

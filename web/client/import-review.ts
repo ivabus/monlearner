@@ -1,9 +1,11 @@
 import { json, readJsonLines, request } from "./api.js";
-import type { ImportCategory, ImportMode, ImportReviewCard, ImportReviewPage, ImportTags } from "./contracts.js";
+import type { ExplainNeighbor, ExplainResult, ImportCategory, ImportMode, ImportReviewCard, ImportReviewPage, ImportTags } from "./contracts.js";
 import { errorMessage, get } from "./dom.js";
-import { annotationQueueSize, guardDraft, renderQueueProgress, setActionLabel } from "./ui.js";
+import { annotationQueueSize, guardDraft, isSfw, onSfwChange, renderQueueProgress, setActionLabel } from "./ui.js";
 
 const filter = get("review-filter", "form");
+const ratingFilter = get("review-rating", "select");
+let savedRatingFilter: string | null = null;
 const trainingOnly = get("review-train-import-only", "input");
 const sort = get("review-sort", "select");
 const order = get("review-order", "select");
@@ -19,7 +21,13 @@ const tagsHint = get("review-tags");
 const skip = get("review-skip", "button");
 const toArena = get("review-to-arena", "button");
 const arenaStatus = get("review-arena-status");
+const arenaFailures = get("review-arena-failures");
+const explain = get("review-explain", "details");
+const neighbors = get("review-neighbors");
+const explainStatus = get("review-explain-status");
+let explainRequest: AbortController | undefined;
 const arenaSubmissions = new Map<string, "pending" | "saved">();
+const arenaErrors = new Map<string, HTMLElement>();
 let arenaFeedbackTimer: number | undefined;
 const retry = get("review-retry", "button");
 const buttons = [...decisionControls.querySelectorAll<HTMLButtonElement>("[data-review-action]")];
@@ -77,18 +85,21 @@ interface Operation {
   status: "pending" | "failed" | "saved";
   error: string | null;
   conflict: boolean;
+  retryable?: boolean;
   saved_decision: string | null;
 }
 
 const operationsPath = "/api/import-review/operations";
 const operationLabels = new Map(buttons.map(button => [button.dataset.reviewAction!, button.textContent?.trim()]));
 let operations: Operation[] = [];
+const pendingLabels = new Set<string>();
 let submission: {
   id: string; row: ImportReviewCard; decision: string; expected: ImportTags;
   visitId: string; recommendation?: ImportCategory;
 } | undefined;
 let submitting = false;
-let operationRefresh = 0;
+let operationPoll: number | undefined;
+let operationRequest: Promise<void> | undefined;
 const operationKey = (operation: Operation) => operation.md5;
 const blocksCard = (operation: Operation) => !operation.conflict || !!operation.saved_decision;
 const decisionKey = (row: ImportReviewCard) => row.md5;
@@ -250,9 +261,71 @@ function prepare(card: Card, scope: Feed, background = false) {
 const percent = new Intl.NumberFormat('ru', { style: 'percent', maximumFractionDigits: 2 });
 const signedScore = new Intl.NumberFormat("ru", { minimumFractionDigits: 2, maximumFractionDigits: 2, signDisplay: "exceptZero" });
 type SavedCard = ImportReviewCard & { mode?: ImportMode; threshold?: number | null };
-type ReviewPrediction = { category: ImportCategory; mode?: ImportMode; score?: number; probability?: number; threshold?: number | null };
+type ReviewPrediction = {
+  category: ImportCategory; mode?: ImportMode; score?: number; probability?: number;
+  threshold?: number | null; std?: number; import_std?: number;
+};
+
+function renderNeighbors(title: string, rows: ExplainNeighbor[]) {
+  if (!rows.length) return;
+  const heading = document.createElement("strong");
+  heading.textContent = title;
+  const list = document.createElement("div");
+  list.className = "review-neighbors";
+  for (const row of [...rows].sort((a, b) => b.similarity - a.similarity).slice(0, 3)) {
+    const item = document.createElement("figure");
+    const image = new Image();
+    image.alt = row.image_id ? `#${row.image_id}` : row.md5.slice(0, 8);
+    const url = row.preview_url || (row.image_id && row.gallery
+      ? `/api/import-outliers/thumbnail/${row.image_id}/${row.md5}?gallery=${encodeURIComponent(row.gallery)}` : null);
+    if (url) {
+      image.src = url;
+      item.append(image);
+    }
+    const caption = document.createElement("figcaption");
+    caption.textContent = [percent.format(row.similarity), row.import_score == null ? "" : signedScore.format(row.import_score)]
+      .filter(Boolean).join(" · ");
+    item.append(caption);
+    list.append(item);
+  }
+  neighbors.append(heading, list);
+}
+
+explain.addEventListener("toggle", async () => {
+  explainRequest?.abort();
+  const card = current;
+  if (!explain.open || !card || neighbors.childElementCount) return;
+  const { md5, gallery, image_id } = card.row;
+  const controller = explainRequest = new AbortController();
+  explainStatus.dataset.error = "false";
+  explainStatus.textContent = "Ищу похожие изображения…";
+  try {
+    const params = new URLSearchParams({ gallery, image_id });
+    const response = await request(`/api/explain/${md5}?${params}`, { signal: controller.signal, cache: "no-store" });
+    const data: ExplainResult = await response.json();
+    if (controller.signal.aborted || current !== card || !explain.open) return;
+    if (data.md5 !== md5) throw new Error("Сервер вернул объяснение для другой карточки.");
+    if (data.import_std != null) {
+      card.row.import_std ??= data.import_std;
+      renderPrediction();
+    }
+    if (data.available) {
+      renderNeighbors("default", data.default_neighbors ?? data.neighbors.filter(row =>
+        row.label === 1 || (row.gallery === "default" && row.label !== 0)));
+      renderNeighbors("no_import", data.rejected_neighbors ?? data.neighbors.filter(row => row.label === 0));
+    }
+    explainStatus.textContent = neighbors.childElementCount ? "Сходство в % · оценка импорта при наличии"
+      : data.problem || "Нет похожих изображений.";
+  } catch (error) {
+    if (controller.signal.aborted || current !== card) return;
+    explainStatus.dataset.error = "true";
+    explainStatus.textContent = errorMessage(error);
+  }
+});
 
 function renderPrediction() {
+  const std = current?.row.import_std;
+  get("review-std").textContent = std == null ? "" : `±${std.toLocaleString("ru", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
   const output = get("review-prediction");
   const prediction = current?.row.recommendation;
   output.dataset.recommendation = prediction ?? "";
@@ -290,6 +363,7 @@ async function loadGalleryPredictions(scope: Feed, cards: Card[], gallery: Impor
         card.row.recommendation = prediction.category;
         card.mode = prediction.mode;
         card.score = prediction.score ?? prediction.probability;
+        card.row.import_std = prediction.import_std ?? prediction.std ?? card.row.import_std;
         card.threshold = prediction.threshold;
         card.pendingPrediction = false;
       }
@@ -407,6 +481,11 @@ function clearConfirmation(restoreFocus = false) {
 function display(card: Card | null) {
   if (current) discardPreview(current, feed);
   current = card;
+  explainRequest?.abort();
+  explain.open = false;
+  explain.hidden = !card;
+  neighbors.replaceChildren();
+  explainStatus.textContent = "";
   clearTimeout(arenaFeedbackTimer);
   arenaStatus.hidden = true;
   currentTags = null;
@@ -518,6 +597,18 @@ async function advance(note = "") {
   fillQueue(scope);
 }
 
+function syncSfwFilter(sfw: boolean) {
+  if (sfw) {
+    savedRatingFilter ??= ratingFilter.value;
+    ratingFilter.value = "general";
+  } else if (savedRatingFilter !== null) {
+    ratingFilter.value = savedRatingFilter;
+    savedRatingFilter = null;
+  }
+  ratingFilter.disabled = sfw;
+  ratingFilter.title = sfw ? "Зафиксировано глобальным режимом SFW" : "";
+}
+
 function start(reason: "open" | "reload" | "filter") {
   if (feed) {
     feed.abort.abort();
@@ -525,9 +616,12 @@ function start(reason: "open" | "reload" | "filter") {
   }
   order.disabled = sort.value === "random";
   const filters = new URLSearchParams(Array.from(new FormData(filter), ([key, value]) => [key, String(value)]));
+  // FormData omits the disabled rating select in SFW mode.
+  filters.set("rating", ratingFilter.value);
   if (!visit) openVisit(filters, "open");
   else activity("feed_changed", { ...filterDetails(filters), reason });
-  feed = { filters, abort: new AbortController(), queue: [], preparing: new Set(), previews: new Set(), decided: new Set(operations.filter(blocksCard).map(operationKey)), seen: new Set(), before: null, ended: false };
+  const decided = new Set([...pendingLabels, ...operations.filter(blocksCard).map(operationKey)]);
+  feed = { filters, abort: new AbortController(), queue: [], preparing: new Set(), previews: new Set(), decided, seen: new Set(), before: null, ended: false };
   history.replaceState(null, "", `?${filters}`);
   void advance();
 }
@@ -543,6 +637,8 @@ toArena.addEventListener("click", async () => {
   const { md5, image_id, gallery, sha256, phash, tags } = card.row;
   if (arenaSubmissions.has(md5)) return;
   const rating = tags?.find(tag => tag.category === "rating")?.name ?? "unknown";
+  arenaErrors.get(md5)?.remove();
+  arenaErrors.delete(md5);
   arenaSubmissions.set(md5, "pending");
   controls();
   clearTimeout(arenaFeedbackTimer);
@@ -562,11 +658,21 @@ toArena.addEventListener("click", async () => {
     }
   } catch (error) {
     arenaSubmissions.delete(md5);
-    if (current?.row.md5 === md5) {
-      arenaStatus.hidden = false;
-      arenaStatus.dataset.error = "true";
-      arenaStatus.textContent = errorMessage(error);
-    }
+    if (current?.row.md5 === md5) arenaStatus.hidden = true;
+    const notice = document.createElement("p");
+    notice.className = "status";
+    notice.dataset.error = "true";
+    notice.textContent = `${imageName(card.row)} · Не удалось добавить в Арену. ${errorMessage(error)} `;
+    const dismiss = document.createElement("button");
+    dismiss.type = "button";
+    dismiss.textContent = "Скрыть";
+    dismiss.addEventListener("click", () => {
+      notice.remove();
+      arenaErrors.delete(md5);
+    });
+    notice.append(dismiss);
+    arenaErrors.set(md5, notice);
+    arenaFailures.append(notice);
   } finally {
     if (current?.row.md5 === md5) controls();
   }
@@ -634,6 +740,10 @@ function renderOperations() {
     const savedLabel = item.saved_decision && (operationLabels.get(item.saved_decision) ?? item.saved_decision);
     const detail = savedLabel ? `Ранее сохранено решение «${savedLabel}».` : item.error;
     line.textContent = `streaming #${item.image_id} · ${operationLabels.get(item.decision) ?? item.decision}. ${detail} `;
+    if (item.retryable === false) {
+      line.append("Повтор недоступен. Проверьте оставшиеся файлы и завершите очистку вручную.");
+      return line;
+    }
     if (savedLabel) return line;
     const button = document.createElement("button");
     button.type = "button";
@@ -672,10 +782,20 @@ function renderOperations() {
   if (saved && !submission) get("decision-result").textContent = `streaming #${saved.image_id} · решение сохранено.`;
 }
 
-async function refreshOperations() {
-  const revision = ++operationRefresh;
+function refreshOperations() {
+  if (operationRequest) return operationRequest;
+  clearTimeout(operationPoll);
+  operationRequest = readOperations().finally(() => {
+    operationRequest = undefined;
+    if (!document.hidden) operationPoll = window.setTimeout(() => {
+      if (!document.hidden) void refreshOperations().catch(() => {});
+    }, 2000);
+  });
+  return operationRequest;
+}
+
+async function readOperations() {
   const rows = await json<Operation[]>(operationsPath);
-  if (operationRefresh !== revision) return;
   if (JSON.stringify(rows) === JSON.stringify(operations)) return;
   operations = rows;
   for (const item of operations.filter(blocksCard)) feed?.decided.add(operationKey(item));
@@ -694,6 +814,74 @@ async function refreshOperations() {
   } else controls();
 }
 
+// There is no inverse decision for an unlabelled card or a newly added train tag.
+// Keep each change local during its undo window, even if the feed advances again.
+function deferLabel(card: Card, expected: ImportTags, decision: string) {
+  const scope = feed;
+  const { row } = card;
+  const key = decisionKey(row);
+  const details = { ...cardDetails(row), action: decision, operation_id: crypto.randomUUID() };
+  const notice = document.createElement("div");
+  const undo = document.createElement("button");
+  undo.type = "button";
+  undo.textContent = "Отменить";
+  notice.append(`${imageName(row)} · ${operationLabels.get(decision)} · через 5 с`, undo);
+  get("review-notices").prepend(notice);
+  pendingLabels.add(key);
+  scope.decided.add(key);
+  void advance();
+
+  function restore(showNow: boolean) {
+    pendingLabels.delete(key);
+    if (operations.some(item => blocksCard(item) && operationKey(item) === key)) return;
+    feed.decided.delete(key);
+    // Never reinsert a card from an earlier SFW state or a different filter.
+    if (scope !== feed) return;
+    const restored: Card = {
+      row, sortedByDecision: card.sortedByDecision, pendingPrediction: !card.sortedByDecision,
+      mode: card.mode, score: card.score, threshold: card.threshold,
+    };
+    if ((showNow || !current) && !moving && !submission && !confirming) {
+      if (current) scope.queue.unshift(current);
+      current = null;
+      scope.queue.unshift(restored);
+      void advance();
+    } else {
+      scope.queue.unshift(restored);
+      scope.wake?.();
+      fillQueue(scope);
+    }
+  }
+
+  const timer = window.setTimeout(async () => {
+    notice.textContent = `${imageName(row)} · Сохраняю решение…`;
+    activity("decision_confirmed", details);
+    try {
+      await json(`/api/import-review/decision/${row.image_id}/${row.md5}`, {
+        gallery: row.gallery, decision, expected, training_sample: true,
+      });
+      pendingLabels.delete(key);
+      notice.remove();
+      if (!submission) get("decision-result").textContent = `${imageName(row)} · решение сохранено.`;
+    } catch (error) {
+      activity("decision_submission_failed", details);
+      restore(false);
+      notice.dataset.error = "true";
+      const dismiss = document.createElement("button");
+      dismiss.type = "button";
+      dismiss.textContent = "Скрыть";
+      dismiss.addEventListener("click", () => notice.remove());
+      notice.replaceChildren(`${imageName(row)} · ${errorMessage(error)} Проверьте текущие теги.`, dismiss);
+    }
+  }, 5000);
+  undo.addEventListener("click", () => {
+    clearTimeout(timer);
+    notice.remove();
+    activity("decision_cancelled", details);
+    restore(true);
+  });
+}
+
 async function submitOperation() {
   if (submitting || !submission) return;
   const { id, row, decision, expected, visitId, recommendation } = submission;
@@ -702,8 +890,7 @@ async function submitOperation() {
   submitting = true;
   controls();
   const deleting = decision === "delete";
-  const localDecision = row.gallery === "default";
-  output.textContent = deleting ? "Удаляю изображение…" : localDecision ? "Сохраняю решение…" : "Записываю решение в очередь…";
+  output.textContent = deleting ? "Удаляю изображение…" : "Записываю решение в очередь…";
   try {
     let keptChangedFiles = false;
     if (deleting) {
@@ -711,10 +898,6 @@ async function submitOperation() {
         gallery: row.gallery, sha256: row.sha256,
       });
       keptChangedFiles = result.kept_changed_files;
-    } else if (localDecision) {
-      await json(`/api/import-review/decision/${row.image_id}/${row.md5}`, {
-        gallery: row.gallery, decision, expected, training_sample: true,
-      });
     } else {
       await json(operationsPath, {
         id, image_id: row.image_id, md5: row.md5, decision, expected, visit_id: visitId, recommendation,
@@ -724,7 +907,7 @@ async function submitOperation() {
     submission = undefined;
     feed.decided.add(decisionKey(row));
     const outcome = keptChangedFiles ? "запись удалена, изменившийся файл оставлен на диске"
-      : deleting ? "удалено из галереи" : localDecision ? "решение сохранено" : "решение в очереди";
+      : deleting ? "удалено из галереи" : "решение в очереди";
     output.textContent = `${imageName(row)} · ${outcome}.`;
     if (scope === feed && current && decisionKey(current.row) === decisionKey(row)) void advance();
     void refreshOperations().catch(() => {});
@@ -756,7 +939,7 @@ async function submitOperation() {
   }
 }
 
-guardDraft(() => !!submission);
+guardDraft(() => !!submission || pendingLabels.size > 0);
 
 for (const button of buttons) {
   button.addEventListener("click", () => {
@@ -767,14 +950,17 @@ for (const button of buttons) {
     if (confirming?.button !== button) {
       clearConfirmation();
       activity("decision_selected", { ...cardDetails(current.row), action: decision });
+      if (current.row.gallery === "default" && decision !== "delete") {
+        deferLabel(current, currentTags, decision);
+        return;
+      }
       confirming = { button, label: button.textContent ?? "" };
       setActionLabel(button, decision === "delete" ? "Удалить навсегда" : "Подтвердить");
       button.dataset.confirming = "";
       button.setAttribute("aria-describedby", "review-effects");
       get("review-effects").textContent = decision === "delete"
         ? `Оригинал ${imageName(current.row)} будет удалён из этой галереи. Это действие нельзя отменить.` : [
-        approving ? (current.row.gallery === "default" ? "Изображение получит метку импорта."
-          : currentTags.default_exists
+        approving ? (currentTags.default_exists
           ? "Копия в default получит метку импорта, а исходник в streaming будет удалён после проверки."
           : "В default будет создана копия, а исходник в streaming будет удалён после проверки.")
           : "Оригинал получит метку отклонения.",
@@ -799,10 +985,18 @@ for (const control of filter.querySelectorAll<HTMLSelectElement>("select")) {
   const value = saved.get(control.name);
   if (value && [...control.options].some(option => option.value === value)) control.value = value;
 }
-void refreshOperations().catch(() => {}).finally(() => start("open"));
+syncSfwFilter(isSfw());
+onSfwChange(sfw => {
+  syncSfwFilter(sfw);
+  start("filter");
+});
+void refreshOperations().catch(() => {}).finally(() => {
+  if (!feed) start("open");
+});
 document.addEventListener("visibilitychange", () => {
   recordVisibleCard();
-  if (!document.hidden) void refreshOperations().catch(() => {});
+  if (document.hidden) clearTimeout(operationPoll);
+  else void refreshOperations().catch(() => {});
 });
 window.addEventListener("pagehide", () => {
   activity("visit_finished", { reason: "leave" });
@@ -814,6 +1008,3 @@ window.addEventListener("pageshow", event => {
     recordVisibleCard();
   }
 });
-setInterval(() => {
-  if (!document.hidden) void refreshOperations().catch(() => {});
-}, 2000);

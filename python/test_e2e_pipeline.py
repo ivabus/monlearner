@@ -240,7 +240,9 @@ class PipelineTest(unittest.TestCase):
         predictions = worker.execute({"op": "predict", "kind": "import", "revision": active.id, "rows": request})
         self.assertIsNone(predictions["problem"])
         for row in rows:
-            self.assertAlmostEqual(predictions["values"][row["md5"]], float(row["train_import_score"]), delta=1e-5)
+            predicted = predictions["values"][row["md5"]]
+            self.assertAlmostEqual(predicted["score"], float(row["train_import_score"]), delta=1e-5)
+            self.assertAlmostEqual(predicted["std"], float(row["train_import_std"]), delta=1e-5)
         with torch.inference_mode():
             actual = worker.predict_arena_init({"rows": request, "bootstrap_path": str(self.bootstrap)})
             features = self.features[:22]

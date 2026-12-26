@@ -1,6 +1,6 @@
 use crate::store::{
-    Conflict, DINO_DIM, Entry, Key, Metadata, Model, READ_LIMIT, SIGLIP_DIM, Store, Vectors,
-    WRITE_LIMIT, Write, md5_key, sha_key,
+    Conflict, Entry, Key, Metadata, Model, READ_LIMIT, Search, SearchModel, SearchQuery,
+    SearchResults, Store, Vectors, WRITE_LIMIT, Write, md5_key, sha_key,
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -15,8 +15,16 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{StreamExt, stream};
 use reqwest::Url;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{collections::HashMap, env, fs, sync::Arc, time::Duration};
-use tokio::{sync::Semaphore, task::spawn_blocking};
+use std::{
+    collections::{HashMap, HashSet},
+    env, fs,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    sync::{Semaphore, SemaphorePermit},
+    task::spawn_blocking,
+};
 
 const MAX_IMAGE: usize = 64 * 1024 * 1024;
 const MAX_BODY: usize = 128 * 1024 * 1024;
@@ -69,7 +77,7 @@ impl Runtime {
                 "runtime token is not configured",
             )
         })?;
-        let _permit = self.permits.acquire().await.map_err(Failure::upstream)?;
+        let _permit = inference_permit(&self.permits, Duration::from_secs(30)).await?;
         let response = self
             .client
             .post(self.endpoint.clone())
@@ -101,6 +109,17 @@ impl Runtime {
     }
 }
 
+async fn inference_permit(permits: &Semaphore, wait: Duration) -> ApiResult<SemaphorePermit<'_>> {
+    tokio::time::timeout(wait, permits.acquire())
+        .await
+        .map_err(|_| Failure {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: "inference queue timed out".into(),
+            retry_after: Some(5),
+        })?
+        .map_err(Failure::upstream)
+}
+
 #[derive(Clone)]
 struct App {
     store: Store,
@@ -116,6 +135,7 @@ pub fn app(store: Store, runtime: Runtime) -> Router {
         .route("/v1/embeddings/{hash}", get(embedding_hash))
         .route("/v1/metadata/{hash}", get(metadata_hash))
         .route("/v1/embeddings", post(embedding_image))
+        .route("/v1/search/similar", post(search_similar))
         .route(
             "/v1/embeddings/batch",
             post(embedding_batch).put(write_embeddings),
@@ -134,6 +154,7 @@ type ApiResult<T> = Result<T, Failure>;
 struct Failure {
     status: StatusCode,
     message: String,
+    retry_after: Option<u16>,
 }
 
 impl Failure {
@@ -141,6 +162,7 @@ impl Failure {
         Self {
             status,
             message: message.into(),
+            retry_after: None,
         }
     }
 
@@ -168,11 +190,17 @@ impl Failure {
 
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
-        (
+        let mut response = (
             self.status,
             Json(serde_json::json!({"error": self.message})),
         )
-            .into_response()
+            .into_response();
+        if let Some(seconds) = self.retry_after {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, seconds.into());
+        }
+        response
     }
 }
 
@@ -192,6 +220,55 @@ fn json_body<T: DeserializeOwned>(body: &[u8]) -> ApiResult<T> {
 struct Filter {
     #[serde(default)]
     model: Model,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SimilarRequest {
+    md5: Option<String>,
+    vector: Option<Vec<f32>>,
+    #[serde(default)]
+    model: SearchModel,
+    top_k: Option<i64>,
+    min_similarity: Option<f32>,
+    candidate_md5s: Option<Vec<String>>,
+    exclude_md5s: Option<Vec<String>>,
+}
+
+fn search_keys(values: Vec<String>) -> ApiResult<HashSet<Key>> {
+    values
+        .into_iter()
+        .map(|value| md5_key(&value).map_err(Failure::bad))
+        .collect()
+}
+
+async fn search_similar(State(app): State<App>, body: Bytes) -> ApiResult<Json<SearchResults>> {
+    blocking(move || {
+        let request: SimilarRequest = json_body(&body)?;
+        let query = match (request.md5, request.vector) {
+            (Some(md5), None) => SearchQuery::Md5(md5_key(&md5).map_err(Failure::bad)?),
+            (None, Some(vector)) => request.model.query_vector(vector).map_err(Failure::bad)?,
+            _ => return Err(Failure::bad("provide exactly one of md5 or vector")),
+        };
+        let min_similarity = request.min_similarity.unwrap_or(-1.0);
+        if !min_similarity.is_finite() {
+            return Err(Failure::bad("min_similarity must be finite"));
+        }
+        let search = Search {
+            model: request.model,
+            query,
+            top_k: request.top_k.unwrap_or(10).clamp(1, 200) as usize,
+            min_similarity,
+            candidates: request.candidate_md5s.map(search_keys).transpose()?,
+            exclude: search_keys(request.exclude_md5s.unwrap_or_default())?,
+        };
+        app.store
+            .search(&search)
+            .map_err(Failure::storage)?
+            .map(Json)
+            .ok_or_else(Failure::missing)
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -370,7 +447,8 @@ async fn validate_image_metadata(store: &Store, inputs: &mut [ApiResult<Input>])
     if !rows.is_empty() {
         let keys: Vec<_> = rows.iter().map(|(key, _)| *key).collect();
         let store = store.clone();
-        let existing = blocking(move || store.metadata_many(&keys).map_err(Failure::storage)).await?;
+        let existing =
+            blocking(move || store.metadata_many(&keys).map_err(Failure::storage)).await?;
         for ((key, meta), stored) in rows.into_iter().zip(existing) {
             if let Some(old) = stored
                 && (old.sha256 != meta.sha256
@@ -419,6 +497,23 @@ async fn prepare_images(store: &Store, inputs: &mut [ApiResult<Input>]) -> ApiRe
         .into_iter()
         .filter(|(key, _)| !errors.contains_key(key))
         .collect();
+    attach_per_item(store, &rows, &mut errors).await?;
+    for item in inputs {
+        if let Ok(input) = item
+            && input.image.is_some()
+            && let Some(error) = errors.get(&input.key)
+        {
+            *item = Err(error.clone());
+        }
+    }
+    Ok(())
+}
+
+async fn attach_per_item(
+    store: &Store,
+    rows: &[(Key, Metadata)],
+    errors: &mut HashMap<Key, Failure>,
+) -> ApiResult<()> {
     let mut batches: Vec<_> = rows.chunks(WRITE_LIMIT).collect();
     while let Some(batch) = batches.pop() {
         if let Err(error) = attach_metadata(store.clone(), batch.to_vec()).await {
@@ -431,14 +526,6 @@ async fn prepare_images(store: &Store, inputs: &mut [ApiResult<Input>]) -> ApiRe
                 let (a, b) = batch.split_at(batch.len() / 2);
                 batches.extend([a, b]);
             }
-        }
-    }
-    for item in inputs {
-        if let Ok(input) = item
-            && input.image.is_some()
-            && let Some(error) = errors.get(&input.key)
-        {
-            *item = Err(error.clone());
         }
     }
     Ok(())
@@ -464,6 +551,8 @@ enum ItemResult<T> {
         hash: Option<String>,
         status: u16,
         error: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        retry_after: Option<u16>,
     },
 }
 
@@ -475,6 +564,7 @@ impl<T> ItemResult<T> {
                 hash: key.map(hex::encode),
                 status: error.status.as_u16(),
                 error: error.message,
+                retry_after: error.retry_after,
             },
         }
     }
@@ -492,6 +582,23 @@ async fn serialize_batch<T: Serialize + Send + 'static>(results: Vec<T>) -> ApiR
     Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
 }
 
+async fn write_encoded(store: Store, rows: Vec<Write>) -> ApiResult<HashMap<Key, Failure>> {
+    blocking(move || {
+        let mut conflicts = HashMap::new();
+        store
+            .write_with_conflicts(rows, |key, conflict| {
+                conflicts.insert(
+                    key,
+                    Failure::new(StatusCode::CONFLICT, conflict.to_string()),
+                );
+                Ok(())
+            })
+            .map_err(Failure::storage)?;
+        Ok(conflicts)
+    })
+    .await
+}
+
 async fn lookup_images(
     app: App,
     model: Model,
@@ -506,11 +613,11 @@ async fn lookup_images(
         .map(|item| {
             item.map(|input| {
                 keys.push(input.key);
-                let uploaded = input.image.is_some();
-                if let Some((bytes, meta)) = input.image {
-                    images.entry(input.key).or_insert((bytes, meta));
-                }
-                (input.key, uploaded)
+                let uploaded_sha = input.image.map(|(bytes, meta)| {
+                    let (_, meta) = images.entry(input.key).or_insert((bytes, meta));
+                    meta.sha256.clone()
+                });
+                (input.key, uploaded_sha)
             })
         })
         .collect();
@@ -522,17 +629,23 @@ async fn lookup_images(
             if let Some((bytes, meta)) = images.remove(key) {
                 misses.push((*key, bytes, meta));
             }
-        } else if let Some((_, meta)) = images.remove(key)
-            && entry.sha256.is_none()
-        {
+        } else if let Some((_, meta)) = images.remove(key) {
             hit_metadata.push((*key, meta));
         }
     }
+    let mut failed = HashMap::new();
     if !hit_metadata.is_empty() {
-        let _ = attach_metadata(app.store.clone(), hit_metadata).await;
+        attach_per_item(&app.store, &hit_metadata, &mut failed).await?;
+        let attached: HashMap<_, _> = hit_metadata.into_iter().collect();
+        for (key, entry) in keys.iter().zip(&mut cached) {
+            if let Some(meta) = attached.get(key)
+                && !failed.contains_key(key)
+            {
+                entry.sha256 = Some(meta.sha256.clone());
+            }
+        }
     }
 
-    let mut failed = HashMap::new();
     if !misses.is_empty() {
         let runtime = &app.runtime;
         let mut results = stream::iter(
@@ -554,11 +667,11 @@ async fn lookup_images(
                 }
             }
             if rows.len() == WRITE_LIMIT {
-                write(app.store.clone(), std::mem::take(&mut rows)).await?;
+                failed.extend(write_encoded(app.store.clone(), std::mem::take(&mut rows)).await?);
             }
         }
         if !rows.is_empty() {
-            write(app.store.clone(), rows).await?;
+            failed.extend(write_encoded(app.store.clone(), rows).await?);
         }
         let pending: Vec<_> = cached
             .iter()
@@ -577,11 +690,21 @@ async fn lookup_images(
     Ok(requests
         .into_iter()
         .map(|input| match input {
-            Ok((key, uploaded)) => {
+            Ok((key, uploaded_sha)) => {
                 let entry = cached.next().unwrap();
-                let result = if uploaded
-                    && !complete(&entry, model)
+                // Another writer may have published this MD5 while inference was in flight.
+                let result = if let Some(expected) = &uploaded_sha
+                    && entry.sha256.as_ref().is_some_and(|sha| sha != expected)
+                {
+                    Err(Failure::new(
+                        StatusCode::CONFLICT,
+                        "conflicting metadata for MD5",
+                    ))
+                } else if uploaded_sha.is_some()
                     && let Some(error) = failed.get(&key)
+                    && (error.status == StatusCode::CONFLICT
+                        || !complete(&entry, model)
+                        || entry.sha256.is_none())
                 {
                     Err(error.clone())
                 } else if has_any(&entry) {
@@ -658,30 +781,7 @@ fn fusion_lookup(store: &Store, body: &[u8]) -> ApiResult<Vec<u8>> {
         .map(|s| md5_key(s))
         .collect::<Result<Vec<_>>>()
         .map_err(Failure::bad)?;
-    let entries = store
-        .get_many(&keys, Model::All)
-        .map_err(Failure::storage)?;
-    let mut bytes = Vec::new();
-    for (key, entry) in keys.into_iter().zip(entries) {
-        bytes.extend_from_slice(&key);
-        let (Some(dino), Some(siglip)) = (entry.embeddings.dino, entry.embeddings.siglip) else {
-            bytes.push(0);
-            continue;
-        };
-        if dino.len() != DINO_DIM || siglip.len() != SIGLIP_DIM {
-            return Err(Failure::storage(anyhow::anyhow!(
-                "invalid stored vector length"
-            )));
-        }
-        if let Some(sha) = entry.sha256 {
-            bytes.push(2);
-            bytes.extend_from_slice(&sha_key(&sha).map_err(Failure::storage)?);
-        } else {
-            bytes.push(1);
-        }
-        bytes.extend(dino.into_iter().chain(siglip).flat_map(f32::to_le_bytes));
-    }
-    Ok(bytes)
+    store.fusion_binary(&keys).map_err(Failure::storage)
 }
 
 async fn embedding_batch(
@@ -810,4 +910,24 @@ async fn write_metadata(State(app): State<App>, body: Bytes) -> ApiResult<Status
     .await?;
     attach_metadata(app.store, rows).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn saturated_inference_queue_returns_retry_after() {
+        let permits = Semaphore::new(0);
+        let failure = inference_permit(&permits, Duration::ZERO)
+            .await
+            .unwrap_err();
+        let item = ItemResult::<()>::from_result(Err(failure.clone()), None);
+        let batch_error = serde_json::to_value(item).unwrap();
+        assert_eq!(batch_error["status"], 503);
+        assert_eq!(batch_error["retry_after"], 5);
+        let response = failure.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "5");
+    }
 }

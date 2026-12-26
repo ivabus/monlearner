@@ -10,12 +10,14 @@ import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from statistics import median
 
 import numpy as np
 
 from import_model import RATINGS
+from similar import PhashIndex
 from train import TRAINING_PHASH_MAX_BITS, rating_time
 
 ELO_CENTER = 1500.0
@@ -36,7 +38,7 @@ ARENA_META_FILENAME = "arena-meta.json"
 ARENA_VALIDATION_FILENAME = "arena-validation.json"
 ARENA_BOOTSTRAP_FILENAME = "arena-bootstrap.pt"
 GALLERIES = ("default", "streaming")
-MATCH_MODES = ("mixed", "balanced", "random", "explore", "inbox")
+MATCH_MODES = ("mixed", "balanced", "random", "explore", "inbox", "smart", "challenger")
 ITEM_FIELDS = (
     "md5", "image_id", "gallery", "sha256", "phash", "rating", "label", "source",
     "init_elo", "elo", "score", "matches", "wins", "losses", "draws", "updated_at",
@@ -275,6 +277,7 @@ def read_arena_meta(path) -> dict | None:
 
 def write_arena_meta(path, *, rating_mode, prior_std, pending_bt_matches, last_recomputed_match_id,
                      group_prior_std=BT_GROUP_PRIOR_STD):
+    _bt_precision(prior_std)
     _bt_group_precision(group_prior_std)
     _write_sidecar(path, {
         "rating_mode": rating_mode,
@@ -392,22 +395,39 @@ def outcome_value(outcome: str) -> float:
 
 def normalize_elo_scores(
     items: list[ArenaItem], *, sigma_span: float = NORM_SIGMA_SPAN,
+    anchor_scale: dict[str, float] | None = None,
 ) -> tuple[list[ArenaItem], dict[str, float]]:
-    if not math.isfinite(sigma_span) or sigma_span <= 0:
-        raise ValueError("Для нормализации Elo нужен положительный конечный диапазон.")
-    elos = [item.elo for item in items]
-    center = median(elos) if elos else ELO_CENTER
-    mean = math.fsum(elos) / len(elos) if elos else ELO_CENTER
-    centered = [elo - mean for elo in elos]
-    scale = max(map(abs, centered), default=0.0)
-    std = scale * math.sqrt(math.fsum((x / scale) ** 2 for x in centered) / len(elos)) if scale else 0.0
-    if std < MIN_ELO_STD:
-        std = ELO_BOOTSTRAP_SCALE
-        updated = [replace(item, score=0.0) for item in items]
+    scores, scale = _normalized_elo_scores([item.elo for item in items], sigma_span, anchor_scale)
+    return [replace(item, score=score) for item, score in zip(items, scores, strict=True)], scale
+
+
+def _normalized_elo_scores(elos, sigma_span, anchor_scale):
+    if anchor_scale is not None:
+        keys = ("center", "std", "sigma_span")
+        if not isinstance(anchor_scale, dict) or any(
+            type(anchor_scale.get(key)) not in (int, float) or not math.isfinite(anchor_scale[key]) for key in keys
+        ):
+            raise ValueError("Для опорной шкалы Elo нужны конечные center, std и sigma_span.")
+        center, std, sigma_span = (anchor_scale[key] for key in keys)
+        if std <= 0 or sigma_span <= 0:
+            raise ValueError("Для опорной шкалы Elo нужны положительные std и sigma_span.")
     else:
-        half_span = sigma_span * std
-        updated = [replace(item, score=max(-10.0, min(10.0, 10.0 * (item.elo - center) / half_span))) for item in items]
-    return updated, {"center": center, "std": std, "sigma_span": sigma_span}
+        if not math.isfinite(sigma_span) or sigma_span <= 0:
+            raise ValueError("Для нормализации Elo нужен положительный конечный диапазон.")
+        center = median(elos) if elos else ELO_CENTER
+        mean = math.fsum(elos) / len(elos) if elos else ELO_CENTER
+        centered = [elo - mean for elo in elos]
+        scale = max(map(abs, centered), default=0.0)
+        std = scale * math.sqrt(math.fsum((x / scale) ** 2 for x in centered) / len(elos)) if scale else 0.0
+        if std < MIN_ELO_STD:
+            return [0.0] * len(elos), {
+                "center": center, "std": ELO_BOOTSTRAP_SCALE, "sigma_span": sigma_span,
+            }
+    half_span = sigma_span * std
+    if not math.isfinite(half_span) or half_span <= 0:
+        raise ValueError("Для нормализации Elo нужен положительный конечный диапазон.")
+    scores = [max(-10.0, min(10.0, (elo - center) / half_span * 10.0)) for elo in elos]
+    return scores, {"center": center, "std": std, "sigma_span": sigma_span}
 
 
 def _phash_value(phash):
@@ -416,41 +436,69 @@ def _phash_value(phash):
     return None
 
 
-def active_phash_groups(items, matched_indices, max_bits=PHASH_GROUP_MAX_BITS):
-    """Find non-singleton pHash components reachable from a played item."""
-    seeds = {_phash_value(items[i].phash) for i in matched_indices}
-    seeds.discard(None)
-    if not seeds:
-        return []
+@lru_cache(maxsize=4)
+def _phash_components(phashes, max_bits):
+    """Resolve immutable components lazily, so sparse votes only scan reachable hashes."""
+    values = tuple(map(_phash_value, phashes))
     by_hash: dict[int, list[int]] = {}
-    for i, item in enumerate(items):
-        value = _phash_value(item.phash)
+    for i, value in enumerate(values):
         if value is not None:
             by_hash.setdefault(value, []).append(i)
 
-    remaining = np.fromiter(by_hash, dtype=np.uint64)
-    groups = []
-    for seed in by_hash:
-        if not seeds:
-            break
-        if seed not in seeds:
-            continue
+    hashes = np.fromiter(by_hash, dtype=np.uint64)
+    index = PhashIndex(hashes, max_bits) if len(by_hash) >= 1024 and 0 <= max_bits <= 9 else None
+    if index is not None:
+        unseen = np.ones(len(hashes), dtype=bool)
+    remaining = hashes
+    resolved = {}
+    lock = threading.Lock()
+
+    def take_neighbours(h):
+        nonlocal remaining
+        if index is not None:
+            candidates = index.candidates(h)
+            candidates = candidates[unseen[candidates]]
+            nearby = candidates[np.bitwise_count(hashes[candidates] ^ h) <= max_bits]
+            unseen[nearby] = False
+            return hashes[nearby].tolist()
+        nearby = np.bitwise_count(remaining ^ h) <= max_bits
+        if not nearby.any():
+            return []
+        neighbours = remaining[nearby].tolist()
+        remaining = remaining[~nearby]
+        return neighbours
+
+    def resolve(seed):
         component = [seed]
         # Each distinct hash enters the BFS queue once, including unplayed bridges.
         for h in component:
-            nearby = np.bitwise_count(remaining ^ h) <= max_bits
-            if not nearby.any():
-                continue
-            neighbours = remaining[nearby].tolist()
-            remaining = remaining[~nearby]
-            seeds.difference_update(neighbours)
             # The first scan also removes the seed itself.
-            component.extend(value for value in neighbours if value != h)
-            if not remaining.size:
+            component.extend(value for value in take_neighbours(h) if value != h)
+            if len(resolved) + len(component) == len(by_hash):
                 break
-        if sum(len(by_hash[h]) for h in component) >= 2:
-            groups.append(sorted(i for h in component for i in by_hash[h]))
-    return groups
+        group = tuple(sorted(i for h in component for i in by_hash[h]))
+        for h in component:
+            resolved[h] = group
+        return group
+
+    def active(matched_indices):
+        seeds = {values[i] for i in matched_indices}
+        seeds.discard(None)
+        groups = {}
+        with lock:
+            for seed in by_hash:
+                if seed in seeds:
+                    group = resolved.get(seed) or resolve(seed)
+                    if len(group) > 1:
+                        groups[group[0]] = group
+        return [list(group) for group in groups.values()]
+
+    return active
+
+
+def active_phash_groups(items, matched_indices, max_bits=PHASH_GROUP_MAX_BITS):
+    """Find non-singleton pHash components reachable from a played item."""
+    return _phash_components(tuple(item.phash for item in items), max_bits)(matched_indices)
 
 
 def _match_components(n, left, right, groups):
@@ -484,6 +532,8 @@ def _bt_precision(prior_std):
         raise ValueError("Для BT-MAP требуется конечное стандартное отклонение больше нуля.")
     ratio = ELO_LOGIT_SCALE / prior_std
     precision = ratio * ratio
+    if precision == 0:
+        raise ValueError("Слишком большое стандартное отклонение для BT-MAP.")
     if not math.isfinite(precision):
         raise ValueError("Слишком малое стандартное отклонение для BT-MAP.")
     return precision
@@ -554,7 +604,8 @@ def _bt_map(items, active_matches, *, prior_std=BT_PRIOR_STD, group_prior_std=BT
             # The mean-subtraction projection has largest eigenvalue one.
             curvature[members] += group_precision
         max_grad = np.abs(gradient).max()
-        step = np.clip(gradient / curvature, -2.0, 2.0)
+        step = gradient / curvature
+        np.clip(step, -2.0, 2.0, out=step)
         u -= step
         change = np.abs(step).max()
         recenter(u)
@@ -563,52 +614,69 @@ def _bt_map(items, active_matches, *, prior_std=BT_PRIOR_STD, group_prior_std=BT
             gradient, curvature = base_derivatives(u)
             g_sum = np.bincount(group_ids, weights=gradient[members])
             h_sum = np.bincount(group_ids, weights=curvature[members])
-            shift = np.clip(g_sum / h_sum, -2.0, 2.0)
+            shift = g_sum / h_sum
+            np.clip(shift, -2.0, 2.0, out=shift)
             u[members] -= shift[group_ids]
             change = max(change, np.abs(shift).max())
             recenter(u)
         if change < tol and max_grad < tol * 100:
             break
-    return dict(zip(index, (u * ELO_LOGIT_SCALE).tolist(), strict=True))
+    # Count both endpoints in the solver's local order, including zero-vote pHash neighbours.
+    drawn = targets == .5
+    left_won = targets == 1.
+    wins = np.bincount(np.where(left_won, left, right)[~drawn], minlength=len(u))
+    losses = np.bincount(np.where(left_won, right, left)[~drawn], minlength=len(u))
+    draws = np.bincount(np.concatenate((left[drawn], right[drawn])), minlength=len(u))
+    return {
+        md5: (elo, won, lost, tied)
+        for md5, elo, won, lost, tied in zip(
+            index, (u * ELO_LOGIT_SCALE).tolist(), wins.tolist(), losses.tolist(), draws.tolist(), strict=True,
+        )
+    }
 
 
 def recompute_arena_ratings(
     items: list[ArenaItem], matches: list[ArenaMatch], *, mode: str = "bt-map", prior_std: float = BT_PRIOR_STD,
     group_prior_std: float | None = BT_GROUP_PRIOR_STD, max_iter: int = BT_MAX_ITER, tol: float = BT_TOL,
+    anchor_scale: dict[str, float] | None = None,
 ) -> tuple[list[ArenaItem], dict[str, float]]:
     if mode not in ("bt-map", "elo-replay"):
         raise ValueError(f"Неизвестный режим пересчёта Elo: {mode}.")
-    by_md5 = {
-        item.md5: replace(item, matches=0, wins=0, losses=0, draws=0,
-                          elo=item.init_elo if mode == "elo-replay" else item.elo)
-        for item in items
-    }
+    by_md5 = {item.md5: item for item in items}
     active = [m for m in matches if not m.undone and m.left_md5 in by_md5 and m.right_md5 in by_md5]
-    if mode == "elo-replay":
-        _bt_group_precision(group_prior_std)
-        active.sort(key=lambda match: rating_time(match.timestamp))
     for match in active:
         if match.left_md5 == match.right_md5:
             raise ValueError(f"В матче {match.match_id} изображение сравнивается с самим собой.")
+    if mode == "bt-map":
+        items = list(by_md5.values())
+        ratings = _bt_map(items, active, prior_std=prior_std, group_prior_std=group_prior_std,
+                          max_iter=max_iter, tol=tol)
+        stats = [ratings.get(item.md5, (item.init_elo, 0, 0, 0)) for item in items]
+        scores, scale = _normalized_elo_scores([row[0] for row in stats], NORM_SIGMA_SPAN, anchor_scale)
+        return [
+            replace(item, elo=elo, score=score, matches=wins + losses + draws, wins=wins, losses=losses, draws=draws)
+            for item, (elo, wins, losses, draws), score in zip(items, stats, scores, strict=True)
+        ], scale
+
+    _bt_group_precision(group_prior_std)
+    active.sort(key=lambda match: rating_time(match.timestamp))
+    by_md5 = {
+        md5: replace(item, matches=0, wins=0, losses=0, draws=0, elo=item.init_elo)
+        for md5, item in by_md5.items()
+    }
+    for match in active:
         left, right = by_md5[match.left_md5], by_md5[match.right_md5]
         y = outcome_value(match.outcome)
-        left_elo, right_elo = left.elo, right.elo
-        if mode == "elo-replay":
-            residual = y - elo_expected(left_elo, right_elo)
-            left_elo += adaptive_k_factor(left.matches) * residual
-            right_elo -= adaptive_k_factor(right.matches) * residual
+        residual = y - elo_expected(left.elo, right.elo)
+        left_elo = left.elo + adaptive_k_factor(left.matches) * residual
+        right_elo = right.elo - adaptive_k_factor(right.matches) * residual
         for item, elo, value in ((left, left_elo, y), (right, right_elo, 1.0 - y)):
             by_md5[item.md5] = replace(
                 item, elo=elo, matches=item.matches + 1, wins=item.wins + (value == 1),
                 losses=item.losses + (value == 0), draws=item.draws + (value == 0.5),
             )
 
-    updated = list(by_md5.values())
-    if mode == "bt-map":
-        ratings = _bt_map(updated, active, prior_std=prior_std, group_prior_std=group_prior_std,
-                          max_iter=max_iter, tol=tol)
-        updated = [replace(item, elo=ratings.get(item.md5, item.init_elo)) for item in updated]
-    return normalize_elo_scores(updated)
+    return normalize_elo_scores(list(by_md5.values()), anchor_scale=anchor_scale)
 
 
 def merge_bootstrap_items(existing_items, new_items, matches, *, mode="bt-map", prior_std=BT_PRIOR_STD,

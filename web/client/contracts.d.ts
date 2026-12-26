@@ -50,12 +50,21 @@ export interface ActiveImport extends ActiveCheckpoint {
 export interface ModelConfig {
   axes: Axes;
   monbooru: boolean;
+  sfw?: boolean;
+  sfw_version?: number;
+  sfw_epoch?: string;
   query: string;
   image_size: number;
   encoder_name: string;
   model_revision: string;
   active_import: ActiveImport | null;
   active_xy: ActiveCheckpoint | null;
+}
+
+export interface SfwConfig {
+  sfw: boolean;
+  version?: number;
+  epoch?: string;
 }
 
 export interface GalleryPrediction extends Point {
@@ -76,6 +85,7 @@ export interface InferenceResult extends Point {
   recommendation: {
     mode?: ImportMode;
     score: number;
+    std?: number | null;
     calibrated: boolean;
     threshold: number | null;
     category: ImportCategory;
@@ -149,6 +159,7 @@ export type ImportBand = [number, number];
 
 export interface ImportPrediction {
   score: number;
+  std?: number | null;
   category: ImportCategory;
   color?: string;
 }
@@ -292,6 +303,7 @@ export interface SimilarRecommendationData extends SimilarPage {
 
 export interface ImportReviewCard extends ImageKey {
   import_score?: number | null;
+  import_std?: number | null;
   import_score_mode?: ImportMode | null;
   gallery: "default" | "streaming";
   training_sample: boolean;
@@ -367,4 +379,104 @@ export interface TrainingState {
   loss: TrainingLossSeries[];
   model_revision: string;
   info?: TrainingInfo;
+}
+
+export interface AuditIdentity {
+  source: string;
+  position: number;
+  md5: string;
+  original_timestamp: string;
+}
+
+export interface ExplainNeighbor {
+  md5: string;
+  image_id?: string | null;
+  gallery?: string | null;
+  sha256?: string | null;
+  similarity: number;
+  label?: 0 | 1 | null;
+  x?: number | null;
+  y?: number | null;
+  import_score?: number | null;
+  preview_url?: string | null;
+  page?: string | null;
+}
+
+export interface ExplainResult {
+  md5: string;
+  available: boolean;
+  problem?: string | null;
+  import_score?: number | null;
+  import_std?: number | null;
+  x?: number | null;
+  y?: number | null;
+  neighbors: ExplainNeighbor[];
+  default_neighbors?: ExplainNeighbor[];
+  rejected_neighbors?: ExplainNeighbor[];
+  artist_stats?: { artist: string; imported: number; rejected: number; rate: number }[];
+}
+
+export interface ModelCompareMover {
+  md5: string;
+  image_id?: string | null;
+  gallery?: string | null;
+  active_score: number;
+  candidate_score: number;
+  delta: number;
+  label?: 0 | 1 | null;
+  preview_url?: string | null;
+  page?: string | null;
+}
+
+export interface ModelCompareResult {
+  kind: ModelKind;
+  available: boolean;
+  problem?: string | null;
+  active_revision: string | null;
+  candidate_revision: string | null;
+  compared: number;
+  active_metrics: Record<string, number | null>;
+  candidate_metrics: Record<string, number | null>;
+  delta_metrics: Record<string, number | null>;
+  threshold_flips?: { total: number; to_recommended: number; to_rejected: number } | null;
+  top_movers: ModelCompareMover[];
+}
+
+export interface SemanticSearchResult {
+  available: boolean;
+  problem?: string | null;
+  query: string;
+  negative_query?: string | null;
+  scores: Record<string, number>;
+  ranked: { md5: string; score: number; percentile: number }[];
+  coverage: number;
+}
+
+export interface TasteConceptScore {
+  positive: string;
+  negative: string;
+  x_corr?: number | null;
+  y_corr?: number | null;
+  import_corr?: number | null;
+  support: number;
+}
+
+export interface TasteVocabularyResult {
+  available: boolean;
+  problem?: string | null;
+  coverage: number;
+  concepts: TasteConceptScore[];
+}
+
+export interface ChallengerSummary {
+  available: boolean;
+  problem?: string | null;
+  active_revision: string | null;
+  candidate_revision: string | null;
+  reversals: number;
+  votes: number;
+  candidate_wins: number;
+  active_wins: number;
+  draws: number;
+  candidate_win_rate: number | null;
 }

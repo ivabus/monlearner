@@ -1,6 +1,6 @@
 use crate::{
     batch::{self, Job, PendingBatch, ScoreRequest, Work},
-    embedding_store, image_input, vision,
+    embedding_store, head, image_input, vision,
 };
 use anyhow::{Context, Result, ensure};
 use candle_core::Device;
@@ -13,6 +13,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
+        Arc, RwLock,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -21,6 +22,87 @@ use std::{
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 const MAX_REQUEST: u64 = 128 * 1024;
+
+pub struct HeadSnapshot {
+    path: PathBuf,
+    pub scoring: vision::ScoringHead,
+    pub health: Value,
+}
+
+impl HeadSnapshot {
+    pub fn new(path: &Path, data: &[u8], scoring: vision::ScoringHead) -> Result<Self> {
+        let import = scoring.import.as_ref();
+        let health = json!({
+            "hot_reload": true,
+            "idle_scoring": import.is_some(),
+            "revision": format!("{:x}", Sha256::digest(data)),
+            "rating_revision": head::rating_revision(data)?,
+            "import_score_mode": import.map(|head| head.score_mode),
+            "import_threshold": import.map(|head| head.threshold),
+            "import_band": import.and_then(|head| head.band),
+            "import_rating": import.is_some_and(|head| head.rating),
+            "image_rating": import.is_some_and(vision::ImportHead::uses_image_rating),
+            "stacked_moe": import.is_some_and(vision::ImportHead::uses_stacked_moe),
+            "calibrated_moe": import.is_some_and(vision::ImportHead::uses_calibrated_moe),
+            "kernel_ridge": import.is_some_and(vision::ImportHead::uses_kernel_ridge),
+        });
+        Ok(Self {
+            path: path.into(),
+            scoring,
+            health,
+        })
+    }
+}
+
+type LiveHead = Arc<RwLock<Arc<HeadSnapshot>>>;
+
+fn current(live: &LiveHead) -> Arc<HeadSnapshot> {
+    Arc::clone(&live.read().unwrap_or_else(|err| err.into_inner()))
+}
+
+fn reload(
+    live: &LiveHead,
+    path: Option<PathBuf>,
+    architecture: &head::Architecture,
+    device: &Device,
+) -> Result<Value> {
+    let previous = current(live);
+    let path = path.as_deref().unwrap_or(&previous.path);
+    let (data, spec) = architecture.read_head(path)?;
+    ensure!(
+        previous.scoring.import.is_none() || spec.is_some(),
+        "reload would disable import scoring"
+    );
+    let scoring = vision::ScoringHead::load(&data, architecture, spec.as_ref(), device)?;
+    scoring.warm_up(architecture.head_inputs, device)?;
+    let candidate = Arc::new(HeadSnapshot::new(path, &data, scoring)?);
+    let result = json!({
+        "ok": true,
+        "revision": candidate.health["revision"],
+        "rating_revision": candidate.health["rating_revision"],
+        "import_score_mode": candidate.health["import_score_mode"],
+    });
+    // The old head remains alive for all requests that have already pinned it.
+    *live.write().unwrap_or_else(|err| err.into_inner()) = candidate;
+    Ok(result)
+}
+
+fn reload_path(request: &mut Request) -> Result<Option<PathBuf>> {
+    let body = input::<serde_json::Map<String, Value>>(request)?;
+    if body.is_empty() {
+        return Ok(None);
+    }
+    let path = body
+        .get("head")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .context("expected an absolute head path")?;
+    ensure!(
+        body.len() == 1 && path.is_absolute(),
+        "expected only an absolute head path"
+    );
+    Ok(Some(path))
+}
 
 fn input<T: DeserializeOwned>(request: &mut Request) -> Result<T> {
     let mut body = Vec::new();
@@ -43,6 +125,7 @@ impl Drop for ActiveRequest<'_> {
 fn score(
     queue: &mpsc::SyncSender<PendingBatch>,
     active: &AtomicUsize,
+    head: &Arc<HeadSnapshot>,
     requests: Vec<Job>,
     idle: bool,
 ) -> Result<Option<Vec<Value>>> {
@@ -59,7 +142,11 @@ fn score(
     let _request = ActiveRequest(active);
     let (work, responses): (Vec<_>, Vec<_>) = requests.into_iter().map(Work::new).unzip();
     queue
-        .send(PendingBatch { work, idle })
+        .send(PendingBatch {
+            head: Arc::clone(head),
+            work,
+            idle,
+        })
         .context("scorer unavailable")?;
     let results = responses
         .into_iter()
@@ -99,12 +186,12 @@ pub fn serve(
     jobs: usize,
     token_file: &Path,
     model: &vision::Model,
-    import: Option<&vision::ImportHead>,
+    architecture: &head::Architecture,
+    snapshot: HeadSnapshot,
     store: Option<&embedding_store::Store>,
     device: &Device,
     encoder_batch: usize,
     allowed_dirs: &[PathBuf],
-    health: Value,
 ) -> Result<()> {
     ensure!(
         address.ip().is_loopback() && address.port() != 0,
@@ -119,32 +206,38 @@ pub fn serve(
     let expected = Sha256::digest(token.as_bytes()).into();
     let server =
         Server::http(address).map_err(|error| anyhow::anyhow!("bind HTTP scorer: {error}"))?;
-    let revision = &health["revision"];
+    let live: LiveHead = Arc::new(RwLock::new(Arc::new(snapshot)));
+    let fixed_health = json!({
+        "status":"ok", "architecture": architecture.version, "device": if device.is_metal() {"metal"} else {"cpu"},
+        "dtype": model.dtype(),
+        "jobs": jobs, "encoder_batch": encoder_batch, "batch_limit": batch::FILE_REQUEST_LIMIT,
+        "cache_batch_limit": batch::CACHE_REQUEST_LIMIT,
+        "embeddings": architecture.uses_fusion_v03(),
+        "embedded_encoders": false, "embedding_store": store.is_some(),
+    });
     let (queue, receiver) = mpsc::sync_channel::<PendingBatch>(jobs);
     let active = AtomicUsize::new(0);
     eprintln!(
         "MonLearner HTTP listening on {address}, {jobs} workers, encoder batch {encoder_batch}"
     );
     thread::scope(|scope| {
+        // A single loader bounds candidate memory and keeps even a one-worker
+        // server available for scoring while a new head is read and warmed.
+        let (reload_queue, reloads) = mpsc::sync_channel::<(Request, Option<PathBuf>)>(1);
+        let loader_head = Arc::clone(&live);
+        scope.spawn(move || {
+            for (request, path) in reloads {
+                match reload(&loader_head, path, architecture, device) {
+                    Ok(result) => reply(request, 200, &result),
+                    Err(error) => reply(request, 422, &json!({"error": format!("{error:#}")})),
+                }
+            }
+        });
         let writer = store.map(|store| {
-            let (sender, batches) = mpsc::sync_channel::<(
-                Vec<crate::embedding_store::WriteItem>,
-                mpsc::Sender<()>,
-            )>(2);
+            let (sender, batches) = mpsc::sync_channel::<(batch::Writes, mpsc::Sender<()>)>(2);
             scope.spawn(move || {
                 for (batch, done) in batches {
-                    if let Err(error) = store.write(&batch) {
-                        if batch.len() > 1 {
-                            eprintln!("write monembeddb batch failed, retrying individually: {error:#}");
-                            for item in batch {
-                                if let Err(item_err) = store.write(&[item]) {
-                                    eprintln!("write monembeddb item: {item_err:#}");
-                                }
-                            }
-                        } else {
-                            eprintln!("write monembeddb: {error:#}");
-                        }
-                    }
+                    batch.flush(store);
                     drop(done);
                 }
             });
@@ -154,10 +247,9 @@ pub fn serve(
             writer,
             pending_writes: Default::default(),
             model,
-            import,
+            jobs,
             store,
             device,
-            revision,
             encoder_batch,
             allowed_dirs,
         };
@@ -167,16 +259,32 @@ pub fn serve(
             .map(|_| {
                 let queue = queue.clone();
                 let server = &server;
-                let health = &health;
+                let fixed_health = &fixed_health;
+                let live = Arc::clone(&live);
+                let reload_queue = reload_queue.clone();
                 scope.spawn(move || {
                     for mut request in server.incoming_requests() {
                         if !authorized(&request, &expected) {
                             reply(request, 401, &json!({"error":"invalid scorer token"}));
                             continue;
                         }
+                        let head = current(&live);
                         match (request.method(), request.url()) {
-                            (&Method::Get, "/health") => reply(request, 200, health),
-                            (&Method::Post, "/v1/embeddings") if health["embeddings"] == true => {
+                            (&Method::Get, "/health") => {
+                                let mut health = fixed_health.clone();
+                                health.as_object_mut().unwrap().extend(head.health.as_object().unwrap().clone());
+                                reply(request, 200, &health);
+                            }
+                            (&Method::Post, "/admin/reload-head") => match reload_path(&mut request) {
+                                Ok(path) => {
+                                    use mpsc::TrySendError::{Full, Disconnected};
+                                    if let Err(Full((request, _)) | Disconnected((request, _))) = reload_queue.try_send((request, path)) {
+                                        reply(request, 422, &json!({"error":"head loader unavailable or busy"}));
+                                    }
+                                }
+                                Err(error) => reply(request, 400, &json!({"error":format!("{error:#}")})),
+                            },
+                            (&Method::Post, "/v1/embeddings") if architecture.uses_fusion_v03() => {
                                 let mut bytes = Vec::new();
                                 let read = request
                                     .as_reader()
@@ -187,7 +295,7 @@ pub fn serve(
                                 } else if read.is_err() || bytes.is_empty() {
                                     reply(request, 400, &json!({"error":"expected image bytes"}));
                                 } else {
-                                    match score(&queue, active, vec![Job::Embedding(bytes)], false)
+                                    match score(&queue, active, &head, vec![Job::Embedding(bytes)], false)
                                     {
                                         Ok(Some(result)) => {
                                             let item = &result[0];
@@ -216,7 +324,7 @@ pub fn serve(
                                 }
                             }
                             (&Method::Post, "/score" | "/score-batch" | "/score-idle-batch")
-                                if import.is_none() =>
+                                if head.scoring.import.is_none() =>
                             {
                                 reply(
                                     request,
@@ -236,7 +344,7 @@ pub fn serve(
                                 })();
                                 match input {
                                     Ok(input) => {
-                                        match score(&queue, active, vec![Job::Score(input)], false)
+                                        match score(&queue, active, &head, vec![Job::Score(input)], false)
                                         {
                                             Ok(Some(result)) => {
                                                 let item = &result[0];
@@ -287,13 +395,14 @@ pub fn serve(
                                         match score(
                                             &queue,
                                             active,
+                                            &head,
                                             items.into_iter().map(Job::Score).collect(),
                                             idle,
                                         ) {
                                             Ok(Some(results)) => reply(
                                                 request,
                                                 200,
-                                                &json!({"results":results,"revision":revision}),
+                                                &json!({"results":results,"revision":head.health["revision"]}),
                                             ),
                                             Ok(None) => {
                                                 reply(request, 429, &json!({"error":"scorer busy"}))
@@ -325,6 +434,7 @@ pub fn serve(
             })
             .collect();
         drop(queue);
+        drop(reload_queue);
         for worker in workers {
             worker
                 .join()
@@ -332,4 +442,77 @@ pub fn serve(
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::head::tests::head_fixture;
+
+    #[test]
+    fn reload_requires_an_object_and_an_optional_absolute_path() {
+        let parse = |body| reload_path(&mut tiny_http::TestRequest::new().with_body(body).into());
+        assert_eq!(parse("{}").unwrap(), None);
+        assert_eq!(
+            parse(r#"{"head":"/tmp/head.safetensors"}"#).unwrap(),
+            Some(PathBuf::from("/tmp/head.safetensors"))
+        );
+        for body in [
+            "[]",
+            "null",
+            r#"{"head":"relative"}"#,
+            r#"{"head":null}"#,
+            r#"{"typo":1}"#,
+        ] {
+            assert!(parse(body).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn reload_pins_previous_snapshot_and_only_publishes_valid_heads() -> Result<()> {
+        let mut arch = head::Architecture::embedded("0.6")?;
+        arch.head_hidden = 4;
+        let dir = crate::tests::unique_temp_dir("reload");
+        let initial_path = dir.join("initial.safetensors");
+        let next_path = dir.join("next.safetensors");
+        let cpu = &Device::Cpu;
+        fs::write(&initial_path, head_fixture(&arch, &[]))?;
+        let (data, spec) = arch.read_head(&initial_path)?;
+        let scoring = vision::ScoringHead::load(&data, &arch, spec.as_ref(), cpu)?;
+        let initial = Arc::new(HeadSnapshot::new(&initial_path, &data, scoring)?);
+        let live = Arc::new(RwLock::new(Arc::clone(&initial)));
+
+        fs::write(
+            &next_path,
+            head_fixture(&arch, &[("import_threshold", "11")]),
+        )?;
+        assert!(reload(&live, Some(next_path.clone()), &arch, cpu).is_err());
+        assert!(Arc::ptr_eq(&current(&live), &initial));
+
+        fs::write(
+            &next_path,
+            head_fixture(&arch, &[("import_threshold", "2")]),
+        )?;
+        let reply = reload(&live, Some(next_path.clone()), &arch, cpu)?;
+        let updated = current(&live);
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["import_score_mode"], "regression");
+        assert_eq!(reply["revision"], updated.health["revision"]);
+        assert_ne!(reply["revision"], initial.health["revision"]);
+        assert_eq!(reply["rating_revision"], initial.health["rating_revision"]);
+        assert_eq!(updated.health["hot_reload"], true);
+        assert_eq!(updated.health["import_threshold"], 2.);
+        assert_eq!(initial.scoring.import.as_ref().unwrap().threshold, -2.5);
+        assert_eq!(updated.scoring.import.as_ref().unwrap().threshold, 2.);
+
+        fs::write(&next_path, b"broken")?;
+        assert!(reload(&live, None, &arch, cpu).is_err());
+        assert!(Arc::ptr_eq(&current(&live), &updated));
+        fs::write(&next_path, &data)?;
+        let reply = reload(&live, None, &arch, cpu)?;
+        assert_eq!(reply["revision"], initial.health["revision"]);
+        assert_eq!(current(&live).path, next_path);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 }

@@ -180,7 +180,7 @@ export function setupLossChart(figure: HTMLElement) {
 
   new ResizeObserver(draw).observe(canvas);
 
-  return (data: TrainingState) => {
+  return (data: TrainingState, pairwise?: boolean) => {
     const curves = data.loss.map(describeCurve);
     const latest = curves.at(-1);
     const running = data.status === "running";
@@ -193,7 +193,9 @@ export function setupLossChart(figure: HTMLElement) {
       const [epoch, loss] = latest.points.at(-1)!;
       const prefix = running ? "Сейчас · " : "";
       const plan = latest.kind !== "tuning" && latest.planned_epochs ? ` из ${latest.planned_epochs}` : "";
-      status = `${prefix}${latest.group} · ${latest.stage} · ${latest.metric} · эпоха ${epoch}${plan} · ${formatLoss(loss)}`;
+      const bt = pairwise ?? data.info?.architecture?.includes("Smooth L1 + BT");
+      const metric = bt && latest.metric === "Smooth L1" ? "Smooth L1 + BT" : latest.metric;
+      status = `${prefix}${latest.group} · ${latest.stage} · ${metric} · эпоха ${epoch}${plan} · ${formatLoss(loss)}`;
     } else if (running) {
       const progress = [...data.log].reverse().find(line => line.startsWith("Внутренние OOF-прогнозы экспертов · "));
       if (progress) status = `${progress} · ожидаю точки лосса`;

@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { Annotation } from "./annotation.ts";
-import { digest, key, Router } from "./http.ts";
-import { ImportReviews, Ratings } from "./storage.ts";
+import { digest, IMAGE_QUERY, key, Router } from "./http.ts";
+import { Inference } from "./inference.ts";
+import { registerSfw } from "./main.ts";
+import { registerModels } from "./model-routes.ts";
+import { Monbooru } from "./monbooru.ts";
+import { SfwState } from "./sfw.ts";
+import { DEFAULT_SOURCE, ImportReviews, Ratings } from "./storage.ts";
 
 Deno.test("X/Y queue skips rated MD5s across IDs and keeps the newest rating", async () => {
   const directory = Deno.makeTempDirSync();
@@ -27,8 +32,22 @@ Deno.test("X/Y queue skips rated MD5s across IDs and keeps the newest rating", a
     annotation.source = () => source;
     const router = new Router();
     annotation.register(router);
+    const read = store.read;
+    store.read = () => { throw new Error("Queue validation must use the MD5 index"); };
+    const state = await (await router.respond(new Request("http://localhost/api/state"))).json();
+    assert.equal(state.count, 1);
+    assert.equal(state.can_go_back, true);
+    assert.deepEqual(await annotation.progress(source, ""), { total: 2, rated: 1 });
     const image = await router.respond(new Request("http://localhost/api/random"));
     assert.equal(image.headers.get("X-Image-MD5"), fresh);
+    await assert.rejects(router.respond(new Request("http://localhost/api/previous", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        image_id: "101", md5: fresh,
+        queued: { image_id: "100", md5: rated, url: store.config.url, source_gallery: "default", query: "meta:train" },
+      }),
+    })), { status: 409, code: "queue_stale" });
+    store.read = read;
     const edit = await router.respond(new Request("http://localhost/api/rating", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ image_id: "100", md5: rated, x: -1, y: 1 }),
@@ -114,14 +133,70 @@ Deno.test("control reassessment preserves the original rating and measures agree
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ image_id: "2", md5: rating.md5, x, y: -3, review_timestamp: rating.timestamp }),
     }));
-    assert.deepEqual(await (await edit(7)).json(), { sampled: 1, reviewed: 1, mae_x: 1, mae_y: 4 });
-    assert.deepEqual(await (await edit(7)).json(), { sampled: 1, reviewed: 1, mae_x: 1, mae_y: 4 });
+    const summary = { sampled: 1, reviewed: 1, mae_x: 1, mae_y: 4, drift_x: -1, drift_y: 4 };
+    assert.deepEqual(await (await edit(7)).json(), summary);
+    assert.deepEqual(await (await edit(7)).json(), summary);
     await assert.rejects(() => edit(6), { status: 409 });
     assert.deepEqual(store.read().get(key(rating)), rating);
     await assert.rejects(() => router.respond(new Request(url)), { code: "exhausted" });
   } finally {
     reviews.close();
     await Deno.remove(directory, { recursive: true });
+  }
+});
+
+Deno.test("control reassessment follows an MD5 to a new gallery ID and guards the sampled revision", async () => {
+  const dir = Deno.makeTempDirSync();
+  const reviews = new ImportReviews(join(dir, "state.sqlite"));
+  try {
+    const store = new Ratings(dir);
+    store.configure({ token: "test", gallery: "streaming" });
+    const bytes = new Uint8Array([9, 8, 7]), md5 = digest(bytes);
+    const original = { image_id: "2", md5, x: -1, y: 4, timestamp: " 2026-02-01T10:00:00\t", phash: "" };
+    store.saveOne(original);
+    const annotation = new Annotation(store, ["streaming", "default"], async () => {}, reviews);
+    const source = annotation.source();
+    source.matches = (ids, field) => {
+      assert.deepEqual(ids, [field === "id" ? "2" : md5]);
+      return Promise.resolve(field === "id"
+        ? [{ id: "2", md5: "a".repeat(32), gallery: "streaming" }]
+        : [{ id: "99", md5, gallery: "default" }]);
+    };
+    source.file = row => {
+      assert.equal(row.id, "99");
+      return Promise.resolve({ bytes, mime: "image/png" });
+    };
+    annotation.source = () => source;
+    const router = new Router();
+    annotation.register(router);
+    const url = "http://localhost/api/blind-audit";
+    const { headers } = await router.respond(new Request(url));
+    assert.equal(headers.get("X-Image-Id"), "99");
+    assert.equal(headers.get("X-Image-Gallery"), "default");
+    const audit = JSON.parse(headers.get("X-Audit-Identity")!);
+    assert.equal(headers.get("X-Review-Timestamp"), original.timestamp.trim());
+    assert.deepEqual(audit, { source: source.url, position: 1, md5, original_timestamp: original.timestamp.trim() });
+    const post = (audit_identity: unknown, extra = {}) => router.respond(new Request(url, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ image_id: "99", md5, x: 2, y: 2, audit_identity, ...extra }),
+    }));
+    for (const change of [{ source: "other" }, { position: 2 }, { md5: "a".repeat(32) }, { original_timestamp: "" }]) {
+      await assert.rejects(post({ ...audit, ...change }), { status: 409 });
+    }
+    await assert.rejects(post({ ...audit, position: "1" }), { status: 400 });
+    await assert.rejects(post(audit, { review_timestamp: "" }), { status: 409 });
+    const summary = { sampled: 1, reviewed: 1, mae_x: 3, mae_y: 2, drift_x: 3, drift_y: -2 };
+    assert.deepEqual(await (await post(audit)).json(), summary);
+    assert.deepEqual(await (await post({ ...audit, original_timestamp: original.timestamp }, {
+      review_timestamp: headers.get("X-Review-Timestamp"),
+    })).json(), summary);
+    assert.deepEqual(await (await post(audit, { review_timestamp: original.timestamp })).json(), summary);
+    await assert.rejects(post(audit, { y: 3 }), { status: 409 });
+    assert.deepEqual(await (await router.respond(new Request(url + "/metrics"))).json(), summary);
+    assert.deepEqual(store.getByMd5(md5), original);
+  } finally {
+    reviews.close();
+    Deno.removeSync(dir, { recursive: true });
   }
 });
 
@@ -153,4 +228,254 @@ Deno.test("startup connection is used for queue validation and previous image hi
   } finally {
     Deno.removeSync(dir, { recursive: true });
   }
+});
+
+Deno.test("SFW protects queue, saved history, blind reviews and direct image requests across toggles", async () => {
+  const dir = Deno.makeTempDirSync();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  const open = Monbooru.prototype.open;
+  try {
+    const store = new Ratings(dir);
+    store.configure({ token: "test", gallery: "default" });
+    const images = ["explicit", "general"].map((rating, i) => {
+      const bytes = new Uint8Array([i + 1]);
+      return { id: String(i + 1), md5: digest(bytes), rating, bytes };
+    });
+    const [hidden, allowed] = images;
+    const sfw = new SfwState(dir);
+    const annotation = new Annotation(
+      store, ["default"], async () => {}, reviews, undefined, undefined, undefined, () => sfw.enabled(),
+    );
+    const router = new Router();
+    annotation.register(router);
+    const get = (path: string) => router.respond(new Request("http://localhost/api/" + path));
+    const queries: string[] = [];
+    const files: string[] = [];
+    Monbooru.prototype.open = (endpoint, gallery, params) => {
+      assert.equal(gallery, "default");
+      if (endpoint === "images/search") {
+        const q = String(params?.q);
+        queries.push(q);
+        const results = images.map(({ id, md5, rating }) => ({ id, md5, rating }));
+        return Promise.resolve(Response.json({ results, total: q.includes("rating:general") ? 1 : 2 }));
+      }
+      const image = images.find(row => endpoint === `images/${row.id}/file`);
+      assert.ok(image);
+      files.push(image.id);
+      return Promise.resolve(new Response(image.bytes, { headers: { "content-type": "image/png" } }));
+    };
+
+    assert.equal((await get("random")).headers.get("X-Image-MD5"), hidden.md5);
+    assert.deepEqual(await (await get("query-progress")).json(), { total: 2, rated: 0 });
+    queries.length = files.length = 0;
+    sfw.set(true);
+    assert.deepEqual(await (await get("query-progress")).json(), { total: 1, rated: 0 });
+    for (const path of ["random", "queue?query=cat%20OR%20dog"]) {
+      assert.equal((await get(path)).headers.get("X-Image-MD5"), allowed.md5);
+    }
+    for (const image of images) {
+      store.saveOne({
+        image_id: image.id, md5: image.md5, x: 1, y: 2, phash: "",
+        timestamp: `2026-01-0${3 - Number(image.id)}T00:00:00Z`,
+      });
+    }
+    store.remember({ image_id: hidden.id, md5: hidden.md5, gallery: "default", point: null });
+    for (const path of ["previous", "blind-review", "blind-audit"]) {
+      assert.equal((await get(path)).headers.get("X-Image-MD5"), allowed.md5);
+    }
+    for (const path of ["previous", "image"]) {
+      await assert.rejects(() => get(`${path}/${hidden.id}/${hidden.md5}?gallery=default`), { status: 404 });
+      const image = await get(`${path}/${allowed.id}/${allowed.md5}?gallery=default`);
+      assert.deepEqual(new Uint8Array(await image.arrayBuffer()), allowed.bytes);
+    }
+    await assert.rejects(() => get("random?query=" + hidden.md5), { status: 404 });
+    assert.ok(queries.every(q => q.endsWith(" AND rating:general")));
+    assert.ok(files.every(id => id === allowed.id));
+
+    await router.respond(new Request("http://localhost/api/source", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify(store.config),
+    }));
+    assert.equal(queries.at(-1), IMAGE_QUERY);
+    assert.equal(annotation.source().sfw, true);
+    sfw.set(false);
+    assert.equal((await get(`image/${hidden.id}/${hidden.md5}`)).headers.get("X-Image-MD5"), hidden.md5);
+  } finally {
+    Monbooru.prototype.open = open;
+    reviews.close();
+    Deno.removeSync(dir, { recursive: true });
+  }
+});
+
+Deno.test("SFW queue skips unverifiable originals and advances past a partially filtered page", async () => {
+  const dir = Deno.makeTempDirSync();
+  try {
+    const store = new Ratings(dir);
+    store.configure({ token: "test" });
+    const bytes = new Uint8Array([9]), md5 = digest(bytes);
+    const warmed: string[] = [];
+    const annotation = new Annotation(
+      store, ["default"], hash => Promise.resolve(warmed.push(hash)),
+      undefined, undefined, undefined, undefined, () => true,
+    );
+    const source = annotation.source();
+    annotation.source = () => source;
+    const pages: number[] = [];
+    source.open = (endpoint, _gallery, params) => {
+      assert.equal(endpoint, "images/search");
+      const page = Number(params?.page);
+      pages.push(page);
+      const results = page === 1
+        ? Array.from({ length: 40 }, (_, i) => ({
+          id: i + 1, md5: i === 1 ? undefined : "a".repeat(32),
+          is_missing: i > 1, rating: i === 39 ? "explicit" : "general",
+        }))
+        : [{ id: 41, rating: "general", md5: md5.toUpperCase() }];
+      return Promise.resolve(Response.json({ results }));
+    };
+    source.file = row => Promise.resolve({
+      bytes: row.id === 41 ? bytes : new Uint8Array([1]), mime: "image/png",
+    });
+    const router = new Router();
+    annotation.register(router);
+    for (const path of ["random", "queue"]) {
+      const image = await router.respond(new Request("http://localhost/api/" + path));
+      assert.equal(image.headers.get("X-Image-MD5"), md5);
+      assert.equal(image.headers.get("X-Image-Queue-Cursor"), "2:0:0");
+      assert.deepEqual(new Uint8Array(await image.arrayBuffer()), bytes);
+    }
+    assert.deepEqual(pages, [1, 2, 1, 2]);
+    assert.deepEqual(warmed, [md5, md5]);
+  } finally {
+    Deno.removeSync(dir, { recursive: true });
+  }
+});
+
+Deno.test("failed SFW writes preserve the last committed value and version", () => {
+  const dir = Deno.makeTempDirSync();
+  try {
+    const state = new SfwState(dir);
+    state.set(true);
+    state.set(true);
+    assert.equal(state.version(), 2);
+    const path = join(dir, "sfw.json");
+    Deno.removeSync(path);
+    Deno.mkdirSync(path); // Force the atomic rename to fail, even with elevated privileges.
+    assert.throws(() => state.set(false));
+    assert.equal(state.enabled(), true);
+    assert.equal(state.version(), 2);
+  } finally {
+    Deno.removeSync(dir, { recursive: true });
+  }
+});
+
+Deno.test("annotation refuses non-general bytes when SFW is enabled during the download", async () => {
+  const dir = Deno.makeTempDirSync();
+  try {
+    const store = new Ratings(dir);
+    store.configure({ token: "test", gallery: "default" });
+    const sfw = new SfwState(dir);
+    const annotation = new Annotation(
+      store, ["default"], async () => {}, undefined, undefined, undefined, undefined, () => sfw.enabled(),
+    );
+    const source = annotation.source();
+    annotation.source = () => source;
+    const bytes = new Uint8Array([5, 6]), md5 = digest(bytes);
+    const row = { id: "1", gallery: "default", md5, rating: "explicit" };
+    source.search = () => Promise.resolve({ results: [row], total: 1 });
+    const router = new Router();
+    annotation.register(router);
+    for (const path of ["random", "queue", "image/1/" + md5, "previous/1/" + md5]) {
+      sfw.set(false);
+      const started = Promise.withResolvers<void>();
+      const download = Promise.withResolvers<{ bytes: typeof bytes; mime: string }>();
+      source.file = () => {
+        started.resolve();
+        return download.promise;
+      };
+      const pending = router.respond(new Request("http://localhost/api/" + path));
+      await started.promise;
+      sfw.set(true);
+      assert.equal(source.sfw, true);
+      download.resolve({ bytes, mime: "image/png" });
+      await assert.rejects(pending, { status: 403 });
+    }
+  } finally {
+    Deno.removeSync(dir, { recursive: true });
+  }
+});
+
+Deno.test("SFW routes require a boolean and persist both states across reloads", async () => {
+  const dir = Deno.makeTempDirSync();
+  try {
+    const worker = new Inference(dir, []);
+    worker.info = () => Promise.resolve({ xy: null, import: null });
+    const reload = () => {
+      const router = new Router();
+      const sfw = new SfwState(dir);
+      const source = () => new Monbooru(DEFAULT_SOURCE, [], undefined, () => sfw.enabled());
+      registerSfw(router, sfw);
+      registerModels(router, worker, source, source, sfw);
+      return router;
+    };
+    let router = reload();
+    const get = async (path = "sfw") =>
+      (await router.respond(new Request("http://localhost/api/" + path))).json();
+    const post = (body: object) => router.respond(new Request("http://localhost/api/sfw", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    }));
+    let { epoch } = await get();
+    assert.ok(typeof epoch === "string" && epoch.length > 0);
+    assert.deepEqual(await get(), { sfw: false, version: 0, epoch });
+    let version = 0;
+    for (const sfw of [true, false]) {
+      version++;
+      assert.deepEqual(await (await post({ sfw })).json(), { sfw, version, epoch });
+      assert.equal((await get("config")).sfw, sfw);
+      assert.equal((await get("config")).sfw_version, version);
+      assert.equal((await get("config")).sfw_epoch, epoch);
+      for (const body of [{}, { sfw: null }, { sfw: 1 }, { sfw: "false" }]) {
+        await assert.rejects(() => post(body), { status: 400 });
+      }
+      assert.deepEqual(await get(), { sfw, version, epoch });
+      router = reload();
+      const restarted = await get();
+      assert.notEqual(restarted.epoch, epoch);
+      epoch = restarted.epoch;
+      assert.ok(typeof epoch === "string" && epoch.length > 0);
+      assert.deepEqual(restarted, { sfw, version, epoch });
+      assert.equal((await get("config")).sfw_version, version);
+      assert.equal((await get("config")).sfw_epoch, epoch);
+      assert.equal((await get("config")).sfw, sfw);
+    }
+  } finally {
+    Deno.removeSync(dir, { recursive: true });
+  }
+});
+
+Deno.test("SFW inference filters free text, image IDs and MD5s before fetching an original", async () => {
+  const router = new Router();
+  const worker = new Inference(".", []);
+  worker.info = () => Promise.resolve({
+    xy: {
+      revision: "xy", encoder_name: "test", image_size: 384, fusion: true, backbone: "test",
+      axes: { x: "X", y: "Y" }, oof_available: false, threshold: null, uncertainty: null,
+    },
+    import: null,
+  });
+  const source = new Monbooru({ ...DEFAULT_SOURCE, token: "test" }, ["default"], undefined, true);
+  const md5 = "b".repeat(32);
+  const requests: string[] = [];
+  source.open = (endpoint, _gallery, params) => {
+    requests.push(endpoint);
+    assert.match(String(params?.q), / AND rating:general$/);
+    return Promise.resolve(Response.json({ results: [{ id: 8, md5, rating: "explicit" }] }));
+  };
+  registerModels(router, worker, () => source, () => source);
+  for (const query of ["cat OR rating:explicit", "id:8", md5]) {
+    await assert.rejects(() => router.respond(new Request("http://localhost/api/inference", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ query }),
+    })), { status: 404 });
+  }
+  assert.deepEqual(requests, Array(3).fill("images/search"));
 });

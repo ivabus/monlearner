@@ -141,7 +141,7 @@ export default function Inference() {
       <p id="inference-status" className="status" role="status"></p>
       <div className="inference-workspace">
         <AnnotationImagePanel
-          prompt="Выберите файл или перетащите изображение сюда."
+          prompt="Выберите файл, перетащите изображение или вставьте его из буфера (Ctrl / ⌘ + V)."
           preview={<img id="inference-preview" alt="" />} />
         <AnnotationControls title="Прогноз модели" titleId="inference-results-title">
           <dl className="inference-scores">
@@ -157,6 +157,11 @@ export default function Inference() {
             Проверяю модель импорта…
           </div>
           <p id="inference-import-error" className="plot-hint" hidden></p>
+          <details id="inference-explain" className="review-explain" hidden>
+            <summary>Похожие в базе</summary>
+            <p id="inference-explain-status" className="status" role="status"></p>
+            <div id="inference-neighbors" style={{display: 'grid', gap: 8, maxHeight: 300, overflowY: 'auto'}}></div>
+          </details>
           <a className="inference-inspector-link" href="#inference-inspector">
             Граф модели <Icon data={ArrowDown} size={14} />
           </a>

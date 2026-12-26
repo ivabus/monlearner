@@ -2,7 +2,7 @@ import type { ImageKey, OutlierRating, OutliersData, Point, PredictionSource, Ra
 import { get, errorMessage } from "./dom.js";
 import { json, request } from "./api.js";
 import { createScorePlane } from "./score-plane.js";
-import { guardDraft, setupModelReload } from "./ui.js";
+import { guardDraft, onSfwChange, setActionLabel, setupModelReload } from "./ui.js";
 
 const number = new Intl.NumberFormat("ru", { maximumFractionDigits: 2 });
 const pageSize = 24;
@@ -17,7 +17,7 @@ const preview = get("outlier-preview", "img");
 let ratings: OutlierRating[] = [];
 let selected: OutlierRating | null = null;
 let page = 0;
-let loading = false;
+let loadRequest: AbortController | null = null;
 let saving = false;
 let threshold = minGap.valueAsNumber;
 let previewReady = false;
@@ -28,7 +28,8 @@ let previewRequest: AbortController | null = null;
 let previewUrl: string | null = null;
 let modelRevision: string | null = null;
 let pendingRevision: string | null = null;
-let predictionSource: PredictionSource = "final";
+let predictionSource: PredictionSource = "oof";
+sourceSelect.value = predictionSource;
 let trainingRequest = false;
 const scorePlane = createScorePlane(get("outlier-plot"), {
   getPoint() {
@@ -72,6 +73,7 @@ function renderDistance() {
 }
 
 function renderControls() {
+  const loading = Boolean(loadRequest);
   const busy = loading || saving;
   fields.forEach(field => { field.disabled = busy; });
   axisSelect.disabled = busy;
@@ -86,7 +88,10 @@ function renderControls() {
   get("outlier-use-model", "button").disabled = busy || !previewReady;
   get("outlier-discard", "button").hidden = !selected || !drafts.has(key(selected));
   get("outlier-discard", "button").disabled = busy;
-  get("outlier-save", "button").disabled = busy || !selected || !previewReady || !valid || (values.x === selected.x && values.y === selected.y);
+  const save = get("outlier-save", "button");
+  save.disabled = busy || !selected || !previewReady || !valid;
+  const unchanged = selected && values.x === selected.x && values.y === selected.y;
+  setActionLabel(save, unchanged ? "Оставить и дальше" : "Сохранить и дальше");
   results.setAttribute("aria-busy", String(loading));
 }
 
@@ -131,7 +136,7 @@ function renderList(filtered = filteredRatings()) {
     distance.textContent = formattedDistance;
     item.append(image, label, distance);
     item.addEventListener("click", () => {
-      if (loading || saving || entry === selected) return;
+      if (loadRequest || saving || entry === selected) return;
       results.querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", "false");
       select(entry);
       item.setAttribute("aria-pressed", "true");
@@ -214,7 +219,7 @@ function select(entry: OutlierRating | null) {
 }
 
 function refreshTrainedModel() {
-  if (loading || saving || !pendingRevision) return;
+  if (loadRequest || saving || !pendingRevision) return;
   const changed = pendingRevision !== modelRevision;
   pendingRevision = null;
   if (changed) {
@@ -224,13 +229,23 @@ function refreshTrainedModel() {
 }
 
 async function reload({ source = predictionSource }: { source?: PredictionSource } = {}) {
-  if (loading || saving) return;
-  loading = true;
+  if (loadRequest || saving) return;
+  const controller = new AbortController();
+  loadRequest = controller;
   renderControls();
   status("outlier-status", source === "oof" ? "Загружаю прогнозы вне фолда…" : "Сравниваю оценки с прогнозом модели…");
   try {
-    const data = await json<OutliersData>(`/api/outliers?prediction=${source}`);
-    if (predictionSource !== source) reviewed.clear();
+    const fetchSource = async (mode: PredictionSource): Promise<OutliersData> => {
+      const response = await request(`/api/outliers?prediction=${mode}`, { signal: controller.signal });
+      return response.json();
+    };
+    let data = await fetchSource(source);
+    if (controller.signal.aborted) return;
+    if (source === "oof" && !data.oof_available && data.prediction_source === "oof") {
+      data = await fetchSource("final");
+    }
+    if (controller.signal.aborted) return;
+    if (predictionSource !== data.prediction_source) reviewed.clear();
     modelRevision = data.model_revision;
     predictionSource = data.prediction_source ?? "final";
     sourceSelect.value = predictionSource;
@@ -262,12 +277,15 @@ async function reload({ source = predictionSource }: { source?: PredictionSource
     page = Math.floor(Math.max(0, index) / pageSize);
     showPage(true);
   } catch (error) {
+    if (controller.signal.aborted) return;
     sourceSelect.value = predictionSource;
     status("outlier-status", errorMessage(error), true);
   } finally {
-    loading = false;
-    renderControls();
-    refreshTrainedModel();
+    if (loadRequest === controller) {
+      loadRequest = null;
+      renderControls();
+      refreshTrainedModel();
+    }
   }
 }
 
@@ -287,6 +305,14 @@ async function checkTraining() {
 }
 
 get("reload-outliers", "button").addEventListener("click", () => reload());
+onSfwChange(() => {
+  loadRequest?.abort();
+  loadRequest = null;
+  ratings = [];
+  coverageTotal = page = 0;
+  showPage();
+  reload({ source: sourceSelect.value as PredictionSource });
+});
 setupModelReload(({ model_revision }) => {
   pendingRevision = model_revision;
   refreshTrainedModel();
@@ -327,14 +353,14 @@ get("outlier-retry-preview", "button").addEventListener("click", () => {
   renderControls();
 });
 get("outlier-use-model", "button").addEventListener("click", () => {
-  if (!selected || loading || saving) return;
+  if (!selected || loadRequest || saving) return;
   setPoint(selected.prediction);
   updateDraft();
 });
 
 for (const [id, delta] of [["outlier-prev", -1], ["outlier-next", 1]] as const) {
   get(id).addEventListener("click", () => {
-    if (loading || saving) return;
+    if (loadRequest || saving) return;
     page += delta;
     showPage();
   });
@@ -344,9 +370,18 @@ get("outlier-form", "form").addEventListener("submit", async event => {
   event.preventDefault();
   if (!selected || get("outlier-save", "button").disabled) return;
   const entry = selected;
+  const savedRatings = ratings;
   const values = point();
   const filtered = filteredRatings();
   const next = filtered[filtered.indexOf(entry) + 1];
+  if (values.x === entry.x && values.y === entry.y) {
+    drafts.delete(key(entry));
+    reviewed.add(key(entry));
+    get("outlier-include-reviewed", "input").checked = false;
+    showPage(false, next && key(next));
+    status("outlier-status", `Оценка ${name(entry)} оставлена без изменений.`);
+    return;
+  }
   const previous = drafts.get(key(entry))?.previous ?? { x: entry.x, y: entry.y };
   saving = true;
   renderControls();
@@ -357,6 +392,7 @@ get("outlier-form", "form").addEventListener("submit", async event => {
     });
     drafts.delete(key(entry));
     reviewed.add(key(entry));
+    if (ratings !== savedRatings) return;
     get("outlier-include-reviewed", "input").checked = false;
     Object.assign(entry, values, {
       distance: Math.hypot(values.x - entry.prediction.x, values.y - entry.prediction.y),
@@ -368,6 +404,7 @@ get("outlier-form", "form").addEventListener("submit", async event => {
     status("outlier-save-status", errorMessage(error), true);
   } finally {
     saving = false;
+    if (ratings !== savedRatings) reload();
     renderControls();
     refreshTrainedModel();
   }

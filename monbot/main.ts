@@ -8,12 +8,21 @@ import {
 import { idleAfter, type Outcome, Visit } from "./activity.ts";
 import { day, expiryBreakdown, expiryLabel, expiryTime } from "./expiry.ts";
 import {
+  compareScores,
   type Decision,
+  formatImportScore,
+  hasSavedRecommendation,
   HttpError,
   type Image,
+  matchesRating,
   Monbooru,
+  RankedFeed,
+  type RankedImage,
+  recommendationStatus,
+  RevisionChanged,
   type Score,
   Scorer,
+  ScoreRevision,
 } from "./services.ts";
 
 const ratings = [
@@ -35,19 +44,6 @@ const recommendationLabels = {
 } as const;
 
 type Recommendation = keyof typeof recommendationLabels;
-
-function recommendationStatus(score?: Score): Exclude<Recommendation, "all"> {
-  if (score?.import_score == null || score.import_threshold == null) {
-    return "unavailable";
-  }
-  const {
-    import_score: value,
-    import_threshold: threshold,
-    import_band: band,
-  } = score;
-  if (band && value >= band[0] && value <= band[1]) return "uncertain";
-  return value >= threshold ? "recommended" : "rejected";
-}
 
 const labels = {
   reject: "no_import",
@@ -172,9 +168,7 @@ function caption(
   } else {
     lines.push(
       `Импорт <b>${recommendationLabels[status].toLowerCase()}</b> · <code>${
-        score!.import_score!.toLocaleString("ru-RU", {
-          maximumFractionDigits: 2,
-        })
+        formatImportScore(score!)
       }</code>`,
     );
   }
@@ -192,24 +186,13 @@ interface Card {
   groupPosition?: string;
 }
 
-interface RankedImage {
-  id: number;
-  sha256: string;
-  score?: Score;
-}
-
 interface Session {
   rating: Rating;
   recommendation: Recommendation;
   expiryOnly: boolean;
   visit?: Visit;
   before?: number;
-  ranked?: RankedImage[];
-  rankedRevision?: string;
-  rankedIndex?: number;
-  randomExcluded?: Set<number>;
-  randomIndexExhausted?: boolean;
-  randomScan?: { before?: number; entries: RankedImage[]; done: boolean };
+  ranked?: RankedFeed;
   active?: { card: Card; messageId: number; key: string };
   display?: { id: number; photo: boolean };
   displayKind?: string;
@@ -349,15 +332,19 @@ async function clear(ctx: Context, current?: Session) {
   }
 }
 
-async function inboxDeadlines(rating: Rating, requireScores = false) {
+async function inboxDeadlines(
+  rating: Rating,
+  requireScores = false,
+  revision?: ScoreRevision,
+) {
   const limit = 200;
   const candidates: { image: Image; deadline: number; score?: Score }[] = [];
   let before: number | undefined;
   while (true) {
     const images = await monbooru.inbox(rating, limit, before);
     if (!images.length) return candidates;
-    const scores = await scorer?.scores(images).catch((error) => {
-      if (requireScores) throw error;
+    const scores = await scorer?.scores(images, revision).catch((error) => {
+      if (requireScores || error instanceof RevisionChanged) throw error;
       return undefined;
     });
     for (const [index, image] of images.entries()) {
@@ -370,11 +357,15 @@ async function inboxDeadlines(rating: Rating, requireScores = false) {
   }
 }
 
-async function rankExpiring(current: Session): Promise<RankedImage[]> {
+async function rankExpiring(
+  current: Session,
+  revision: ScoreRevision,
+): Promise<RankedImage[]> {
   const cutoff = Date.now() + day;
   const candidates = (await inboxDeadlines(
     current.rating,
     current.recommendation !== "all",
+    revision,
   ))
     .filter(({ deadline }) => deadline <= cutoff)
     .sort((a, b) => a.deadline - b.deadline || a.image.id - b.image.id);
@@ -458,12 +449,20 @@ async function sendExpiryReminders() {
   if (Number(hour) < 10) return;
   checkingReminders = true;
   try {
+    const summaries = new Map<
+      Rating,
+      Awaited<ReturnType<typeof expirySummary>>
+    >();
     for (const userId of allowedUsers) {
       const stored = savedFilters[userId];
       if (!stored?.reminders || stored.lastExpiryReminder === date) continue;
-      const { text, urgent } = await expirySummary(
-        session(Number(userId)).rating,
-      );
+      const rating = session(Number(userId)).rating;
+      let summary = summaries.get(rating);
+      if (!summary) {
+        summary = await expirySummary(rating);
+        summaries.set(rating, summary);
+      }
+      const { text, urgent } = summary;
       if (!savedFilters[userId]?.reminders) continue;
       if (urgent) {
         await bot.api.sendMessage(userId, `Напоминание об очистке\n\n${text}`);
@@ -519,139 +518,35 @@ async function sendInboxReminders() {
   }
 }
 
-async function rankRecommendations(current: Session): Promise<RankedImage[]> {
-  const limit = 64;
-  let before: number | undefined;
-  const ranked: RankedImage[] = [];
-  while (true) {
-    const images = await monbooru.inbox(current.rating, limit, before);
-    if (!images.length) break;
-    const scores = await scorer?.scores(images);
-    for (const [index, { id, sha256 }] of images.entries()) {
-      const score = scores?.[index];
-      if (recommendationStatus(score) === current.recommendation) {
-        ranked.push({ id, sha256, score });
-      }
-    }
-    if (images.length < limit) break;
-    before = images.at(-1)!.id;
-  }
-  return ranked.sort((a, b) =>
-    (b.score?.import_score ?? 0) - (a.score?.import_score ?? 0) || b.id - a.id
-  );
-}
-
 async function nextRankedCard(current: Session): Promise<Card | undefined> {
-  if (
-    current.ranked && scorer?.revision && current.rankedRevision &&
-    current.rankedRevision !== scorer.revision
-  ) {
-    current.ranked = undefined;
-    current.rankedIndex = 0;
-  }
-  const ranked = current.ranked ??= await (async () => {
-    const items =
-      await (current.expiryOnly
-        ? rankExpiring(current)
-        : rankRecommendations(current));
-    current.rankedRevision = scorer?.revision;
-    return items;
-  })();
-  while ((current.rankedIndex ?? 0) < ranked.length) {
-    const index = current.rankedIndex ?? 0;
-    const entry = ranked[index];
-    const image = await monbooru.image(entry.id).catch((error) => {
-      if (!(error instanceof HttpError && error.status === 404)) throw error;
-      return undefined;
-    });
-    current.rankedIndex = index + 1;
-    if (image?.sha256 !== entry.sha256 || !image.is_inbox) continue;
+  const feed = current.ranked ??= new RankedFeed(
+    monbooru,
+    scorer,
+    current.rating,
+    current.recommendation,
+    current.expiryOnly
+      ? (revision) => rankExpiring(current, revision)
+      : undefined,
+  );
+  while (true) {
+    const entry = await feed.next();
+    if (!entry) return;
+    const { image, score } = entry;
+    if (current.seenGroupMembers?.has(image.id)) continue;
     if (
       current.expiryOnly &&
-      (expiryTime(image, recommendationStatus(entry.score)) ?? Infinity) >
+      (expiryTime(image, recommendationStatus(score)) ?? Infinity) >
         Date.now() + day
     ) continue;
     const preview = await monbooru.still(image.id).catch(() => undefined);
-    return { image, preview, score: entry.score };
-  }
-}
-
-async function nextRejectedCandidate(
-  current: Session,
-  evaluator: Scorer,
-  excluded: Set<number>,
-): Promise<RankedImage | undefined> {
-  while (excluded.size < 128 && !current.randomScan) {
-    const indexedOnly = !current.randomIndexExhausted;
-    const images = await monbooru.randomInbox(
-      current.rating,
-      excluded,
-      indexedOnly,
-    );
-    if (!images.length) {
-      if (!indexedOnly) return;
-      current.randomIndexExhausted = true;
-      continue;
-    }
-    const scores = await evaluator.scores(images);
-    for (const [index, { id, sha256 }] of images.entries()) {
-      excluded.add(id);
-      const score = scores[index];
-      if (recommendationStatus(score) === "rejected") {
-        return { id, sha256, score };
-      }
-    }
-  }
-
-  // Keep the search URL bounded when many images have been skipped.
-  const scan = current.randomScan ??= { entries: [], done: false };
-  while (scan.entries.length === 0 && !scan.done) {
-    const page = await monbooru.inbox(current.rating, 64, scan.before);
-    const images = page.filter(({ id }) => !excluded.has(id));
-    const scores = images.length ? await evaluator.scores(images) : [];
-    scan.entries = images.flatMap(({ id, sha256 }, index) =>
-      recommendationStatus(scores[index]) === "rejected"
-        ? [{ id, sha256, score: scores[index] }]
-        : []
-    );
-    for (let index = scan.entries.length - 1; index > 0; index--) {
-      const other = Math.floor(Math.random() * (index + 1));
-      [scan.entries[index], scan.entries[other]] = [
-        scan.entries[other],
-        scan.entries[index],
-      ];
-    }
-    scan.before = page.at(-1)?.id;
-    scan.done = page.length < 64;
-  }
-  return scan.entries.pop();
-}
-
-async function nextRandomRejectedCard(
-  current: Session,
-): Promise<Card | undefined> {
-  if (!scorer) return;
-  const excluded = current.randomExcluded ??= new Set<number>();
-  while (true) {
-    const entry = await nextRejectedCandidate(current, scorer, excluded);
-    if (!entry) return;
-    if (current.seenGroupMembers?.has(entry.id)) continue;
-    const image = await monbooru.image(entry.id).catch((error) => {
-      if (!(error instanceof HttpError && error.status === 404)) throw error;
-      return undefined;
-    });
-    if (image?.sha256 !== entry.sha256 || !image.is_inbox) continue;
-    const preview = await monbooru.still(image.id).catch(() => undefined);
-    return { image, preview, score: entry.score };
+    return { image, preview, score };
   }
 }
 
 async function loadCard(current: Session): Promise<Card | undefined> {
-  if (current.expiryOnly) return await nextRankedCard(current);
-  if (current.recommendation === "rejected") {
-    return await nextRandomRejectedCard(current);
+  if (current.expiryOnly || current.recommendation !== "all") {
+    return await nextRankedCard(current);
   }
-  if (current.recommendation !== "all") return await nextRankedCard(current);
   const [image] = await monbooru.inbox(current.rating, 1, current.before);
   if (!image) return;
   const [preview, score, detail] = await Promise.all([
@@ -678,24 +573,32 @@ async function groupFor(
   if (remaining.length < 2) return;
   const images: Image[] = [];
   let peers = 0;
+  const unavailableOnly = !scorer && current.recommendation === "unavailable";
   for (let offset = 0; offset < ids.length; offset += 32) {
     const page = ids.slice(offset, offset + 32);
-    const inbox = await monbooru.relatedInbox("all", page);
+    const [inbox, filtered] = await Promise.all([
+      monbooru.relatedInbox("all", page),
+      current.rating === "all" && !unavailableOnly
+        ? undefined
+        : monbooru.relatedInbox(current.rating, page, unavailableOnly),
+    ]);
     peers += inbox.length;
-    images.push(
-      ...(current.rating === "all"
-        ? inbox
-        : await monbooru.relatedInbox(current.rating, page)),
-    );
+    images.push(...(filtered ?? inbox));
   }
   const eligible = images.filter((image) =>
-    !current.seenGroupMembers?.has(image.id)
+    !current.seenGroupMembers?.has(image.id) &&
+    matchesRating(image, current.rating) &&
+    !(unavailableOnly && hasSavedRecommendation(image))
   );
   if (eligible.length < 2) return;
   const cards: Card[] = [];
+  const revision = new ScoreRevision(anchor.score?.revision);
   for (let offset = 0; offset < eligible.length; offset += 64) {
     const batch = eligible.slice(offset, offset + 64);
-    const scores = await scorer?.scores(batch).catch(() => undefined);
+    const scores = await scorer?.scores(batch, revision).catch((error) => {
+      if (error instanceof RevisionChanged) throw error;
+      return undefined;
+    });
     for (const [index, image] of batch.entries()) {
       if (
         image.id === anchor.image.id && image.sha256 !== anchor.image.sha256
@@ -712,7 +615,10 @@ async function groupFor(
         current.recommendation === "all" ||
         status === current.recommendation
       ) {
-        cards.push({ image, score });
+        const preview = image.id === anchor.image.id
+          ? anchor.preview
+          : undefined;
+        cards.push({ image, score, preview });
       }
     }
   }
@@ -722,7 +628,7 @@ async function groupFor(
   cards.sort((a, b) =>
     Number(b.image.id === anchor.image.id) -
       Number(a.image.id === anchor.image.id) ||
-    (b.score?.import_score ?? -1) - (a.score?.import_score ?? -1) ||
+    compareScores(a, b) ||
     a.image.id - b.image.id
   );
   return { cards, peers };
@@ -989,16 +895,20 @@ async function showGroup(
       `group:preview:${key}`,
     ).text("›", `group:next:${key}`).row()
     .text("Пропустить группу", `group:skip:${key}`);
-  const image = cards[index].image;
+  const { image, preview, score } = cards[index];
   const text = cardText(
     current,
     `Связанные посты · ${size} из ${peers} во входящих\n\n${stats}${range}\nКадр ${
       index + 1
-    } из ${size}`,
+    } из ${size}${
+      score?.import_score == null ? "" : ` · ${formatImportScore(score)}`
+    }`,
   );
   let messageId: number | undefined;
   for (const resize of [false, true]) {
-    const photo = await monbooru.still(image.id, resize).catch(() => undefined);
+    const photo = !resize && preview instanceof Blob
+      ? preview
+      : await monbooru.still(image.id, resize).catch(() => undefined);
     if (!photo) continue;
     try {
       messageId = await renderCard(
@@ -1044,8 +954,14 @@ async function nextGroupMember(current: Session): Promise<Card | undefined> {
       return undefined;
     });
     group.index++;
-    if (!image?.is_inbox || image.sha256 !== card.image.sha256) continue;
-    const preview = await monbooru.still(image.id).catch(() => undefined);
+    if (
+      !image?.is_inbox || image.sha256 !== card.image.sha256 ||
+      !matchesRating(image, current.rating) ||
+      (!scorer && current.recommendation === "unavailable" &&
+        hasSavedRecommendation(image))
+    ) continue;
+    const preview = card.preview ??
+      await monbooru.still(image.id).catch(() => undefined);
     return {
       image,
       preview,
@@ -1059,7 +975,10 @@ async function nextGroupMember(current: Session): Promise<Card | undefined> {
 async function nextMainCard(current: Session): Promise<Card | undefined> {
   while (true) {
     const card = await loadCard(current);
-    if (!card || !current.seenGroupMembers?.has(card.image.id)) return card;
+    if (
+      !card || (matchesRating(card.image, current.rating) &&
+        !current.seenGroupMembers?.has(card.image.id))
+    ) return card;
     current.before = card.image.id;
   }
 }
@@ -1283,7 +1202,8 @@ bot.callbackQuery(
   async (ctx) => {
     const recommendation = ctx.match[1] as Recommendation;
     if (
-      !scorer && recommendation !== "all" && recommendation !== "unavailable"
+      !scorer && session(ctx.from.id).expiryOnly && recommendation !== "all" &&
+      recommendation !== "unavailable"
     ) {
       await ctx.answerCallbackQuery("Rust-оценщик не настроен.");
       return;
@@ -1368,7 +1288,6 @@ bot.callbackQuery(
           outcome = "applied";
           legacyOutcome = "Готово";
           applied++;
-          current.randomExcluded?.delete(image.id);
         } else {
           outcome = "stale";
           legacyOutcome = "Карточка изменилась";
@@ -1438,7 +1357,6 @@ bot.callbackQuery(
       false,
       outcome === "unavailable" ? "stale" : outcome,
     );
-    if (applied) current.randomExcluded?.delete(active.card.image.id);
     current.notice = status;
     await clear(ctx, current);
     await show(ctx, current);

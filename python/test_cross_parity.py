@@ -230,19 +230,24 @@ class CrossParityTest(unittest.TestCase):
             console.log(JSON.stringify(store.readSnapshot()));
         """, directory)
         items, matches = read_arena_snapshot(items_path, matches_path)
-        self.assertEqual(snapshot(items, matches), original)
+        # The CSVs carry the records, while readSnapshot also reports rating metadata.
+        records = {"items": original["items"], "matches": original["matches"]}
+        self.assertEqual(snapshot(items, matches), records)
         self.assertEqual([m.undone for m in matches], [False, False, True, False])
         self.assertEqual([i.matches for i in items], [2, 1, 1, 2, 0])
         self.assertEqual([i.elo for i in items], [1524, 1476, 1476, 1524, 1500])
         rows, _ = recompute_arena_ratings(items, matches, mode="elo-replay")
-        self.assertEqual(rows, items)
+        for replayed, stored in zip(rows, items, strict=True):
+            # Python divides before scaling by 10 to avoid overflow. Deno multiplies first.
+            self.assertAlmostEqual(replayed.score, stored.score, delta=1e-14)
+            self.assertEqual(replace(replayed, score=stored.score), stored)
         # Only the Python CSVs are available on the return trip. Write the
         # checkpoint last so ArenaStore reads it without a journal rebuild.
         output = self.enterContext(TemporaryDirectory())
         write_arena_matches(Path(output) / ARENA_MATCHES_FILENAME, matches)
-        write_arena_items(Path(output) / ARENA_ITEMS_FILENAME, rows)
+        write_arena_items(Path(output) / ARENA_ITEMS_FILENAME, items)
         restored = deno_eval("console.log(JSON.stringify(new ArenaStore(input).readSnapshot()));", output)
-        self.assertEqual(restored, original)
+        self.assertEqual({"items": restored["items"], "matches": restored["matches"]}, records)
 
 
 if __name__ == "__main__":

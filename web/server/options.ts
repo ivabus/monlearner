@@ -20,6 +20,8 @@ export function options(args: string[]) {
     "--monbooru-config",
     "--monbooru-url",
     "--monbooru-forward-port",
+    "--scorer-url",
+    "--scorer-token-file",
     "--monembeddb-url",
     "--monembeddb-ssh",
     "--gallery",
@@ -66,11 +68,21 @@ export function options(args: string[]) {
   if (galleries.some((gallery) => !gallery || gallery.length > 256)) {
     throw new Error("Укажите непустое имя каждой галереи.");
   }
-  let initCwd: string | undefined;
-  try {
-    initCwd = Deno.env.get("INIT_CWD");
-  } catch { /* Optional under restricted --allow-env. */ }
-  const cwd = initCwd ?? Deno.cwd();
+  function env(key: string) {
+    try {
+      return Deno.env.get(key);
+    } catch { /* Optional under restricted --allow-env. */ }
+  }
+  const cwd = env("INIT_CWD") ?? Deno.cwd();
+  const scorerUrl = (values.get("--scorer-url") ?? env("MONLEARNER_SCORER_URL"))?.trim().replace(/\/+$/, "");
+  const scorerToken = values.get("--scorer-token-file") ?? env("MONLEARNER_SCORER_TOKEN_FILE");
+  if (scorerUrl) {
+    const parsed = URL.parse(scorerUrl);
+    if (!parsed || !["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password ||
+      parsed.search || parsed.hash) {
+      throw new Error("Укажите HTTP(S)-адрес --scorer-url без параметров и учётных данных.");
+    }
+  }
   const path = (flag: string, fallback: string) => resolve(cwd, values.get(flag) ?? fallback);
   const optionalPath = (flag: string) => values.has(flag) ? resolve(cwd, values.get(flag)!) : undefined;
   const importCheckpoint = path("--import-checkpoint", DEFAULT_IMPORT);
@@ -106,6 +118,8 @@ export function options(args: string[]) {
     config: optionalPath("--monbooru-config"),
     url,
     forward: url && forwardPort ? { source: url.replace(/\/+$/, ""), port: forwardPort } : undefined,
+    scorerUrl,
+    scorerTokenFile: scorerToken ? resolve(cwd, scorerToken) : undefined,
     monembeddbUrl: values.get("--monembeddb-url"),
     monembeddbSsh: values.get("--monembeddb-ssh"),
     noMonembeddb,

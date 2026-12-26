@@ -67,3 +67,79 @@ Deno.test("MD5 hits skip the gallery; runtime SHA hits precede verified original
   })));
   assert.equal(fallback.at(-1)?.values[absent.md5], 1);
 });
+
+Deno.test("a working fallback gallery clears only that image's download error", async () => {
+  const source = new Monbooru(DEFAULT_SOURCE, []);
+  const predictions = new Predictions(new Inference(".", []), () => source, () => source);
+  const md5 = "1".repeat(32);
+  source.original = (_hash, gallery) => gallery === "default"
+    ? Promise.reject(new HttpError(404, "missing"))
+    : Promise.resolve({ bytes: new Uint8Array([1]), mime: "test", row: { id: 2 }, page: "" });
+  const rows = ["default", "streaming"].map(gallery => ({ md5, image_id: "1", gallery }));
+  const frames = await Array.fromAsync(predictions.batches(rows, inputs => Promise.resolve({
+    values: inputs[0].data ? { [md5]: 0 } : {}, problem: null,
+  })));
+  assert.equal(frames.at(-1)?.problem, null);
+  assert.equal(frames.at(-1)?.values[md5], 0);
+});
+
+Deno.test("scorer pins revisions, honors batch limits and falls back per MD5 with ensemble dispersion", async () => {
+  const tokenFile = await Deno.makeTempFile();
+  const originalFetch = globalThis.fetch;
+  try {
+    await Deno.writeTextFile(tokenFile, "token\n");
+    const worker = new Inference(".", [], { scorerUrl: "http://scorer", scorerTokenFile: tokenFile });
+    const [a, b, c] = ["a", "b", "c"].map(char => char.repeat(32));
+    const health = {
+      status: "ok", rating_revision: "rating", revision: "rust", python_checkpoint_sha256: "checkpoint",
+      import_score_mode: "regression", cache_batch_limit: 1,
+    };
+    const calls: string[][] = [], local: string[][] = [];
+    let reload = false, offline = false;
+    globalThis.fetch = (url, init) => {
+      assert.equal(new Headers(init?.headers).get("authorization"), "Bearer token");
+      assert.equal(init?.redirect, "error");
+      if (offline) return Promise.resolve(new Response(null, { status: 503 }));
+      if (url === "http://scorer/health") return Promise.resolve(Response.json(health));
+      assert.equal(url, "http://scorer/score-batch");
+      assert.equal(init?.method, "POST");
+      const batch = JSON.parse(String(init?.body));
+      calls.push(batch.map((row: { md5: string }) => row.md5));
+      const revision = reload ? "changed" : health.revision;
+      return Promise.resolve(Response.json({ revision, results: batch.map(({ md5 }: { md5: string }) =>
+        md5 === b ? { cache_miss: true } : {
+          x: 1.234, y: -3, revision, import_score_mode: "regression", import_score: -2, import_std: 0,
+        }) }));
+    };
+    Object.assign(worker, { call: ({ op, rows }: { op: string; rows: { md5: string }[] }) => {
+      if (op === "info") return Promise.resolve({
+        xy: { revision: "xy", rating_revision: "rating" },
+        import: { revision: "import", checkpoint_sha256: "checkpoint", import_mode: "regression" },
+      });
+      local.push(rows.map(row => row.md5));
+      return Promise.resolve({
+        values: Object.fromEntries(rows.map(row => [row.md5, { score: 2, std: 0.3 }])), problem: null,
+      });
+    } });
+    await worker.info();
+    const result = await worker.predictImport([{ md5: a }, { md5: b }, { md5: c, data: "bytes" }], "import");
+    assert.deepEqual(result.values, { [a]: -2, [b]: 2, [c]: 2 });
+    assert.deepEqual(result.std, { [a]: 0, [b]: 0.3, [c]: 0.3 });
+    assert.deepEqual(local, [[b, c]]);
+    assert.deepEqual(calls, [[a], [b]]);
+    assert.deepEqual((await worker.predictXY([{ md5: a }], "xy")).values[a], { x: 1.23, y: -3 });
+    reload = true;
+    const fallback = () => worker.predictImport([{ md5: a }], "import");
+    assert.equal((await fallback()).values[a], 2);
+    reload = false;
+    health.python_checkpoint_sha256 = "stale";
+    assert.equal((await fallback()).values[a], 2);
+    offline = true;
+    assert.equal((await fallback()).values[a], 2);
+    assert.deepEqual(calls, [[a], [b], [a], [a]]);
+    assert.deepEqual(local, [[b, c], [a], [a], [a]]);
+  } finally {
+    globalThis.fetch = originalFetch;
+    await Deno.remove(tokenFile);
+  }
+});

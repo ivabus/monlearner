@@ -1,6 +1,7 @@
 use crate::{
     ImageTooLarge,
     embedding_store::{Cached, ImageDigest, Store, Vectors, WriteItem},
+    http::HeadSnapshot,
     image_input, load_image, parse_digest, vision,
 };
 use anyhow::{Context, Result, ensure};
@@ -13,6 +14,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
+        Arc,
         atomic::{AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
@@ -39,7 +41,10 @@ struct Checksums {
 impl ScoreRequest {
     pub fn validate_path(&self) -> Result<()> {
         if let Some(file) = &self.file {
-            ensure!(Path::new(file).is_absolute(), "expected an absolute image path");
+            ensure!(
+                Path::new(file).is_absolute(),
+                "expected an absolute image path"
+            );
         } else {
             ensure!(
                 self.md5.is_some() || self.sha256.is_some(),
@@ -75,6 +80,7 @@ pub struct Work {
 }
 
 pub struct PendingBatch {
+    pub head: Arc<HeadSnapshot>,
     pub work: Vec<Work>,
     pub idle: bool,
 }
@@ -119,6 +125,11 @@ struct Scored {
     work: Work,
     sha256: Option<[u8; 32]>,
     embedding: Tensor,
+}
+
+fn read_batch(tensor: &Tensor, rows: usize, width: usize) -> Result<Vec<f32>> {
+    ensure!(tensor.dims2()? == (rows, width), "unexpected batch shape");
+    Ok(tensor.flatten_all()?.to_vec1::<f32>()?)
 }
 
 struct Original {
@@ -216,20 +227,51 @@ struct ScoreInput {
     sha256: Option<[u8; 32]>,
 }
 
+pub enum Writes {
+    Embeddings(Vec<WriteItem>),
+    Metadata(Vec<ImageDigest>),
+}
+
+impl Writes {
+    pub fn flush(self, store: &Store) {
+        fn retry<T>(items: &[T], write: impl Fn(&[T]) -> Result<()>) {
+            if let Err(error) = write(items) {
+                if items.len() > 1 {
+                    eprintln!("write monembeddb batch failed, retrying individually: {error:#}");
+                    for item in items {
+                        if let Err(error) = write(std::slice::from_ref(item)) {
+                            eprintln!("write monembeddb item: {error:#}");
+                        }
+                    }
+                } else {
+                    eprintln!("write monembeddb: {error:#}");
+                }
+            }
+        }
+        match self {
+            Self::Embeddings(items) => retry(&items, |items| store.write(items)),
+            Self::Metadata(items) => retry(&items, |items| store.write_metadata(items)),
+        }
+    }
+}
+
 pub struct Scorer<'a> {
     pub model: &'a vision::Model,
-    pub import: Option<&'a vision::ImportHead>,
     pub store: Option<&'a Store>,
     pub device: &'a Device,
-    pub revision: &'a Value,
+    pub jobs: usize,
     pub encoder_batch: usize,
     pub allowed_dirs: &'a [PathBuf],
-    pub writer: Option<SyncSender<(Vec<WriteItem>, mpsc::Sender<()>)>>,
+    pub writer: Option<SyncSender<(Writes, mpsc::Sender<()>)>>,
     pub pending_writes: std::cell::RefCell<Vec<(Vec<[u8; 16]>, Receiver<()>)>>,
 }
 
 impl Scorer<'_> {
-    fn preempt_cached(&self, pending: &mut VecDeque<PendingBatch>, receiver: &Receiver<PendingBatch>) {
+    fn preempt_cached(
+        &self,
+        pending: &mut VecDeque<PendingBatch>,
+        receiver: &Receiver<PendingBatch>,
+    ) {
         // At most one foreground cache batch per encoder step. HTTP workers
         // each have at most one outstanding batch, so pending stays bounded.
         pending.extend(receiver.try_iter());
@@ -238,7 +280,7 @@ impl Scorer<'_> {
             .position(|b| !b.idle && b.work.iter().all(|w| !w.needs_input()))
         {
             let batch = pending.remove(i).unwrap();
-            let remaining = self.resolve_cached(batch.work);
+            let remaining = self.resolve_cached(&batch.head, batch.work);
             debug_assert!(remaining.is_empty());
         }
     }
@@ -250,16 +292,17 @@ impl Scorer<'_> {
                 if active.load(Ordering::Acquire) > 1 {
                     batch.busy();
                 } else {
-                    self.process(batch.work, &mut || {
+                    self.process(&batch.head, batch.work, &mut || {
                         self.preempt_cached(&mut pending, &receiver);
                     });
                 }
                 continue;
             }
+            let head = batch.head;
             let mut work = batch.work;
             let deadline = Instant::now() + BATCH_WAIT;
             let mut files = work.iter().filter(|job| job.needs_input()).count();
-            while work.len() < CACHE_REQUEST_LIMIT {
+            while self.jobs > 1 && work.len() < CACHE_REQUEST_LIMIT {
                 match pending.pop_front().or_else(|| {
                     receiver
                         .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -268,7 +311,8 @@ impl Scorer<'_> {
                     Some(batch) if batch.idle => batch.busy(),
                     Some(batch) => {
                         let additional = batch.work.iter().filter(|job| job.needs_input()).count();
-                        if work.len() + batch.work.len() > CACHE_REQUEST_LIMIT
+                        if !Arc::ptr_eq(&head, &batch.head)
+                            || work.len() + batch.work.len() > CACHE_REQUEST_LIMIT
                             || files + additional > FILE_REQUEST_LIMIT
                         {
                             pending.push_front(batch);
@@ -280,7 +324,7 @@ impl Scorer<'_> {
                     None => break,
                 }
             }
-            self.process(work, &mut || {
+            self.process(&head, work, &mut || {
                 self.preempt_cached(&mut pending, &receiver);
             });
         }
@@ -302,7 +346,7 @@ impl Scorer<'_> {
         }
     }
 
-    fn resolve_cached(&self, work: Vec<Work>) -> Vec<ScoreInput> {
+    fn resolve_cached(&self, head: &HeadSnapshot, work: Vec<Work>) -> Vec<ScoreInput> {
         let mut score_inputs = Vec::new();
         let mut encode_inputs = Vec::new();
         for work in work {
@@ -329,53 +373,74 @@ impl Scorer<'_> {
             Ok(entries) => (entries.into_iter(), None),
             Err(error) => (Vec::new().into_iter(), Some(error)),
         };
+        let mut backfill = Vec::new();
         for ScoreInput { work, md5, sha256 } in score_inputs {
             let Job::Score(request) = &work.job else {
                 unreachable!()
             };
-            if md5.is_some()
-                && let Some(Some(cached)) = found.next()
-                && sha256.is_none_or(|sha| cached.sha256 == Some(sha))
-            {
-                hits.push(Scored {
-                    work,
-                    sha256: cached.sha256,
-                    embedding: cached.embedding,
-                });
-            } else if request.file.is_some() {
+            if let Some(cached) = md5.and_then(|_| found.next().flatten()) {
+                if sha256.is_none_or(|sha| cached.sha256 == Some(sha)) {
+                    hits.push(Scored {
+                        work,
+                        sha256: cached.sha256,
+                        embedding: cached.embedding,
+                    });
+                    continue;
+                }
+                if cached.sha256.is_none() && request.file.is_some() {
+                    // Verify both requested hashes before attaching a missing SHA-256.
+                    // Never trust a caller-supplied digest alone for a backfill.
+                    if let Some(original) = Original::read(work, md5, sha256, self.allowed_dirs) {
+                        backfill.push(original.digest.unwrap());
+                        hits.push(Scored {
+                            work: original.work,
+                            sha256,
+                            embedding: cached.embedding,
+                        });
+                    }
+                    continue;
+                }
+            }
+            if request.file.is_some() {
                 encode_inputs.push(ScoreInput { work, md5, sha256 });
             } else if md5.is_some()
                 && let Some(error) = &store_error
             {
                 work.error(error);
             } else {
-                let _ = work.reply.send(json!({"cache_miss":true,"md5":request.md5,"sha256":request.sha256,"revision":self.revision}));
+                let _ = work.reply.send(json!({"cache_miss":true,"md5":request.md5,"sha256":request.sha256,"revision":head.health["revision"]}));
             }
         }
-        self.score(hits);
+        self.enqueue(Writes::Metadata(backfill));
+        self.score(head, hits);
         encode_inputs
     }
 
-    fn process(&self, work: Vec<Work>, yield_to_cache: &mut dyn FnMut()) {
+    fn process(&self, head: &HeadSnapshot, work: Vec<Work>, yield_to_cache: &mut dyn FnMut()) {
         let mut originals = Vec::new();
         let mut bytes = 0;
-        for ScoreInput { work, md5, sha256 } in self.resolve_cached(work) {
+        for ScoreInput { work, md5, sha256 } in self.resolve_cached(head, work) {
             if let Some(item) = Original::read(work, md5, sha256, self.allowed_dirs) {
                 bytes += item.data.len();
                 originals.push(item);
                 // Bound staging to one file budget plus the last file read.
                 if bytes >= image_input::MAX_FILE_BYTES {
-                    self.process_originals(std::mem::take(&mut originals), yield_to_cache);
+                    self.process_originals(head, std::mem::take(&mut originals), yield_to_cache);
                     bytes = 0;
                 }
             }
         }
         if !originals.is_empty() {
-            self.process_originals(originals, yield_to_cache);
+            self.process_originals(head, originals, yield_to_cache);
         }
     }
 
-    fn process_originals(&self, originals: Vec<Original>, yield_to_cache: &mut dyn FnMut()) {
+    fn process_originals(
+        &self,
+        head: &HeadSnapshot,
+        originals: Vec<Original>,
+        yield_to_cache: &mut dyn FnMut(),
+    ) {
         let keys: Vec<_> = originals
             .iter()
             .filter(|o| o.lookup)
@@ -386,7 +451,6 @@ impl Scorer<'_> {
         let mut hits = Vec::new();
         let mut misses = Vec::new();
         let mut backfill = Vec::new();
-        let mut backfilling = Vec::new();
         for item in originals {
             if item.lookup
                 && let Some(Some(hit)) = cached.next()
@@ -396,12 +460,8 @@ impl Scorer<'_> {
                 if hit.sha256.is_none_or(|stored| sha == stored) {
                     // Backfill missing sha256/file_size metadata into MonEmbedDB so
                     // subsequent hash-only MD5+SHA256 lookups succeed.
-                    if hit.sha256.is_none()
-                        && self.writer.is_some()
-                        && let Ok(write_item) = WriteItem::new(digest.clone(), &hit.embedding)
-                    {
-                        backfilling.push(digest.md5);
-                        backfill.push(write_item);
+                    if hit.sha256.is_none() {
+                        backfill.push(digest.clone());
                     }
                     hits.push(Scored {
                         work: item.work,
@@ -413,15 +473,8 @@ impl Scorer<'_> {
             }
             misses.push(item);
         }
-        if !backfill.is_empty()
-            && let Some(writer) = &self.writer
-        {
-            let (done_tx, done_rx) = mpsc::channel();
-            if writer.send((backfill, done_tx)).is_ok() {
-                self.pending_writes.borrow_mut().push((backfilling, done_rx));
-            }
-        }
-        self.score(hits);
+        self.enqueue(Writes::Metadata(backfill));
+        self.score(head, hits);
         let side = self.model.image_size();
         if misses.is_empty() {
             return;
@@ -431,7 +484,7 @@ impl Scorer<'_> {
             .into_iter()
             .filter_map(move |item| item.prepare(side));
         if single_batch {
-            self.encode(prepared.collect());
+            self.encode(head, prepared.collect());
             yield_to_cache();
             return;
         }
@@ -452,33 +505,42 @@ impl Scorer<'_> {
                 if inputs.is_empty() {
                     break;
                 }
-                self.encode(inputs);
+                self.encode(head, inputs);
                 yield_to_cache();
             }
         });
     }
 
-    fn encode(&self, inputs: Vec<Input>) {
+    fn encode(&self, head: &HeadSnapshot, inputs: Vec<Input>) {
         if inputs.is_empty() {
             return;
         }
-        let encoded = (|| -> Result<Tensor> {
+        let encoded = (|| -> Result<_> {
             let dino = Tensor::stack(&inputs.iter().map(|item| &item.dino).collect::<Vec<_>>(), 0)?;
             let siglip = Tensor::stack(
                 &inputs.iter().map(|item| &item.siglip).collect::<Vec<_>>(),
                 0,
             )?;
-            Ok(self.model.embeddings(
+            let encoded = self.model.embeddings(
                 &dino.to_device(self.device)?,
                 &siglip.to_device(self.device)?,
-            )?)
+            )?;
+            // Reading a narrowed Metal row copies its entire backing buffer.
+            // Keep scoring on device and share one host copy for writes and replies.
+            let width = encoded.dim(1)?;
+            let host = if self.store.is_some() || inputs.iter().any(|item| item.digest.is_none()) {
+                read_batch(&encoded, inputs.len(), width)?
+            } else {
+                Vec::new()
+            };
+            Ok((encoded, host, width))
         })();
-        let encoded = match encoded {
+        let (encoded, host, width) = match encoded {
             Ok(result) => result,
             Err(error) if inputs.len() > 1 => {
                 eprintln!("embedding batch failed; retrying individually: {error:#}");
                 for input in inputs {
-                    self.encode(vec![input]);
+                    self.encode(head, vec![input]);
                 }
                 return;
             }
@@ -491,24 +553,20 @@ impl Scorer<'_> {
         };
         let mut hits = Vec::new();
         let mut writes = Vec::new();
-        let mut writing = Vec::new();
         for (index, input) in inputs.into_iter().enumerate() {
-            let embedding = match encoded.narrow(0, index, 1) {
-                Ok(embedding) => embedding,
-                Err(error) => {
-                    input.work.error(error);
-                    continue;
-                }
-            };
+            let row = || &host[index * width..(index + 1) * width];
             if let Some(digest) = input.digest {
+                let embedding = match encoded.narrow(0, index, 1) {
+                    Ok(embedding) => embedding,
+                    Err(error) => {
+                        input.work.error(error);
+                        continue;
+                    }
+                };
                 let sha256 = digest.sha256;
                 if self.store.is_some() {
-                    let key = digest.md5;
-                    match WriteItem::new(digest, &embedding) {
-                        Ok(item) => {
-                            writes.push(item);
-                            writing.push(key);
-                        }
+                    match WriteItem::from_slice(digest, row()) {
+                        Ok(item) => writes.push(item),
                         Err(error) => eprintln!("prepare monembeddb write: {error:#}"),
                     }
                 }
@@ -518,7 +576,7 @@ impl Scorer<'_> {
                     embedding,
                 });
             } else {
-                match Vectors::from_tensor(&embedding)
+                match Vectors::from_slice(row())
                     .and_then(|vectors| Ok(serde_json::to_value(vectors)?))
                 {
                     Ok(vectors) => {
@@ -528,34 +586,44 @@ impl Scorer<'_> {
                 }
             }
         }
-        self.score(hits);
-        if !writes.is_empty()
-            && let Some(writer) = &self.writer
-        {
-            // Backpressure when the cache is slow; never grow the queue or drop writes.
-            let (done, wait) = mpsc::channel();
-            if writer.send((writes, done)).is_err() {
-                eprintln!("monembeddb writer stopped");
-            } else {
-                self.pending_writes.borrow_mut().push((writing, wait));
-            }
+        self.score(head, hits);
+        self.enqueue(Writes::Embeddings(writes));
+    }
+
+    fn enqueue(&self, writes: Writes) {
+        let Some(writer) = &self.writer else { return };
+        let writing: Vec<_> = match &writes {
+            Writes::Embeddings(items) => items.iter().map(|item| item.digest.md5).collect(),
+            Writes::Metadata(items) => items.iter().map(|item| item.md5).collect(),
+        };
+        if writing.is_empty() {
+            return;
+        }
+        // Backpressure when the cache is slow; never grow the queue or drop writes.
+        let (done, wait) = mpsc::channel();
+        if writer.send((writes, done)).is_err() {
+            eprintln!("monembeddb writer stopped");
+        } else {
+            self.pending_writes.borrow_mut().push((writing, wait));
         }
     }
 
-    fn score(&self, hits: Vec<Scored>) {
+    fn score(&self, head: &HeadSnapshot, hits: Vec<Scored>) {
         if hits.is_empty() {
             return;
         }
         let result = (|| -> Result<_> {
-            let import = self
+            let import = head
+                .scoring
                 .import
+                .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("import head is unavailable"))?;
             let features = Tensor::cat(
                 &hits.iter().map(|hit| &hit.embedding).collect::<Vec<_>>(),
                 0,
             )?
             .to_device(self.device)?;
-            let xy = self.model.normalized_scores(&features)?;
+            let xy = head.scoring.normalized_scores(&features)?;
             let ratings: Vec<_> = hits
                 .iter()
                 .map(|hit| match &hit.work.job {
@@ -564,7 +632,7 @@ impl Scorer<'_> {
                 })
                 .collect();
             let scores = import.scores(&features, &xy, &ratings)?;
-            Ok((xy.to_vec2::<f32>()?, scores, import))
+            Ok((read_batch(&xy, hits.len(), 2)?, scores, import))
         })();
         let (xy, scores, import) = match result {
             Ok(result) => result,
@@ -575,22 +643,137 @@ impl Scorer<'_> {
                 return;
             }
         };
-        for ((hit, xy), score) in hits.into_iter().zip(xy).zip(scores) {
-            if !import.score_mode.range().contains(&f64::from(score))
-                || xy.iter().any(|value| !value.is_finite())
-            {
+        for ((hit, xy), score) in hits.into_iter().zip(xy.chunks_exact(2)).zip(scores) {
+            if !score.is_valid(import.score_mode) || xy.iter().any(|value| !value.is_finite()) {
                 hit.work.error("invalid prediction");
                 continue;
             }
             let Job::Score(request) = &hit.work.job else {
                 unreachable!()
             };
-            let _ = hit.work.reply.send(json!({
+            let mut result = json!({
                 "file":request.file, "x":f64::from(xy[0]*20.0-10.0), "y":f64::from(xy[1]*20.0-10.0),
-                "import_score":score, "import_threshold":import.threshold, "import_band":import.band,
+                "import_score":score.score, "import_threshold":import.threshold, "import_band":import.band,
                 "import_score_mode":import.score_mode,
-                "sha256":hit.sha256.map(hex::encode), "revision":self.revision,
-            }));
+                "sha256":hit.sha256.map(hex::encode), "revision":head.health["revision"],
+            });
+            if let Some(std) = score.std {
+                result["import_std"] = std.into();
+            }
+            let _ = hit.work.reply.send(result);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        assets::EncoderAssets,
+        head::{Architecture, tests::head_fixture},
+    };
+    use tiny_http::{Response, Server};
+
+    #[test]
+    fn flat_xy_preserves_row_pairs_and_rejects_wrong_shapes() -> Result<()> {
+        let xy = Tensor::new(&[[0.1f32, 0.3, 0.5], [0.2, 0.4, 0.6]], &Device::Cpu)?.t()?;
+        let flat = read_batch(&xy, 3, 2)?;
+        assert!(
+            flat.chunks_exact(2)
+                .eq([[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]])
+        );
+        assert!(read_batch(&xy.t()?, 3, 2).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn fused_readback_preserves_rows_and_encoder_boundaries() -> Result<()> {
+        let check = |device: &Device| -> Result<()> {
+            let fused = Tensor::arange(0f32, 3584., device)?.reshape((2, 1792))?;
+            let flat = read_batch(&fused, 2, 1792)?;
+            for (index, row) in flat.chunks_exact(1792).enumerate() {
+                let vectors = serde_json::to_value(Vectors::from_slice(row)?)?;
+                let offset = (index * 1792) as f32;
+                let dino = &vectors["dinov3_b16_384_v1"];
+                let siglip = &vectors["siglip2_large_384_v1"];
+                assert_eq!(dino[0], offset);
+                assert_eq!(dino[767], offset + 767.);
+                assert_eq!(siglip[0], offset + 768.);
+                assert_eq!(siglip[1023], offset + 1791.);
+            }
+            Ok(())
+        };
+        check(&Device::Cpu)?;
+        #[cfg(feature = "metal")]
+        if !objc2_metal::MTLCopyAllDevices().is_empty() {
+            check(&Device::new_metal(0)?)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn verified_cache_hit_returns_uncertainty_and_only_writes_metadata() -> Result<()> {
+        let cpu = &Device::Cpu;
+        let mut arch = Architecture::embedded("0.6")?;
+        arch.head_hidden = 4;
+        let dir = crate::tests::unique_temp_dir("cache");
+        let path = dir.join("head.safetensors");
+        fs::write(&path, head_fixture(&arch, &[]))?;
+        let (data, spec) = arch.read_head(&path)?;
+        let scoring = vision::ScoringHead::load(&data, &arch, spec.as_ref(), cpu)?;
+        let head = HeadSnapshot::new(&path, &data, scoring)?;
+        // Non-image bytes and absent encoders make any decode or re-encode fail.
+        let digest = ImageDigest::new(&data);
+        let assets = EncoderAssets {
+            dino: dir.join("dino"),
+            siglip: dir.join("siglip"),
+            v03: true,
+        };
+        let model = vision::Model::new(&arch, assets, cpu);
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let store = Store::new(&format!("http://{}", server.server_addr()))?;
+        let response = json!({"results":[{
+            "md5":hex::encode(digest.md5),
+            "embeddings":{"dinov3_b16_384_v1":vec![0.;768],"siglip2_large_384_v1":vec![0.;1024]}
+        }]});
+        let worker = std::thread::spawn(move || {
+            let request = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            request
+                .respond(Response::from_string(response.to_string()))
+                .unwrap();
+        });
+        let (writer, writes) = mpsc::sync_channel(1);
+        let scorer = Scorer {
+            model: &model,
+            store: Some(&store),
+            device: cpu,
+            jobs: 1,
+            encoder_batch: 1,
+            allowed_dirs: &[],
+            writer: Some(writer),
+            pending_writes: Default::default(),
+        };
+        let (work, result) = Work::new(Job::Score(ScoreRequest {
+            file: Some(path.to_string_lossy().into_owned()),
+            md5: Some(hex::encode(digest.md5)),
+            sha256: Some(hex::encode(digest.sha256)),
+            rating: None,
+        }));
+        scorer.process(&head, vec![work], &mut || {});
+        let result = result.try_recv()?;
+        assert_eq!(result["import_std"], 0.);
+        assert_eq!(result["revision"], head.health["revision"]);
+        assert_eq!(result["sha256"], hex::encode(digest.sha256));
+        let (Writes::Metadata(items), _) = writes.try_recv()? else {
+            panic!("unexpected embedding write")
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].sha256, digest.sha256);
+        worker.join().unwrap();
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
 }

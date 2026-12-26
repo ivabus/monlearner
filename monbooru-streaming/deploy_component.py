@@ -7,7 +7,7 @@ from pathlib import Path
 import shlex
 import subprocess
 
-from deploy_model import HOST
+from deploy_model import ssh_args
 
 REMOTE = r'''
 import fcntl, hashlib, json, os, plistlib, re, shutil, signal, subprocess, sys, tempfile, time
@@ -236,7 +236,7 @@ def main():
         sha = hashlib.file_digest(file, 'sha256').hexdigest() if args.artifact else ''
         size = os.fstat(file.fileno()).st_size
         file.seek(0)
-        subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', HOST,
+        subprocess.run([*ssh_args(),
                         shlex.join(('python3', '-c', REMOTE, args.component or '', args.action, sha, str(size)))],
                        stdin=file, check=True, timeout=180)
 

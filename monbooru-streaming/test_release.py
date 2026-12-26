@@ -1,7 +1,9 @@
-from contextlib import redirect_stderr, redirect_stdout
+import asyncio
+from contextlib import aclosing, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 import fcntl
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 from pathlib import Path
@@ -9,18 +11,25 @@ import plistlib
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlsplit
+from urllib.request import ProxyHandler, Request, build_opener
 
 # unittest invoked with the file path from the repository root imports this as a package.
 if __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import dedup_galleries
 import deploy_model
 from deploy_model import INSTALL
 from import_danbooru import (
-    Monbooru, Predictor, RetryPost, SkipPost, cleanup_streaming, model_revision, pipeline, rating_signature,
+    MAX_RETRY_ATTEMPTS, Job, KeepAliveHandler, Monbooru, NoRedirect, Predictor, RetryPost, SkipPost, State,
+    cleanup_streaming, download_file, get_json, import_batch, model_revision, multipart, pipeline, rating_signature,
+    retention_pass, state_db,
 )
 import monctl
 
@@ -61,6 +70,20 @@ class ImportCheckpointTest(unittest.TestCase):
         torch.save(self.rating, self.root / '.trained' / self.xy.name)
         self.assertEqual(self.resolve(), dict(architecture='0.6', promote=['xy', 'import'],
                                               import_report_sha256='a' * 64, warning=None))
+
+    def test_trained_warnings_hash_only_equal_sizes(self):
+        args = SimpleNamespace(checkpoint=self.xy, import_checkpoint=self.imp)
+        trained = self.root / '.trained' / self.xy.name
+        trained.write_bytes(b'short')
+        with patch.object(deploy_model, 'sha256', wraps=deploy_model.sha256) as digest:
+            self.assertEqual(len(monctl.unpromoted_trained_warnings(args)), 1)
+            digest.assert_not_called()
+            data = self.xy.read_bytes()
+            trained.write_bytes(data)
+            self.assertEqual(monctl.unpromoted_trained_warnings(args), [])
+            trained.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+            self.assertEqual(len(monctl.unpromoted_trained_warnings(args)), 1)
+            self.assertEqual(digest.call_count, 4)
 
     def test_resolve_rejects_incompatible_xy(self):
         import torch
@@ -262,7 +285,269 @@ class ScorerCompatibilityTest(unittest.TestCase):
                 model_revision(args, state)
 
 
+class KeepAliveTest(unittest.TestCase):
+    def setUp(self):
+        calls = self.calls = []
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+                calls.append((self.client_address, self.path, body))
+                if self.path == '/fail' or (self.path in ('/disconnect', '/bad-status') and len(calls) == 2):
+                    if self.path == '/bad-status':
+                        self.wfile.write(b'bad status\r\n')
+                    self.close_connection = True
+                    return
+                data = b'{"error":"unavailable","code":"image_changed"}'
+                self.send_response({'/redirect': 302, '/guard': 412}.get(self.path, 200))
+                if self.path == '/redirect':
+                    self.send_header('Location', '/unexpected')
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_POST = do_GET
+
+        server = self.enterContext(ThreadingHTTPServer(('127.0.0.1', 0), Handler))
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,))
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        self.pool = KeepAliveHandler()
+        self.addCleanup(self.pool.close)
+        self.opener = build_opener(self.pool, ProxyHandler({}), NoRedirect())
+        self.url = f'http://127.0.0.1:{server.server_port}'
+
+    def request(self, path, *args, timeout=3):
+        return get_json(Request(self.url + path, *args), timeout=timeout, opener=self.opener)
+
+    def test_disconnect_reconnects_once_and_reuses_replacement(self):
+        self.request('/')
+        self.assertEqual(self.request('/disconnect')[0], 200)
+        self.request('/next', timeout=7)
+        first, stale, fresh, reused = [call[0] for call in self.calls]
+        self.assertEqual(first, stale)
+        self.assertNotEqual(stale, fresh)
+        self.assertEqual(fresh, reused)
+        self.assertEqual(self.pool.idle[0][1].sock.gettimeout(), 7)
+        with self.assertRaises(URLError):
+            self.request('/fail')
+        self.assertEqual([path for _, path, _ in self.calls].count('/fail'), 2)
+
+    def test_bad_status_replays_complete_multipart(self):
+        self.request('/')
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'original.webm'
+            path.write_bytes(b'original video')
+            body, headers = multipart({'post_id': 7}, path)
+            self.assertEqual(self.request('/bad-status', body, headers)[0], 200)
+        first, second = [call[2] for call in self.calls[1:]]
+        self.assertIn(b'original video', first)
+        self.assertEqual(len(first), int(headers['Content-Length']))
+        self.assertEqual(first, second)
+
+    def test_unread_body_discarded_and_redirect_and_api_errors_preserved(self):
+        with self.opener.open(self.url + '/', timeout=3) as response:
+            response.read(1)
+        for path, code in (('/redirect', 302), ('/guard', 412)):
+            with self.assertRaises(HTTPError) as raised:
+                self.request(path)
+            self.assertEqual(raised.exception.code, code)
+            self.assertEqual(raised.exception.api_code, 'image_changed')
+            self.assertEqual(raised.exception.reason, 'unavailable')
+        self.assertNotEqual(self.calls[0][0], self.calls[1][0])
+        self.assertEqual([call[1] for call in self.calls], ['/', '/redirect', '/guard'])
+
+
 class PipelineTest(unittest.IsolatedAsyncioTestCase):
+    def test_download_reuses_buffer_and_checks_partial_chunk(self):
+        data = b'a' * (256 * 1024) + b'end'
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'image'
+            response = io.BytesIO(data)
+            with patch('import_danbooru.HTTP.open', return_value=response), \
+                    patch.object(response, 'readinto', wraps=response.readinto) as readinto:
+                self.assertEqual(download_file('url', path, hashlib.sha256()), (len(data), hashlib.sha256(data).hexdigest()))
+                self.assertEqual(path.read_bytes(), data)
+                self.assertEqual(readinto.call_count, 3)
+                buf = readinto.call_args.args[0]
+                self.assertEqual(len(buf), 256 * 1024)
+                self.assertTrue(all(call.args[0] is buf for call in readinto.call_args_list))
+            with patch('import_danbooru.HTTP.open', return_value=io.BytesIO(data)), \
+                    patch('import_danbooru.MAX_FILE', len(data) - 1), self.assertRaises(SkipPost):
+                download_file('url', path, hashlib.sha256())
+            self.assertEqual(path.stat().st_size, 256 * 1024)
+
+    async def test_cache_misses_prefetch_one_group_during_scoring(self):
+        predictor = Predictor(SimpleNamespace(scorer_url='test', ffmpeg=None),
+                              SimpleNamespace(batch_limit=2, cache_batch_limit=6, import_score_mode='classification'))
+        jobs = [Job({'id': i}, 0, Path(f'{i}.jpg'), rescore=True, sha256=str(i)) for i in range(6)]
+        loop = asyncio.get_running_loop()
+        started = [asyncio.Event() for job in jobs]
+        batches = []
+
+        def download(job):
+            loop.call_soon_threadsafe(started[job.id].set)
+            if job.id == 3:
+                raise SkipPost('unavailable')
+
+        async def request(payloads):
+            if 'file' not in payloads[0]:
+                return [dict(item, cache_miss=item['sha256'] != '5', x=1, y=2) for item in payloads]
+            batches.append([item['sha256'] for item in payloads])
+            if len(batches) == 1:
+                async with asyncio.timeout(5):
+                    await started[2].wait()
+                    await started[3].wait()
+                self.assertFalse(started[4].is_set())
+                raise RetryPost('scorer unavailable')
+            return [dict(item, x=1, y=2) for item in payloads]
+
+        predictor.request_batch = request
+        source = SimpleNamespace(download_for_rescore=download)
+        results = [(job.id, result) async for job, result in predictor.predict_batches(jobs, source)]
+        self.assertEqual(batches, [['0', '1'], ['2'], ['4']])
+        self.assertFalse(started[5].is_set())
+        self.assertEqual(sorted(i for i, _ in results), list(range(6)))
+        for i, result in results:
+            if i in (0, 1):
+                self.assertIsInstance(result, RetryPost)
+            elif i == 3:
+                self.assertIsInstance(result, SkipPost)
+            else:
+                self.assertEqual(result, (1, 2))
+
+    async def test_mixed_batch_scores_image_while_two_video_slots_are_busy(self):
+        predictor = Predictor(SimpleNamespace(scorer_url='test', ffmpeg='ffmpeg'),
+                              SimpleNamespace(batch_limit=4, cache_batch_limit=4, import_score_mode='classification'))
+        release, busy, image_scored = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        active = peak = 0
+        payloads = []
+
+        async def frame(job, ffmpeg):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            if active == 2:
+                busy.set()
+            try:
+                await release.wait()
+                path = job.path.with_suffix('.frame.png')
+                path.touch()
+                return path
+            finally:
+                active -= 1
+
+        async def request(items):
+            payloads.extend(items)
+            return [dict(item, x=1, y=2) for item in items]
+
+        async def collect():
+            results = {}
+            async for job, result in predictor.predict_batches(jobs, Mock()):
+                results[job.id] = result
+                if job is image:
+                    image_scored.set()
+            return results
+
+        predictor.request_batch = request
+        with TemporaryDirectory() as directory, patch('import_danbooru.video_frame', side_effect=frame):
+            root = Path(directory)
+            image = Job({'id': 4}, 0, root / '4.jpg')
+            videos = [Job({'id': i}, 0, root / f'{i}.{ext}', rescore=True, sha256=f'sha{i}', md5=f'md5{i}')
+                      for i, ext in enumerate(('mp4', 'webm', 'mp4', 'webm'))]
+            jobs = [*videos, image]
+            async with asyncio.TaskGroup() as group:
+                task = group.create_task(collect())
+                try:
+                    async with asyncio.timeout(5):
+                        await busy.wait()
+                        await image_scored.wait()
+                    self.assertEqual(payloads, [{'file': str(image.path.absolute())}])
+                finally:
+                    release.set()
+            self.assertEqual(peak, 2)
+            self.assertEqual(task.result(), {job.id: (1, 2) for job in jobs})
+            self.assertEqual(payloads[1:], [{'file': str(job.path.with_suffix('.frame.png').absolute())}
+                                            for job in videos])
+            self.assertEqual(list(root.iterdir()), [])
+
+    async def test_video_backlog_does_not_delay_static_upload_or_replace_originals(self):
+        loop = asyncio.get_running_loop()
+        pending = [({'id': i, 'file_ext': 'mp4' if i < 12 else 'png'}, 0, False) for i in range(13)]
+
+        def download(job, user_agent):
+            job.path = job.path.with_suffix('.' + job.post['file_ext'])
+            job.path.write_bytes(b'original')
+
+        async def frame(job, ffmpeg):
+            started.set()
+            await release.wait()
+            path = job.path.with_suffix('.frame.png')
+            path.write_bytes(b'first frame')
+            return path
+
+        def upload(job):
+            self.assertEqual(job.path.suffix, '.' + job.post['file_ext'])
+            self.assertEqual(job.path.read_bytes(), b'original')
+            if not job.is_video:
+                loop.call_soon_threadsafe(uploaded.set)
+            return job.id, 'imported'
+
+        async def score(path, digest=None):
+            self.assertIsNone(digest)
+            self.assertEqual(path.read_bytes(), b'first frame' if path.name.endswith('.frame.png') else b'original')
+            return 1, 2
+
+        async def request(items):
+            for item in items:
+                await score(Path(item['file']))
+            return [dict(item, x=1, y=2) for item in items]
+
+        for limit in (1, 4):
+            started, release, uploaded = asyncio.Event(), asyncio.Event(), asyncio.Event()
+            predictor = Predictor(SimpleNamespace(scorer_url='test', ffmpeg='ffmpeg'),
+                                  SimpleNamespace(batch_limit=limit, cache_batch_limit=limit, import_score_mode='classification'))
+            predictor.score_file = score
+            predictor.request_batch = request
+            with self.subTest(limit=limit), TemporaryDirectory() as directory, \
+                    patch('import_danbooru.download', side_effect=download), \
+                    patch('import_danbooru.video_frame', side_effect=frame):
+                async with asyncio.TaskGroup() as group:
+                    task = group.create_task(pipeline(SimpleNamespace(dry_run=False), SimpleNamespace(upload=upload),
+                                                      Mock(), pending, Path(directory), 'test', predictor))
+                    try:
+                        async with asyncio.timeout(5):
+                            await started.wait()
+                            await uploaded.wait()
+                    finally:
+                        release.set()
+                self.assertEqual(task.result(), {'imported': len(pending)})
+                self.assertEqual(list(Path(directory).iterdir()), [])
+
+    async def test_closing_batch_cleans_up_prefetched_video_frames(self):
+        predictor = Predictor(SimpleNamespace(scorer_url='test', ffmpeg='ffmpeg'),
+                              SimpleNamespace(batch_limit=2, cache_batch_limit=4, import_score_mode='classification'))
+        predictor.request_batch = AsyncMock(side_effect=lambda items: [dict(item, x=1, y=2) for item in items])
+
+        async def frame(job, ffmpeg):
+            path = job.path.with_suffix('.frame.png')
+            path.touch()
+            return path
+
+        with TemporaryDirectory() as directory, patch('import_danbooru.video_frame', side_effect=frame) as extract:
+            jobs = [Job({'id': i}, 0, Path(directory) / f'{i}.mp4', rescore=True) for i in range(4)]
+            async with aclosing(predictor.predict_batches(jobs, Mock())) as results:
+                self.assertEqual(await anext(results), (jobs[0], (1, 2)))
+            self.assertEqual(extract.await_count, 4)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+            predictor.request_batch.assert_awaited_once()
+
     def test_only_explicit_invalid_image_is_terminal(self):
         for code in (None, 'scorer_failure'):
             self.assertIsInstance(Predictor.batch_scores({'file': '/image', 'error': 'failed', 'code': code}, '/image'), RetryPost)
@@ -282,8 +567,7 @@ class PipelineTest(unittest.IsolatedAsyncioTestCase):
         state.retry.assert_not_called()
 
     def test_terminal_cdn_http_errors_skip_post(self):
-        from urllib.error import HTTPError
-        from import_danbooru import Job, download
+        from import_danbooru import download
         with TemporaryDirectory() as directory:
             for code in (403, 404, 410, 451):
                 job = Job(
@@ -295,19 +579,65 @@ class PipelineTest(unittest.IsolatedAsyncioTestCase):
                     with self.assertRaises(SkipPost):
                         download(job, 'test-agent')
 
-    async def test_max_retry_attempts_drops_poison_pill(self):
-        from import_danbooru import MAX_RETRY_ATTEMPTS
+    async def test_max_retry_attempts_archive_import_and_rescore_separately(self):
         predictor = SimpleNamespace(batch_limit=1, predict=AsyncMock(side_effect=RetryPost('transient')))
-        source = Mock()
-        state = Mock()
-        with TemporaryDirectory() as directory, patch('import_danbooru.download'):
+        post = {'id': 42, 'file_ext': 'jpg'}
+        with state_db(None) as db, TemporaryDirectory() as directory, patch('import_danbooru.download'), \
+                self.assertLogs('monbooru-streaming', 'WARNING'):
+            state = State(db, 'test')
+            state.enqueue([post])
+            state.start_rescore('revision', 42)
+            state.enqueue_rescore([42], 42)
             counts = await pipeline(
-                SimpleNamespace(dry_run=False), source, state,
-                [({'id': 42}, MAX_RETRY_ATTEMPTS - 1, False)], Path(directory), 'test', predictor,
+                SimpleNamespace(dry_run=False), Mock(), state,
+                [(post, MAX_RETRY_ATTEMPTS - 1, False), ({'id': 42}, MAX_RETRY_ATTEMPTS - 1, True)],
+                Path(directory), 'test', predictor,
             )
-        self.assertEqual(counts, {'skipped': 1})
-        state.complete.assert_called_once()
-        state.retry.assert_not_called()
+            self.assertEqual(counts, {'dead_letter': 2})
+            self.assertEqual(db.execute('SELECT * FROM pending').fetchall(), [])
+            self.assertEqual(db.execute('SELECT * FROM rescore_pending').fetchall(), [])
+            rows = db.execute('SELECT id, post, attempts, error, failed_at FROM dead_letter ORDER BY id').fetchall()
+            self.assertEqual([(key, json.loads(data)) for key, data, *_ in rows],
+                             [(-42, {'id': 42, 'rescore': True}), (42, post)])
+            for _, _, attempts, error, failed_at in rows:
+                self.assertEqual((attempts, error), (MAX_RETRY_ATTEMPTS, 'transient'))
+                self.assertGreater(failed_at, 0)
+
+    async def test_discovery_reserves_quarter_and_backfills_unused_slots(self):
+        for limit, new_count in [(5, 2), (5, 1), (5, 0), (2, 1)]:
+            with self.subTest(limit=limit, new_count=new_count), state_db(None) as db, \
+                    patch('import_danbooru.danbooru_posts', return_value=[{'id': 11 + i} for i in range(new_count)]) as fetch, \
+                    patch('import_danbooru.process_batch') as process:
+                state = State(db, 'test')
+                state.enqueue([{'id': i} for i in range(1, 11)])
+                with db:
+                    db.execute('UPDATE pending SET attempts=3')
+                headers = {'User-Agent': 'test'}
+                await import_batch(SimpleNamespace(limit=limit), None, state, headers, None)
+                fetch.assert_called_once_with(10, (limit + 3) // 4, headers)
+                jobs = process.await_args.args[3]
+                self.assertEqual(len(jobs), limit)
+                self.assertEqual([post['id'] for post, attempts, _ in jobs if not attempts],
+                                 list(range(11, 11 + new_count)))
+                self.assertEqual(state.last_id, 10 + new_count)
+
+    async def test_single_slot_prioritizes_due_retry_then_resumes_discovery(self):
+        with state_db(None) as db, patch('import_danbooru.danbooru_posts', return_value=[{'id': 3}]) as fetch, \
+                patch('import_danbooru.process_batch') as process:
+            state = State(db, 'test')
+            state.enqueue([{'id': 1}, {'id': 2}])
+            with db:
+                db.execute('UPDATE pending SET attempts=3 WHERE id=2')
+            args = SimpleNamespace(limit=1)
+            headers = {'User-Agent': 'test'}
+            for expected in [({'id': 2}, 3, False), ({'id': 1}, 0, False)]:
+                await import_batch(args, None, state, headers, None)
+                self.assertEqual(process.await_args.args[3], [expected])
+                fetch.assert_not_called()
+                state.complete(Job(expected[0], expected[1], Path('unused')))
+            await import_batch(args, None, state, headers, None)
+            fetch.assert_called_once_with(2, 1, headers)
+            self.assertEqual(process.await_args.args[3], [({'id': 3}, 0, False)])
 
     def test_deploy_component_tail_lines_and_record_preserve_previous(self):
         import deploy_component
@@ -345,6 +675,40 @@ class RetentionTest(unittest.TestCase):
         config = Path(self.enterContext(TemporaryDirectory())) / 'config.json'
         config.write_text('{"url":"http://127.0.0.1","token":"unused"}')
         self.source = Monbooru(config)
+        self.root = config.parent.resolve()
+
+    def test_id_search_skips_unused_total(self):
+        self.source.request = Mock(return_value=(200, {'results': [{'id': 1}]}))
+        self.assertEqual(self.source.image_ids(limit=1), [1])
+        params = parse_qs(urlsplit(self.source.request.call_args.args[0]).query)
+        self.assertEqual(params['include_total'], ['false'])
+
+    def test_merge_requires_both_scores_before_removing_obsolete_tags(self):
+        job = Job({'id': 7}, 0, self.root / 'file.jpg', scores=(1, 2))
+        job.path.touch()
+        tags = [{'category': 'meta', 'name': 'streaming'}, {'category': 'style', 'name': '1'},
+                {'category': 'quality', 'name': '3'}]
+        self.source.request = Mock(return_value=(200, {'image': {'id': 8, 'tags': tags}}))
+        self.source.write_json = Mock()
+        with self.assertRaisesRegex(RetryPost, 'both new scores'):
+            self.source.upload(job)
+        self.source.write_json.assert_not_called()
+        tags.append({'category': 'quality', 'name': '2'})
+        self.assertEqual(self.source.upload(job), (8, 'merged'))
+        self.source.write_json.assert_called_once_with('images/8/tags', {'tags': ['quality:3']}, method='DELETE')
+
+    def test_dedup_needs_confirmed_streaming_tag_on_destination(self):
+        roots = {gallery: self.root / gallery for gallery in ('streaming', 'default')}
+        for root in roots.values():
+            root.mkdir()
+            (root / 'file').write_bytes(b'image')
+        api = Mock()
+        api.image.side_effect = lambda gallery, *_: dict(canonical_path=str(roots[gallery] / 'file'), aliases=[], tags=[])
+        row = dict(streaming=1, default=2, sha256=hashlib.sha256(b'image').hexdigest())
+        with self.assertRaisesRegex(dedup_galleries.Skip, 'streaming_tag_missing'):
+            dedup_galleries.dedup(api, row, roots)
+        api.request.assert_called_once()
+        self.assertEqual(api.request.call_args.args[:2], ('default', 'images/2/tags'))
 
     def test_old_server_never_lists_or_deletes(self):
         source = self.source
@@ -358,7 +722,7 @@ class RetentionTest(unittest.TestCase):
 
     def test_retention_guards_tags_categories_and_exact_cutoffs(self):
         source = self.source
-        source.write_json = Mock()
+        source.write_json = Mock(return_value=(204, None))
         source.check_retention_api = Mock()
         source.search_images = Mock(side_effect=[[{
             'id': 1, 'sha256': 'a' * 64, 'tags': [], 'ingested_at': '2026-12-06T12:34:56Z',
@@ -377,6 +741,58 @@ class RetentionTest(unittest.TestCase):
             'retention_rejected_before': '2026-12-06T12:34:56+00:00',
             'retention_recommended_before': '2026-12-03T12:34:56+00:00',
         }, method='DELETE')
+
+    def test_retention_skips_unscored_videos_and_advances_cursor(self):
+        source = self.source
+        source.check_retention_api = Mock()
+        source.guarded_delete = Mock(return_value='deleted')
+        image = dict(sha256='a' * 64, tags=[], ingested_at='2026-12-01T00:00:00Z')
+        source.search_images = Mock(side_effect=[[
+            dict(image, id=1, file_type='mp4', recommended=None),
+            dict(image, id=2, file_type='webm', recommended=None),
+        ], [
+            dict(image, id=3, file_type='webm', recommended='false'),
+            dict(image, id=4, file_type='mp4', recommended='maybe'),
+        ], []])
+        now = datetime(2026, 12, 8, tzinfo=timezone.utc)
+        self.assertEqual(retention_pass(source, now.timestamp()), ({'deleted': 2}, 0))
+        self.assertIn('id:>2 ', source.search_images.call_args_list[1].kwargs['q'])
+        self.assertEqual([call.args[0] for call in source.guarded_delete.call_args_list], [3, 4])
+
+    def test_retention_advances_past_changed_and_protected_video_and_reports_kept_files(self):
+        source = self.source
+        source.check_retention_api = Mock()
+        page = [dict(id=i, sha256='a' * 64, tags=[], ingested_at='2026-12-01T00:00:00Z', file_type=ext)
+                for i, ext in enumerate(('jpg', 'mp4', 'png', 'jpeg'), 1)]
+        source.search_images = Mock(side_effect=[page, []])
+        changed = HTTPError('url', 412, 'changed', {}, None)
+        changed.api_code = 'image_changed'
+        protected = HTTPError('url', 412, 'protected', {}, None)
+        protected.api_code = 'image_protected'
+        source.write_json = Mock(side_effect=[changed, protected, (200, {'kept_changed_files': 2}), (204, None)])
+        now = datetime(2026, 12, 8, tzinfo=timezone.utc)
+        with self.assertLogs('monbooru-streaming', 'WARNING'):
+            counts, after = retention_pass(source, now.timestamp())
+        self.assertEqual(counts, dict(changed=1, protected=1, kept_changed_files=1, deleted=1))
+        self.assertEqual(after, 0)
+        self.assertIn('id:>4 ', source.search_images.call_args.kwargs['q'])
+        self.assertEqual(source.write_json.call_args_list[1].args[1]['retention_recommended_before'],
+                         '2026-12-03T00:00:00+00:00')
+
+    def test_retention_budget_resumes_after_changed_candidate(self):
+        source = self.source
+        source.check_retention_api = Mock()
+        source.search_images = Mock(return_value=[
+            dict(id=i, sha256='a' * 64, tags=[], ingested_at='2026-12-01T00:00:00Z') for i in (7, 8)
+        ])
+        changed = HTTPError('url', 412, 'changed', {}, None)
+        changed.api_code = 'image_changed'
+        source.write_json = Mock(side_effect=changed)
+        now = datetime(2026, 12, 8, tzinfo=timezone.utc)
+        with patch('import_danbooru.time') as clock:
+            clock.monotonic.side_effect = [0, 1, 60]
+            self.assertEqual(retention_pass(source, now.timestamp(), after=6, budget=60), ({'changed': 1}, 7))
+        source.write_json.assert_called_once()
 
     def test_negative_xy_rescore_updates_tags_without_deleting(self):
         from import_danbooru import model_tags
@@ -400,6 +816,28 @@ class RetentionTest(unittest.TestCase):
 
 
 class CliTest(unittest.TestCase):
+    def test_ssh_multiplexing_for_deploy_component_and_export(self):
+        import deploy_component
+
+        def run(command, **kwargs):
+            if command[-1] == 'python3 -':
+                kwargs['stdout'].write(','.join(monctl.export_gallery.FIELDS) + '\n')
+            return subprocess.CompletedProcess(command, 0)
+
+        with TemporaryDirectory() as directory, patch.object(subprocess, 'run', side_effect=run) as ssh, \
+                patch.object(sys, 'argv', ['deploy_component.py', 'status']), redirect_stdout(io.StringIO()):
+            deploy_model.deploy(INSTALL, ('status',), subprocess.DEVNULL)
+            deploy_component.main()
+            monctl.export_csv(SimpleNamespace(output_dir=Path(directory), ratings=Path(__file__), data=None))
+        self.assertEqual(ssh.call_count, 3)
+        for call in ssh.call_args_list:
+            command = call.args[0]
+            self.assertEqual(command[:-1], deploy_model.ssh_args())
+            self.assertEqual((command[0], command[-2]), ('ssh', deploy_model.HOST))
+            for option in ('BatchMode=yes', 'ConnectTimeout=5', 'ControlMaster=auto',
+                           'ControlPersist=120', 'ControlPath=~/.ssh/mon-%C'):
+                self.assertEqual(command[command.index(option) - 1], '-o')
+
     def test_binary_deploy_checks_device_before_encoder_sync_or_upload(self):
         remote = dict(binary_sha256='old', expected_device='metal')
         with patch.object(monctl, 'remote_status', return_value=remote), \
@@ -446,6 +884,12 @@ class CliTest(unittest.TestCase):
         self.assertEqual(monctl.compare(local, remote)['restart'], ['scorer'])
         local['model_fingerprint'] = 'other'
         self.assertEqual(monctl.compare(local, remote)['restart'], ['scorer', 'monbooru', 'monstream'])
+        remote['hot_reload'] = True
+        self.assertFalse(monctl.compare(local, remote)['hot_reload'])
+        local['binary_sha256'] = remote['binary_sha256']
+        plan = monctl.compare(local, remote)
+        self.assertTrue(plan['hot_reload'])
+        self.assertEqual(plan['restart'], ['monbooru', 'monstream'])
 
     def test_local_json_outputs_one_report_without_ssh(self):
         with patch.object(monctl, 'inspect_local', return_value={'model_fingerprint': 'test'}), \
@@ -498,6 +942,88 @@ class ReleaseTest(unittest.TestCase):
         self.ns['sys'] = SimpleNamespace(stdin=SimpleNamespace(buffer=io.BytesIO(payload + binary)), stderr=io.StringIO())
         digest = hashlib.sha256(binary).hexdigest() if binary else ''
         self.ns['install'](hashlib.sha256(payload).hexdigest(), str(len(payload)), digest, 'yes', 'no')
+
+    def enable_reload(self, *, status=200, revision=None):
+        live = dict(hot_reload=True, revision=deploy_model.sha256(self.old / 'head.safetensors'),
+                    device='metal', image_rating=True, embedding_store=True)
+        self.ns['health'] = lambda *args: live
+
+        def restart(label, ready):
+            if label != self.ns['MONBOORU']:
+                live['revision'] = deploy_model.sha256(self.current / 'head.safetensors')
+                self.assertTrue(ready())
+
+        self.ns['restart'].side_effect = restart
+
+        def respond(request, **kwargs):
+            self.assertEqual(request.full_url, 'http://127.0.0.1:18457/admin/reload-head')
+            self.assertEqual(request.get_method(), 'POST')
+            self.assertEqual(request.get_header('Authorization'), 'Bearer test')
+            self.assertEqual(request.get_header('Content-type'), 'application/json')
+            self.assertEqual(self.pending.resolve(strict=True), self.old)
+            path = self.current.resolve(strict=True) / 'head.safetensors'
+            self.assertNotEqual(path.parent, self.old)
+            self.assertEqual(json.loads(request.data), {'head': str(path)})
+            if status != 200:
+                raise HTTPError(request.full_url, status, 'failed', {}, io.BytesIO())
+            live['revision'] = revision or deploy_model.sha256(path)
+            reply = io.BytesIO(json.dumps(dict(ok=True, revision=live['revision'])).encode())
+            reply.status = 200
+            return reply
+
+        return self.enterContext(patch.object(self.ns['HTTP'], 'open', side_effect=respond))
+
+    def test_hot_reload_head_after_switch_preserves_smoke_and_downstream_restarts(self):
+        post = self.enable_reload()
+        with redirect_stdout(io.StringIO()) as out:
+            self.ns['install']('status')
+        self.assertTrue(json.loads(out.getvalue())['hot_reload'])
+        self.publish()
+        post.assert_called_once()
+        self.ns['restart'].assert_called_once()
+        self.assertEqual(self.ns['restart'].call_args.args[0], self.ns['MONBOORU'])
+        self.ns['kick_monstream'].assert_called_once()
+        self.ns['smoke_image_rating'].assert_called_once()
+        self.assertEqual(self.ns['smoke_image_rating'].call_args.args[2], deploy_model.sha256(self.current / 'head.safetensors'))
+        self.assertEqual(self.previous.resolve(), self.old)
+        self.assertFalse(self.pending.is_symlink())
+
+    def test_hot_reload_failure_or_wrong_revision_falls_back_to_launchd(self):
+        for kwargs in (dict(status=422), dict(revision='other')):
+            with self.subTest(kwargs=kwargs):
+                post = self.enable_reload(**kwargs)
+                self.publish()
+                post.assert_called_once()
+                restart = self.ns['restart']
+                self.assertEqual(restart.call_count, 2)
+                self.assertTrue(restart.call_args_list[0].args[0].endswith(self.ns['SCORER']))
+                self.assertEqual(restart.call_args_list[1].args[0], self.ns['MONBOORU'])
+                self.assertFalse(self.pending.is_symlink())
+                self.ns['install']()
+                restart.reset_mock()
+
+    def test_binary_update_never_hot_reloads(self):
+        post = self.enable_reload()
+        self.publish(b'new binary')
+        post.assert_not_called()
+        self.assertTrue(self.ns['restart'].call_args_list[0].args[0].endswith(self.ns['SCORER']))
+
+    def test_legacy_scorer_restarts_without_requesting_reload(self):
+        with patch.object(self.ns['HTTP'], 'open') as post:
+            self.publish()
+        post.assert_not_called()
+        self.assertTrue(self.ns['restart'].call_args_list[0].args[0].endswith(self.ns['SCORER']))
+
+    def test_hot_reload_smoke_failure_restores_release_and_restarts_scorer(self):
+        post = self.enable_reload()
+        self.ns['smoke_image_rating'].side_effect = [RuntimeError('bad scores'), None]
+        with self.assertRaisesRegex(RuntimeError, 'bad scores'):
+            self.publish()
+        post.assert_called_once()
+        self.assertEqual(self.current.resolve(), self.old)
+        self.assertFalse(self.pending.is_symlink())
+        self.assertTrue(self.ns['restart'].call_args_list[0].args[0].endswith(self.ns['SCORER']))
+        self.assertEqual(self.ns['smoke_image_rating'].call_args.args[2], deploy_model.sha256(self.old / 'head.safetensors'))
 
     def test_regressor_head_only_requires_v06_before_switch(self):
         with patch.object(subprocess, 'check_output', return_value=b'{"architecture":"0.5"}'):

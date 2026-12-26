@@ -39,14 +39,16 @@ function ArenaControls() {
       <div className="actions arena-modes" data-battle-controls="">
         <SelectField aria-label="Подбор пары" data-match-mode="">
           <option value="mixed">Смешанный</option>
+          <option value="smart">Умный (граница и неуверенность)</option>
           <option value="balanced">Близкий Elo</option>
           <option value="random">Случайный</option>
+          <option value="challenger">Турнир моделей (Active vs .trained/)</option>
         </SelectField>
         <SelectField aria-label="Расчёт рейтинга" data-rating-mode="">
           <option value="bt-map">Bradley-Terry онлайн</option>
           <option value="elo-replay">Elo онлайн</option>
         </SelectField>
-        <label className="inline-checkbox">
+        <label className="inline-checkbox" data-score-option="">
           <input type="checkbox" data-show-scores="" autoComplete="off" /> Показывать оценки до выбора
         </label>
       </div>
@@ -57,12 +59,14 @@ function ArenaControls() {
 function BattleCard({side, label}) {
   return (
     <Panel className="arena-card" data-card={side}>
-      <button type="button" className="arena-frame" aria-label={label} disabled>
+      <button type="button" className="arena-frame" aria-label={`${label} лучше`} disabled>
         <img alt="" hidden />
         <span data-preview-status="" role="status">Загружаю изображение…</span>
       </button>
       <div className="arena-caption">
+        <strong className="arena-side">{label}</strong>
         <a data-original="" target="_blank" rel="noopener noreferrer" title="Открыть в Monbooru"></a>
+        <span className="arena-badge" data-quality="" hidden></span>
         <span data-image-rating=""></span>
         <span className="arena-badge" data-source-badge=""></span>
         <strong className="arena-badge arena-score" data-score-badge="" hidden></strong>
@@ -74,28 +78,39 @@ function BattleCard({side, label}) {
 function BattleStage() {
   return (
     <section className="arena-stage" id="arena-stage" data-arena-stage="" aria-label="Бой">
+      <div className="arena-challenger" data-challenger-banner="" role="status" hidden>
+        <strong className="arena-badge">Слепой турнир</strong>
+        <span data-challenger-status=""></span>
+        <strong data-challenger-tally=""></strong>
+        <span data-challenger-rate="" title="Среди боёв без ничьей"></span>
+      </div>
       <div className="arena-placeholder" data-pair-placeholder="">
         <p role="status" data-pair-status="">Подбираю пару…</p>
         <Action type="button" data-retry-pairs="" hidden>Повторить подбор</Action>
       </div>
       <div className="arena-pair" data-pair="" hidden>
-        <BattleCard side="left" label="Левая лучше" />
-        <BattleCard side="right" label="Правая лучше" />
+        <BattleCard side="left" label="A" />
+        <BattleCard side="right" label="B" />
       </div>
       <div className="actions arena-actions">
-        <Action type="button" size="l" data-vote="left" disabled>← Левая лучше</Action>
-        <Action type="button" size="l" data-vote="draw" disabled>↓ Ничья</Action>
-        <Action type="button" size="l" data-vote="right" disabled>Правая лучше →</Action>
+        <Action type="button" size="l" data-vote="left" disabled>A лучше</Action>
+        <Action type="button" size="l" data-vote="draw" disabled>Ничья</Action>
+        <Action type="button" size="l" data-vote="right" disabled>B лучше</Action>
+        <Action type="button" data-loupe="" selected={false} aria-keyshortcuts="L" disabled>Лупа 100% (L)</Action>
         <Action type="button" view="flat-secondary" data-skip="" disabled>Пропустить (Space)</Action>
         <Action type="button" view="flat-secondary" data-undo="" disabled>Отменить (Z)</Action>
       </div>
+      <div className="actions arena-retry" data-pending-vote="" hidden>
+        <span role="alert" data-pending-text=""></span>
+        <Action type="button" data-retry-vote="">Повторить отправку</Action>
+      </div>
       <div className="arena-last-result" data-last-result="" role="status" hidden>
         <span data-result-text=""></span>
-        <strong data-result-elo="" title="ΔElo · слева / справа"></strong>
+        <strong data-result-elo="" title="ΔElo · A / B"></strong>
         <span data-result-score=""></span>
         <Action type="button" view="flat" data-quick-undo="" disabled>Отменить</Action>
       </div>
-      <p className="plot-hint">← / A — левая · → / D — правая · ↓ / S — ничья · Space / N — пропустить · Z — отменить</p>
+      <p className="plot-hint">← / A — за A · → / D — за B · ↓ / S — ничья · Space / N — пропустить · Z — отменить · L — лупа</p>
     </section>
   );
 }

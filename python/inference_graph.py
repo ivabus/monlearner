@@ -46,8 +46,8 @@ def score_layer_shared(separate, module):
     )
 
 
-def regressor_layers(head, prefix=""):
-    return module_layers(head, prefix, skip_sigmoid=True)
+def regressor_layers(head, prefix="", *, member_scores=False):
+    return module_layers(head, prefix, skip_sigmoid=not member_scores)
 
 
 class ModelGraph:
@@ -121,6 +121,7 @@ class ModelGraph:
             output_layers.append(graph_layer("Калибровка Platt"))
         elif isinstance(head, RatingImportHead):
             mixture = isinstance(head, VisualImportMoE)
+            regression = isinstance(head, ImportRegressorEnsemble)
             members = []
             for index, member in enumerate(head.members):
                 prefix = f"members.{index}."
@@ -128,9 +129,9 @@ class ModelGraph:
                     prefix.rstrip("."), f"{'Эксперт' if mixture else 'Участник'} {index + 1}", context, rating,
                     layers=[graph_layer("Эмбеддинг rating", "4", f"{prefix}rating", 4, (rating,)),
                             graph_layer("Concat + one-hot", sources=(context, rating)),
-                            *regressor_layers(member.head, f"{prefix}head.")],
+                            *regressor_layers(member.head, f"{prefix}head.", member_scores=regression)],
                 ))
-            if isinstance(head, ImportRegressorEnsemble):
+            if regression:
                 source = self.add("aggregate", "Ансамбль регрессора", *members, tone="merge",
                                   layers=[graph_layer("Среднее выходов", str(len(members)))])
                 self.add("output", "Оценка импорта", source, tone="io",

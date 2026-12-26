@@ -30,3 +30,5 @@ ureq = { version = "2.12.1", default-features = false, features = ["json"] }
 
 [profile.release]
 strip = "debuginfo"
+lto = "thin"
+codegen-units = 1

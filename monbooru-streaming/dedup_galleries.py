@@ -135,6 +135,8 @@ def dedup(api, row, roots):
         api.request('default', f'images/{did}/tags', {'tags': [f'meta:{t}' for t in sorted(missing)],
                                                       'via': 'monlearner'})
     s2, d2 = api.image('streaming', sid, sha), api.image('default', did, sha)
+    if 'streaming' not in meta(d2):
+        raise Skip('streaming_tag_missing')
     # Do not delete if the review changed concurrently, including a new conflicting label.
     if meta(s2) & META != st & META or meta(d2) & META != (dt | st) & META:
         raise Skip('training_tags_changed')

@@ -147,13 +147,19 @@ INSTALL = r"""
 import fcntl, hashlib, json, math, os, plistlib, re, shutil, signal, struct, subprocess, sys, tempfile, time, tomllib, zlib
 from http.client import HTTPException
 from pathlib import Path
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.error import HTTPError
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 """ + SIGNATURES + SCORER_CHECKS + r"""
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
 
 SCORER = "dev.ivabus.monlearner-scorer"
 MONBOORU = "system/org.nixos.mon"
 MONSTREAM_KICKSTART = ["/bin/launchctl", "kickstart", "-k", "system/org.nixos.monstream"]
-HTTP = build_opener(ProxyHandler({}))
+HTTP = build_opener(ProxyHandler({}), NoRedirect())
 ENCODERS = {
     "dinov3.safetensors": (342_579_728, "1f9ed8a2378d65e24bb710ba522ac9fa7be4e036d7aefb4384ce022833926332"),
     "siglip2-large-384.safetensors": (1_265_164_744, "5aceb4e0c3cb7d93853cf2ebc58f6c8351ae5694901dd1e0c308b4409dedf42d"),
@@ -193,6 +199,23 @@ def restart(label, ready):
             return
         time.sleep(0.25)
     raise RuntimeError(f"{label} did not become ready after restart")
+
+
+def reload_head(url, headers, head, digest):
+    # The launcher resolved current at startup, so {} would reload the old release.
+    request = Request(url + "/admin/reload-head", data=json.dumps({"head": str(head)}).encode(),
+                      headers={**headers, "Content-Type": "application/json"})
+    try:
+        with HTTP.open(request, timeout=90) as reply:
+            if reply.status != 200:
+                return False
+            result = json.load(reply)
+    except HTTPError as error:
+        error.close()
+        return False
+    except (HTTPException, OSError, ValueError):
+        return False
+    return isinstance(result, dict) and result.get("ok") is True and result.get("revision") == digest
 
 
 def can_kick_monstream():
@@ -419,6 +442,7 @@ def install(expected_digest="", head_size="", binary_digest="", expects_image_ra
                 "model_fingerprint": model_fingerprint(head),
                 "binary_sha256": sha256(active / "scorer"),
                 "live_revision": live.get("revision"),
+                "hot_reload": live.get("hot_reload") is True,
                 "rating_revision": live.get("rating_revision"),
                 "architecture": live.get("architecture"),
                 "head_architecture": head_architecture,
@@ -499,7 +523,9 @@ def install(expected_digest="", head_size="", binary_digest="", expects_image_ra
             digest = sha256(staged_head)
             old_binary_hash = sha256(old / "scorer")
             binary_hash = binary_digest or old_binary_hash
-            if binary_hash == old_binary_hash and digest == sha256(old / "head.safetensors"):
+            binary_changed = binary_hash != old_binary_hash
+            head_changed = digest != sha256(old / "head.safetensors")
+            if not binary_changed and not head_changed:
                 if not scorer_ready(digest) or not monbooru_ready():
                     raise RuntimeError("Release unchanged but unhealthy; use monctl restart")
                 checked_health()
@@ -507,7 +533,6 @@ def install(expected_digest="", head_size="", binary_digest="", expects_image_ra
                 return
             release = releases / f"{digest}-{binary_hash}"
             # Downstream services consume the same head and endpoint after a binary-only upgrade.
-            head_changed = digest != sha256(old / "head.safetensors")
             if head_changed:
                 require_monstream_restart()
             for label in ((scorer, MONBOORU) if head_changed else (scorer,)):
@@ -534,11 +559,18 @@ def install(expected_digest="", head_size="", binary_digest="", expects_image_ra
             check_rating = expects_image_rating == "yes"
             check_moe = {"stacked": "stacked_moe", "calibrated": "calibrated_moe", "rbf": "kernel_ridge"}.get(expects_moe)
             changed = release != old
+            reloaded = False
             try:
                 if changed:
                     point(pending, old)
                     point(current, release)
-                restart(scorer, lambda: scorer_ready(digest, check_rating, check_moe))
+                if head_changed and not binary_changed and health(url, headers).get("hot_reload") is True:
+                    reloaded = (reload_head(url, headers, release / "head.safetensors", digest)
+                                and scorer_ready(digest, check_rating, check_moe))
+                    if not reloaded:
+                        print("Could not verify head reload. Restarting scorer via launchd.", flush=True)
+                if not reloaded:
+                    restart(scorer, lambda: scorer_ready(digest, check_rating, check_moe))
                 smoke_release(digest, require_store=True)
                 if head_changed:
                     restart(MONBOORU, monbooru_ready)
@@ -554,7 +586,9 @@ def install(expected_digest="", head_size="", binary_digest="", expects_image_ra
                         raise RuntimeError("Rollback failed; release and pending pointer retained. Retry --rollback.") from rollback_error
                 raise
 
-    actions = "; Monbooru and monstream restarted" if head_changed else "; only scorer restarted"
+    actions = "; scorer head hot-reloaded" if reloaded else "; scorer restarted"
+    if head_changed:
+        actions += "; Monbooru and monstream restarted"
     print(f"Activated scorer release {digest}-{binary_hash}{actions}.", flush=True)
 
 
@@ -630,11 +664,17 @@ with tempfile.TemporaryDirectory(dir=dist) as temp:
 """
 
 
+def ssh_args():
+    return [
+        "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=10",
+        "-o", "ServerAliveCountMax=3", "-o", "ControlMaster=auto", "-o", "ControlPersist=120",
+        "-o", "ControlPath=~/.ssh/mon-%C", HOST,
+    ]
+
+
 def deploy(script, arguments, source, *, capture=False):
     completed = subprocess.run([
-        "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=10",
-        "-o", "ServerAliveCountMax=3", HOST,
-        shlex.join(("python3", "-c", script, *arguments)),
+        *ssh_args(), shlex.join(("python3", "-c", script, *arguments)),
     ], stdin=source, check=True, capture_output=capture, text=capture, timeout=600)
     return completed.stdout
 
@@ -724,9 +764,15 @@ def checkpoint_report_sha256(import_checkpoint):
     return saved.get("validation_report_sha256")
 
 
+def trained_checkpoint_differs(trained, active):
+    return trained.is_file() and (
+        not active.is_file() or trained.stat().st_size != active.stat().st_size or sha256(trained) != sha256(active)
+    )
+
+
 def select_deploy_pair(active_xy, trained_xy, active_imp, trained_imp):
-    has_new_xy = trained_xy.is_file() and (not active_xy.is_file() or sha256(trained_xy) != sha256(active_xy))
-    has_new_imp = trained_imp.is_file() and (not active_imp.is_file() or sha256(trained_imp) != sha256(active_imp))
+    has_new_xy = trained_checkpoint_differs(trained_xy, active_xy)
+    has_new_imp = trained_checkpoint_differs(trained_imp, active_imp)
     if has_new_xy and has_new_imp:
         ok, arch, report_sha = checkpoints_compatible(trained_xy, trained_imp)
         if ok:

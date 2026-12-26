@@ -3,6 +3,8 @@ import csv
 import hashlib
 import json
 import os
+import subprocess
+import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -15,23 +17,28 @@ from unittest.mock import Mock, patch
 
 import torch
 from PIL import Image
+from safetensors import safe_open
+
+if __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import cli
 from arena_bootstrap import BOOTSTRAP_KIND, TinyBootstrapHead, predict_bootstrap_elo
 from arena_data import (
-    ArenaItem, ArenaMatch, read_arena_items, recompute_arena_ratings, write_arena_items, write_arena_matches,
+    ArenaItem, ArenaMatch, active_phash_groups, normalize_elo_scores, read_arena_items, read_arena_matches,
+    recompute_arena_ratings, write_arena_items, write_arena_matches,
 )
 from images import md5_bytes
-from import_evaluation import SAMPLE_FIELDS
+from import_evaluation import SAMPLE_FIELDS, evaluate_import, ranking_metrics
 from import_model import (
     KERNEL_RIDGE_IMPORT, KIND, RATINGS, ImportImage, build_image_rating, build_import_regressor,
     default_import_dataset, is_regression_checkpoint, load_import_regressor, resolve_import_threshold,
 )
-from import_regressor import IMPORT_REGRESSOR_ARCH, ImportRegressorEnsemble
+from import_regressor import IMPORT_REGRESSOR_ARCH, ImportRegressorEnsemble, train_import_regressor
 from inference import Inference, LoadedModel
 from inference_graph import model_graphs
 from inference_inspection import capture_head, weight_tensors
-from model import BACKBONES, FUSION_PRESETS, atomic_save, linear_head, score_head
+from model import BACKBONES, FUSION_PRESETS, SeparateMLPHead, atomic_save, linear_head, score_head
 from train import fit_evaluated_head, fit_mlp
 
 
@@ -186,6 +193,73 @@ class ArenaIntegrationTest(unittest.TestCase):
                     self.assertIn(field, log)
         self.make_encoder.assert_not_called()
 
+    def test_frozen_elo_scale_survives_pool_shifts_and_singletons(self):
+        items, matches = self.write_arena()
+        anchor = {"center": 1450., "std": 100., "sigma_span": 2.}
+        singleton, scale = normalize_elo_scores(items[:1], anchor_scale=anchor)
+        self.assertEqual(scale, anchor)
+        self.assertEqual(singleton[0].score, 2.5)
+        extra = [ArenaItem(f"{i:032x}", i, "default", init_elo=2200.) for i in range(5, 11)]
+        for mode in ("bt-map", "elo-replay"):
+            with self.subTest(mode=mode):
+                initial, _ = recompute_arena_ratings(items, matches, mode=mode, anchor_scale=anchor)
+                shifted, scale = recompute_arena_ratings(items + extra, matches, mode=mode, anchor_scale=anchor)
+                self.assertEqual(scale, anchor)
+                self.assertEqual(shifted[:len(items)], initial)
+                self.assertEqual(shifted[-1].score, 10.)
+                for row in initial:
+                    self.assertAlmostEqual(row.score, (row.elo - 1450.) / 20.)
+
+    def test_large_finite_elo_spread_does_not_saturate_scores(self):
+        items = [ArenaItem(str(i), i, "default", elo=elo) for i, elo in enumerate((-4e307, 4e307), 1)]
+        rows, scale = normalize_elo_scores(items)
+        self.assertEqual(scale["std"], 4e307)
+        self.assertAlmostEqual(rows[0].score, -10 / 3)
+        self.assertAlmostEqual(rows[1].score, 10 / 3)
+
+    def test_cached_phash_groups_follow_active_seeds_and_keep_unplayed_bridges(self):
+        items = [ArenaItem(str(i), i, "default", phash=f"{h:016x}")
+                 for i, h in enumerate((0, 3, 15, 2**64 - 1, 2**64 - 2), 1)]
+        first = active_phash_groups(items, [0], max_bits=2)
+        self.assertEqual(first, [[0, 1, 2]])
+        first[0].clear()
+        played = [replace(item, matches=1) for item in items]
+        with patch("arena_data.np.bitwise_count", side_effect=AssertionError("unexpected rescan")):
+            self.assertEqual(active_phash_groups(played, [2], max_bits=2), [[0, 1, 2]])
+        self.assertEqual(active_phash_groups(items, [3], max_bits=2), [[3, 4]])
+        self.assertEqual(active_phash_groups(items, [0, 4], max_bits=1), [[3, 4]])
+        self.assertEqual(active_phash_groups(items[::-1], [4], max_bits=2), [[2, 3, 4]])
+
+    def test_bt_counts_reset_and_follow_each_endpoint_after_group_sorting(self):
+        items, votes = self.write_arena()
+        items = [replace(item, phash="a" * 16, matches=8, wins=5, losses=2, draws=1) for item in items]
+        vote = votes[0]
+        votes.extend([replace(vote, right_md5=items[2].md5, outcome="right"),
+                      replace(vote, left_md5=items[2].md5, outcome="draw"),
+                      replace(vote, right_md5="f" * 32)])
+        rows, _ = recompute_arena_ratings(items[::-1], votes)
+        self.assertEqual([(r.matches, r.wins, r.losses, r.draws) for r in rows],
+                         [(0, 0, 0, 0), (2, 1, 0, 1), (2, 0, 1, 1), (2, 1, 1, 0)])
+
+    def test_invalid_frozen_scales_and_underflowing_priors(self):
+        anchor = {"center": 1500., "std": 150., "sigma_span": 3.}
+        for scale in ({}, dict(anchor, center=float("nan")), dict(anchor, std=0), dict(anchor, std=True),
+                      dict(anchor, sigma_span=-1), dict(anchor, sigma_span=float("inf")),
+                      dict(anchor, std=1e308), dict(anchor, std=1e-250, sigma_span=1e-250)):
+            with self.subTest(scale=scale), self.assertRaises(ValueError):
+                normalize_elo_scores([], anchor_scale=scale)
+        for name in ("prior_std", "group_prior_std"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                recompute_arena_ratings([], [], **{name: 1e300})
+        for disabled in (None, 0.):
+            self.assertEqual(recompute_arena_ratings([], [], group_prior_std=disabled)[0], [])
+
+    def test_smart_mode_votes_round_trip(self):
+        _, matches = self.write_arena()
+        vote = replace(matches[0], mode="smart")
+        write_arena_matches(self.matches, [vote])
+        self.assertEqual(read_arena_matches(self.matches), [vote])
+
     def test_training_defaults_resolved_by_architecture(self):
         defaults = cli.make_parser().parse_args(["train-import"])
         self.assertEqual((defaults.architecture, defaults.epochs, defaults.lr, defaults.hidden_widths),
@@ -258,6 +332,39 @@ class ArenaIntegrationTest(unittest.TestCase):
                      "--epochs", 1, "--hidden-widths", 5, "--ensemble-size", 1, "--recompute-arena", "none")
         self.assertEqual(self.items.read_bytes(), before)
         self.assertEqual(torch.load(self.output, weights_only=True)["validation_samples"], [(row.md5, "")])
+        with self.report.open(newline="") as stream:
+            for prediction in csv.DictReader(stream):
+                self.assertEqual(float(prediction["import_std"]), 0.)
+                self.assertEqual(float(prediction["train_import_std"]), 0.)
+
+    def test_joint_training_exports_only_v06_regressor_tensors(self):
+        rust = Path(__file__).resolve().parents[1] / "rust-infer"
+        spec = json.loads((rust / "model/architecture-v0.6.json").read_text())
+        self.encoder.signature = spec["encoder_signature"]
+        torch.save(dict(self.classifier, encoder_signature=self.encoder.signature), self.rating)
+        score = dict(self.score, encoder=self.encoder.signature, image_size=spec["image_size"],
+                     head_kind=spec["head_kind"], architecture_version=spec["xy_version"],
+                     head=SeparateMLPHead(self.dim, hidden_width=spec["head_hidden"]).state_dict(),
+                     hidden_widths=[spec["head_hidden"]] * 2)
+        items, matches = self.write_arena()
+        args = cli.make_parser().parse_args([*map(str, self.train), "--offline", "--architecture", "regressor",
+                                             "--epochs", "2", "--lr", ".001", "--hidden-widths", "8",
+                                             "--ensemble-size", "2"])
+        args.xy_checkpoint_sha256 = "fixture"
+        with redirect_stdout(StringIO()):
+            train_import_regressor(args, self.encoder, score, None, items=items, matches=matches, binary_aux_weight=.15)
+        saved = torch.load(self.output, weights_only=True)
+        expected = ImportRegressorEnsemble(self.dim, (8,), 2)
+        expected.load_state_dict(saved["model"], strict=True)
+        asset = self.root / "head.safetensors"
+        subprocess.run([sys.executable, rust / "export_head.py", "--architecture", "0.6",
+                        "--import-checkpoint", self.output, "--output", asset], check=True, stdout=subprocess.PIPE)
+        with safe_open(asset, framework="pt") as exported:
+            self.assertEqual(exported.metadata()["import_score_mode"], "regression")
+            self.assertEqual({key for key in exported.keys() if key.startswith("import.")},
+                             {f"import.{key}" for key in expected.state_dict()})
+            for key, tensor in saved["model"].items():
+                torch.testing.assert_close(exported.get_tensor(f"import.{key}"), tensor, rtol=0, atol=0)
 
     def test_offline_classifiers_skip_regression_and_unlabelled_reports(self):
         fallback = self.root / "import-training.csv"
@@ -281,6 +388,43 @@ class ArenaIntegrationTest(unittest.TestCase):
                 self.run_cli(*self.train, "--offline", "--architecture", architecture)
                 self.assertEqual(train.call_args.args[0].dataset, fallback)
                 self.assertEqual([r.label for r in train.call_args.kwargs["rows"]], [1])
+
+    def test_budget_metrics_split_boundary_ties_by_expected_hits(self):
+        scores = torch.tensor([3., 1., 1., 1., -2.])
+        labels = torch.tensor([1., 0., 0., 1., 0.])
+        for order in (torch.arange(5), torch.tensor([4, 3, 0, 1, 2])):
+            metrics = ranking_metrics(scores[order], labels[order], (1, 2, 4, 10))
+            self.assertEqual(metrics["1"], {"reviewed": 1, "precision": 1., "recall": .5})
+            self.assertAlmostEqual(metrics["2"]["precision"], 2 / 3)
+            self.assertAlmostEqual(metrics["2"]["recall"], 2 / 3)
+            self.assertEqual(metrics["4"], {"reviewed": 4, "precision": .5, "recall": 1.})
+            self.assertEqual(metrics["10"], {"reviewed": 5, "precision": .4, "recall": 1.})
+
+    def test_evaluation_rejects_nonfinite_variants_and_json_before_publish(self):
+        saved = self.regression_checkpoint()
+        saved["no_rating_model"] = saved["model"]
+        args = SimpleNamespace(sample=self.root / "sample.csv", report=self.report, budget=[2])
+        source = SimpleNamespace(url="https://example.test")
+        with args.sample.open("w", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(SAMPLE_FIELDS)
+            for row in self.rows:
+                writer.writerow((row.image_id, row.md5, row.sha256, row.label, "", source.url, "rev", "2026-01-01"))
+        self.report.write_text("previous")
+        self.enterContext(patch("import_evaluation.gallery_images", return_value=self.rows))
+        self.enterContext(patch("import_evaluation.import_inputs", return_value=(self.rows, None, None)))
+        for i, mode in enumerate(("image_rating", "gallery_rating", "without_rating")):
+            predictions = torch.zeros(3, len(self.rows))
+            predictions[i, 0] = float("nan") if i != 1 else float("inf")
+            with (self.subTest(mode=mode), patch("import_evaluation.import_scores", side_effect=predictions),
+                  self.assertRaisesRegex(ValueError, mode)):
+                evaluate_import(args, self.encoder, saved, source, "rev")
+            self.assertEqual(self.report.read_text(), "previous")
+        with (patch("import_evaluation.import_scores", return_value=torch.zeros(len(self.rows))),
+              patch("import_evaluation._signed_score_metrics", return_value={"mae": float("nan")}),
+              self.assertRaises(ValueError)):
+            evaluate_import(args, self.encoder, saved, source, "rev")
+        self.assertEqual(self.report.read_text(), "previous")
 
     def test_evaluate_import_signed_scores_and_binary_labels(self):
         # The first two embedding coordinates determine the sign independently of rating.

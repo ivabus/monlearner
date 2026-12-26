@@ -1,6 +1,9 @@
 import { statSync } from "node:fs";
 import { basename, dirname, extname, join } from "node:path";
+import type { ExplainNeighbor, ExplainResult } from "../client/contracts.d.ts";
+import { NORM_SIGMA_SPAN } from "./arena-storage.ts";
 import {
+  checksum,
   digest,
   HttpError,
   identity,
@@ -16,7 +19,8 @@ import { imagePhash, type ImageRow, type Monbooru, searchQuery, type Tag } from 
 import type { ModelInfo } from "./inference.ts";
 import { type Candidate, candidate, type Predictions, recommendationUpdates } from "./predict.ts";
 import { registerReviewActivity, reviewRecommendation, reviewVisitId } from "./review-activity.ts";
-import { csv, exists, type ImportOperation, type ImportReviews } from "./storage.ts";
+import { assertSfwAllowed, isGeneralRating, SFW_QUERY, withSfwQuery } from "./sfw.ts";
+import { csv, exists, type ImportOperation, type ImportReviews, type Ratings } from "./storage.ts";
 
 const INBOX = {
   recommended: "true",
@@ -234,7 +238,7 @@ function reportThresholds(
   return { threshold, uncertainty };
 }
 
-async function readReport(path: string, sha256: string | null, model: ModelInfo | null, override: boolean) {
+async function readReport(path: string, sha256: string | null, model: ModelInfo | null, override: boolean, sfw: boolean) {
   const contents = await Deno.readTextFile(path);
   if (sha256 && digest(contents, "sha256") !== sha256) throw new Error("Повреждён отчёт.");
   const [header, ...rows] = csv(contents);
@@ -246,10 +250,20 @@ async function readReport(path: string, sha256: string | null, model: ModelInfo 
     const n = Number(value);
     return value?.trim() && validImportScore(n, mode) ? n : null;
   };
+  const std = (value: string | undefined) => {
+    const n = Number(value);
+    return value?.trim() && Number.isFinite(n) && n >= 0 ? n : undefined;
+  };
   const items = [];
-  let unlabelled = 0;
+  const hidden = new Set<string>();
+  let total = 0, unlabelled = 0;
   for (const cells of rows) {
     const row = Object.fromEntries(header.map((name, i) => [name, cells[i] ?? ""]));
+    if (sfw && !isGeneralRating({ rating: row.rating })) {
+      if (row.rating !== undefined && row.md5) hidden.add(row.md5.toLowerCase());
+      continue;
+    }
+    total++;
     if (!row.gallery || row.gallery.length > 256) continue;
     try {
       const id = identity(row.image_id, row.md5), fold = row.oof_fold || null;
@@ -260,10 +274,11 @@ async function readReport(path: string, sha256: string | null, model: ModelInfo 
       }
       if (row.label !== "0" && row.label !== "1") continue;
       items.push({ ...id, gallery: row.gallery, fold, label: Number(row.label),
+        oofStd: std(row.import_std), finalStd: std(row.train_import_std || (!fold ? row.import_std : "")),
         oof: fold ? score(row.import_score) : null, final: score(row.train_import_score || (!fold ? row.import_score : "")) });
     } catch { /* Skip a malformed identity, as for other invalid rows. */ }
   }
-  return { mode, ...limits, total: rows.length, skipped: rows.length - items.length - unlabelled, items };
+  return { mode, ...limits, total, skipped: total - items.length - unlabelled, items, hidden };
 }
 
 export function galleryName(value: unknown): Gallery {
@@ -299,6 +314,7 @@ export function coordinates(tags: Tag[] = []) {
 type ReviewImage = ImageRow & {
   is_inbox?: boolean;
   import_threshold?: number | null;
+  import_std?: number | null;
   canonical_path?: string;
   aliases?: string[];
   source?: string;
@@ -331,7 +347,7 @@ export class Recommendations {
   private edits: Promise<unknown> = Promise.resolve();
   private parsedReport?: { key: string; data: ReturnType<typeof readReport> };
   private reportOverrides = new Map<string, Map<string, number>>();
-  private labels?: { at: number; config: object; rows: Promise<Labelled[]> };
+  private labels?: { at: number; config: object; sfw: boolean; rows: Promise<Labelled[]> };
 
   constructor(
     readonly source: () => Monbooru,
@@ -340,12 +356,25 @@ export class Recommendations {
     private reportPath: string,
     private importCheckpoint: string,
     private reportOverride: boolean,
+    private readonly isSfw: () => boolean = () => false,
+    private readonly ratings?: Ratings,
   ) {}
 
-  async trainingImages(query = "", refresh = false, reuseSnapshot = false) {
+  getThresholdElo() {
+    const model = this.models.worker.cachedInfo()?.import;
+    if (model?.import_mode !== "regression" || !model.elo_scale) return undefined;
+    const { center, std, sigma_span = NORM_SIGMA_SPAN } = model.elo_scale;
+    const threshold = model.threshold ?? 0;
+    if (!Number.isFinite(center) || !Number.isFinite(std) || std <= 0 ||
+      !Number.isFinite(sigma_span) || sigma_span <= 0 || !validImportScore(threshold, "regression")) return undefined;
+    const elo = center + threshold * std * sigma_span / 10;
+    return Number.isFinite(elo) ? elo : undefined;
+  }
+
+  async trainingImages(query = "", refresh = false, reuseSnapshot = false, sfw = this.isSfw()) {
     const source = this.source();
     if (
-      !query && !refresh && this.labels?.config === source.config &&
+      !query && !refresh && this.labels?.config === source.config && this.labels.sfw === sfw &&
       (reuseSnapshot || Date.now() - this.labels.at < 60_000)
     ) return await this.labels.rows;
     const fetch = async () => {
@@ -355,10 +384,10 @@ export class Recommendations {
           for await (
             const row of source.scan(
               gallery,
-              searchQuery(query, `${IMAGE_QUERY} ${filter}`),
+              searchQuery(withSfwQuery(query, sfw), `${IMAGE_QUERY} ${filter}`),
             )
           ) {
-            if (row.is_missing) continue;
+            if (row.is_missing || (sfw && !isGeneralRating(row))) continue;
             const { md5 } = identity(row.id, row.md5);
             if (!/^[a-f0-9]{64}$/i.test(row.sha256 ?? "")) {
               throw new HttpError(
@@ -384,7 +413,7 @@ export class Recommendations {
     };
     const rows = fetch();
     if (!query) {
-      this.labels = { at: Date.now(), config: source.config, rows };
+      this.labels = { at: Date.now(), config: source.config, sfw, rows };
       void rows.catch(() => {
         if (this.labels?.rows === rows) this.labels = undefined;
       });
@@ -416,7 +445,13 @@ export class Recommendations {
     return pending;
   }
 
-  private scope(model = this.models.worker.cachedInfo()?.import) {
+  private async reportModel() {
+    const cached = this.models.worker.cachedInfo();
+    if (cached || !exists(this.importCheckpoint)) return cached?.import ?? null;
+    return (await this.models.worker.info().catch(() => null))?.import ?? null;
+  }
+
+  private scope(model: ModelInfo | null) {
     try {
       const checksum = model?.validation_report_sha256;
       const sha256 = !this.reportOverride && checksum && /^[a-f0-9]{64}$/.test(checksum) ? checksum : null;
@@ -442,6 +477,24 @@ export class Recommendations {
     }
   }
 
+  private reportData(model: ModelInfo | null, scope: ReturnType<Recommendations["scope"]>, sfw: boolean) {
+    const key = JSON.stringify([scope.path, scope.version, scope.sha256, model?.revision, sfw]);
+    if (this.parsedReport?.key !== key) {
+      const data = readReport(scope.path, scope.sha256, model, this.reportOverride, sfw);
+      this.parsedReport = { key, data };
+      void data.catch(() => { if (this.parsedReport?.data === data) this.parsedReport = undefined; });
+    }
+    return this.parsedReport.data;
+  }
+
+  private saveReview(scope: string, galleries: string[], md5: string, label: number) {
+    this.reviews.review(scope, galleries, md5, label);
+    const overrides = this.reportOverrides.get(scope);
+    if (!overrides) return;
+    for (const gallery of galleries) overrides.delete(`${gallery}:${md5}`);
+    if (!overrides.size) this.reportOverrides.delete(scope);
+  }
+
   private async report() {
     const model = (await this.models.worker.info()).import;
     const scope = this.scope(model);
@@ -454,13 +507,7 @@ export class Recommendations {
       final: { scored: 0, errors: [] as ReportError[] },
     };
     try {
-      const key = JSON.stringify([scope.path, scope.version, scope.sha256, model?.revision]);
-      if (this.parsedReport?.key !== key) {
-        const data = readReport(scope.path, scope.sha256, model, this.reportOverride);
-        this.parsedReport = { key, data };
-        void data.catch(() => { if (this.parsedReport?.data === data) this.parsedReport = undefined; });
-      }
-      const { mode, threshold, uncertainty, total, skipped, items } = await this.parsedReport.data;
+      const { mode, threshold, uncertainty, total, skipped, items } = await this.reportData(model, scope, this.isSfw());
       for (const row of items) {
         const label = labels.get(`${row.gallery}:${row.md5}`) ?? labels.get(`:${row.md5}`) ?? row.label;
         for (const name of ["oof", "final"] as const) {
@@ -477,6 +524,7 @@ export class Recommendations {
               predicted,
               fold: row.fold,
               score,
+              std: name === "oof" ? row.oofStd : row.finalStd,
               distance: Math.abs(score - threshold),
               uncertain: !!uncertainty && uncertainty[0] <= score &&
                 score <= uncertainty[1],
@@ -527,6 +575,29 @@ export class Recommendations {
     return { ...row, gallery };
   }
 
+  private async hiddenInReport() {
+    // A review can exist before the first validation report is written.
+    const model = await this.reportModel();
+    try {
+      const report = await this.reportData(model, this.scope(model), true);
+      return report.hidden;
+    } catch (error) {
+      if (!(error instanceof HttpError && error.status === 404)) throw error;
+      return new Set<string>();
+    }
+  }
+
+  private async checkReport(md5: string) {
+    assertSfwAllowed(!(await this.hiddenInReport()).has(md5), true);
+  }
+
+  private async visibleImage(source: Monbooru, gallery: Gallery, id: string, md5: string) {
+    if (this.isSfw()) await this.checkReport(md5);
+    const row = await this.image(source, gallery, id, md5);
+    assertSfwAllowed(isGeneralRating(row), this.isSfw());
+    return row;
+  }
+
   private async images(
     source: Monbooru,
     gallery: Gallery,
@@ -553,10 +624,12 @@ export class Recommendations {
     if (!/^[a-f0-9]{64}$/i.test(sha256 ?? "")) {
       throw new HttpError(502, "Monbooru вернул некорректный SHA-256.");
     }
+    // A hidden copy still counts for transfers and guarded deletion.
     const { results: [copy] } = await source.search(
       "default",
       `hash:${sha256}`,
       { limit: 1 },
+      false, undefined, true,
     );
     if (copy && copy.sha256 !== sha256) {
       throw new HttpError(502, "Monbooru вернул другой файл в default.");
@@ -827,7 +900,7 @@ export class Recommendations {
     }
     if (job.report) {
       const galleries = states[3].default_exists ? ["streaming", "default"] : ["streaming"];
-      this.reviews.review(job.report, galleries, md5, Number(importing));
+      this.saveReview(job.report, galleries, md5, Number(importing));
     }
   }
 
@@ -884,7 +957,8 @@ export class Recommendations {
       verified = proof.verified === true && proof.gallery === "default" && proof.id === copyID &&
         proof.md5 === md5 && proof.sha256 === destination.sha256;
     } else {
-      const original = await this.file(source, "default", copyID, md5);
+      // Only verify the approved destination. Never put these bytes in the display cache.
+      const original = await source.original(md5, "default", copyID, undefined, true);
       verified = digest(original.bytes, "sha256") === destination.sha256;
     }
     if (!verified) {
@@ -930,7 +1004,7 @@ export class Recommendations {
   }
 
   private async verifyImportedCopy(source: Monbooru, md5: string) {
-    const { results } = await source.search("default", `md5:${md5}`, { limit: 2 });
+    const { results } = await source.search("default", `md5:${md5}`, { limit: 2 }, false, undefined, true);
     const [copy] = results;
     if (results.length === 1 && copy.md5?.toLowerCase() === md5 && approvedCopy(copy)) return copy;
     throw new HttpError(409, "Файл исчез из streaming. Подтверждённая копия в default недоступна.");
@@ -1009,12 +1083,14 @@ export class Recommendations {
     detailed = false,
   ) {
     const source = this.source(), selected = new Set(ids);
+    const sfw = this.isSfw();
     const query = `( ${ids.map((id) => `id:${id}`).join(" OR ")} )`;
     const buckets = await Promise.all(Object.entries(INBOX).map(async ([category, value]) => {
       try {
-        const { results } = await source.search(gallery, `${query} AND recommended:${value}`,
+        const { results } = await source.search(gallery, withSfwQuery(`${query} AND recommended:${value}`, sfw),
           { sort: "id", limit: ids.length, include_total: "false" }, false, signal);
-        return results.filter(row => selected.has(String(row.id))).map(row => ({ row, category }));
+        return results.filter(row => selected.has(String(row.id)) && (!sfw || isGeneralRating(row)))
+          .map(row => ({ row, category }));
       } catch (error) {
         if (error instanceof HttpError) return [];
         throw error;
@@ -1045,7 +1121,7 @@ export class Recommendations {
       if (unknown.length) {
         const terms = unknown.map(id => `id:${id}`).join(" OR ");
         const eligible = gallery === "streaming" ? `( inbox:true OR ${TRAIN_IMPORT} )` : TRAIN_IMPORT;
-        const { results } = await source.search(gallery, `( ${terms} ) AND ${eligible}`, {
+        const { results } = await source.search(gallery, withSfwQuery(`( ${terms} ) AND ${eligible}`, sfw), {
           sort: "id", limit: unknown.length, include_total: "false",
         }, false, signal);
         for (const row of results) byId.set(String(row.id), row);
@@ -1054,7 +1130,7 @@ export class Recommendations {
       rows = missing.flatMap(id => byId.get(id) ?? []);
     }
     const candidates = rows.filter((row) =>
-      eligibleRow(row) && !row.is_missing && missing.includes(String(row.id))
+      eligibleRow(row) && !row.is_missing && (!sfw || isGeneralRating(row)) && missing.includes(String(row.id))
     )
       .map((row) => candidate({ ...row, gallery }, identity(row.id, row.md5).md5));
     for await (
@@ -1070,10 +1146,10 @@ export class Recommendations {
       const update = Object.fromEntries(
         candidates.filter(({ md5 }) => md5 in scores)
           .map(({ md5, image_id }) => {
-            const { category, score } = scores[md5];
+            const { category, score, std } = scores[md5];
             if (!detailed) return [image_id, category];
             const mode = model.import_mode ?? "classification";
-            if (regression) return [image_id, { category, mode, score, threshold: frame.threshold }];
+            if (regression) return [image_id, { category, mode, score, std, threshold: frame.threshold }];
             return [image_id, {
               category: model.import_calibrated ? category : (matches[image_id] ?? category),
               mode,
@@ -1085,7 +1161,81 @@ export class Recommendations {
     }
   }
 
+  private async explain(md5: string, params: URLSearchParams, signal: AbortSignal): Promise<ExplainResult> {
+    const source = this.source(), worker = this.models.worker;
+    const sfw = this.isSfw();
+    const gallery = params.has("gallery") ? galleryName(params.get("gallery")) : undefined;
+    const id = params.has("image_id") ? identity(params.get("image_id"), md5).image_id : undefined;
+    const hidden = sfw ? await this.hiddenInReport() : undefined;
+    assertSfwAllowed(!hidden?.has(md5), sfw);
+    const lookup = async (hashes: string[]) => {
+      if (!hashes.length || !source.config.token) return [];
+      const rows = await source.matches(hashes, "md5", sfw ? SFW_QUERY : "", signal);
+      return rows.filter(row => !row.is_missing && (!sfw || isGeneralRating(row)));
+    };
+    const target = (await lookup([md5])).find(row => row.md5?.toLowerCase() === md5 &&
+      (!gallery || row.gallery === gallery) && (!id || String(row.id) === id));
+    assertSfwAllowed(!!target, sfw);
+    if (!target && (id || gallery)) throw new HttpError(404, "Изображение не найдено в галерее.");
+    const result = await worker.neighbors(md5, { top_k: sfw ? 32 : 8, exclude_md5s: [md5] }, { signal });
+    const hits = result.results.filter(row => row.md5 !== md5 && !hidden?.has(row.md5));
+    const rows = await lookup(hits.map(hit => checksum(hit.md5)));
+    const byHash = new Map<string, ImageRow>();
+    for (const row of rows) {
+      if (!row.md5) continue;
+      const hash = row.md5.toLowerCase(), previous = byHash.get(hash);
+      if (!previous || (row.gallery === "default" && previous.gallery !== "default")) byHash.set(hash, row);
+    }
+    const visible = hits.filter(hit => {
+      const row = byHash.get(hit.md5);
+      if (!row) return !sfw;
+      return !hit.sha256 || !row.sha256 || hit.sha256 === row.sha256.toLowerCase();
+    }).slice(0, 8);
+    const inputs = [
+      { md5, sha256: target?.sha256 },
+      ...visible.map(hit => ({ md5: hit.md5, sha256: byHash.get(hit.md5)?.sha256 ?? hit.sha256 ?? undefined })),
+    ];
+    const { xy, import: model } = await worker.info();
+    const [points, scores] = await Promise.all([
+      xy && worker.predictXY(inputs, xy.revision, { signal }),
+      model && worker.predictImport(inputs, model.revision, { signal }),
+    ]);
+    const details = (hash: string, row?: ReviewImage) => {
+      const point = this.ratings?.getByMd5(hash) ?? coordinates(row?.tags) ?? points?.values[hash];
+      const score = scores?.values[hash];
+      return {
+        x: point?.x, y: point?.y,
+        import_score: score ?? row?.import_score,
+        import_std: score === undefined ? row?.import_std : scores?.std?.[hash],
+      };
+    };
+    const neighbors: ExplainNeighbor[] = visible.map(hit => {
+      const row = byHash.get(hit.md5);
+      const labels = row && tags(row);
+      const label = labels?.has("meta:no_import") ? 0
+        : row?.gallery === "default" || labels?.has("meta:import") ? 1 : null;
+      const image_id = row && identity(row.id, hit.md5).image_id;
+      const sha256 = row?.sha256 ?? hit.sha256;
+      return {
+        md5: hit.md5, similarity: hit.similarity, sha256, image_id, gallery: row?.gallery, label,
+        ...details(hit.md5, row),
+        preview_url: image_id && (row?.gallery === "default" || row?.gallery === "streaming")
+          ? `/api/import-outliers/thumbnail/${image_id}/${hit.md5}?gallery=${row.gallery}` : null,
+        page: sha256 ? `${source.endpoint}/i/${sha256}` : null,
+      };
+    });
+    assertSfwAllowed(sfw, this.isSfw());
+    return {
+      md5, available: result.available, problem: result.problem, ...details(md5, target), neighbors,
+      default_neighbors: neighbors.filter(row => row.label === 1),
+      rejected_neighbors: neighbors.filter(row => row.label === 0),
+    };
+  }
+
   register(router: Router) {
+    router.get("/api/explain/:md5", async ({ params, url, request }) =>
+      json(await this.explain(checksum(params.md5), url.searchParams, request.signal))
+    );
     registerReviewActivity(router, this.reviews);
     const operationsPath = "/api/import-review/operations";
     router.get(operationsPath, () => {
@@ -1097,7 +1247,7 @@ export class Recommendations {
         if (conflict && error === LEGACY_REVIEW_CONFLICT && previous_decision === decision) return [];
         const saved_decision = conflict && error !== REVIEW_CHANGED && previous_decision !== decision
           ? previous_decision ?? null : null;
-        return [{ id, image_id, md5, decision, status, error, conflict, saved_decision }];
+        return [{ id, image_id, md5, decision, status, error, conflict, saved_decision, retryable: step !== 5 }];
       }));
     });
     router.post(operationsPath, async ({ request }) => {
@@ -1114,10 +1264,7 @@ export class Recommendations {
       }
       let report = null;
       try {
-        const modelInfo = this.models.worker.cachedInfo()?.import ??
-          (exists(this.importCheckpoint)
-            ? (await this.models.worker.info().catch(() => null))?.import
-            : undefined);
+        const modelInfo = await this.reportModel();
         report = this.scope(modelInfo).id;
       } catch (error) {
         if (!(error instanceof HttpError && error.status === 404)) throw error;
@@ -1136,7 +1283,8 @@ export class Recommendations {
     router.post(`${operationsPath}/:id/retry`, async ({ request, params }) => {
       await readJson(request);
       const source = this.source();
-      if (!source.config.token || !this.reviews.retry(source.url, params.id)) {
+      if (!source.config.token || this.reviews.operations(source.url).some(row => row.id === params.id && row.step === 5) ||
+        !this.reviews.retry(source.url, params.id)) {
         throw new HttpError(409, "Решение уже обрабатывается или недоступно.");
       }
       this.wakeOperations();
@@ -1150,19 +1298,20 @@ export class Recommendations {
           const { image_id, md5 } = identity(params.image_id, params.md5);
           const gallery = galleryName(url.searchParams.get("gallery") ?? (page === "import-review" ? "streaming" : null));
           const source = this.source();
-          const row = await this.image(source, gallery, image_id, md5);
+          const checkedReport = this.isSfw();
+          const row = await this.visibleImage(source, gallery, image_id, md5);
           const { bytes, mime } = await source.file({
             id: String(row.id),
             gallery,
           }, true, request.signal);
-          return jpeg(
-            mime === "image/jpeg" ? bytes : await this.models.worker.preview(
-              bytes,
-              page === "import-review" ? 300 : 96,
-              { background: url.searchParams.get("background") === "1", signal: request.signal },
-            ),
-            { "Cache-Control": "private, max-age=3600" },
+          const preview = mime === "image/jpeg" ? bytes : await this.models.worker.preview(
+            bytes,
+            page === "import-review" ? 300 : 96,
+            { background: url.searchParams.get("background") === "1", signal: request.signal },
           );
+          if (this.isSfw() && !checkedReport) await this.checkReport(md5);
+          assertSfwAllowed(isGeneralRating(row), this.isSfw());
+          return jpeg(preview, { "Cache-Control": "private, no-cache" });
         },
       );
       router.post(
@@ -1189,10 +1338,7 @@ export class Recommendations {
           await this.serialized(async () => {
             let scope: string | undefined;
             try {
-              const modelInfo = this.models.worker.cachedInfo()?.import ??
-                (exists(this.importCheckpoint)
-                  ? (await this.models.worker.info().catch(() => null))?.import
-                  : undefined);
+              const modelInfo = await this.reportModel();
               scope = this.scope(modelInfo).id;
             } catch (error) {
               if (
@@ -1215,7 +1361,7 @@ export class Recommendations {
             if (scope) {
               const label = Number(DECISIONS[decision][0]);
               try {
-                this.reviews.review(scope, affected, id.md5, label);
+                this.saveReview(scope, affected, id.md5, label);
               } catch (error) {
                 console.error("Журнал разбора", error);
                 const override = this.reportOverrides.get(scope) ??
@@ -1245,21 +1391,23 @@ export class Recommendations {
       );
     }
     router.get(
-      "/api/import-outliers/image/:image_id/:md5",
+      "/api/:page(import-review|import-outliers)/image/:image_id/:md5",
       async ({ url, params, request }) => {
         const id = identity(params.image_id, params.md5);
-        const file = await this.file(
-          this.source(),
-          galleryName(url.searchParams.get("gallery")),
-          id.image_id,
-          id.md5,
-        );
+        const source = this.source();
+        const gallery = galleryName(url.searchParams.get("gallery") ?? (params.page === "import-review" ? "streaming" : null));
+        let row = this.isSfw() ? await this.visibleImage(source, gallery, id.image_id, id.md5) : undefined;
+        const file = await this.file(source, gallery, id.image_id, id.md5);
         let preview = this.previews.get(file);
         if (!preview) {
           preview = await this.models.worker.preview(file.bytes, 1440, {
             background: url.searchParams.get("background") === "1", signal: request.signal,
           });
           if (preview.byteLength <= 1024 * 1024) this.previews.set(file, preview);
+        }
+        if (this.isSfw()) {
+          row ??= await this.visibleImage(source, gallery, id.image_id, id.md5);
+          assertSfwAllowed(isGeneralRating(row), true);
         }
         return jpeg(preview, {
           "X-Image-Page": file.page,
@@ -1296,7 +1444,7 @@ export class Recommendations {
         const paths = new Set([image.canonical_path, ...image.aliases ?? []].filter(Boolean));
         if (paths.size) {
           const other = gallery === "default" ? "streaming" : "default";
-          const { results } = await source.search(other, `hash:${body.sha256}`, { limit: 8 });
+          const { results } = await source.search(other, `hash:${body.sha256}`, { limit: 8 }, false, undefined, true);
           if ((results as ReviewImage[]).some(row =>
             [row.canonical_path, ...row.aliases ?? []].some(path => paths.has(path)))) {
             throw new HttpError(409, "Этот файл используется обеими галереями. Удалите ссылку в Monbooru вручную.");
@@ -1349,7 +1497,8 @@ export class Recommendations {
       return json(result);
     });
     router.get("/api/import-review", async ({ url, request }) => {
-      const rating = url.searchParams.get("rating") ?? "general";
+      const sfw = this.isSfw();
+      const rating = sfw ? "general" : url.searchParams.get("rating") ?? "general";
       const recommendation = url.searchParams.get("recommendation") ?? "all";
       const before = url.searchParams.get("before");
       const trainImportFilter = url.searchParams.get("train_import_only");
@@ -1445,6 +1594,7 @@ export class Recommendations {
       });
       const next = positions.every(cursor => cursor === "-") ? null : positions.join(":");
       const pending = page.filter(({ item, sample }) => {
+        if (sfw && !isGeneralRating(item)) return false;
         const labels = tags(item);
         return !item.is_missing && (sample ? pendingTrainingSample(labels) : item.is_inbox &&
           !labels.has(TRAIN_IMPORT) && !labels.has("meta:import") && !labels.has("meta:no_import"));
@@ -1493,6 +1643,7 @@ export class Recommendations {
               : recommendation === "all" ? null : recommendation,
             ...(byRecommendation ? {
               import_score: item.import_score,
+              import_std: item.import_std,
               import_score_mode: item.import_score_mode,
               mode: item.import_score_mode,
               threshold: validImportScore(item.import_threshold, item.import_score_mode) ? item.import_threshold : undefined,
@@ -1547,10 +1698,7 @@ export class Recommendations {
         }));
         let scope: string | undefined;
         try {
-          const modelInfo = this.models.worker.cachedInfo()?.import ??
-            (exists(this.importCheckpoint)
-              ? (await this.models.worker.info().catch(() => null))?.import
-              : undefined);
+          const modelInfo = await this.reportModel();
           scope = this.scope(modelInfo).id;
         } catch (error) {
           if (!(error instanceof HttpError && error.status === 404)) throw error;
@@ -1567,7 +1715,7 @@ export class Recommendations {
             );
             if (scope) {
               try {
-                this.reviews.review(scope, affected, edit.md5, edit.label ? 1 : 0);
+                this.saveReview(scope, affected, edit.md5, edit.label ? 1 : 0);
               } catch (error) {
                 console.error("Журнал разбора", error);
               }
@@ -1590,6 +1738,7 @@ interface ReportError {
   predicted: number;
   fold: string | null;
   score: number;
+  std?: number;
   distance: number;
   uncertain: boolean;
 }

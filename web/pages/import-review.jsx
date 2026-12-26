@@ -11,7 +11,7 @@ const imageIds = {
 
 export default function Page() {
   return (
-    <main className="shell">
+    <main className="shell review-shell">
       <section className="screen-view" aria-labelledby="review-title">
         <PageToolbar title="Разметка рекомендаций" titleId="review-title">
           <form id="review-filter" className="actions toolbar-actions review-filters">
@@ -70,6 +70,11 @@ export default function Page() {
                 <tr><th scope="row">Разрешение</th><td id="review-resolution">—</td></tr>
               </tbody>
             </table>
+            <details id="review-explain" className="review-explain" hidden>
+              <summary>Почему такой скор <span id="review-std" title="Стандартное отклонение оценок моделей ансамбля"></span></summary>
+              <p className="status" id="review-explain-status" role="status"></p>
+              <div id="review-neighbors"></div>
+            </details>
             <div className="rating-buttons import-decision-controls" id="review-controls">
               <div className="import-decisions" id="review-actions">
                 <Action type="button" view="outlined-danger" data-review-action="reject" disabled>Отклонить импорт</Action>
@@ -88,6 +93,7 @@ export default function Page() {
                 <Action id="review-retry" type="button" hidden>Повторить загрузку</Action>
               </div>
               <span id="review-arena-status" className="status" role="status" hidden></span>
+              <div id="review-arena-failures" aria-live="polite"></div>
             </div>
             <p id="review-tags" className="plot-hint" hidden></p>
             <section id="review-tag-panel" className="review-tag-panel" aria-labelledby="review-tag-heading" hidden>
@@ -106,6 +112,7 @@ export default function Page() {
         <p id="review-status" className="session-status" role="status"></p>
         <span id="review-queue" className="session-queue" role="status"></span>
       </footer>
+      <div id="review-notices" className="decision-notices" aria-live="polite"></div>
     </main>
   );
 }

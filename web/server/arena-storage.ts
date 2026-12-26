@@ -22,7 +22,7 @@ export const RATINGS = ["general", "sensitive", "questionable", "explicit", "unk
 export const SOURCES = ["import_dataset", "inbox", "manual"] as const;
 export const OUTCOMES = ["left", "right", "draw"] as const;
 export const RATING_MODES = ["bt-map", "elo-replay"] as const;
-export const MATCH_MODES = ["mixed", "balanced", "random", "explore", "inbox"] as const;
+export const MATCH_MODES = ["mixed", "balanced", "random", "explore", "inbox", "smart", "challenger"] as const;
 
 export type ArenaGallery = typeof GALLERIES[number];
 export type ArenaRating = typeof RATINGS[number];
@@ -148,16 +148,17 @@ export function activePhashGroups(
   if (!matched.size) return [];
 
   // Identical hashes have the same neighbours. Expand each one only once.
-  const byHash = new Map<string, number[]>();
+  const byHash = new Map<string, number | number[]>();
   for (let i = 0; i < items.length; i++) {
     const hash = items[i].phash;
     if (!validPhash(hash)) continue;
     const key = hash.toLowerCase(), indices = byHash.get(key);
-    if (indices) indices.push(i);
-    else byHash.set(key, [i]);
+    if (indices === undefined) byHash.set(key, i);
+    else if (typeof indices === "number") byHash.set(key, [indices, i]);
+    else indices.push(i);
   }
   const n = byHash.size, lo = new Uint32Array(n), hi = new Uint32Array(n);
-  const members: number[][] = [], seeds: number[] = [];
+  const members: (number | number[])[] = [], seeds: number[] = [];
   // With at most nine differences, one of five disjoint 12-bit blocks must
   // differ by at most one bit. Probe those buckets, then check all 64 bits.
   // For small pools or wider radii just scan one compact list.
@@ -166,36 +167,39 @@ export function activePhashGroups(
   if (blocks > 1) {
     for (let bit = 0; bit < 12; bit++) masks.push(1 << bit);
   }
-  const buckets: number[][] = [];
-  const positions = new Int32Array(n * blocks);
+  // Store the bucket lists in flat arrays. A full Arena scan otherwise
+  // allocates tens of thousands of small arrays for each summary.
+  const first = new Int32Array(blocks === 1 ? 1 : blocks << 12).fill(-1);
+  const next = new Int32Array(n * blocks), previous = new Int32Array(n * blocks).fill(-1);
+  const visited = new Uint8Array(n);
   let remaining = n;
   function key(i: number, block: number) {
     if (blocks === 1) return 0;
     const shift = block * 6;
     return (block << 12) | (((hi[i] >>> shift) & 63) << 6) | ((lo[i] >>> shift) & 63);
   }
-  for (const [hash, indices] of byHash) {
+  byHash.forEach((indices, hash) => {
     const i = members.push(indices) - 1;
     if (matched.has(hash)) seeds.push(i);
     lo[i] = parseInt(hash.slice(8), 16);
     hi[i] = parseInt(hash.slice(0, 8), 16);
     for (let b = 0; b < blocks; b++) {
-      const bucket = buckets[key(i, b)] ??= [];
-      positions[i * blocks + b] = bucket.push(i) - 1;
+      const bucket = key(i, b), head = first[bucket];
+      next[i * blocks + b] = head;
+      if (head >= 0) previous[head * blocks + b] = i;
+      first[bucket] = i;
     }
-  }
+  });
 
   // Remove a discovered hash from every unvisited list in constant time.
   function visit(i: number) {
     remaining--;
+    visited[i] = 1;
     for (let b = 0; b < blocks; b++) {
-      const bucket = buckets[key(i, b)], pos = positions[i * blocks + b];
-      const last = bucket.pop()!;
-      if (last !== i) {
-        bucket[pos] = last;
-        positions[last * blocks + b] = pos;
-      }
-      positions[i * blocks + b] = -1;
+      const pos = i * blocks + b, before = previous[pos], after = next[pos];
+      if (before < 0) first[key(i, b)] = after;
+      else next[before * blocks + b] = after;
+      if (after >= 0) previous[after * blocks + b] = before;
     }
   }
 
@@ -203,11 +207,8 @@ export function activePhashGroups(
     for (let b = 0; b < blocks; b++) {
       const base = key(i, b);
       for (const mask of masks) {
-        const bucket = buckets[base ^ mask];
-        if (!bucket) continue;
-        // Scan backwards so a swap-pop can only move an already checked index.
-        for (let p = bucket.length - 1; p >= 0; p--) {
-          const j = bucket[p];
+        // visit unlinks j but preserves its own next pointer.
+        for (let j = first[base ^ mask]; j >= 0; j = next[j * blocks + b]) {
           if (popcount32(lo[i] ^ lo[j]) + popcount32(hi[i] ^ hi[j]) <= maxBits) {
             visit(j);
             group.push(j);
@@ -219,12 +220,13 @@ export function activePhashGroups(
 
   const groups: number[][] = [];
   for (const seed of seeds) {
-    if (positions[seed * blocks] < 0) continue;
+    if (visited[seed]) continue;
     visit(seed);
     const component = [seed];
     for (let head = 0; remaining && head < component.length; head++) expand(component[head], component);
     if (component.length === 1) {
-      if (members[seed].length > 1) groups.push(members[seed]);
+      const indices = members[seed];
+      if (Array.isArray(indices)) groups.push(indices);
     } else {
       const group = component.flatMap((i) => members[i]);
       groups.push(group.sort((a, b) => a - b));
@@ -530,6 +532,39 @@ function revision(path: string) {
   };
 }
 
+function readValidationMd5s(path: string, items: ArenaItem[]) {
+  const excluded = new Set<string>();
+  const samples: { phash: string }[] = [];
+  try {
+    const data = JSON.parse(Deno.readTextFileSync(path));
+    if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error();
+    const { validation_md5s = [], validation_samples = [] } = data;
+    if (!Array.isArray(validation_md5s) || !Array.isArray(validation_samples)) throw new Error();
+    for (const md5 of validation_md5s) excluded.add(checksum(md5));
+    for (const sample of validation_samples) {
+      if (!Array.isArray(sample) || sample.length !== 2) throw new Error();
+      const [md5, phash] = sample;
+      excluded.add(checksum(md5));
+      if (phash === "") continue;
+      if (!validPhash(phash)) throw new Error();
+      samples.push({ phash });
+    }
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return excluded;
+    throw new HttpError(500, "Не удалось прочитать arena-validation.json.");
+  }
+  if (!excluded.size) return excluded;
+  // Match training's connected groups, including validation samples outside the Arena.
+  const seeds = samples.map((_, i) => items.length + i);
+  for (let i = 0; i < items.length; i++) {
+    if (excluded.has(items[i].md5)) seeds.push(i);
+  }
+  for (const group of activePhashGroups([...items, ...samples], seeds)) {
+    for (const i of group) if (i < items.length) excluded.add(items[i].md5);
+  }
+  return excluded;
+}
+
 class ArenaCsv<T extends object> {
   private fields: (keyof T)[];
   private needsSeparator = false;
@@ -712,6 +747,8 @@ export class ArenaStore {
   private readonly matches: ArenaCsv<ArenaMatch>;
   private readonly lockPath: string;
   private readonly metaPath: string;
+  private readonly validationPath: string;
+  private validationCache?: { key: string; md5s: Set<string> };
   private cachedRevision?: ReturnType<ArenaStore["revisions"]>;
   private itemsCache: ArenaItem[] = [];
   private matchesCache: ArenaMatch[] = [];
@@ -740,6 +777,7 @@ export class ArenaStore {
     this.matches = new ArenaCsv(join(directory, "arena-matches.csv"), ARENA_MATCHES_COLUMNS, parseMatch);
     this.lockPath = join(directory, "arena.lock");
     this.metaPath = join(directory, "arena-meta.json");
+    this.validationPath = join(directory, "arena-validation.json");
     using _lock = this.lock();
   }
 
@@ -906,12 +944,28 @@ export class ArenaStore {
     if (this.dirtyItems || this.pendingBtMatches) this.rebuild(ratingMode, priorStd, groupPriorStd);
   }
 
-  readSnapshot() {
+  readSnapshot({ withValidation = false } = {}) {
     using _lock = this.lock();
+    let validationMd5s: Set<string> | undefined;
+    if (withValidation) {
+      const key = `${this.cachedRevision!.items.key}|${revision(this.validationPath).key}`;
+      if (this.validationCache?.key !== key) {
+        this.validationCache = { key, md5s: readValidationMd5s(this.validationPath, this.itemsCache) };
+      }
+      validationMd5s = new Set(this.validationCache.md5s);
+    }
     return {
       items: this.itemsCache.map((item) => ({ ...item })),
       matches: this.matchesCache.map((match) => ({ ...match })),
+      centerElo: this.eloScale.center,
+      priorStd: this.priorStd,
+      validationMd5s,
     };
+  }
+
+  ratingByMd5(md5: string): string | undefined {
+    using _lock = this.lock();
+    return this.byMd5.get(md5.toLowerCase())?.rating;
   }
 
   readItems() {

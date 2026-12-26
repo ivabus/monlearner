@@ -1,10 +1,14 @@
 use anyhow::{Context, Result, anyhow, ensure};
 use candle_core::{Device, Tensor};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Rgb, RgbImage, RgbaImage};
-use std::io::Cursor;
+use std::{
+    collections::{HashMap, VecDeque},
+    io::Cursor,
+};
 
 pub const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_PIXELS: u64 = 50_000_000;
+const MAX_AXIS: u32 = 32_768;
 const PRECISION: u32 = 22;
 const ROUND: i64 = 1 << (PRECISION - 1);
 
@@ -18,33 +22,54 @@ pub fn decode(bytes: &[u8]) -> Result<RgbImage> {
     }
     let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     if reader.format() == Some(ImageFormat::Avif) || bytes.get(4..12) == Some(b"ftypavis") {
-        let (irot, imir) = validate_avif_headers(bytes)?;
-        let image = soundkit_avif::decode_avif(bytes, Some(8)).map_err(|error| anyhow!(error))?;
+        validate_avif_headers(bytes)?;
+        let image = std::panic::catch_unwind(|| soundkit_avif::decode_avif(bytes, Some(8)))
+            .map_err(|_| anyhow!("AVIF decoder panicked"))?
+            .map_err(|error| anyhow!(error))?;
         check_size(image.width, image.height)?;
         let soundkit_avif::PixelBuffer::U8(data) = image.pixels else {
             return Err(anyhow!("expected 8-bit AVIF pixels"));
         };
         let rgba = RgbaImage::from_raw(image.width, image.height, data)
             .context("invalid AVIF pixel buffer")?;
-        let mut dynamic = DynamicImage::ImageRgba8(rgba);
-        // Apply ISOBMFF irot (CCW 90 deg steps) then imir (0 = vertical, 1 = horizontal).
-        dynamic = match irot {
-            Some(1) => dynamic.rotate270(),
-            Some(2) => dynamic.rotate180(),
-            Some(3) => dynamic.rotate90(),
-            _ => dynamic,
-        };
-        dynamic = match imir {
-            Some(0) => dynamic.flipv(),
-            Some(1) => dynamic.fliph(),
-            _ => dynamic,
-        };
-        return Ok(composite(dynamic));
+        // soundkit applies the primary item's transforms in association order.
+        return Ok(composite(DynamicImage::ImageRgba8(rgba)));
     }
     decode_standard(reader.into_decoder().context("read image header")?)
 }
 
 const MAX_AVIF_GRID_TILES: u16 = 1024;
+const MAX_AVIF_GRID_DEPTH: usize = 64;
+
+fn validate_avif_grids(grids: &HashMap<u32, Vec<u32>>) -> Result<()> {
+    // Topologically visit derived items. Soundkit recursively decodes their tiles,
+    // so even an acyclic chain must be bounded to avoid a stack overflow.
+    let mut incoming: HashMap<_, usize> = grids.keys().map(|&id| (id, 0)).collect();
+    for tile in grids.values().flatten() {
+        if let Some(count) = incoming.get_mut(tile) {
+            *count += 1;
+        }
+    }
+    let mut ready: VecDeque<_> = incoming
+        .iter()
+        .filter_map(|(&id, &count)| (count == 0).then_some((id, 1)))
+        .collect();
+    let mut visited = 0;
+    while let Some((id, depth)) = ready.pop_front() {
+        ensure!(depth <= MAX_AVIF_GRID_DEPTH, "AVIF grid nesting too deep");
+        visited += 1;
+        for tile in &grids[&id] {
+            if let Some(count) = incoming.get_mut(tile) {
+                *count -= 1;
+                if *count == 0 {
+                    ready.push_back((*tile, depth + 1));
+                }
+            }
+        }
+    }
+    ensure!(visited == grids.len(), "cyclic AVIF dimg references");
+    Ok(())
+}
 
 fn walk_isobmff_boxes<'a>(
     mut data: &'a [u8],
@@ -74,15 +99,14 @@ fn walk_isobmff_boxes<'a>(
     Ok(())
 }
 
-fn validate_avif_headers(bytes: &[u8]) -> Result<(Option<u8>, Option<u8>)> {
+fn validate_avif_headers(bytes: &[u8]) -> Result<()> {
     let mut found_ispe = false;
-    let mut irot = None;
-    let mut imir = None;
     walk_isobmff_boxes(bytes, |kind, body| {
         if &kind != b"meta" {
             return Ok(());
         }
         ensure!(body.len() >= 4, "truncated AVIF meta box");
+        let mut grids = HashMap::<u32, Vec<u32>>::new();
         walk_isobmff_boxes(&body[4..], |child, child_body| {
             if &child == b"iprp" {
                 walk_isobmff_boxes(child_body, |prop, prop_body| {
@@ -95,10 +119,6 @@ fn validate_avif_headers(bytes: &[u8]) -> Result<(Option<u8>, Option<u8>)> {
                                     u32::from_be_bytes(item_body[8..12].try_into().unwrap());
                                 check_size(width, height)?;
                                 found_ispe = true;
-                            } else if &item == b"irot" && !item_body.is_empty() {
-                                irot = Some(item_body[0] & 0x3);
-                            } else if &item == b"imir" && !item_body.is_empty() {
-                                imir = Some(item_body[0] & 0x1);
                             }
                             Ok(())
                         })?;
@@ -119,27 +139,42 @@ fn validate_avif_headers(bytes: &[u8]) -> Result<(Option<u8>, Option<u8>)> {
                             ref_body.len() >= id_size + 2,
                             "truncated AVIF dimg reference"
                         );
+                        let item_id = |bytes: &[u8]| match id_size {
+                            2 => u32::from(u16::from_be_bytes(bytes.try_into().unwrap())),
+                            _ => u32::from_be_bytes(bytes.try_into().unwrap()),
+                        };
+                        let tiles = grids.entry(item_id(&ref_body[..id_size])).or_default();
                         let count = u16::from_be_bytes([ref_body[id_size], ref_body[id_size + 1]]);
                         ensure!(
-                            count <= MAX_AVIF_GRID_TILES,
+                            tiles.len() + usize::from(count) <= usize::from(MAX_AVIF_GRID_TILES),
                             "AVIF grid exceeds {MAX_AVIF_GRID_TILES} tiles"
                         );
                         let expected = id_size + 2 + usize::from(count) * id_size;
                         ensure!(ref_body.len() >= expected, "truncated AVIF dimg entries");
+                        tiles.extend(
+                            ref_body[id_size + 2..expected]
+                                .chunks_exact(id_size)
+                                .map(item_id),
+                        );
                     }
                     Ok(())
                 })?;
             }
             Ok(())
-        })
+        })?;
+        validate_avif_grids(&grids)
     })?;
     ensure!(found_ispe, "AVIF is missing image spatial extents (ispe)");
-    Ok((irot, imir))
+    Ok(())
 }
 
 fn check_size(width: u32, height: u32) -> Result<()> {
     ensure!(
-        width > 0 && height > 0 && u64::from(width) * u64::from(height) <= MAX_PIXELS,
+        (1..=MAX_AXIS).contains(&width) && (1..=MAX_AXIS).contains(&height),
+        "image dimensions must be between 1 and {MAX_AXIS} pixels per axis"
+    );
+    ensure!(
+        u64::from(width) * u64::from(height) <= MAX_PIXELS,
         "image exceeds 50 megapixels"
     );
     Ok(())
@@ -296,7 +331,49 @@ pub fn inputs(image: &RgbImage, size: usize, device: &Device) -> Result<(Tensor,
 
 #[cfg(test)]
 mod tests {
-    use super::decode;
+    use super::{MAX_AVIF_GRID_DEPTH, MAX_AXIS, check_size, decode, validate_avif_headers};
+
+    #[test]
+    fn checks_axis_and_pixel_limits_independently() {
+        for (width, height) in [(1, MAX_AXIS), (MAX_AXIS, 1), (10_000, 5_000)] {
+            assert!(check_size(width, height).is_ok());
+        }
+        for (width, height) in [
+            (0, 1),
+            (1, 0),
+            (1, MAX_AXIS + 1),
+            (MAX_AXIS + 1, 1),
+            (10_000, 5_001),
+        ] {
+            assert!(check_size(width, height).is_err());
+        }
+        let avif = minimal_avif(1, MAX_AXIS + 1, &[]);
+        assert!(decode(&avif).unwrap_err().to_string().contains("per axis"));
+    }
+
+    #[test]
+    fn avif_applies_primary_orientation_once() {
+        // 4x2 AVIF with a white left half, black right half and a 90° CW irot.
+        let mut bytes = hex::decode(concat!(
+            "00000020667479706176696600000000617669666d6966316d6961664d413142000000f56d657461",
+            "000000000000002168646c7200000000000000007069637400000000000000000000000000000000",
+            "0e7069746d0000000000010000001e696c6f6300000000440000010001000000010000011d000000",
+            "280000002869696e660000000000010000001a696e6665020000000001000061763031436f6c6f72",
+            "000000007469707270000000546970636f0000001469737065000000000000000400000002000000",
+            "107069786900000000030808080000000c6176314381000c0000000013636f6c726e636c78000100",
+            "0d0006800000000969726f74030000001869706d6100000000000000010001050102830485000000",
+            "306d64617412000a0818043b4404341a10321a14c78786650208209e55400000f66f6341c2dccd30",
+            "b035accc9d"
+        ))
+        .unwrap();
+        let rotated = decode(&bytes).unwrap();
+        assert_eq!(rotated.dimensions(), (2, 4));
+        assert!(rotated[(0, 0)][0] > rotated[(0, 3)][0]);
+        bytes[248..253].copy_from_slice(b"imir\x01");
+        let mirrored = decode(&bytes).unwrap();
+        assert_eq!(mirrored.dimensions(), (4, 2));
+        assert!(mirrored[(0, 0)][0] < mirrored[(3, 0)][0]);
+    }
 
     fn make_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
         let mut out = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
@@ -311,7 +388,7 @@ mod tests {
         make_box(kind, &body)
     }
 
-    fn minimal_avif(width: u32, height: u32, dimg_tiles: Option<u16>) -> Vec<u8> {
+    fn minimal_avif(width: u32, height: u32, extra: &[u8]) -> Vec<u8> {
         let ftyp = make_box(b"ftyp", b"avif\0\0\0\0mif1avif");
         let mut ispe_payload = Vec::new();
         ispe_payload.extend_from_slice(&width.to_be_bytes());
@@ -320,32 +397,85 @@ mod tests {
         let ipco = make_box(b"ipco", &ispe);
         let iprp = make_box(b"iprp", &ipco);
         let mut meta_children = iprp;
-        if let Some(tiles) = dimg_tiles {
-            let mut dimg_payload = Vec::new();
-            dimg_payload.extend_from_slice(&1u16.to_be_bytes());
-            dimg_payload.extend_from_slice(&tiles.to_be_bytes());
-            for i in 0..tiles {
-                dimg_payload.extend_from_slice(&(i + 2).to_be_bytes());
-            }
-            let dimg = make_box(b"dimg", &dimg_payload);
-            meta_children.extend_from_slice(&make_full_box(b"iref", 0, &dimg));
-        }
+        meta_children.extend_from_slice(extra);
         let meta = make_full_box(b"meta", 0, &meta_children);
         let mut avif = ftyp;
         avif.extend_from_slice(&meta);
         avif
     }
 
+    fn grid_refs(version: u8, from: u32, tiles: &[u32]) -> Vec<u8> {
+        let start = if version == 0 { 2 } else { 0 };
+        let mut payload = from.to_be_bytes()[start..].to_vec();
+        payload.extend_from_slice(&(tiles.len() as u16).to_be_bytes());
+        for tile in tiles {
+            payload.extend_from_slice(&tile.to_be_bytes()[start..]);
+        }
+        make_full_box(b"iref", version, &make_box(b"dimg", &payload))
+    }
+
+    #[test]
+    fn avif_checks_grid_graph_before_decode() {
+        for refs in [
+            grid_refs(0, 1, &[1]),
+            [grid_refs(1, 1, &[2, 70_000]), grid_refs(1, 70_000, &[1])].concat(),
+        ] {
+            let err = decode(&minimal_avif(4, 2, &refs)).unwrap_err();
+            assert!(err.to_string().contains("cyclic AVIF dimg"));
+        }
+        let shared = [grid_refs(0, 1, &[2, 3]), grid_refs(0, 2, &[3])].concat();
+        validate_avif_headers(&minimal_avif(4, 2, &shared)).unwrap();
+        let chain: Vec<_> = (1..=MAX_AVIF_GRID_DEPTH as u32 + 1)
+            .flat_map(|id| grid_refs(0, id, &[id + 1]))
+            .collect();
+        let err = decode(&minimal_avif(4, 2, &chain)).unwrap_err();
+        assert!(err.to_string().contains("nesting too deep"));
+    }
+
+    #[test]
+    fn avif_mismatched_tile_panic_becomes_decode_error() {
+        // Grid 1 pairs a 4x2 AV1 tile with a 1x1 crop of the same tile.
+        // Soundkit 0.14 copies the second tile using the first tile's stride.
+        let mut info = vec![0, 3];
+        info.extend(make_full_box(b"infe", 2, b"\0\x01\0\0grid\0"));
+        info.extend(make_full_box(b"infe", 2, b"\0\x02\0\0grid\0"));
+        info.extend(make_full_box(b"infe", 2, b"\0\x03\0\0av01\0"));
+        let locations = hex::decode(concat!(
+            "44000003",
+            "00010001000000010000000000000008",
+            "00020001000000010000000800000008",
+            "00030001000000010000001000000028"
+        ))
+        .unwrap();
+        let data = hex::decode(concat!(
+            "0000000100080002",
+            "0000000000010001",
+            "12000a0818043b4404341a10321a14c78786650208209e55400000f66f6341c2dccd30b035accc9d"
+        ))
+        .unwrap();
+        let meta = [
+            make_full_box(b"pitm", 0, &[0, 1]),
+            make_full_box(b"iinf", 0, &info),
+            make_full_box(b"iloc", 1, &locations),
+            make_box(b"idat", &data),
+            grid_refs(0, 1, &[3, 2]),
+            grid_refs(0, 2, &[3]),
+        ]
+        .concat();
+        let err = decode(&minimal_avif(8, 2, &meta)).unwrap_err();
+        assert_eq!(err.to_string(), "AVIF decoder panicked");
+    }
+
     #[test]
     fn avif_rejects_over_50mp_before_decode() {
-        let avif = minimal_avif(10_000, 10_000, None);
+        let avif = minimal_avif(10_000, 10_000, &[]);
         let err = decode(&avif).unwrap_err();
         assert!(err.to_string().contains("50 megapixels"));
     }
 
     #[test]
     fn avif_rejects_excessive_grid_tiles_before_decode() {
-        let avif = minimal_avif(1024, 1024, Some(2000));
+        let avif = minimal_avif(1024, 1024, &grid_refs(0, 1, &[2; 2000]));
         let err = decode(&avif).unwrap_err();
         assert!(err.to_string().contains("AVIF grid exceeds"));
     }

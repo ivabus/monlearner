@@ -2,7 +2,9 @@ use anyhow::{Context, Result, ensure};
 use safetensors::{Dtype, SafeTensors};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{fs::File, io::Read, path::Path};
+#[cfg(target_os = "macos")]
+use std::os::unix::fs::OpenOptionsExt;
+use std::{fs::OpenOptions, io::Read, path::Path};
 
 const MAX_LEGACY_HEAD_BYTES: usize = 24 * 1024 * 1024;
 const MAX_LARGE_HEAD_BYTES: usize = 512 * 1024 * 1024;
@@ -101,10 +103,15 @@ impl Architecture {
             MAX_LEGACY_HEAD_BYTES
         };
         let mut data = Vec::new();
-        File::open(path)
-            .with_context(|| format!("open head {}", path.display()))?
-            .take((max_bytes + 1) as u64)
-            .read_to_end(&mut data)?;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(target_os = "macos")]
+        options.custom_flags(crate::O_NONBLOCK);
+        let file = options
+            .open(path)
+            .with_context(|| format!("open head {}", path.display()))?;
+        ensure!(file.metadata()?.is_file(), "expected a regular head file");
+        file.take((max_bytes + 1) as u64).read_to_end(&mut data)?;
         ensure!(
             data.len() <= max_bytes,
             "head file exceeds {} MiB",
@@ -198,6 +205,7 @@ impl Architecture {
             metadata.get("import_threshold"),
         ) {
             (None, None) => {
+                ensure!(self.version != "0.5", "v0.5 requires an RBF import head");
                 ensure!(
                     !metadata.contains_key("import_band")
                         && !metadata.contains_key("import_rating")
@@ -445,14 +453,14 @@ pub fn rating_revision(data: &[u8]) -> Result<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{Architecture, ScoreMode, rating_revision};
     use safetensors::{Dtype, tensor::TensorView};
     use sha2::{Digest, Sha256};
     use std::collections::HashMap;
 
-    fn regressor_fixture(arch: &Architecture, overrides: &[(&str, &str)]) -> Vec<u8> {
-        let mut metadata = HashMap::from([
+    pub(crate) fn head_fixture(arch: &Architecture, overrides: &[(&str, &str)]) -> Vec<u8> {
+        let mut metadata: HashMap<String, String> = HashMap::from([
             ("architecture".into(), arch.version.clone()),
             ("head_format".into(), arch.head_format.clone()),
             ("encoder_signature".into(), arch.encoder_signature.clone()),
@@ -485,6 +493,10 @@ mod tests {
             linear(&format!("{axis}.4"), arch.head_hidden, arch.head_hidden);
             linear(&format!("{axis}.7"), arch.head_hidden, 1);
         }
+        if arch.version != "0.6" {
+            metadata.retain(|key, _| !key.starts_with("import_") && key != "image_rating_widths");
+            return safetensors::serialize(tensors, Some(metadata)).unwrap();
+        }
         linear("image_rating.0", arch.head_inputs, 4);
         linear("import.members.0.head.1", 1803, 3);
         linear("import.members.0.head.4", 3, 1);
@@ -493,10 +505,26 @@ mod tests {
     }
 
     #[test]
+    fn rejects_xy_only_v05_head() -> anyhow::Result<()> {
+        for version in ["0.3", "0.5"] {
+            let mut arch = Architecture::embedded(version)?;
+            arch.head_hidden = 4;
+            let data = head_fixture(&arch, &[]);
+            if version == "0.5" {
+                let error = arch.validate_head(&data).err().unwrap();
+                assert!(error.to_string().contains("requires an RBF import head"));
+            } else {
+                assert!(arch.validate_head(&data)?.is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn accepts_regressor_threshold_equal_to_lower_band_endpoint() -> anyhow::Result<()> {
         let mut arch = Architecture::embedded("0.6")?;
         arch.head_hidden = 4;
-        let data = regressor_fixture(
+        let data = head_fixture(
             &arch,
             &[
                 ("import_threshold", "-1.9999995231628418"),
@@ -516,7 +544,7 @@ mod tests {
         assert_eq!(arch.head_inputs, 1792);
         assert_eq!(arch.head_hidden, 512);
         arch.head_hidden = 4; // Keep the synthetic X/Y layers small.
-        let data = regressor_fixture(&arch, &[]);
+        let data = head_fixture(&arch, &[]);
         let spec = arch.validate_head(&data)?.unwrap();
         let head = crate::vision::ImportHead::load(
             &data,
@@ -545,7 +573,7 @@ mod tests {
             ("import_widths", "[2]"),
             ("import_rating", "rating-ensemble-v1"),
         ] {
-            let invalid = regressor_fixture(&arch, &[(key, value)]);
+            let invalid = head_fixture(&arch, &[(key, value)]);
             let error = arch.validate_head(&invalid).err().expect("invalid fixture");
             if key == "import_threshold" {
                 assert_eq!(error.to_string(), "invalid import threshold", "{value}");

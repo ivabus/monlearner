@@ -1,6 +1,7 @@
 import { HttpError, json, request } from "./api.js";
-import type { ImageKey } from "./contracts.js";
+import type { ChallengerSummary, ImageKey } from "./contracts.js";
 import { errorMessage, get } from "./dom.js";
+import { isSfw, onSfwChange, setActionLabel } from "./ui.js";
 
 type Side = "left" | "right";
 type Outcome = Side | "draw";
@@ -25,7 +26,7 @@ interface Item extends ImageKey {
 
 interface Pair {
   pair_id: string;
-  mode: "mixed" | "balanced" | "random" | "explore" | "inbox";
+  mode: "mixed" | "balanced" | "random" | "explore" | "inbox" | "smart" | "challenger";
   left: Item;
   right: Item;
 }
@@ -42,7 +43,10 @@ interface PreparedImage {
 }
 interface Prepared extends Pair {
   images: Record<Side, PreparedImage>;
-  pendingVote: { match_id: string; left_md5: string; right_md5: string; outcome: Outcome } | null;
+}
+interface PendingVote {
+  match_id: string; left_md5: string; right_md5: string; outcome: Outcome;
+  mode: Pair["mode"]; rating_mode: RatingMode;
 }
 interface Job {
   status: "idle" | "running" | "failed" | "succeeded";
@@ -61,6 +65,7 @@ interface Stats {
   daily_goal: number;
 }
 interface ArenaState extends Stats {
+  sfw: boolean;
   bootstrap_job: Job;
 }
 interface Change {
@@ -71,10 +76,11 @@ interface Change {
   delta_score: number;
 }
 interface VoteResult {
+  sfw?: boolean;
   match?: { match_id: string; outcome: Outcome; undone: boolean };
   left: Change;
   right: Change;
-  state: Stats;
+  state: Stats & { sfw?: boolean };
 }
 type RankedItem = Item & { rank: number };
 interface Leaderboard {
@@ -101,30 +107,48 @@ const filters = {
 const matchMode = select("match-mode");
 const ratingMode = select("rating-mode");
 const showScores = find<HTMLInputElement>("[data-show-scores]");
+const scoreOption = find("[data-score-option]");
+const challenger = find("[data-challenger-banner]");
+const challengerStatus = find("[data-challenger-status]");
+const challengerTally = find("[data-challenger-tally]");
+const challengerRate = find("[data-challenger-rate]");
+const challengerMode = () => matchMode.value === "challenger";
+const scoresVisible = () => !challengerMode() && showScores.checked;
 const offline = find<HTMLInputElement>("[data-bootstrap-offline]");
 const bootstrap = button("bootstrap");
 const ingest = button("ingest-inbox");
 const recompute = button("recompute");
 const skip = button("skip");
+const loupe = button("loupe");
+const retryVote = button("retry-vote");
 const undo = button("undo");
 const quickUndo = button("quick-undo");
 const result = find("[data-last-result]");
 const cards = { left: find('[data-card="left"]'), right: find('[data-card="right"]') };
+const frames = sides.map(side => find<HTMLButtonElement>(".arena-frame", cards[side]));
+const outcomeText = { left: "Победа A", right: "Победа B", draw: "Ничья" };
 const voteButtons = Array.from(stage.querySelectorAll<HTMLButtonElement>("[data-vote]"));
 const numbers = new Intl.NumberFormat("ru");
+const winRate = new Intl.NumberFormat("ru", { style: "percent", maximumFractionDigits: 1 });
 const nameOf = (item: Item) => `${item.gallery} #${item.image_id}`;
 const sources = { import_dataset: "Датасет", inbox: "Из ленты", manual: "Вручную" };
 const signed = (value: number, digits = 2) => (value > 0 ? "+" : "") + value.toFixed(digits);
 
 let stats: Stats | undefined;
 let busy = false;
+let zoomed = false;
 let running = false;
 let current: Prepared | undefined;
+const pendingVotes = new Map<string, PendingVote>();
+const pendingVote = () => current && pendingVotes.get(current.pair_id);
 let lastVote: Prepared | undefined;
 let lastMatchId: string | undefined;
+let savedRatingFilter: string | null = null;
+let sfwRevision = 0;
 const failedMd5s = new Set<string>();
 let queue: Prepared[] = [];
 let pendingPairs: AbortController | undefined;
+let pendingSummary: AbortController | undefined;
 let pollTimer: number | undefined;
 
 function parameters() {
@@ -157,22 +181,107 @@ function canVote() {
   return !busy && !running && !!pair && sides.every(side => slotReady(pair.images[side]));
 }
 
+function setZoom(next: boolean) {
+  zoomed = next;
+  stage.classList.toggle("arena-zoomed", next);
+  stage.style.removeProperty("--loupe-position");
+  loupe.setAttribute("aria-pressed", String(next));
+  loupe.classList.toggle("g-button_selected", next);
+  setActionLabel(loupe, next ? "Вписать (L)" : "Лупа 100% (L)");
+  frames.forEach((frame, index) => {
+    const label = index ? "B" : "A";
+    frame.setAttribute("aria-label", next ? `Осмотреть ${label} при 100%` : `${label} лучше`);
+  });
+}
+
 function controls() {
-  const locked = busy || running || !stats;
-  const disabled = !canVote();
-  for (const vote of voteButtons) vote.disabled = disabled;
-  for (const side of sides) find<HTMLButtonElement>("button", cards[side]).disabled = disabled;
+  const pending = pendingVote();
+  const locked = busy || running || !stats || !!pending;
+  const disabled = !canVote() || !!pending;
+  for (const vote of voteButtons) vote.disabled = disabled || zoomed;
+  for (const frame of frames) frame.disabled = disabled;
+  loupe.disabled = disabled;
+  find("[data-pending-vote]").hidden = busy || !pending;
+  if (pending) find("[data-pending-text]").textContent =
+    `Нет подтверждения голоса «${outcomeText[pending.outcome]}». Повторите отправку того же голоса.`;
+  retryVote.disabled = busy || !pending;
   skip.disabled = locked || !current;
-  showScores.disabled = busy;
+  scoreOption.hidden = challengerMode();
+  showScores.disabled = challengerMode() || busy || !!pending;
   undo.disabled = quickUndo.disabled = locked || !stats?.can_undo;
   bootstrap.disabled = offline.disabled = ingest.disabled = locked;
   recompute.disabled = locked || !stats?.items_count;
-  for (const field of [...Object.values(filters), matchMode, ratingMode]) field.disabled = busy;
+  for (const field of [filters.source, filters.gallery, filters.label, matchMode, ratingMode]) field.disabled = busy || !!pending;
+  filters.rating.disabled = busy || !!pending || isSfw() || savedRatingFilter !== null;
   for (const tab of root.querySelectorAll<HTMLButtonElement>("[data-arena-tab]")) tab.disabled = busy;
+}
+
+function syncSfwFilter(sfw: boolean) {
+  if (sfw) {
+    savedRatingFilter ??= filters.rating.value;
+    filters.rating.value = "general";
+    filters.rating.disabled = true;
+    filters.rating.title = "Зафиксировано глобальным режимом SFW";
+    lastVote = undefined;
+    result.hidden = true;
+    entries.replaceChildren();
+  } else {
+    if (savedRatingFilter !== null) {
+      filters.rating.value = savedRatingFilter;
+      savedRatingFilter = null;
+    }
+    filters.rating.title = "";
+    controls();
+  }
+}
+
+function changeSfw(sfw: boolean) {
+  sfwRevision++;
+  syncSfwFilter(sfw);
+  void refreshChallenger(true);
+  failedMd5s.clear();
+  resetPairs();
+  if (!board.hidden) void loadBoard(0);
+}
+
+function enforceArenaSfw(sfw?: boolean) {
+  if (sfw && (savedRatingFilter === null || filters.rating.value !== "general")) changeSfw(true);
+}
+
+function challengerNotice(text: string) {
+  challengerStatus.textContent = text;
+  challengerTally.textContent = challengerRate.textContent = "";
+}
+
+async function refreshChallenger(clear = false) {
+  pendingSummary?.abort();
+  challenger.hidden = !challengerMode();
+  if (challenger.hidden) return challengerNotice("");
+  if (clear || !challengerStatus.textContent) challengerNotice("Загружаю итоги…");
+  const controller = pendingSummary = new AbortController();
+  try {
+    const response = await request(`${endpoint}/challenger-summary`, { signal: controller.signal, cache: "no-store" });
+    const data: ChallengerSummary = await response.json();
+    if (controller.signal.aborted) return;
+    if (!data.available) {
+      const hint = "Для турнира нужен обученный рекомендатель из папки .trained/";
+      challengerNotice(data.problem ? `${hint} · ${data.problem}` : hint);
+      return;
+    }
+    challengerStatus.textContent = `Расхождений · ${numbers.format(data.reversals)} · Голосов вслепую · ${numbers.format(data.votes)}`;
+    challengerTally.textContent = `Кандидат ${numbers.format(data.candidate_wins)} — ${numbers.format(data.active_wins)} Активная (ничьих ${numbers.format(data.draws)})`;
+    const rate = data.candidate_win_rate == null ? "—" : winRate.format(data.candidate_win_rate);
+    challengerRate.textContent = `Доля побед кандидата · ${rate}`;
+  } catch (error) {
+    if (!controller.signal.aborted) challengerNotice(`Не удалось загрузить итоги турнира. ${errorMessage(error)}`);
+  } finally {
+    if (pendingSummary === controller) pendingSummary = undefined;
+  }
 }
 
 function renderStats(data: Stats) {
   stats = data;
+  void refreshChallenger();
   lastMatchId = data.last_match?.match_id;
   const daily = find("[data-daily]");
   const reached = data.today_matches >= data.daily_goal;
@@ -321,18 +430,22 @@ function prepare(pair: Pair): Prepared {
     thumb.src = item.preview_url;
     return slot;
   }
-  return { ...pair, pendingVote: null, images: { left: prepareSlot(pair.left), right: prepareSlot(pair.right) } };
+  // Pair IDs are unordered. Keep the retry prompt aligned with the original vote.
+  const pending = pendingVotes.get(pair.pair_id);
+  const { left, right } = pending?.left_md5 === pair.right.md5 ? { left: pair.right, right: pair.left } : pair;
+  return { ...pair, left, right, images: { left: prepareSlot(left), right: prepareSlot(right) } };
 }
 
 function renderScores() {
   for (const side of sides) {
     const pill = find("[data-score-badge]", cards[side]);
-    pill.hidden = !showScores.checked || !current;
+    pill.hidden = !scoresVisible() || !current;
     pill.textContent = current && !pill.hidden ? `${signed(current[side].score)} · ${Math.round(current[side].elo)} Elo` : "";
   }
 }
 
 function display(pair?: Prepared) {
+  if (zoomed) setZoom(false);
   if (current) {
     for (const side of sides) current.images[side].onUpdate = undefined;
   }
@@ -358,6 +471,10 @@ function display(pair?: Prepared) {
         const existing = find("img", card);
         if (existing !== element) existing.replaceWith(element);
         const visible = slotReady(slot);
+        const quality = find("[data-quality]", card);
+        quality.hidden = !visible;
+        quality.textContent = element === slot.original && item.original_url && item.original_url !== item.preview_url
+          ? "оригинал" : "thumb";
         element.hidden = !visible;
         prompt.hidden = visible;
         const failed = slot.originalFailed && slot.thumbFailed;
@@ -446,8 +563,10 @@ async function perform(task: () => Promise<void>) {
 
 async function loadState() {
   reload.hidden = true;
+  const revision = sfwRevision;
   try {
     const data = await json<ArenaState>(`${endpoint}/state`);
+    if (data.sfw && revision === sfwRevision) syncSfwFilter(true);
     ratingMode.value = data.rating_mode;
     lastVote = undefined;
     result.hidden = true;
@@ -469,19 +588,19 @@ function refresh() {
 document.addEventListener("visibilitychange", async () => {
   if (document.visibilityState !== "visible" || busy || !stats) return;
   const previous = stats;
+  const revision = sfwRevision;
   const data = await json<ArenaState>(`${endpoint}/state`).catch(() => null);
   // A vote or another refresh may have completed while the tab was resuming.
-  if (!data || busy || stats !== previous) return;
+  if (!data || busy || stats !== previous || revision !== sfwRevision) return;
   if (lastMatchId !== data.last_match?.match_id) {
     lastVote = undefined;
     result.hidden = true;
   }
   if (ratingMode.value === previous.rating_mode) ratingMode.value = data.rating_mode;
   renderStats(data);
+  enforceArenaSfw(data.sfw);
   controls();
 });
-
-const outcomeText = { left: "Левая победила", right: "Правая победила", draw: "Ничья" };
 
 function updateRatings(pair: Pair, data: VoteResult) {
   for (const item of [pair.left, pair.right]) {
@@ -492,20 +611,21 @@ function updateRatings(pair: Pair, data: VoteResult) {
   }
 }
 
-function vote(outcome: Outcome) {
+function vote(outcome: Outcome, retry = false) {
   const pair = current;
-  if (!pair || !canVote()) return;
+  const pending = pendingVote();
+  if (!pair || !canVote() || zoomed || (!!pending !== retry)) return;
+  const revision = sfwRevision;
   void perform(async () => {
-    const left_md5 = pair.left.md5, right_md5 = pair.right.md5;
-    const pending = pair.pendingVote;
-    const payload = pending && pending.left_md5 === left_md5 && pending.right_md5 === right_md5 && pending.outcome === outcome
-      ? pending
-      : { match_id: crypto.randomUUID(), left_md5, right_md5, outcome };
-    pair.pendingVote = payload;
+    const payload = pending ?? {
+      match_id: crypto.randomUUID(), left_md5: pair.left.md5, right_md5: pair.right.md5,
+      outcome, mode: pair.mode, rating_mode: ratingMode.value as RatingMode,
+    };
+    pendingVotes.set(pair.pair_id, payload);
     cancelPrefetch();
     // In blind mode the next image pair can paint while the journal syncs.
     // Keep this pair (including its retry ID) until the server confirms.
-    const next = !showScores.checked ? queue.shift() : undefined;
+    const next = !scoresVisible() ? queue.shift() : undefined;
     if (next) display(next);
     else {
       for (const side of sides) {
@@ -514,15 +634,15 @@ function vote(outcome: Outcome) {
     }
     let data: VoteResult;
     try {
-      data = await json<VoteResult>(`${endpoint}/vote`, {
-        ...payload,
-        mode: pair.mode, rating_mode: ratingMode.value,
-      });
+      data = await json<VoteResult>(`${endpoint}/vote`, payload);
+      if (!data?.state || !data.left || !data.right || (data.match && data.match.match_id !== payload.match_id)) {
+        throw new Error("Сервер не подтвердил запись боя.");
+      }
     } catch (error) {
-      if (error instanceof HttpError && error.status === 409) {
-        pair.pendingVote = null;
+      if (error instanceof HttpError && [400, 403, 404, 409, 422].includes(error.status)) {
+        pendingVotes.delete(pair.pair_id);
         await loadState();
-      } else if (next) {
+      } else if (next && revision === sfwRevision) {
         if (!sides.some(side => failedMd5s.has(next[side].md5))) queue.unshift(next);
         display(pair);
       }
@@ -530,9 +650,11 @@ function vote(outcome: Outcome) {
     } finally {
       for (const side of sides) cards[side].classList.remove("arena-voted");
     }
-    pair.pendingVote = null;
-    cancelPrefetch();
+    pendingVotes.delete(pair.pair_id);
     renderStats(data.state);
+    enforceArenaSfw(data.sfw || data.state.sfw);
+    if (revision !== sfwRevision) return;
+    cancelPrefetch();
     if (data.match?.undone) {
       await loadState();
       message("Этот бой уже отменён.", true);
@@ -548,7 +670,7 @@ function vote(outcome: Outcome) {
     scores.textContent = `Δ оценки · ${deltas("delta_score", 2)}`;
     scores.title = `Оценки после боя [−10, +10] · ${signed(data.left.score_after)} / ${signed(data.right.score_after)}`;
     result.hidden = false;
-    if (showScores.checked) resetPairs();
+    if (scoresVisible()) resetPairs();
     else if (next) void fillQueue();
     else advance();
   });
@@ -567,10 +689,13 @@ function undoVote() {
       throw error;
     }
     renderStats(data.state);
+    if (data.sfw || data.state.sfw) syncSfwFilter(true);
     const pair = lastVote;
     lastVote = undefined;
     result.hidden = true;
-    if (pair && pair.left.md5 === data.left.md5 && pair.right.md5 === data.right.md5) {
+    if (!isSfw() && savedRatingFilter === null && pair &&
+        pair.left.rating === "general" && pair.right.rating === "general" &&
+        pair.left.md5 === data.left.md5 && pair.right.md5 === data.right.md5) {
       updateRatings(pair, data);
       resetPairs(pair);
     } else {
@@ -700,6 +825,7 @@ for (const tab of tabs) {
 function retryPairs() {
   failedMd5s.clear();
   resetPairs();
+  void refreshChallenger(true);
 }
 
 for (const filter of Object.values(filters)) {
@@ -710,9 +836,13 @@ for (const filter of Object.values(filters)) {
     if (!board.hidden) void loadBoard();
   });
 }
-matchMode.addEventListener("change", retryPairs);
+matchMode.addEventListener("change", () => {
+  lastVote = undefined;
+  result.hidden = true;
+  retryPairs();
+});
 showScores.addEventListener("change", () => {
-  if (showScores.checked && !current?.pendingVote) resetPairs();
+  if (scoresVisible() && !pendingVote()) resetPairs();
   else renderScores();
 });
 sort.addEventListener("change", () => loadBoard());
@@ -730,11 +860,33 @@ reload.addEventListener("click", refresh);
 skip.addEventListener("click", advance);
 undo.addEventListener("click", undoVote);
 quickUndo.addEventListener("click", undoVote);
-for (const side of sides) {
-  cards[side].addEventListener("click", event => {
-    if (event.target instanceof Element && !event.target.closest("a")) vote(side);
+retryVote.addEventListener("click", () => {
+  const pending = pendingVote();
+  if (pending) vote(pending.outcome, true);
+});
+loupe.addEventListener("click", () => {
+  setZoom(!zoomed);
+  controls();
+});
+frames.forEach((frame, index) => {
+  frame.addEventListener("click", () => {
+    if (!zoomed) vote(sides[index]);
   });
-}
+  function inspect(event: PointerEvent) {
+    if (!zoomed || !event.isPrimary) return;
+    const rect = frame.getBoundingClientRect();
+    const percent = (fraction: number) => `${100 * Math.max(0, Math.min(1, fraction))}%`;
+    const x = percent((event.clientX - rect.left) / rect.width);
+    const y = percent((event.clientY - rect.top) / rect.height);
+    stage.style.setProperty("--loupe-position", `${x} ${y}`);
+  }
+  frame.addEventListener("pointerdown", event => {
+    if (!zoomed || !event.isPrimary) return;
+    frame.setPointerCapture(event.pointerId);
+    inspect(event);
+  });
+  frame.addEventListener("pointermove", inspect);
+});
 for (const outcome of outcomes) {
   find(`[data-vote="${outcome}"]`).addEventListener("click", () => vote(outcome));
 }
@@ -749,11 +901,18 @@ const shortcuts = new Map<string, () => void>([
 document.addEventListener("keydown", event => {
   if (event.defaultPrevented || document.querySelector("dialog[open]") ||
       stage.hidden || event.ctrlKey || event.metaKey || event.altKey || event.isComposing ||
-      (event.target instanceof Element && event.target.closest('input, textarea, select, button, a, [role="button"], [contenteditable="true"]'))) return;
+      (event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable="true"]'))) return;
+  if (event.code === "KeyL") {
+    if (!event.repeat) loupe.click();
+    return;
+  }
+  if (event.target instanceof Element && event.target.closest('button, a, [role="button"]')) return;
   const action = shortcuts.get(event.code);
   if (!action) return;
   event.preventDefault();
   if (!event.repeat && !busy) action();
 });
 
+syncSfwFilter(isSfw());
+onSfwChange(changeSfw);
 void refresh();

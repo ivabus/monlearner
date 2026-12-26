@@ -10,9 +10,12 @@ import {
   type Point,
   type Router,
 } from "./http.ts";
-import { base64, type Inference, type ModelInfo, type ModelInput } from "./inference.ts";
+import { base64, type Inference, type ModelInfo, type ModelInput, type ModelKind } from "./inference.ts";
+import { generalMatches } from "./maps.ts";
 import { type ImageRow, type Monbooru, searchQuery } from "./monbooru.ts";
 import { importCategory } from "./predict.ts";
+import { assertSfwAllowed, isGeneralRating, type SfwState } from "./sfw.ts";
+import { exists } from "./storage.ts";
 
 const MD5 = /^(?:(?:md5|hash):\s*)?("?)([a-f0-9]{32})\1$/i;
 const IMAGE_ID = /^(?:id:\s*)?([1-9]\d{0,18})$/i;
@@ -22,6 +25,8 @@ export function registerModels(
   model: Inference,
   source: () => Monbooru,
   annotationSource: () => Monbooru,
+  sfw?: SfwState,
+  candidates?: Record<ModelKind, string>,
 ) {
   async function predictImage(
     bytes: Uint8Array,
@@ -52,8 +57,21 @@ export function registerModels(
         const { values, problem } = trace;
         const score = values[md5];
         if (score !== undefined) {
+          // The activation trace can use a scalar-only forward pass. Ask the
+          // regressor for member dispersion using the already cached features.
+          let std = trace.std?.[md5];
+          if (std === undefined && recommender.import_mode === "regression") {
+            try {
+              const prediction = await model.predictImport([{ md5, sha256 }], recommender.revision, { signal });
+              std = prediction.std?.[md5];
+            } catch (error) {
+              signal.throwIfAborted();
+              if (!(error instanceof HttpError) || error.status === 409) throw error;
+            }
+          }
           recommendation = {
             score,
+            std,
             mode: recommender.import_mode ?? "classification",
             calibrated: recommender.import_calibrated === true,
             threshold: recommender.threshold,
@@ -90,6 +108,9 @@ export function registerModels(
     const { xy, import: recommender } = await model.info(), monbooru = source();
     return json({
       axes: xy?.axes ?? { x: "X", y: "Y" },
+      sfw: sfw?.enabled() ?? monbooru.sfw,
+      sfw_version: sfw?.version() ?? 0,
+      sfw_epoch: sfw?.epoch() ?? "",
       monbooru: !!monbooru.config.token,
       query: monbooru.config.query,
       image_size: xy?.image_size ?? 0,
@@ -109,20 +130,52 @@ export function registerModels(
       } : null,
     });
   });
+  router.get("/api/models/compare", async ({ url, request }) => {
+    const kind = url.searchParams.get("kind");
+    if (kind !== "xy" && kind !== "import") throw new HttpError(400, "Укажите kind: xy или import.");
+    const path = candidates?.[kind];
+    if (!path || !exists(path)) {
+      return json({
+        kind, available: false, problem: "Нет обученного чекпойнта для сравнения.",
+        active_revision: model.cachedInfo()?.[kind]?.revision ?? null, candidate_revision: null,
+        compared: 0, active_metrics: {}, candidate_metrics: {}, delta_metrics: {}, top_movers: [],
+      });
+    }
+    const result = await model.compareModels(kind, path, 20, { signal: request.signal });
+    const monbooru = source();
+    if (!(sfw?.enabled() ?? monbooru.sfw) || !result.top_movers.length) return json(result);
+    const hashes = result.top_movers.map(row => checksum(row.md5));
+    const allowed = monbooru.config.token ? await generalMatches(monbooru, hashes, request.signal) : [];
+    return json({
+      ...result,
+      top_movers: result.top_movers.filter(mover => allowed.some(row =>
+        row.md5?.toLowerCase() === mover.md5 && (!mover.gallery || mover.gallery === row.gallery) &&
+        (!mover.image_id || String(row.id) === String(mover.image_id))
+      )),
+    });
+  });
   router.post("/api/predict/gallery", async ({ request }) => {
     const body = await readJson(request);
     const id = identity(body.image_id, body.md5);
     const metadata = (await model.info()).xy;
     if (!metadata) throw new HttpError(409, "Чекпойнт модели X/Y отсутствует.");
     const { signal } = request;
+    const gallery = annotationSource();
+    const isSfw = () => sfw?.enabled() ?? gallery.sfw;
     let { values, problem } = await model.predictXY([id], metadata.revision, { signal });
-    if (!values[id.md5]) {
-      const file = await annotationSource().original(id.md5, undefined, undefined, signal);
+    if (values[id.md5]) {
+      if (isSfw()) {
+        const rows = await generalMatches(gallery, [id.md5], signal);
+        assertSfwAllowed(rows.some(row => row.md5?.toLowerCase() === id.md5 && String(row.id) === id.image_id), true);
+      }
+    } else {
+      const file = await gallery.original(id.md5, undefined, undefined, signal);
       ({ values, problem } = await model.predictXY([{
         ...id,
         sha256: digest(file.bytes, "sha256"),
         data: base64(file.bytes),
       }], metadata.revision, { signal }));
+      assertSfwAllowed(isGeneralRating(file.row), isSfw());
     }
     const point = values[id.md5];
     if (!point) {
@@ -159,6 +212,7 @@ export function registerModels(
     const { signal } = request;
     const query = boundedText(body.query, 1024, "Запрос monbooru");
     const monbooru = source();
+    const isSfw = () => sfw?.enabled() ?? monbooru.sfw;
     if (!monbooru.config.token) {
       throw new HttpError(409, "Подключите monbooru во вкладке «Разметка».");
     }
@@ -189,6 +243,7 @@ export function registerModels(
         row = matches[Math.floor(Math.random() * matches.length)];
       }
       if (!row) throw new HttpError(404, "По этому запросу нет изображений.");
+      assertSfwAllowed(isGeneralRating(row), isSfw());
       bytes = (await monbooru.file(row, false, signal)).bytes;
     }
     const actual = digest(bytes), sha256 = digest(bytes, "sha256");
@@ -201,7 +256,8 @@ export function registerModels(
         "Хеш оригинала отличается от записи в Monbooru.",
       );
     }
-    return predictImage(
+    assertSfwAllowed(isGeneralRating(row), isSfw());
+    const response = await predictImage(
       bytes,
       {
         md5: actual,
@@ -213,6 +269,8 @@ export function registerModels(
       recommender,
       signal,
     );
+    assertSfwAllowed(isGeneralRating(row), isSfw());
+    return response;
   });
   router.post("/api/inference/file", async ({ request, url }) => {
     if (request.headers.get("content-type") !== "application/octet-stream") {

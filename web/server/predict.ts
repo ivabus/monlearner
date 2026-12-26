@@ -1,5 +1,5 @@
 import { HttpError, type Point } from "./http.ts";
-import { base64, type Inference, type ModelInfo, type ModelInput } from "./inference.ts";
+import { base64, type Inference, type ModelInfo, type ModelInput, type Prediction } from "./inference.ts";
 import type { ImageRow, Monbooru } from "./monbooru.ts";
 
 export interface Candidate {
@@ -17,8 +17,7 @@ export function candidate(row: ImageRow, md5: string): Candidate {
   };
 }
 
-type Values<T> = { values: Record<string, T>; problem: string | null };
-type Batch<T> = Values<T> & { pending: number; total: number };
+type Batch<T> = Prediction<T> & { pending: number; total: number };
 
 export class Predictions {
   constructor(
@@ -27,15 +26,16 @@ export class Predictions {
     private annotation: () => Monbooru,
   ) {}
 
-  run(kind: "xy", rows: Candidate[], signal?: AbortSignal, model?: ModelInfo): Promise<Values<Point>>;
-  run(kind: "import", rows: Candidate[], signal?: AbortSignal, model?: ModelInfo): Promise<Values<number>>;
+  run(kind: "xy", rows: Candidate[], signal?: AbortSignal, model?: ModelInfo): Promise<Prediction<Point>>;
+  run(kind: "import", rows: Candidate[], signal?: AbortSignal, model?: ModelInfo): Promise<Prediction<number>>;
   async run(
     kind: "xy" | "import",
     rows: Candidate[],
     signal?: AbortSignal,
     model?: ModelInfo,
-  ): Promise<Values<Point | number>> {
+  ): Promise<Prediction<Point | number>> {
     const values: Record<string, Point | number> = Object.create(null);
+    let std: Record<string, number> | undefined;
     let problem: string | null = null;
     const run = kind === "xy"
       ? this.worker.predictXY.bind(this.worker)
@@ -51,14 +51,15 @@ export class Predictions {
       )
     ) {
       Object.assign(values, batch.values);
+      if (batch.std) Object.assign(std ??= {}, batch.std);
       problem ??= batch.problem;
     }
-    return { values, problem };
+    return { values, problem, std };
   }
 
   async *batches<T>(
     rows: Candidate[],
-    predict: (inputs: ModelInput[]) => Promise<Values<T>>,
+    predict: (inputs: ModelInput[]) => Promise<Prediction<T>>,
     batchSize = 4,
     signal?: AbortSignal,
   ): AsyncGenerator<Batch<T>> {
@@ -102,6 +103,7 @@ export class Predictions {
         if (retry.length) {
           const runtime = await predict(retry);
           Object.assign(cached.values, runtime.values);
+          if (runtime.std) Object.assign(cached.std ??= {}, runtime.std);
           problem ??= runtime.problem;
         }
       }
@@ -113,6 +115,7 @@ export class Predictions {
       const remaining = pending.slice(start, start + batchSize);
       const batch = await Promise.all(
         remaining.map(async (input): Promise<ModelInput | null> => {
+          let failure: string | undefined;
           for (const row of groups.get(input.md5)!) {
             try {
               const file = await source.original(
@@ -124,9 +127,10 @@ export class Predictions {
               return { ...input, data: base64(file.bytes) };
             } catch (error) {
               if (!(error instanceof HttpError)) throw error;
-              problem ??= error.message;
+              failure ??= error.message;
             }
           }
+          problem ??= failure ?? null;
           return null;
         }),
       );
@@ -134,7 +138,7 @@ export class Predictions {
       const result = available.length ? await predict(available) : { values: {}, problem };
       problem ??= result.problem;
       yield {
-        values: result.values,
+        ...result,
         problem,
         pending: pending.length - start - remaining.length,
         total,
@@ -161,12 +165,13 @@ export function importFrame(
   model: ModelInfo | null,
   scores: Record<string, number> = {},
   problem: string | null = null,
+  std?: Record<string, number>,
 ): {
   available: boolean;
   model_revision: string;
   mode?: ModelInfo["import_mode"];
   score_range?: [number, number];
-  predictions: Record<string, { score: number; category: string }>;
+  predictions: Record<string, { score: number; std?: number; category: string }>;
   threshold?: number | null;
   uncertainty?: [number, number] | null;
   problem?: string | null;
@@ -183,7 +188,7 @@ export function importFrame(
     predictions: Object.fromEntries(
       Object.entries(scores).map((
         [md5, score],
-      ) => [md5, { score, category: importCategory(score, model) }]),
+      ) => [md5, { score, category: importCategory(score, model), ...(std?.[md5] != null && { std: std[md5] }) }]),
     ),
   };
 }
@@ -210,7 +215,7 @@ export async function* recommendationUpdates(
     )
   ) {
     yield {
-      ...importFrame(model, batch.values, batch.problem),
+      ...importFrame(model, batch.values, batch.problem, batch.std),
       pending: batch.pending,
       total,
     };

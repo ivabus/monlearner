@@ -29,7 +29,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 binary=monlearner-v$version
-build_args=(--locked --release --manifest-path "$root/Cargo.toml" --target-dir "$root/target" --target aarch64-apple-darwin)
+build_args=(--locked --release --manifest-path "$root/Cargo.toml" --target aarch64-apple-darwin)
 if [[ $version == 0.6 ]]; then
     build_args+=(--features v06)
 elif [[ $version == 0.5 ]]; then
@@ -44,6 +44,10 @@ if [[ $metal -eq 1 ]]; then
     export MACOSX_DEPLOYMENT_TARGET=14.0
     build_args+=(--features metal)
 fi
+# Cargo releases its build lock before staging. Keep each variant's executable
+# separate so another build cannot replace it in that interval.
+target_dir="$root/target/$binary"
+build_args+=(--target-dir "$target_dir")
 
 download() {
     local file=$1 url=$2 expected=$3 path partial
@@ -98,10 +102,17 @@ cargo build "${build_args[@]}"
 
 temporary=$(mktemp "$root/dist/.$binary.XXXXXX")
 trap 'rm -f "$temporary"; if [[ -n ${metal_workspace:-} ]]; then rm -rf "$metal_workspace"; fi' EXIT
-cp "$root/target/aarch64-apple-darwin/release/monlearner-infer" "$temporary"
+cp "$target_dir/aarch64-apple-darwin/release/monlearner-infer" "$temporary"
 chmod 755 "$temporary"
 codesign --force --sign - "$temporary"
 codesign --verify --strict "$temporary"
 [[ $(lipo -archs "$temporary") == arm64 ]]
+"$temporary" --model-info | python3 -c '
+import json, sys
+
+info = json.load(sys.stdin)
+if info.get("architecture") != sys.argv[1] or info.get("metal_enabled") is not (sys.argv[2] == "1"):
+    sys.exit("Staged scorer has the wrong architecture or Metal feature")
+' "$version" "$metal"
 mv "$temporary" "$root/dist/$binary"
 printf 'Built %s\n' "$root/dist/$binary"

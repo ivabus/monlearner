@@ -59,7 +59,15 @@ impl EncoderAssets {
     }
 
     pub fn verify_checksums(&self) -> Result<()> {
-        let siglip_spec = if self.v03 { &SIGLIP_LARGE } else { &SIGLIP_BASE };
+        let siglip_spec = if self.v03 {
+            &SIGLIP_LARGE
+        } else {
+            &SIGLIP_BASE
+        };
+        // Loading is lazy. Recheck both sizes before either hash reads any data,
+        // even if the files changed after the initial directory lookup.
+        check_file(&self.dino, &DINO)?;
+        check_file(&self.siglip, siglip_spec)?;
         thread::scope(|scope| {
             let dino = scope.spawn(|| verify_sha256(&self.dino, DINO.sha256));
             let siglip = verify_sha256(&self.siglip, siglip_spec.sha256);
@@ -90,8 +98,8 @@ fn check_file(path: &Path, spec: &EncoderSpec) -> Result<()> {
 }
 
 fn verify_sha256(path: &Path, expected: &str) -> Result<()> {
-    let mut file = File::open(path)
-        .with_context(|| format!("open encoder weights {}", path.display()))?;
+    let mut file =
+        File::open(path).with_context(|| format!("open encoder weights {}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1024 * 1024];
     loop {
@@ -118,11 +126,7 @@ fn from_dir(dir: PathBuf, v03: bool) -> Result<EncoderAssets> {
     let siglip = dir.join(siglip_spec.filename);
     check_file(&dino, &DINO)?;
     check_file(&siglip, siglip_spec)?;
-    Ok(EncoderAssets {
-        dino,
-        siglip,
-        v03,
-    })
+    Ok(EncoderAssets { dino, siglip, v03 })
 }
 
 pub fn resolve(explicit_dir: Option<&Path>, v03: bool) -> Result<EncoderAssets> {
@@ -193,7 +197,10 @@ mod tests {
         let missing = resolve(Some(&dir), true).unwrap_err();
         assert!(missing.to_string().contains("dinov3.safetensors"));
 
-        File::create(dir.join(DINO.filename)).unwrap().set_len(10).unwrap();
+        File::create(dir.join(DINO.filename))
+            .unwrap()
+            .set_len(10)
+            .unwrap();
         File::create(dir.join(SIGLIP_LARGE.filename))
             .unwrap()
             .set_len(10)
@@ -202,6 +209,22 @@ mod tests {
         assert!(wrong_size.to_string().contains("unexpected size"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verification_rechecks_both_sizes_before_hashing() {
+        let dir = unique_dir("resized");
+        for spec in [&DINO, &SIGLIP_LARGE] {
+            File::create(dir.join(spec.filename))
+                .unwrap()
+                .set_len(spec.bytes)
+                .unwrap();
+        }
+        let assets = resolve(Some(&dir), true).unwrap();
+        File::create(&assets.siglip).unwrap();
+        let error = assets.verify_checksums().unwrap_err().to_string();
+        assert!(error.contains(SIGLIP_LARGE.filename) && error.contains("unexpected size"));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

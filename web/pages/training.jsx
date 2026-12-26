@@ -13,9 +13,17 @@ function TrainingJob({kind, title, action, href, review}) {
       <dl className="model-info"></dl>
       <div className="actions">
         <Action className="primary" data-start="" type="button" disabled>{action}</Action>
+        <Action data-compare="" type="button" aria-controls={`${kind}-comparison`} aria-expanded="false" hidden>
+          Сравнить с активной
+        </Action>
         <Action data-activate="" type="button" hidden>Активировать обученную модель</Action>
         <a href={href}>{review}</a>
       </div>
+      <section id={`${kind}-comparison`} data-comparison="" aria-label="Сравнение с активной моделью"
+               style={{width: '100%', minWidth: 0, overflowX: 'auto', fontVariantNumeric: 'tabular-nums'}} hidden>
+        <p data-comparison-status="" className="status" role="status"></p>
+        <div data-comparison-results=""></div>
+      </section>
       <details className="training-options">
         <summary>Настройки запуска</summary>
         <div className="actions">
@@ -93,6 +101,35 @@ function TrainingJob({kind, title, action, href, review}) {
   );
 }
 
+function TasteVocabulary() {
+  return (
+    <Panel className="taste-vocabulary" data-taste-vocabulary="">
+      <div className="actions">
+        <Text as="h2" variant="subheader-2" id="taste-title">Словарь личного вкуса (SigLIP 2)</Text>
+        <Action type="button" data-analyze-taste="" aria-controls="taste-results">Анализировать концепты</Action>
+      </div>
+      <p className="status" role="status" data-taste-status=""></p>
+      <div id="taste-results" hidden>
+        <p className="plot-hint" id="taste-hint">
+          Плюс означает, что высокие оценки связаны с первым понятием, минус — со вторым.
+          Шкала от −1 до +1. Прочерк означает, что данных недостаточно.
+        </p>
+        <table aria-labelledby="taste-title" aria-describedby="taste-hint">
+          <thead>
+            <tr>
+              <th scope="col">Пара понятий</th>
+              <th scope="col">X</th>
+              <th scope="col">Y</th>
+              <th scope="col">Import</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </Panel>
+  );
+}
+
 export default function Page() {
   return (
     <main className="shell models-shell">
@@ -104,6 +141,7 @@ export default function Page() {
         <TrainingJob kind="import" title="Рекомендации к импорту" action="Переобучить рекомендатель"
           href="/import-outliers" review="Отчёт" />
       </div>
+      <TasteVocabulary />
     </main>
   );
 }

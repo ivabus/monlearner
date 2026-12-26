@@ -42,7 +42,7 @@ export function RatingMap() {
             </div>
           </div>
           <div className="map-caption">
-            <span>Два пальца двигают карту, щипок или Ctrl + колесо меняют масштаб.</span>
+            <span>Два пальца двигают карту, щипок или Ctrl + колесо меняют масштаб. Обводка отмечает ручные оценки.</span>
           </div>
         </Panel>
         <Panel className="map-sidebar" role="complementary" aria-label="Управление картой">
@@ -51,6 +51,16 @@ export function RatingMap() {
             <span id="map-count" className="map-count" aria-live="polite"></span>
           </div>
           <div className="map-details">
+            <form id="map-semantic-form" style={{marginBottom: 12}}>
+              <label htmlFor="map-semantic">Семантический поиск (SigLIP 2)</label>
+              <div className="toolbar-search">
+                <Field id="map-semantic" type="search" maxLength={512} placeholder="Например, ночной город"
+                       autoComplete="off" spellCheck={false} />
+                <Action type="submit" icon={Magnifier} aria-label="Искать по смыслу" />
+                <Action id="map-semantic-clear" type="button" size="s">Сбросить</Action>
+              </div>
+              <p id="map-semantic-status" className="status" role="status" hidden></p>
+            </form>
             <div className="map-color-controls">
               <label><input id="map-color" type="checkbox" /> Показать прогноз импорта цветом</label>
               <SelectField id="map-category" aria-label="Категория прогноза импорта" hidden>

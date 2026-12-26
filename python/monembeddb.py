@@ -1,8 +1,10 @@
 """Read compatible normalized v0.3 features from MonEmbedDB."""
 
 from contextlib import contextmanager
+from functools import partial
 import http.client
 import json
+import math
 from pathlib import Path
 import re
 import socket
@@ -10,6 +12,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import numpy as np
@@ -18,6 +21,7 @@ import torch
 
 ARCH = Path(__file__).resolve().parents[1] / "rust-infer/model/architecture-v0.3.json"
 MODELS = (("dinov3_b16_384_v1", 768), ("siglip2_large_384_v1", 1024))
+SIGLIP_MODEL, SIGLIP_DIM = MODELS[1]
 FUSION_F32 = "application/vnd.monembeddb.fusion-f32-v1"
 FUSION_DIM = sum(dim for _, dim in MODELS)
 VECTOR_BYTES = FUSION_DIM * 4
@@ -137,7 +141,7 @@ def parse_fusion_batch(raw, rows, *, with_sha=False):
     for row in rows:
         if pos + 17 > total:
             raise ValueError("Неполный бинарный ответ MonEmbedDB.")
-        if view[pos:pos + 16].tobytes() != bytes.fromhex(row.md5):
+        if view[pos:pos + 16] != bytes.fromhex(row.md5):
             raise ValueError("MonEmbedDB вернул другой MD5.")
         tag = view[pos + 16]
         pos += 17
@@ -168,7 +172,7 @@ def parse_fusion_batch(raw, rows, *, with_sha=False):
     return features
 
 
-def parse_json_batch(raw, rows, *, with_sha=False):
+def parse_json_batch(raw, rows, *, with_sha=False, models=MODELS):
     payload = json.loads(raw)
     results = payload.get("results") if isinstance(payload, dict) else None
     if not isinstance(results, list) or len(results) != len(rows):
@@ -184,12 +188,12 @@ def parse_json_batch(raw, rows, *, with_sha=False):
         vectors = result.get("embeddings")
         if not isinstance(vectors, dict):
             continue
-        values = [vectors.get(name) for name, _ in MODELS]
+        values = [vectors.get(name) for name, _ in models]
         if not all(isinstance(vector, list) and len(vector) == dim and all(type(v) in (int, float) for v in vector)
-                   for vector, (_, dim) in zip(values, MODELS, strict=True)):
+                   for vector, (_, dim) in zip(values, models, strict=True)):
             continue
         try:
-            fused = torch.tensor(values[0] + values[1], dtype=torch.float32)
+            fused = torch.tensor(values[0] if len(values) == 1 else values[0] + values[1], dtype=torch.float32)
         except (RuntimeError, OverflowError):
             continue
         if torch.isfinite(fused).all():
@@ -197,12 +201,9 @@ def parse_json_batch(raw, rows, *, with_sha=False):
     return features
 
 
-def read_batch(conn, rows, *, with_sha=False):
-    body = json.dumps({"items": [row.md5 for row in rows]}).encode()
-    conn.request("POST", "/v1/embeddings/batch", body, {
-        "Content-Type": "application/json",
-        "Accept": FUSION_F32,
-    })
+def _post(conn, path, payload, accept="application/json"):
+    body = json.dumps(payload, allow_nan=False).encode()
+    conn.request("POST", path, body, {"Content-Type": "application/json", "Accept": accept})
     with conn.getresponse() as response:
         if response.status != 200:
             response.read(4096)
@@ -213,7 +214,87 @@ def read_batch(conn, rows, *, with_sha=False):
         raw = response.read(limit + 1)
     if len(raw) > limit:
         raise ValueError("Ответ MonEmbedDB превышает лимит.")
+    return raw, binary
+
+
+def read_batch(conn, rows, *, with_sha=False):
+    raw, binary = _post(conn, "/v1/embeddings/batch", {"items": [row.md5 for row in rows]}, FUSION_F32)
     return parse_fusion_batch(raw, rows, with_sha=with_sha) if binary else parse_json_batch(raw, rows, with_sha=with_sha)
+
+
+@contextmanager
+def _post_session(target, ssh=None):
+    if isinstance(target, MonEmbedDBClient):
+        if not target.ready:
+            raise OSError("MonEmbedDB временно недоступна.")
+        try:
+            yield partial(target._read_with_retry, _post)
+        except (OSError, ValueError, http.client.HTTPException):
+            target._backoff()
+            raise
+        return
+    if isinstance(target, dict):
+        target, ssh = target.get("url"), target.get("ssh")
+    elif isinstance(target, (tuple, list)):
+        target, ssh = target
+    with session(target, ssh) as conn:
+        yield partial(_post, conn)
+
+
+def search_similar(url_or_target, *, md5=None, vector=None, model="fusion", top_k=10, min_similarity=None,
+                   candidate_md5s=None, exclude_md5s=None):
+    """Search by digest or vector using a reusable client or a URL/SSH target."""
+    if (md5 is None) == (vector is None):
+        raise ValueError("Укажите либо md5, либо vector.")
+    if model != "fusion" and model not in dict(MODELS):
+        raise ValueError("Неизвестная модель MonEmbedDB.")
+    payload = {"model": model, "top_k": max(1, min(200, int(top_k)))}
+    if md5 is not None:
+        payload["md5"] = md5
+    else:
+        payload["vector"] = [float(v) for v in vector]
+    if min_similarity is not None:
+        payload["min_similarity"] = float(min_similarity)
+    if candidate_md5s is not None:
+        payload["candidate_md5s"] = list(candidate_md5s)
+    if exclude_md5s is not None:
+        payload["exclude_md5s"] = list(exclude_md5s)
+    with _post_session(url_or_target) as post:
+        raw, _ = post("/v1/search/similar", payload)
+        return _parse_search_response(raw, model)
+
+
+def _parse_search_response(raw, model):
+    response = json.loads(raw)
+    if (not isinstance(response, dict) or response.get("model") != model
+            or type(response.get("indexed")) is not int or response["indexed"] < 0
+            or not isinstance(response.get("results"), list)):
+        raise ValueError("Некорректный результат поиска MonEmbedDB.")
+    for item in response["results"]:
+        if (not isinstance(item, dict) or not isinstance(item.get("md5"), str)
+                or not re.fullmatch(r"[a-f0-9]{32}", item["md5"])
+                or (item.get("sha256") is not None and not re.fullmatch(r"[a-f0-9]{64}", str(item["sha256"])))
+                or type(item.get("similarity")) not in (int, float) or not math.isfinite(item["similarity"])):
+            raise ValueError("Некорректный сосед в ответе MonEmbedDB.")
+    return response
+
+
+def fetch_siglip_embeddings(md5s, url=None, ssh=None):
+    """Fetch SigLIP vectors via a client or URL/SSH, retaining successful batches on failure."""
+    keys = list(dict.fromkeys(md5s))
+    features = {}
+    if not keys or not (url or ssh) or (isinstance(url, MonEmbedDBClient) and not url.ready):
+        return features
+    try:
+        with _post_session(url, ssh) as post:
+            for start in range(0, len(keys), BATCH_SIZE):
+                batch = keys[start:start + BATCH_SIZE]
+                raw, _ = post(f"/v1/embeddings/batch?model={SIGLIP_MODEL}", {"items": batch})
+                rows = [SimpleNamespace(md5=key) for key in batch]
+                features.update(parse_json_batch(raw, rows, models=(MODELS[1],)))
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        print(f"MonEmbedDB · {error}", file=sys.stderr, flush=True)
+    return features
 
 
 class MonEmbedDBClient:
@@ -238,6 +319,14 @@ class MonEmbedDBClient:
     @property
     def enabled(self):
         return bool(self.url or self.ssh)
+
+    @property
+    def ready(self):
+        return self.enabled and time.monotonic() >= self._retry_after
+
+    def _backoff(self):
+        self.close()
+        self._retry_after = time.monotonic() + self.cooldown
 
     def configure(self, url=None, ssh=None):
         url = url or None
@@ -271,20 +360,18 @@ class MonEmbedDBClient:
             self._conn = endpoint(self.url, timeout=self.timeout)
         return self._conn
 
-    def _read_with_retry(self, batch, *, with_sha=False):
+    def _read_with_retry(self, read, *args, **kwargs):
         reused = self._conn is not None
         try:
-            return read_batch(self._connection(), batch, with_sha=with_sha)
+            return read(self._connection(), *args, **kwargs)
         except (OSError, http.client.HTTPException):
             self.close()
             if not reused:
                 raise
-            return read_batch(self._connection(), batch, with_sha=with_sha)
+            return read(self._connection(), *args, **kwargs)
 
     def fetch(self, rows, signature, *, with_sha=False):
-        if not rows or not self.enabled or signature != compatible_signature():
-            return {}
-        if time.monotonic() < self._retry_after:
+        if not rows or not self.ready or signature != compatible_signature():
             return {}
         by_md5 = {}
         for row in rows:
@@ -295,10 +382,9 @@ class MonEmbedDBClient:
         features = {}
         try:
             for i in range(0, len(deduped), BATCH_SIZE):
-                features.update(self._read_with_retry(deduped[i:i + BATCH_SIZE], with_sha=with_sha))
+                features.update(self._read_with_retry(read_batch, deduped[i:i + BATCH_SIZE], with_sha=with_sha))
         except (OSError, ValueError, http.client.HTTPException) as error:
-            self.close()
-            self._retry_after = time.monotonic() + self.cooldown
+            self._backoff()
             print(f"MonEmbedDB · {error}", file=sys.stderr, flush=True)
         return features
 

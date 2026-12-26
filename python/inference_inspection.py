@@ -151,12 +151,13 @@ def capture_head(kind, head):
 
     try:
         if kind == "import":
+            regression = isinstance(head.regressor, ImportRegressorEnsemble)
             if not isinstance(head.regressor, EmbeddingRatingImportHead):
                 handles.append(head.regressor.register_forward_pre_hook(capture_context))
             for name, module in head.regressor.named_modules():
-                if isinstance(module, operations) and not isinstance(module, nn.Sigmoid):
+                if isinstance(module, operations) and (regression or not isinstance(module, nn.Sigmoid)):
                     watch(module, name, "import")
-            operation = "Score" if isinstance(head.regressor, ImportRegressorEnsemble) else "Probability"
+            operation = "Score" if regression else "Probability"
             watch(head.regressor, "output", "import", operation=operation)
         else:
             for axis in recorded:

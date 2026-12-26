@@ -1,16 +1,146 @@
-import type { TrainingInfo, TrainingState } from "./contracts.js";
+import type { ModelCompareResult, TasteConceptScore, TasteVocabularyResult, TrainingInfo, TrainingState } from "./contracts.js";
 import { errorMessage } from "./dom.js";
-import { json } from "./api.js";
+import { json, request } from "./api.js";
 import { setupLossChart } from "./training-loss.js";
-import { checkpointChanged, checkpointDate, setupModelReload } from "./ui.js";
+import { checkpointChanged, checkpointDate, onSfwChange, setActionLabel, setupModelReload } from "./ui.js";
 
 const paths = { xy: "/api/training", import: "/api/map/import/training" };
 const pollInterval = 1000;
+const number = new Intl.NumberFormat("ru", { maximumSignificantDigits: 5 });
+const signed = new Intl.NumberFormat("ru", { maximumSignificantDigits: 5, signDisplay: "exceptZero" });
+const correlation = new Intl.NumberFormat("ru", { minimumFractionDigits: 3, signDisplay: "exceptZero" });
+
+function tasteRow(concept: TasteConceptScore) {
+  const row = document.createElement("tr");
+  const label = document.createElement("th");
+  label.scope = "row";
+  label.textContent = `${concept.positive} ↔ ${concept.negative}`;
+  const support = document.createElement("small");
+  support.textContent = `Изображений · ${concept.support.toLocaleString("ru")}`;
+  label.append(support);
+  row.append(label);
+  for (const value of [concept.x_corr, concept.y_corr, concept.import_corr]) {
+    const cell = row.insertCell();
+    if (value == null || !Number.isFinite(value)) {
+      cell.textContent = "—";
+      continue;
+    }
+    const bar = document.createElement("span");
+    bar.className = "taste-bar";
+    bar.setAttribute("aria-hidden", "true");
+    bar.dataset.negative = String(value < 0);
+    bar.style.setProperty("--extent", `${Math.min(1, Math.abs(value)) * 50}%`);
+    cell.append(bar, correlation.format(value));
+  }
+  return row;
+}
+
+function setupTasteVocabulary(panel: HTMLElement) {
+  const analyze = panel.querySelector<HTMLButtonElement>("[data-analyze-taste]")!;
+  const status = panel.querySelector<HTMLElement>("[data-taste-status]")!;
+  const results = panel.querySelector<HTMLElement>("#taste-results")!;
+  const body = results.querySelector("tbody")!;
+  let pending: AbortController | undefined;
+
+  function clear() {
+    pending?.abort();
+    pending = undefined;
+    analyze.disabled = false;
+    status.dataset.error = "false";
+    status.textContent = "";
+    results.hidden = true;
+    body.replaceChildren();
+  }
+
+  onSfwChange(clear);
+  analyze.addEventListener("click", async () => {
+    clear();
+    const controller = pending = new AbortController();
+    analyze.disabled = true;
+    status.textContent = "Сопоставляю понятия с оценками…";
+    try {
+      const response = await request("/api/search/taste-vocabulary", { signal: controller.signal, cache: "no-store" });
+      const data: TasteVocabularyResult = await response.json();
+      if (controller.signal.aborted) return;
+      if (!data.available) {
+        status.textContent = "Анализ недоступен. " + (data.problem || "Проверьте, что модель SigLIP 2 доступна локально.");
+        return;
+      }
+      if (!data.concepts.length) {
+        status.textContent = "Недостаточно данных для анализа понятий.";
+        return;
+      }
+      body.replaceChildren(...data.concepts.map(tasteRow));
+      status.textContent = `Изображений в анализе · ${data.coverage.toLocaleString("ru")}`;
+      results.hidden = false;
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      status.dataset.error = "true";
+      status.textContent = `Не удалось выполнить анализ. ${errorMessage(error)}`;
+    } finally {
+      if (pending === controller) {
+        pending = undefined;
+        analyze.disabled = false;
+      }
+    }
+  });
+  return clear;
+}
+
+function renderComparison(output: HTMLElement, data: ModelCompareResult) {
+  function table(title: string, label: string) {
+    const table = document.createElement("table");
+    table.style.cssText = "width:100%;border-spacing:0 6px;text-align:right";
+    table.createCaption().textContent = title;
+    const row = table.createTHead().insertRow();
+    for (const text of [label, "Активная", ".trained/", "Δ"]) {
+      const th = document.createElement("th");
+      th.scope = "col";
+      th.textContent = text;
+      row.append(th);
+    }
+    row.cells[0].style.textAlign = "left";
+    const body = table.createTBody();
+    output.append(table);
+    return (name: string, active: number | null, candidate: number | null, delta: number | null) => {
+      const row = body.insertRow();
+      const key = row.insertCell();
+      key.style.cssText = "text-align:left;overflow-wrap:anywhere";
+      key.textContent = name;
+      for (const score of [active, candidate]) row.insertCell().textContent = score == null ? "—" : number.format(score);
+      row.insertCell().textContent = delta == null ? "—" : signed.format(delta);
+      return key;
+    };
+  }
+  const metrics = new Set([...Object.keys(data.active_metrics), ...Object.keys(data.candidate_metrics), ...Object.keys(data.delta_metrics)]);
+  if (metrics.size) {
+    const add = table("Метрики · Δ = кандидат − активная", "Метрика");
+    for (const key of metrics) add(key, data.active_metrics[key], data.candidate_metrics[key], data.delta_metrics[key]);
+  }
+  const flips = data.threshold_flips;
+  if (flips) {
+    const summary = document.createElement("p");
+    summary.textContent = `Порог пересекли ${flips.total} · в рекомендации ${flips.to_recommended} · из рекомендаций ${flips.to_rejected}`;
+    output.append(summary);
+  }
+  if (data.top_movers.length) {
+    const add = table(data.kind === "xy" ? "Наибольший сдвиг по одной из осей" : "Наибольшие изменения оценки", "Изображение");
+    for (const item of data.top_movers) {
+      const label = item.image_id ? `#${item.image_id}` : item.md5.slice(0, 10);
+      add(label, item.active_score, item.candidate_score, item.delta).title = item.md5;
+    }
+  }
+}
+
 const idle: Partial<Record<TrainingState["status"], string>> = { idle: "Можно запустить обучение.", unavailable: "Обучение недоступно для текущего запуска сервера." };
 
 function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
   const action = card.querySelector<HTMLButtonElement>("button[data-start]")!;
   const activate = card.querySelector<HTMLButtonElement>("button[data-activate]")!;
+  const compare = card.querySelector<HTMLButtonElement>("button[data-compare]")!;
+  const comparison = card.querySelector<HTMLElement>("[data-comparison]")!;
+  const comparisonStatus = card.querySelector<HTMLElement>("[data-comparison-status]")!;
+  const comparisonResults = card.querySelector<HTMLElement>("[data-comparison-results]")!;
   const epochs = Array.from(card.querySelectorAll<HTMLInputElement>("[data-epochs]"));
   const learningRate = card.querySelector<HTMLInputElement>("[data-learning-rate]");
   const importFields = (["pairwise_weight", "dropout", "played_weight", "unplayed_weight", "batch_size"] as const).map(key => ({
@@ -33,6 +163,50 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
   let capabilities: TrainingInfo = {};
   let timer: number | undefined;
   let infoText = "";
+  let comparisonRequest: AbortController | null = null;
+  let pairwiseRun: { id: string | null; enabled: boolean } | undefined;
+
+  function hideComparison() {
+    comparisonRequest?.abort();
+    comparisonRequest = null;
+    comparison.hidden = true;
+    comparisonResults.replaceChildren();
+    comparisonStatus.textContent = "";
+    compare.setAttribute("aria-expanded", "false");
+    setActionLabel(compare, "Сравнить с активной");
+  }
+
+  onSfwChange(hideComparison);
+  compare.addEventListener("click", async () => {
+    if (!comparison.hidden) return hideComparison();
+    if (busy || running || !trainedAvailable) return;
+    const controller = new AbortController();
+    comparisonRequest = controller;
+    compare.setAttribute("aria-expanded", "true");
+    setActionLabel(compare, "Скрыть сравнение");
+    comparison.hidden = false;
+    comparisonStatus.dataset.error = "false";
+    comparisonStatus.textContent = "Сравниваю прогнозы моделей…";
+    try {
+      const response = await request(`/api/models/compare?kind=${kind}`, { signal: controller.signal, cache: "no-store" });
+      const data: ModelCompareResult = await response.json();
+      if (controller.signal.aborted) return;
+      if (!data.available) {
+        comparisonStatus.textContent = data.problem || "Сравнение пока недоступно.";
+        return;
+      }
+      const active = data.active_revision?.slice(0, 12) ?? "—";
+      const candidate = data.candidate_revision?.slice(0, 12) ?? "—";
+      comparisonStatus.textContent = `Сравнено изображений — ${data.compared} · ${active} → ${candidate}`;
+      renderComparison(comparisonResults, data);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      comparisonStatus.dataset.error = "true";
+      comparisonStatus.textContent = errorMessage(error);
+    } finally {
+      if (comparisonRequest === controller) comparisonRequest = null;
+    }
+  });
 
   function showInfo(model: TrainingInfo, logPath?: string) {
     const fingerprint = JSON.stringify([model, logPath]);
@@ -66,10 +240,12 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
     }));
   }
 
-  function disableControls(disabled: boolean) {
+  function disableControls(disabled: boolean, disableCompare = disabled) {
     action.disabled = disabled;
     activate.hidden = !trainedAvailable;
     activate.disabled = disabled || !trainedAvailable;
+    compare.hidden = !trainedAvailable;
+    compare.disabled = disableCompare || !trainedAvailable;
     for (const field of epochs) field.disabled = disabled || !capabilities.supports_epochs;
     if (learningRate) learningRate.disabled = disabled || !capabilities.supports_learning_rate;
     for (const { key, input } of importFields) {
@@ -104,11 +280,15 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
             ? "Dropout должен быть не меньше нуля и меньше единицы."
             : "");
         }
+        if (key === "unplayed_weight") {
+          input.setCustomValidity(input.value && input.valueAsNumber <= 0 ? "Вес несыгравших должен быть больше нуля." : "");
+        }
         if (!input.reportValidity()) return;
         if (input.value) hyperparameters[key] = input.valueAsNumber;
       }
     }
     clearTimeout(timer);
+    hideComparison();
     busy = true;
     disableControls(true);
     try {
@@ -124,10 +304,13 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
       trainedAvailable = capabilities.trained_available === true;
       showInfo(capabilities, data.log_path);
       running = data.status === "running";
-      disableControls(running || data.status === "unavailable");
+      disableControls(running || data.status === "unavailable", running);
       status.dataset.error = String(data.status === "failed");
       status.textContent = data.message || idle[data.status] || "Обучение завершено.";
-      showLoss?.(data);
+      if (start && kind === "import") {
+        pairwiseRun = { id: data.run_id, enabled: (hyperparameters.pairwise_weight ?? 0.25) > 0 };
+      }
+      showLoss?.(data, pairwiseRun?.id === data.run_id ? pairwiseRun.enabled : undefined);
       const text = data.log.join("\n");
       if (text !== log.textContent) {
         const atEnd = log.scrollTop + log.clientHeight >= log.scrollHeight - 4;
@@ -149,6 +332,7 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
   action.addEventListener("click", () => check(true));
   activate.addEventListener("click", async () => {
     if (busy || running || !trainedAvailable) return;
+    hideComparison();
     busy = true;
     disableControls(true);
     status.dataset.error = "false";
@@ -169,8 +353,7 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
     await Promise.all([checkpointChanged(), activated && onActivate()]);
   });
   learningRate?.addEventListener("input", () => learningRate.setCustomValidity(""));
-  const dropout = importFields.find(field => field.key === "dropout")?.input;
-  dropout?.addEventListener("input", () => dropout.setCustomValidity(""));
+  for (const { input } of importFields) input?.addEventListener("input", () => input.setCustomValidity(""));
   card.addEventListener("invalid", () => {
     card.querySelector<HTMLDetailsElement>(".training-options")!.open = true;
   }, true);
@@ -183,7 +366,12 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
 }
 
 const refreshJobs: Array<() => Promise<void>> = [];
-for (const card of document.querySelectorAll<HTMLElement>("[data-training]")) {
-  refreshJobs.push(setupJob(card, () => Promise.all(refreshJobs.map(check => check()))));
+const clearTaste = setupTasteVocabulary(document.querySelector<HTMLElement>("[data-taste-vocabulary]")!);
+function refreshModels() {
+  clearTaste();
+  return Promise.all(refreshJobs.map(check => check()));
 }
-setupModelReload(() => Promise.all(refreshJobs.map(check => check())));
+for (const card of document.querySelectorAll<HTMLElement>("[data-training]")) {
+  refreshJobs.push(setupJob(card, refreshModels));
+}
+setupModelReload(refreshModels);

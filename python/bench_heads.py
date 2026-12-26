@@ -5,7 +5,6 @@ import csv
 import json
 import os
 import pickle
-import random
 import struct
 from dataclasses import dataclass, replace
 from itertools import chain
@@ -13,6 +12,7 @@ from pathlib import Path
 from time import monotonic
 from types import SimpleNamespace
 
+import numpy as np
 import torch
 from torch.nn import functional as F
 
@@ -54,11 +54,15 @@ class MLP:
     widths: tuple[int, ...]
     dropout: float
     batch_size: int = 256
+    shared_trunk: bool = False
+    gap_loss_weight: float = 0.0
 
 
 XY_CONFIGS = {
     "mlp-512x512-d0.1-b32": MLP((512, 512), .1, 32),
     "mlp-512x512-d0.1-b256": MLP((512, 512), .1),
+    "shared-512x512-d0.1-b256": MLP((512, 512), .1, shared_trunk=True),
+    "gap-512x512-d0.1-b256": MLP((512, 512), .1, gap_loss_weight=.5),
     "mlp-256x64-d0.3-b256": MLP((256, 64), .3),
     "mlp-256x64-d0.4-b256": MLP((256, 64), .4),
     "mlp-128-d0.3-b256": MLP((128,), .3),
@@ -120,17 +124,45 @@ def benchmark_folds(rows, folds, seed):
         raise ValueError("OOF requires at least two folds and two independent pHash groups.")
     print(f"{len(rows)} images, {len(groups)} groups (pHash ≤ {train.TRAINING_PHASH_MAX_BITS} bits), "
           f"{min(folds, len(groups))} folds", flush=True)
-    if folds == train.OOF_FOLD_COUNT:
-        return train.grouped_folds(groups, seed)
-    # train.grouped_folds has a fixed count. Keep its seeded tie order and size balancing.
-    random.Random(seed).shuffle(groups)
-    partitions = [[] for _ in range(min(folds, len(groups)))]
-    sizes = [0] * len(partitions)
-    for group in sorted(groups, key=len, reverse=True):
-        index = min(range(len(sizes)), key=sizes.__getitem__)
-        partitions[index].append(group)
-        sizes[index] += len(group)
-    return partitions
+    return train.grouped_folds(groups, seed, folds)
+
+
+def paired_group_bootstrap_ci(baseline, candidate, groups, *, samples=2000, seed=42):
+    """95% percentile CI for the change in mean per-image loss (candidate minus baseline)."""
+    baseline, candidate = (np.asarray(loss, dtype=np.float64) for loss in (baseline, candidate))
+    if baseline.ndim != 1 or baseline.shape != candidate.shape or not len(baseline) or samples < 1:
+        raise ValueError("Expected two aligned non-empty loss vectors and positive sample count.")
+    delta = candidate - baseline
+    groups = [list(group) for group in groups]
+    if (not np.isfinite(delta).all() or not all(map(len, groups))
+            or sorted(chain.from_iterable(groups)) != list(range(len(delta)))):
+        raise ValueError("pHash groups must partition all finite paired losses.")
+    sizes = np.array(list(map(len, groups)))
+    sums = np.array([delta[group].sum() for group in groups])
+    rng = np.random.default_rng(seed)
+    estimates = np.empty(samples)
+    # Resample whole groups together, retaining the per-image weighting of OOF MAE.
+    for start in range(0, samples, 64):
+        batch = estimates[start:start + 64]
+        draw = rng.integers(len(groups), size=(len(batch), len(groups)))
+        batch[:] = sums[draw].sum(axis=1) / sizes[draw].sum(axis=1)
+    low, high = np.quantile(estimates, [.025, .975])
+    return float(low), float(high)
+
+
+def xy_diagnostics(predictions, targets):
+    """Both tensors use the signed rating scale."""
+    residuals = predictions - targets
+    opposite = (targets[:, 0] * targets[:, 1]) < 0
+    centered = residuals.double()
+    centered = centered - centered.mean(0)
+    x, y = centered.T
+    scale = x.norm() * y.norm()
+    return {
+        "opposite_sign_count": int(opposite.sum()),
+        "opposite_sign_mae": float(residuals[opposite].abs().mean()) if opposite.any() else None,
+        "residual_correlation": float(x.dot(y) / scale) if scale else None,
+    }
 
 
 def worker_count(device, jobs, mps_workers):
@@ -193,16 +225,19 @@ def benchmark_xy(ratings, embeddings, *, configs=None, folds=train.OOF_FOLD_COUN
             head=SEPARATE_MLP_HEAD_KIND, backbone=backbone, seed=seed, hidden_widths=spec.widths,
             dropout=spec.dropout, lr=2e-4, batch_size=spec.batch_size, patience=12, val_fraction=.2,
             epochs=epochs or 100, epochs_x=epochs, epochs_y=epochs,
+            shared_trunk=spec.shared_trunk, gap_loss_weight=spec.gap_loss_weight,
         )
 
     def metrics(predictions):
         mae = train.axis_mae(predictions, targets)
-        x, y = denormalize(predictions).T
-        tx, ty = denormalize(targets).T
+        signed_predictions, signed_targets = denormalize(predictions), denormalize(targets)
+        x, y = signed_predictions.T
+        tx, ty = signed_targets.T
         return {
             "oof_mae_x": mae["x"], "oof_mae_y": mae["y"], "oof_mae_mean": (mae["x"] + mae["y"]) / 2,
             "spearman_x": reg.spearman_rank_correlation(x, tx), "spearman_y": reg.spearman_rank_correlation(y, ty),
             "kendall_x": reg.kendall_tau_b(x, tx), "kendall_y": reg.kendall_tau_b(y, ty),
+            **xy_diagnostics(signed_predictions, signed_targets),
         }
 
     return run_grid("xy", XY_CONFIGS, configs, partitions, torch.device(device), mps_workers,

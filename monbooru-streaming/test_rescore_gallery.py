@@ -142,16 +142,17 @@ class MockScorer(BaseHTTPRequestHandler):
         items = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.batches.append(items)
         results = []
+        revision = self.server.health["revision"]
         for item in items:
             digest = item["sha256"]
-            result = {"revision": HEAD, "sha256": digest, "file": item.get("file")}
+            result = {"revision": revision, "sha256": digest, "file": item.get("file")}
             if digest in self.server.misses and "file" not in item:
                 result["cache_miss"] = True
             else:
                 result.update(import_score=.8, import_threshold=.5, import_band=None)
                 result.update(self.server.scores.get(digest, {}))
             results.append(result)
-        answer = {"revision": HEAD, "results": results}
+        answer = {"revision": revision, "results": results}
         if self.server.on_batch:
             self.server.on_batch(answer)
         self.respond(answer)
@@ -458,6 +459,19 @@ device = "cpu"
         output = self.invoke("--db", path)
         self.assertIn("changed 1", output)
         self.assertEqual(self.sql(path, "SELECT image_id FROM image_recommendations ORDER BY image_id"), [(1,), (3,)])
+
+    def test_hot_reload_between_batches_stops_then_resumes_under_new_revision(self):
+        path = self.gallery(4)
+        new_head = "b" * 64
+        self.server.health["hot_reload"] = True
+        self.server.on_batch = lambda _: self.server.health.update(revision=new_head)
+        self.assertIn("revision changed", self.invoke("--db", path, status=1))
+        query = "SELECT revision, count(*) FROM image_recommendations GROUP BY revision"
+        self.assertEqual(self.sql(path, query), [(REVISION, 3)])
+        self.server.on_batch = None
+        self.invoke("--db", path, "--resume")
+        revision = hashlib.sha256(f"http:score-v1:cpu:{new_head}".encode()).hexdigest()
+        self.assertEqual(self.sql(path, query), [(revision, 4)])
 
     def test_write_failure_rolls_back_only_current_batch(self):
         path = self.gallery(6)

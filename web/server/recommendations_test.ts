@@ -2,11 +2,43 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { digest, HttpError, Router } from "./http.ts";
-import { Inference } from "./inference.ts";
+import { Inference, type ModelInfo } from "./inference.ts";
 import { type ImageRow, Monbooru } from "./monbooru.ts";
 import { Predictions } from "./predict.ts";
 import { Recommendations } from "./recommendations.ts";
 import { DEFAULT_SOURCE, ImportReviews } from "./storage.ts";
+
+Deno.test("Arena's Elo threshold follows active import model reloads and rejects invalid scales", async () => {
+  const dir = await Deno.makeTempDir();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  try {
+    const source = () => new Monbooru(DEFAULT_SOURCE, ["default"]);
+    const worker = new Inference(dir, []);
+    const recommendations = new Recommendations(source, new Predictions(worker, source, source), reviews, "", "", false);
+    assert.equal(recommendations.getThresholdElo(), undefined);
+    const regression: ModelInfo = {
+      revision: "reg1", encoder_name: "test", image_size: 384, fusion: true, backbone: "test",
+      axes: { x: "X", y: "Y" }, oof_available: false, threshold: -2.5, uncertainty: null,
+      import_mode: "regression", elo_scale: { center: 1600, std: 120, sigma_span: 4 },
+    };
+    let active: ModelInfo | null = regression;
+    worker.cachedInfo = () => ({ xy: null, import: active });
+    assert.equal(recommendations.getThresholdElo(), 1480);
+    active = { ...regression, revision: "reg2", threshold: 2, elo_scale: { center: 1500, std: 100 } };
+    assert.equal(recommendations.getThresholdElo(), 1560);
+    active = { ...regression, threshold: null };
+    assert.equal(recommendations.getThresholdElo(), 1600);
+    for (const change of [
+      { import_mode: "classification" as const, threshold: 0.5 }, { elo_scale: null }, { threshold: NaN },
+      { elo_scale: { center: 1500, std: 0 } }, { elo_scale: { center: 1500, std: 100, sigma_span: -1 } },
+    ]) {
+      active = { ...regression, ...change };
+      assert.equal(recommendations.getThresholdElo(), undefined);
+    }
+    active = null;
+    assert.equal(recommendations.getThresholdElo(), undefined);
+  } finally { reviews.close(); await Deno.remove(dir, { recursive: true }); }
+});
 
 Deno.test("review feed keeps tagged examples separate and paginates both tagged galleries independently", async () => {
   const dir = await Deno.makeTempDir();
@@ -352,7 +384,8 @@ Deno.test("closing a removed streaming card requires its approved copy in defaul
     assert.equal(options?.method, undefined);
     return Promise.reject(new HttpError(404, "Файл не найден."));
   };
-  source.search = (gallery, query) => {
+  source.search = (gallery, query, _options, _allowMissing, _signal, bypassSfw) => {
+    assert.equal(bypassSfw, true);
     assert.equal(gallery, "default");
     assert.equal(query, `md5:${md5}`);
     return Promise.resolve({ results: [{ ...copy, gallery }], total: 1 });
@@ -561,14 +594,16 @@ Deno.test("filtered feed keeps unscored candidates, honors saved buckets and reu
     worker.info = () => Promise.resolve({ xy: null, import: {
       ...classifier!, import_mode: "regression", import_calibrated: false, threshold: null,
     } });
-    worker.predictImport = () => Promise.resolve({ values: { [row("2").md5]: -2.5 }, problem: null });
+    worker.predictImport = () => Promise.resolve({
+      values: { [row("2").md5]: -2.5 }, std: { [row("2").md5]: 0.7 }, problem: null,
+    });
     const stream = await router.respond(new Request(
       "http://localhost/api/import-review/recommendations?id=2&details=1&stream=1",
     ));
     const frames = (await stream.text()).trim().split("\n").map(line => JSON.parse(line));
     assert.deepEqual(frames, [
       { 2: { category: "recommended" } },
-      { 2: { mode: "regression", category: "rejected", score: -2.5, threshold: 0 } },
+      { 2: { mode: "regression", category: "rejected", score: -2.5, std: 0.7, threshold: 0 } },
     ]);
     worker.info = () => Promise.resolve({ xy: null, import: {
       ...classifier!, import_mode: "regression", import_calibrated: false, threshold: -1.5,
@@ -585,14 +620,14 @@ Deno.test("outliers use the active checkpoint's immutable report and its own thr
   const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
   try {
     const source = new Monbooru(DEFAULT_SOURCE, ["streaming", "default"]);
-    const report = `gallery,image_id,md5,label,import_score,threshold,uncertain_low,uncertain_high\n` +
-      `streaming,1,${"a".repeat(32)},1,0.55,0.6,0.3,0.7\n`;
+    const report = `gallery,image_id,md5,label,import_score,threshold,uncertain_low,uncertain_high,rating\n` +
+      `streaming,1,${"a".repeat(32)},1,0.55,0.6,0.3,0.7,explicit\n`;
     const sha256 = digest(report, "sha256");
     const reportDir = join(dir, ".import-reports");
     await Deno.mkdir(reportDir);
     await Deno.writeTextFile(join(reportDir, `${sha256}.csv`), report);
     const alias = join(dir, "validation.csv");
-    await Deno.writeTextFile(alias, report.replace("0.6", "0.5"));
+    await Deno.writeTextFile(alias, report.replace("0.6", "0.5").replace("explicit", "general"));
     const worker = new Inference(dir, []);
     worker.info = () => Promise.resolve({
       xy: null,
@@ -604,7 +639,13 @@ Deno.test("outliers use the active checkpoint's immutable report and its own thr
     });
     const predictions = new Predictions(worker, () => source, () => source);
     const router = new Router();
-    new Recommendations(() => source, predictions, reviews, alias, join(dir, "import.pt"), false).register(router);
+    let sfw = true;
+    await Deno.writeTextFile(join(dir, "import.pt"), "");
+    new Recommendations(() => source, predictions, reviews, alias, join(dir, "import.pt"), false, () => sfw).register(router);
+    await assert.rejects(router.respond(new Request(
+      `http://localhost/api/import-outliers/image/1/${"a".repeat(32)}?gallery=streaming`,
+    )), { status: 403 });
+    sfw = false;
     const route = () => router.respond(new Request("http://localhost/api/import-outliers"));
     const result = await (await route()).json();
     assert.equal(result.mode, "classification");
@@ -1032,4 +1073,277 @@ Deno.test("import-outliers decide() verifies default copy and performs guarded D
     reviews.close();
     Deno.removeSync(dir, { recursive: true });
   }
+});
+
+Deno.test("global SFW filters review cards, recommendation buckets, report errors and cached previews", async () => {
+  const dir = await Deno.makeTempDir();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  try {
+    let sfw = false;
+    const source = new Monbooru({ ...DEFAULT_SOURCE, token: "test" }, ["streaming", "default"]);
+    const worker = new Inference(dir, []);
+    worker.info = () => Promise.resolve({ xy: null, import: null });
+    const report = join(dir, "report.csv");
+    const rows = ["general", "explicit", ""].map((rating, i) => ({
+      id: String(i + 1), md5: String(i + 1).repeat(32), sha256: String(i + 1).repeat(64),
+      gallery: "streaming", is_inbox: true, tags: [{ category: "rating", name: rating }],
+    }));
+    Deno.writeTextFileSync(report, "gallery,image_id,md5,label,import_score,train_import_score,oof_fold,rating\n" +
+      rows.map(({ id, md5, tags }) => `streaming,${id},${md5},0,0.9,0.8,1,${tags[0].name}\n`).join(""));
+    source.search = (_gallery, query) => {
+      if (query.includes("meta:import OR meta:no_import")) return Promise.resolve({ results: [], total: 0 });
+      assert.match(query, /rating:general/);
+      assert.doesNotMatch(query, /rating:explicit/);
+      const results = query.includes("recommended:") && !query.includes("recommended:true") ? [] : rows.toReversed();
+      return Promise.resolve({ results, total: results.length });
+    };
+    source.open = path => Promise.resolve(Response.json(rows[Number(path.split("/")[1]) - 1]));
+    const bytes = new Uint8Array([1, 2, 3]);
+    source.file = () => Promise.resolve({ bytes, mime: "image/jpeg" });
+    source.original = (_md5, _gallery, id) => Promise.resolve({ bytes, mime: "image/jpeg", page: "", row: rows[Number(id) - 1] });
+    worker.preview = () => Promise.resolve(bytes);
+    const router = new Router();
+    new Recommendations(() => source, new Predictions(worker, () => source, () => source), reviews,
+      report, join(dir, "import.pt"), false, () => sfw).register(router);
+    const get = (path: string) => router.respond(new Request("http://localhost/api/import-" + path));
+    const data = async (path: string) => (await get(path)).json();
+    assert.equal((await data("outliers")).sources.final.errors.length, 3);
+    const asset = (page: string, kind: string, i: number) =>
+      get(`${page}/${kind}/${rows[i].id}/${rows[i].md5}?gallery=streaming`);
+    assert.equal((await asset("outliers", "image", 1)).status, 200);
+    sfw = true;
+    for (const rating of ["explicit", "all"]) {
+      const feed = await data("review?rating=" + rating);
+      assert.deepEqual(feed.cards.map((row: { image_id: string }) => row.image_id), ["1"]);
+      assert.deepEqual(await data("review/recommendations?id=1&id=2&id=3&rating=" + rating), { "1": "recommended" });
+    }
+    const result = await data("outliers");
+    assert.equal(result.total, 1);
+    for (const name of ["oof", "final"]) {
+      assert.equal(result.sources[name].scored, 1);
+      assert.deepEqual(result.sources[name].errors.map((row: { image_id: string }) => row.image_id), ["1"]);
+    }
+    rows[1].tags[0].name = "general"; // The stored report still disallows this file.
+    const denied = { status: 403, message: "Изображение скрыто глобальным режимом SFW." };
+    for (const page of ["review", "outliers"]) {
+      for (const kind of ["image", "thumbnail"]) {
+        await assert.rejects(asset(page, kind, 1), denied);
+        await assert.rejects(asset(page, kind, 2), denied);
+        assert.equal((await asset(page, kind, 0)).status, 200);
+        rows[0].tags[0].name = "sensitive";
+        await assert.rejects(asset(page, kind, 0), denied);
+        rows[0].tags[0].name = "general";
+      }
+    }
+    sfw = false;
+    assert.equal((await data("outliers")).total, 3);
+    worker.preview = () => {
+      sfw = true;
+      return Promise.resolve(bytes);
+    };
+    await assert.rejects(asset("review", "image", 2), denied);
+    sfw = false;
+    source.file = () => {
+      sfw = true;
+      return Promise.resolve({ bytes, mime: "image/jpeg" });
+    };
+    await assert.rejects(asset("review", "thumbnail", 1), denied);
+  } finally { reviews.close(); await Deno.remove(dir, { recursive: true }); }
+});
+
+Deno.test("SFW never hides a default copy from transfer and shared-path deletion checks", async () => {
+  const dir = await Deno.makeTempDir();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  try {
+    const source = new Monbooru({ ...DEFAULT_SOURCE, token: "test" }, ["streaming", "default"], undefined, true);
+    const md5 = "1".repeat(32), sha256 = "a".repeat(64);
+    const file = { id: 1, md5, sha256, canonical_path: "/shared/image.jpg" };
+    source.open = (path, gallery, params) => {
+      if (path === "images/1") return Promise.resolve(Response.json({ ...file, rating: "general" }));
+      assert.equal(path, "images/search");
+      assert.equal(gallery, "default");
+      assert.equal(params?.q, `hash:${sha256}`);
+      return Promise.resolve(Response.json({ results: [{ ...file, id: 2, rating: "explicit" }] }));
+    };
+    const worker = new Inference(dir, []);
+    const router = new Router();
+    new Recommendations(() => source, new Predictions(worker, () => source, () => source), reviews,
+      join(dir, "report.csv"), join(dir, "import.pt"), false, () => true).register(router);
+    const state = await router.respond(new Request(`http://localhost/api/import-outliers/decision/1/${md5}?gallery=streaming`));
+    assert.equal((await state.json()).default_exists, true);
+    await assert.rejects(router.respond(new Request(`http://localhost/api/import-review/delete/1/${md5}`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ gallery: "streaming", sha256 }),
+    })), { status: 409, message: /обеими галереями/ });
+  } finally { reviews.close(); await Deno.remove(dir, { recursive: true }); }
+});
+
+Deno.test("legacy cleanup verifies an approved non-general default copy with SFW enabled", async () => {
+  const dir = await Deno.makeTempDir();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  const source = new Monbooru({ ...DEFAULT_SOURCE, token: "test" }, ["streaming", "default"], undefined, true);
+  const bytes = new Uint8Array([3, 4, 5]);
+  const md5 = digest(bytes), sha256 = digest(bytes, "sha256");
+  const tags = ["import", "streaming"].map(name => ({ category: "meta", name }));
+  const original = { id: "1", md5, sha256, rating: "explicit", tags, canonical_path: "/streaming/1.png" };
+  const copy = { ...original, id: "9", canonical_path: "/default/9.png" };
+  let verified = false, deleted = false;
+  source.open = (endpoint, gallery, params, options) => {
+    if (endpoint === "openapi.json") return Promise.resolve(Response.json({ paths: {} }));
+    if (endpoint === "images/1") {
+      if (deleted) return Promise.reject(new HttpError(404, "not found"));
+      return Promise.resolve(Response.json(original));
+    }
+    if (endpoint === "images/1/guarded") {
+      assert.equal(gallery, "streaming");
+      assert.equal(options?.method, "DELETE");
+      assert.equal(JSON.parse(String(options.body)).sha256, sha256);
+      assert(verified);
+      deleted = true;
+      return Promise.resolve(new Response(null, { status: 204 }));
+    }
+    assert.equal(gallery, "default");
+    if (endpoint === "images/search") {
+      assert.doesNotMatch(String(params?.q), /rating:general/);
+      return Promise.resolve(Response.json({ results: [copy] }));
+    }
+    if (endpoint === "images/9") return Promise.resolve(Response.json(copy));
+    assert.equal(endpoint, "images/9/file");
+    verified = true;
+    return Promise.resolve(new Response(bytes, { headers: { "content-type": "image/png" } }));
+  };
+  const worker = new Inference(dir, []);
+  worker.info = () => Promise.resolve({ xy: null, import: null });
+  const predictions = new Predictions(worker, () => source, () => source);
+  const app = new Recommendations(() => source, predictions, reviews,
+    join(dir, "report.csv"), join(dir, "import.pt"), false, () => true);
+  const router = new Router();
+  app.register(router);
+  try {
+    const url = "http://localhost/api/import-outliers";
+    const response = await router.respond(new Request(url + "/decision/1/" + md5, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ gallery: "streaming", decision: "import" }),
+    }));
+    assert.equal(response.status, 200);
+    assert(deleted);
+    await assert.rejects(router.respond(new Request(url + "/image/9/" + md5 + "?gallery=default")), { status: 403 });
+  } finally {
+    await app.close();
+    reviews.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("explanations check the target and enrich only visible neighbors", async () => {
+  const dir = await Deno.makeTempDir();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  try {
+    let sfw = true;
+    const source = new Monbooru({ ...DEFAULT_SOURCE, token: "test" }, ["streaming", "default"]);
+    const rows = ["general", "general", "general", "explicit", null].map((rating, i) => ({
+      id: i + 1, gallery: i === 1 ? "default" : "streaming", md5: String(i + 1).repeat(32), rating,
+      tags: i === 2 ? [{ category: "meta", name: "no_import" }]
+        : [{ category: "style", name: "1" }, { category: "quality", name: "2" }],
+    }));
+    source.matches = (hashes, _field, query) => {
+      if (sfw) assert.match(query!, /rating:general/);
+      return Promise.resolve(rows.filter(row => hashes.includes(row.md5)));
+    };
+    const worker = new Inference(dir, []);
+    const model = {
+      revision: "reg", encoder_name: "test", image_size: 384, fusion: true, backbone: "fusion-v03",
+      axes: { x: "X", y: "Y" }, oof_available: false, threshold: 0, uncertainty: null,
+    };
+    worker.info = () => Promise.resolve({ xy: model, import: { ...model, import_mode: "regression" } });
+    worker.neighbors = md5 => {
+      assert.equal(md5, rows[0].md5);
+      return Promise.resolve({ available: true, results: rows.map(row => ({ md5: row.md5, similarity: 0.85 })) });
+    };
+    worker.predictXY = () => Promise.resolve({ values: { [rows[2].md5]: { x: 4, y: 5 } }, problem: null });
+    worker.predictImport = inputs => {
+      if (sfw) assert.deepEqual(inputs.map(i => i.md5), rows.slice(0, 3).map(row => row.md5));
+      sfw = true;
+      return Promise.resolve({
+        values: { [rows[0].md5]: 0, [rows[1].md5]: 3 }, std: { [rows[0].md5]: 0.8 }, problem: null,
+      });
+    };
+    const router = new Router();
+    new Recommendations(() => source, new Predictions(worker, () => source, () => source),
+      reviews, join(dir, "report.csv"), join(dir, "import.pt"), false, () => sfw).register(router);
+    const get = (index: number, id = rows[index].id) => router.respond(new Request(
+      `http://localhost/api/explain/${rows[index].md5}?gallery=streaming&image_id=${id}`,
+    ));
+    for (const index of [3, 4]) await assert.rejects(get(index), { status: 403 });
+    await assert.rejects(get(0, 5), { status: 403 });
+    const data = await (await get(0)).json();
+    assert.equal(data.import_score, 0);
+    assert.equal(data.import_std, 0.8);
+    assert.equal(data.neighbors.length, 2);
+    assert.equal(data.default_neighbors[0].md5, rows[1].md5);
+    assert.equal(data.default_neighbors[0].import_score, 3);
+    assert.equal(data.default_neighbors[0].x, 1);
+    assert.equal(data.rejected_neighbors[0].md5, rows[2].md5);
+    assert.equal(data.rejected_neighbors[0].y, 5);
+    sfw = false;
+    await assert.rejects(get(0), { status: 403 });
+  } finally { reviews.close(); await Deno.remove(dir, { recursive: true }); }
+});
+
+Deno.test("step 5 cleanup requires manual intervention and cannot be requeued", async () => {
+  const dir = await Deno.makeTempDir();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  try {
+    const source = new Monbooru({ ...DEFAULT_SOURCE, token: "test" }, ["streaming"]);
+    const id = crypto.randomUUID();
+    reviews.enqueue({ id, source: source.url, image_id: "1", md5: "a".repeat(32),
+      decision: "import", expected: {}, report: null });
+    reviews.claim(source.url, "previous");
+    reviews.advanceOperation(id, "previous", 5);
+    reviews.finishOperation(id, "previous", "changed files");
+    const router = new Router();
+    const predictions = new Predictions(new Inference(dir, []), () => source, () => source);
+    new Recommendations(() => source, predictions, reviews, "", "", false).register(router);
+    const path = "http://localhost/api/import-review/operations";
+    const [operation] = await (await router.respond(new Request(path))).json();
+    assert.equal(operation.retryable, false);
+    await assert.rejects(router.respond(new Request(`${path}/${id}/retry`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: "{}",
+    })), { status: 409 });
+    assert.equal(reviews.operations(source.url)[0].status, "failed");
+  } finally { reviews.close(); await Deno.remove(dir, { recursive: true }); }
+});
+
+Deno.test("a successful journal write supersedes a temporary report override", async () => {
+  const dir = await Deno.makeTempDir();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  try {
+    const source = new Monbooru({ ...DEFAULT_SOURCE, token: "test" }, ["default"]);
+    const md5 = "1".repeat(32), path = join(dir, "report.csv");
+    await Deno.writeTextFile(path, "gallery,image_id,md5,label,import_score\ndefault,1," + md5 + ",1,0.8\n");
+    let label = "no_import";
+    source.open = () => Promise.resolve(Response.json({ id: 1, md5, tags: [{ category: "meta", name: label }] }));
+    const worker = new Inference(dir, []);
+    worker.info = () => Promise.resolve({ xy: null, import: null });
+    const predictions = new Predictions(worker, () => source, () => source);
+    const router = new Router();
+    new Recommendations(() => source, predictions, reviews, path, join(dir, "import.pt"), false).register(router);
+    const decide = async (decision: string) => (await router.respond(new Request(
+      `http://localhost/api/import-outliers/decision/1/${md5}`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ gallery: "default", decision }),
+      },
+    ))).json();
+    const write = reviews.review, log = console.error;
+    try {
+      reviews.review = () => { throw new Error("journal offline"); };
+      console.error = (label, error) => {
+        assert.equal(label, "Журнал разбора");
+        assert.equal(error.message, "journal offline");
+      };
+      assert.ok((await decide("reject")).warning);
+    } finally { reviews.review = write; console.error = log; }
+    const report = await (await router.respond(new Request("http://localhost/api/import-outliers"))).json();
+    assert.equal(report.sources.final.errors[0].label, 0);
+    label = "import";
+    assert.deepEqual((await decide("import")).report.sources.final.errors, []);
+  } finally { reviews.close(); await Deno.remove(dir, { recursive: true }); }
 });

@@ -2,11 +2,13 @@ import csv
 import fcntl
 import json
 import math
+import random
 import sys
 import unittest
 from contextlib import redirect_stdout
 from dataclasses import replace
 from io import StringIO
+from itertools import combinations, product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from timeit import repeat
@@ -63,6 +65,7 @@ from arena_data import (
     write_arena_meta,
 )
 from import_model import RATINGS, ImportImage, build_image_rating, import_features, validation_metrics
+from similar import close_phash_pairs, embedding_pair_page
 
 
 def item(i, elo=ELO_CENTER):
@@ -318,7 +321,7 @@ class ArenaStorageTest(unittest.TestCase):
     def test_match_validation_and_hash_normalization(self):
         path = Path(self.enterContext(TemporaryDirectory())) / ARENA_MATCHES_FILENAME
         a, b = item(10), item(11)
-        vote = match(1, a, b)
+        vote = replace(match(1, a, b), mode="challenger")
         write_arena_matches(path, [replace(vote, left_md5=a.md5.upper(), right_md5=b.md5.upper())])
         self.assertEqual(read_arena_matches(path), [vote])
         for field, value in (
@@ -350,6 +353,101 @@ class ArenaStorageTest(unittest.TestCase):
             path.write_text(",".join(ITEM_FIELDS) + "\ninvalid\n")
             with self.assertRaisesRegex(ValueError, "строка 2"):
                 read_arena_items(path)
+
+
+class SimilarityTest(unittest.TestCase):
+    def test_phash_index_matches_all_pairs_and_components(self):
+        rng = random.Random(20261227)
+        hashes = [rng.getrandbits(64) for _ in range(512)]
+        # Cover every distribution of up to nine flips, including the cases
+        # where only one of the four probes can succeed, and the first misses.
+        for counts in product(range(11), repeat=4):
+            if sum(counts) <= 10:
+                base = rng.getrandbits(64)
+                mask = sum(1 << (16 * part + bit) for part, count in enumerate(counts)
+                           for bit in rng.sample(range(16), count))
+                hashes.extend((base, base ^ mask))
+        for _ in range(12):
+            base = rng.getrandbits(64)
+            hashes.extend(base ^ sum(1 << bit for bit in rng.sample(range(64), distance))
+                          for distance in range(10))
+        hashes.extend((0, 0, 1 << 63, 2**64 - 1))
+        rng.shuffle(hashes)
+        items = [replace(item(i + 1), phash=f"{h:016x}") for i, h in enumerate(hashes)]
+        pairs = [(bits, i, j) for (i, a), (j, b) in combinations(enumerate(hashes), 2)
+                 if (bits := (a ^ b).bit_count()) <= 10]
+        for limit in (0, 3, 6, 7, 8, 9, 10):
+            with self.subTest(max_bits=limit):
+                expected = [pair for pair in pairs if pair[0] <= limit]
+                self.assertEqual(list(close_phash_pairs(zip(hashes, range(len(hashes))), limit)), expected)
+                # Build a reference graph over individual items, including duplicates.
+                edges = [[] for _ in items]
+                for _, i, j in expected:
+                    edges[i].append(j)
+                    edges[j].append(i)
+                for seeds in (range(0, len(items), 7), range(len(items))):
+                    seen = set()
+                    groups = []
+                    for seed in seeds:
+                        if seed in seen:
+                            continue
+                        group = [seed]
+                        seen.add(seed)
+                        for i in group:
+                            for j in edges[i]:
+                                if j not in seen:
+                                    group.append(j)
+                                    seen.add(j)
+                        if len(group) > 1:
+                            groups.append(sorted(group))
+                    self.assertEqual(sorted(active_phash_groups(items, seeds, limit)), sorted(groups))
+
+    def test_tiled_cosine_matches_full_matrix_and_all_pages(self):
+        rng = random.Random(42)
+        # Unit vectors with exactly representable dot products and frequent ties.
+        vectors = torch.tensor([[rng.choice((-.5, .5)) for _ in range(4)] for _ in range(41)])
+        similarity = vectors @ vectors.T
+        for axis in (None, "x", "y", "both"):
+            rows = [dict(id=i, x=i % 5, y=i % 3) if axis else SimpleNamespace(id=i, label=i % 2)
+                    for i in range(len(vectors))]
+            items = list(zip(rows, vectors))
+            pairs = []
+            for i, left in enumerate(rows):
+                for j, right in enumerate(rows):
+                    score = float(similarity[i, j])
+                    if score < 0 or (axis and i >= j):
+                        continue
+                    if axis is None and (left.label != 1 or right.label != 0):
+                        continue
+                    gap = None
+                    if axis:
+                        keys = ("x", "y") if axis == "both" else (axis,)
+                        gap = math.sqrt(sum((left[key] - right[key]) ** 2 for key in keys))
+                        if gap < 2:
+                            continue
+                    pairs.append((score, gap, left, right))
+            pairs.sort(key=lambda pair: (pair[1] or 0, pair[0]), reverse=True)
+            size = 23
+            pages = math.ceil(len(pairs) / size)
+            with patch("similar._TILE_ROWS", 5), patch("similar._TILE_COLUMNS", 8):
+                for page in range(1, pages + 2):
+                    with self.subTest(axis=axis, page=page):
+                        result = embedding_pair_page(items, 0, page, size, axis=axis, min_gap=2)
+                        current = min(page, pages)
+                        visible = pairs[(current - 1) * size:current * size]
+                        self.assertEqual(result, (len(items), len(pairs), current, pages, visible))
+
+    def test_cosine_ties_across_full_size_tiles(self):
+        positive, negative = torch.tensor([1., 0.]), torch.tensor([-1., 0.])
+        items = [(SimpleNamespace(id=i, label=1), positive) for i in range(257)]
+        hits = (0, 4095, 4096, 4098)
+        items.extend((SimpleNamespace(id=j, label=0), positive if j in hits else negative) for j in range(4099))
+        expected = list(product(range(257), hits))
+        for page in (1, 2, 999):
+            covered, total, current, pages, visible = embedding_pair_page(items, 1, page, 7)
+            self.assertEqual((covered, total, pages), (len(items), len(expected), math.ceil(len(expected) / 7)))
+            self.assertEqual(current, min(page, pages))
+            self.assertEqual([(a.id, b.id) for _, _, a, b in visible], expected[(current - 1) * 7:current * 7])
 
 
 class ArenaRatingsTest(unittest.TestCase):
@@ -401,7 +499,8 @@ class ArenaRatingsTest(unittest.TestCase):
         with patch("arena_data.np.bitwise_count", wraps=arena_data.np.bitwise_count) as scan:
             self.assertEqual(active_phash_groups(items, [4999, 0]), [list(range(5000))])
         scan.assert_called_once()
-        self.assertEqual(scan.call_args.args[0].size, 25001)
+        # Only the seed and three low chunks (3fff, 5fff, 6fff) reach verification.
+        self.assertEqual(scan.call_args.args[0].size, 4)
         timings = repeat(lambda: active_phash_groups(items, [4999]), number=1, repeat=3)
         self.assertLess(min(timings), 0.1)
 

@@ -1,7 +1,7 @@
 import type { Axes, Axis, ImageKey, ImageSize, Point, Rating, RatingCount, ReviewAxis, SimilarData, SimilarDistance, SimilarPair, SimilarRating, SimilarRecommendation, SimilarRecommendationData } from "./contracts.js";
 import { get, errorMessage } from "./dom.js";
-import { json } from "./api.js";
-import { guardDraft, setActionLabel } from "./ui.js";
+import { HttpError, json, request } from "./api.js";
+import { guardDraft, onSfwChange, setActionLabel } from "./ui.js";
 
 const format = new Intl.NumberFormat("ru", { maximumFractionDigits: 2 });
 const percent = new Intl.NumberFormat("ru", { style: "percent", maximumFractionDigits: 2 });
@@ -15,6 +15,12 @@ const pagination = get("similar-pagination");
 const previous = get("similar-prev", "button");
 const next = get("similar-next", "button");
 const undo = get("similar-undo", "button");
+const skipConflict = document.createElement("button");
+skipConflict.type = "button";
+skipConflict.textContent = "Пропустить конфликт";
+skipConflict.hidden = true;
+undo.after(skipConflict);
+let conflict: UndoOperation | undefined;
 const mode = get("similar-mode", "select");
 const metric = get("similar-metric", "select");
 const hint = get("similar-hint");
@@ -25,6 +31,8 @@ const drafts = new Map<string, { x: string; y: string; previous: Point }>();
 const imageKey = (entry: ImageKey) => `${entry.image_id}/${entry.md5}`;
 const ratingName = (entry: Pick<Rating, "image_id" | "name">) => entry.name ?? `monbooru #${entry.image_id}`;
 let writing = false;
+let reloadAfterWrite = false;
+let loadRequest: { controller: AbortController; requested: URLSearchParams } | null = null;
 const discard = guardDraft(() => drafts.size > 0 || writing);
 let applied = new URLSearchParams();
 let page = 1;
@@ -61,7 +69,12 @@ interface RatingForm {
   score: HTMLElement;
 }
 
-interface PairCard {
+interface RemovalInfo {
+  affected_count?: number;
+  affected_revision?: string;
+}
+
+interface PairCard extends RemovalInfo {
   row: HTMLElement;
   axes: Axes;
   smaller: SimilarPair["smaller"];
@@ -242,7 +255,7 @@ function renderRecommendationPairs(pairs: SimilarRecommendationData["pairs"]) {
   }));
 }
 
-function renderPairs(pairs: SimilarPair[], axes: Axes) {
+function renderPairs(pairs: (SimilarPair & RemovalInfo)[], axes: Axes) {
   const template = get("similar-pair", "template");
   const figureTemplate = get("similar-figure", "template");
   cards = pairs.map(pair => {
@@ -250,6 +263,7 @@ function renderPairs(pairs: SimilarPair[], axes: Axes) {
     const images = row.querySelector(".similar-images")!;
     const card: PairCard = {
       row, axes, smaller: pair.smaller,
+      affected_count: pair.affected_count, affected_revision: pair.affected_revision,
       gap: row.querySelector<HTMLElement>("[data-gap]")!,
       message: row.querySelector<HTMLElement>("[role=status]")!,
       saveBoth: row.querySelector<HTMLButtonElement>(".similar-save-both")!,
@@ -344,7 +358,7 @@ function setBusy(busy: boolean) {
   mode.disabled = metric.disabled = busy;
   previous.disabled = busy || page <= 1;
   next.disabled = busy || page >= pages;
-  undo.disabled = busy;
+  undo.disabled = skipConflict.disabled = busy;
   for (const button of results.querySelectorAll<HTMLButtonElement>("[data-label-action]")) button.disabled = busy;
   for (const card of cards) updateCard(card);
   results.setAttribute("aria-busy", String(busy));
@@ -379,7 +393,8 @@ function readChanges({ form, inputs }: RatingForm): Partial<Point> | null {
   return changes;
 }
 
-async function changeRating<Result>(message: HTMLElement, path: string, body: object, progress: string) {
+async function changeRating<Result>(message: HTMLElement, path: string, body: object, progress: string,
+    onConflict?: () => void) {
   if (submit.disabled) return null;
   saved.textContent = "";
   message.dataset.error = "false";
@@ -391,10 +406,14 @@ async function changeRating<Result>(message: HTMLElement, path: string, body: ob
   } catch (error) {
     message.dataset.error = "true";
     message.textContent = errorMessage(error);
+    if (error instanceof HttpError && error.status === 409) onConflict?.();
     return null;
   } finally {
     writing = false;
-    setBusy(false);
+    if (reloadAfterWrite) {
+      reloadAfterWrite = false;
+      load(1, false, applied, true);
+    } else setBusy(false);
   }
 }
 
@@ -436,25 +455,29 @@ async function removeSmaller(card: PairCard, save: boolean) {
     kept.inputs.x.focus();
     return;
   }
-  const draftNotice = drafts.has(imageKey(smaller.entry)) ? " Её черновик будет сброшен." : "";
-  if (!window.confirm(`Убрать из датасета оценку изображения ${ratingName(smaller.entry)}?${draftNotice}`)) return;
+  const { affected_count, affected_revision } = card;
+  const count = affected_count ? ` Оценок к удалению — ${affected_count}.` : "";
+  if (!window.confirm(`Убрать из датасета оценку изображения ${ratingName(smaller.entry)}? Будут удалены все оценки и черновики с тем же MD5.${count}`)) return;
   const action = save ? "save-and-remove" : "remove-smaller";
   const progress = save ? "Сохраняю оценку и убираю меньшую…" : "Убираю оценку меньшего изображения…";
   const result = await changeRating<UndoOperation>(card.message, `/api/similar/${action}`,
-    { entries: card.images.map(item => ratingEntry(item, save && item === kept)), smaller: card.smaller, ...changes }, progress);
+    { entries: card.images.map(item => ratingEntry(item, save && item === kept)), smaller: card.smaller,
+      affected_count, affected_revision, ...changes }, progress);
   if (!result) return;
   result.removed.name = ratingName(smaller.entry);
   if (result.kept) result.kept.name = ratingName(kept.entry);
-  drafts.delete(imageKey(smaller.entry));
+  const removed = [result.removed, ...result.aliases ?? []];
+  for (const entry of removed) drafts.delete(imageKey(entry));
   if (save) drafts.delete(imageKey(kept.entry));
-  const removed = { ...result.removed, removed: true };
-  applyRatings(...(save ? [removed, { ...ratingEntry(kept), ...changes }] : [removed]));
+  applyRatings(...removed.map(entry => ({ ...entry, removed: true })),
+    ...(save ? [{ ...ratingEntry(kept), ...changes }] : []));
   removedRatings.push(result);
   if (removedRatings.length > 50) removedRatings.shift();
   renderUndo();
-  await updateAfterEdit(save
-    ? `Оценка ${ratingName(smaller.entry)} убрана, оценка ${ratingName(kept.entry)} сохранена.`
-    : `Оценка ${ratingName(smaller.entry)} убрана из датасета.`);
+  const notice = removed.length > 1
+    ? `${ratingName(smaller.entry)} · удалено оценок с одинаковым MD5 — ${removed.length}.`
+    : `Оценка ${ratingName(smaller.entry)} убрана из датасета.`;
+  await updateAfterEdit(save ? `${notice} Оценка ${ratingName(kept.entry)} сохранена.` : notice);
 }
 
 function readUndo(): UndoOperation[] {
@@ -474,7 +497,9 @@ function renderUndo() {
     // The undo queue remains available in the open page.
   }
   const last = removedRatings.at(-1);
+  if (last !== conflict) conflict = undefined;
   undo.hidden = !last || applied.get("mode") === "recommender";
+  skipConflict.hidden = undo.hidden || !conflict;
   if (last) setActionLabel(undo, last.kept ? `Отменить обе правки для ${ratingName(last.removed)} и ${ratingName(last.kept)}`
     : `Вернуть оценку ${ratingName(last.removed)}`);
 }
@@ -483,20 +508,32 @@ async function updateAfterEdit(message: string) {
   const scroller = document.scrollingElement;
   const scrollTop = scroller?.scrollTop ?? 0;
   renderDraftCount();
-  await load(page);
+  if (!await load(page)) return;
   saved.dataset.error = "false";
   saved.textContent = message;
   if (scroller) scroller.scrollTop = scrollTop;
 }
 
+skipConflict.addEventListener("click", () => {
+  if (!conflict || removedRatings.at(-1) !== conflict || submit.disabled) return;
+  removedRatings.pop();
+  renderUndo();
+  saved.dataset.error = "false";
+  saved.textContent = "Конфликт пропущен. Текущие оценки не изменены.";
+});
+
 undo.addEventListener("click", async () => {
   const operation = removedRatings.at(-1);
   if (!operation) return;
   const result = await changeRating<RatingCount>(saved, "/api/rating-restore",
-    { ...operation.removed, aliases: operation.aliases ?? [], kept: operation.kept }, "Возвращаю оценку…");
+    { ...operation.removed, aliases: operation.aliases ?? [], kept: operation.kept }, "Возвращаю оценку…", () => {
+      conflict = operation;
+      renderUndo();
+      saved.append(" Можно пропустить эту отмену и перейти к предыдущей.");
+    });
   if (!result) return;
   removedRatings.pop();
-  const restored: UpdatedRating[] = [{ ...operation.removed, removed: false }];
+  const restored: UpdatedRating[] = [operation.removed, ...operation.aliases ?? []].map(entry => ({ ...entry, removed: false }));
   if (operation.kept) restored.push({ ...operation.kept, ...operation.kept.previous });
   applyRatings(...restored);
   renderUndo();
@@ -505,7 +542,9 @@ undo.addEventListener("click", async () => {
 });
 
 async function load(target: number, fromPagination = false, requested = applied, refresh = false) {
-  if (submit.disabled) return;
+  if (writing || loadRequest) return;
+  const controller = new AbortController();
+  loadRequest = { controller, requested };
   clearLabelConfirmation();
   setBusy(true);
   saved.textContent = "";
@@ -517,7 +556,9 @@ async function load(target: number, fromPagination = false, requested = applied,
   if (fromPagination) params.set("continuation", "1");
   if (refresh && params.get("mode") === "recommender") params.set("refresh", "1");
   try {
-    const data = await json<SimilarData | SimilarRecommendationData>(`/api/similar?${params}`);
+    const response = await request(`/api/similar?${params}`, { signal: controller.signal });
+    const data: SimilarData | SimilarRecommendationData = await response.json();
+    if (controller.signal.aborted) return;
     const method = data.metric ?? "phash";
     if (method !== (params.get("metric") ?? "phash")) {
       throw new Error("Запущенный сервер ещё не поддерживает этот метод сравнения.");
@@ -548,14 +589,19 @@ async function load(target: number, fromPagination = false, requested = applied,
       results.scrollIntoView({ block: "start" });
     }
   } catch (error) {
+    if (controller.signal.aborted) return;
     status.dataset.error = "true";
     status.textContent = results.childElementCount ? `${errorMessage(error)} Показаны результаты предыдущего поиска.` : errorMessage(error);
     mode.value = applied.get("mode") ?? "xy";
     metric.value = applied.get("metric") ?? "phash";
     updateFilters();
   } finally {
-    setBusy(false);
+    if (loadRequest?.controller === controller) {
+      loadRequest = null;
+      setBusy(false);
+    }
   }
+  return true;
 }
 
 function updateFilters() {
@@ -571,6 +617,21 @@ function updateFilters() {
 function search(refresh = true) {
   load(1, false, new URLSearchParams(Array.from(new FormData(filter), ([key, value]) => [key, String(value)])), refresh);
 }
+
+onSfwChange(() => {
+  const requested = loadRequest?.requested ?? applied;
+  loadRequest?.controller.abort();
+  loadRequest = null;
+  resetOriginals();
+  clearLabelConfirmation();
+  cards = [];
+  labelDisplays = [];
+  results.replaceChildren();
+  pagination.hidden = true;
+  page = pages = 1;
+  if (writing) reloadAfterWrite = true;
+  else load(1, false, requested, true);
+});
 
 filter.addEventListener("submit", event => {
   event.preventDefault();

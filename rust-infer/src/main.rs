@@ -9,7 +9,8 @@ mod vision;
 use anyhow::{Context, Result, bail, ensure};
 use candle_core::Device;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::{
     ffi::OsString,
     fmt,
@@ -20,8 +21,7 @@ use std::{
     sync::{Mutex, mpsc},
     thread,
 };
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use vision::EncoderDtype;
 
 #[cfg(target_os = "macos")]
 const O_NONBLOCK: i32 = 0x0004;
@@ -38,18 +38,20 @@ impl fmt::Display for ImageTooLarge {
 impl std::error::Error for ImageTooLarge {}
 
 const HELP: &str = "MonLearner inference engine
-Usage: monlearner-infer [--architecture 0.1|0.2|0.3|0.5|0.6] [--device cpu|metal] [--weights-dir DIR] --head HEAD.safetensors [--] IMAGE [IMAGE ...]
-       monlearner-infer [--architecture 0.1|0.2|0.3|0.5|0.6] [--device cpu|metal] [--weights-dir DIR] --head HEAD.safetensors --stream
-       monlearner-infer [--architecture 0.1|0.2|0.3|0.5|0.6] --model-info
+Usage: monlearner-infer [--architecture 0.1|0.2|0.3|0.5|0.6] [--device cpu|metal] [--dtype fp32|fp16] [--weights-dir DIR] --head HEAD.safetensors [--] IMAGE [IMAGE ...]
+       monlearner-infer [--architecture 0.1|0.2|0.3|0.5|0.6] [--device cpu|metal] [--dtype fp32|fp16] [--weights-dir DIR] --head HEAD.safetensors --stream
+       monlearner-infer [--architecture 0.1|0.2|0.3|0.5|0.6] [--device cpu|metal] [--dtype fp32|fp16] --model-info
        monlearner-infer --licenses
 
 Encoder weights (dinov3.safetensors + siglip2-*.safetensors) are loaded via mmap from
 --weights-dir, MONLEARNER_WEIGHTS_DIR, or auto-discovered in encoders/ or .monlearner/.
+Encoder projections default to fp32. Use --device metal --dtype fp16 for mixed precision.
 Metal requires a build with the metal feature.
 Set MONEMBEDDB_URL to share v0.3 embeddings with monembeddb.
 Pass --embedding-batch 1..4 before --http to set the encoder batch size.
 Pass --allowed-dir DIR (repeatable) before --http to restrict readable image roots.
 Heads exported with import weights also return import_score, import_score_mode and import_threshold.
+Regression heads also return import_std in score units.
 Use - for one image on stdin. Output is one JSON object per image.
 With --stream, send one JSON string containing a file path per line on stdin.
 Each line yields an unrounded prediction or an object with an error on stdout.
@@ -65,6 +67,8 @@ struct Prediction<'a> {
     y: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     import_score: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    import_std: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     import_score_mode: Option<head::ScoreMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -121,9 +125,9 @@ fn embedding(
         && cached.sha256.is_none_or(|sha| sha == digest.sha256)
     {
         if cached.sha256.is_none()
-            && let Ok(item) = embedding_store::WriteItem::new(digest.clone(), &cached.embedding)
+            && let Err(error) = store.write_metadata(std::slice::from_ref(digest))
         {
-            let _ = store.write(&[item]);
+            eprintln!("write monembeddb metadata: {error:#}");
         }
         return Ok((cached.embedding.to_device(device)?, sha));
     }
@@ -141,7 +145,7 @@ fn embedding(
 
 fn predict<'a>(
     model: &vision::Model,
-    import: Option<&vision::ImportHead>,
+    head: &vision::ScoringHead,
     store: Option<&embedding_store::Store>,
     expected: Option<[u8; 32]>,
     rating: Option<&str>,
@@ -149,6 +153,7 @@ fn predict<'a>(
     file: &'a str,
     device: &Device,
 ) -> Result<Prediction<'a>> {
+    let import = head.import.as_ref();
     let (embedding, digest) = embedding(
         model,
         store,
@@ -157,19 +162,16 @@ fn predict<'a>(
         path,
         device,
     )?;
-    let xy = model.normalized_scores(&embedding)?;
+    let xy = head.normalized_scores(&embedding)?;
     let scores = xy.squeeze(0)?.to_vec1::<f32>()?;
     ensure!(
         scores.iter().all(|value| value.is_finite()),
         "non-finite prediction"
     );
     let import_score = import
-        .map(|head| -> Result<f64> {
-            let score = f64::from(head.scores(&embedding, &xy, &[rating])?[0]);
-            ensure!(
-                head.score_mode.range().contains(&score),
-                "invalid import score"
-            );
+        .map(|head| -> Result<_> {
+            let score = head.scores(&embedding, &xy, &[rating])?[0];
+            ensure!(score.is_valid(head.score_mode), "invalid import score");
             Ok(score)
         })
         .transpose()?;
@@ -177,7 +179,8 @@ fn predict<'a>(
         file,
         x: f64::from(scores[0] * 20.0 - 10.0),
         y: f64::from(scores[1] * 20.0 - 10.0),
-        import_score,
+        import_score: import_score.map(|s| s.score),
+        import_std: import_score.and_then(|s| s.std),
         import_score_mode: import.map(|head| head.score_mode),
         import_threshold: import.map(|head| head.threshold),
         import_band: import.and_then(|head| head.band),
@@ -210,7 +213,7 @@ fn parse_digest(value: &str) -> Result<[u8; 32]> {
 fn parallel_stream(
     jobs: usize,
     model: &vision::Model,
-    import: &vision::ImportHead,
+    head: &vision::ScoringHead,
     store: Option<&embedding_store::Store>,
     device: &Device,
 ) -> Result<()> {
@@ -239,7 +242,7 @@ fn parallel_stream(
                         ensure!(request.file != "-", "stdin is reserved for stream requests");
                         predict(
                             model,
-                            Some(import),
+                            head,
                             store,
                             Some(parse_digest(&request.sha256)?),
                             request.rating.as_deref(),
@@ -278,6 +281,62 @@ fn parallel_stream(
     })
 }
 
+#[derive(Debug, Default)]
+struct EncoderOptions {
+    metal: bool,
+    dtype: EncoderDtype,
+    weights_dir: Option<PathBuf>,
+    model_info: bool,
+}
+
+impl EncoderOptions {
+    fn parse(mut args: &[OsString]) -> Result<(Self, &[OsString])> {
+        let mut options = Self::default();
+        loop {
+            match args {
+                [flag, device, rest @ ..] if flag == "--device" => {
+                    ensure!(
+                        device == "cpu" || device == "metal",
+                        "use --device cpu or metal"
+                    );
+                    options.metal = device == "metal";
+                    args = rest;
+                }
+                [flag, rest @ ..] if flag == "--dtype" => {
+                    options.dtype = match rest.first().and_then(|value| value.to_str()) {
+                        Some("fp32") => EncoderDtype::Fp32,
+                        Some("fp16") => EncoderDtype::Fp16,
+                        _ => bail!("use --dtype fp32 or fp16"),
+                    };
+                    args = &rest[1..];
+                }
+                [flag, dir, rest @ ..] if flag == "--weights-dir" => {
+                    options.weights_dir = Some(PathBuf::from(dir));
+                    args = rest;
+                }
+                [flag, rest @ ..] if flag == "--model-info" => {
+                    options.model_info = true;
+                    args = rest;
+                }
+                _ => break,
+            }
+        }
+        ensure!(
+            options.dtype != EncoderDtype::Fp16 || options.metal,
+            "--dtype fp16 requires --device metal. CPU inference supports only fp32"
+        );
+        ensure!(
+            !options.metal || cfg!(feature = "metal"),
+            "Metal requires a build with the metal feature"
+        );
+        ensure!(
+            !options.model_info || args.is_empty(),
+            "unexpected arguments with --model-info"
+        );
+        Ok((options, args))
+    }
+}
+
 fn run() -> Result<bool> {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let (version, args) = match args.as_slice() {
@@ -300,8 +359,9 @@ fn run() -> Result<bool> {
         ),
     };
     let architecture = head::Architecture::embedded(version)?;
+    let (options, args) = EncoderOptions::parse(args)?;
     match args {
-        [] => {
+        [] if !options.model_info => {
             eprintln!("{HELP}");
             return Ok(false);
         }
@@ -321,7 +381,7 @@ fn run() -> Result<bool> {
             );
             return Ok(true);
         }
-        [arg] if arg == "--model-info" => {
+        [] => {
             println!(
                 "{}",
                 serde_json::json!({
@@ -341,6 +401,7 @@ fn run() -> Result<bool> {
                     "encoder_files": assets::EncoderAssets::expected_filenames(architecture.uses_fusion_v03()),
                     "head_source": "--head",
                     "metal_enabled": cfg!(feature = "metal"),
+                    "dtype": options.dtype,
                     "axes": {"x": "Нравится стиль", "y": "Нравится картинка"},
                 })
             );
@@ -349,26 +410,6 @@ fn run() -> Result<bool> {
         _ => {}
     }
 
-    let mut metal = false;
-    let mut weights_dir: Option<PathBuf> = None;
-    let mut args = args;
-    loop {
-        match args {
-            [flag, device, rest @ ..] if flag == "--device" => {
-                ensure!(
-                    device == "cpu" || device == "metal",
-                    "use --device cpu or metal"
-                );
-                metal = device == "metal";
-                args = rest;
-            }
-            [flag, dir, rest @ ..] if flag == "--weights-dir" => {
-                weights_dir = Some(PathBuf::from(dir));
-                args = rest;
-            }
-            _ => break,
-        }
-    }
     let [option, head_path, paths @ ..] = args else {
         bail!("provide --head HEAD.safetensors and at least one image, see --help");
     };
@@ -376,6 +417,7 @@ fn run() -> Result<bool> {
         option == "--head",
         "provide --head HEAD.safetensors, see --help"
     );
+    let mut weights_dir = options.weights_dir;
     let mut encoder_batch = 2usize;
     let mut allowed_dirs: Vec<PathBuf> = Vec::new();
     let mut paths = paths;
@@ -399,8 +441,9 @@ fn run() -> Result<bool> {
                 paths = rest;
             }
             [arg, dir, rest @ ..] if arg == "--allowed-dir" => {
-                let canonical = fs::canonicalize(Path::new(dir))
-                    .with_context(|| format!("resolve --allowed-dir {}", Path::new(dir).display()))?;
+                let canonical = fs::canonicalize(Path::new(dir)).with_context(|| {
+                    format!("resolve --allowed-dir {}", Path::new(dir).display())
+                })?;
                 ensure!(
                     canonical.is_dir(),
                     "--allowed-dir must be an existing directory"
@@ -465,11 +508,7 @@ fn run() -> Result<bool> {
 
     let (head, import_spec) = architecture.read_head(Path::new(head_path))?;
     let encoder_assets = assets::resolve(weights_dir.as_deref(), architecture.uses_fusion_v03())?;
-    let device = if metal {
-        ensure!(
-            cfg!(feature = "metal"),
-            "Metal requires a build with the metal feature"
-        );
+    let device = if options.metal {
         #[cfg(feature = "metal")]
         ensure!(
             !objc2_metal::MTLCopyAllDevices().is_empty(),
@@ -479,58 +518,40 @@ fn run() -> Result<bool> {
     } else {
         Device::Cpu
     };
-    let model = vision::Model::load(&head, &architecture, encoder_assets, &device)
+    let model =
+        vision::Model::new(&architecture, encoder_assets, &device).with_dtype(options.dtype);
+    let scoring = vision::ScoringHead::load(&head, &architecture, import_spec.as_ref(), &device)
         .with_context(|| format!("load v{} model head", architecture.version))?;
-    let import = import_spec
-        .as_ref()
-        .map(|spec| vision::ImportHead::load(&head, spec, architecture.head_inputs, &device))
-        .transpose()
-        .context("load import head")?;
     let store = if architecture.uses_fusion_v03() {
         embedding_store::Store::from_env()?
     } else {
         None
     };
     if let Some((address, jobs, token)) = http {
-        let import = import.as_ref();
-        let health = serde_json::json!({
-            "status":"ok", "architecture": architecture.version, "device": if metal {"metal"} else {"cpu"},
-            "jobs": jobs, "encoder_batch": encoder_batch, "batch_limit": batch::FILE_REQUEST_LIMIT,
-            "cache_batch_limit": batch::CACHE_REQUEST_LIMIT,
-            "idle_scoring": import.is_some(),
-            "embeddings": architecture.uses_fusion_v03(),
-            "embedded_encoders": false,
-            "embedding_store": store.is_some(),
-            "revision": format!("{:x}", Sha256::digest(&head)),
-            "rating_revision": head::rating_revision(&head)?,
-            "import_score_mode": import.map(|head| head.score_mode),
-            "import_threshold": import.map(|head| head.threshold), "import_band": import.and_then(|head| head.band),
-            "import_rating": import.is_some_and(|head| head.rating),
-            "image_rating": import.is_some_and(vision::ImportHead::uses_image_rating),
-            "stacked_moe": import.is_some_and(vision::ImportHead::uses_stacked_moe),
-            "calibrated_moe": import.is_some_and(vision::ImportHead::uses_calibrated_moe),
-            "kernel_ridge": import.is_some_and(vision::ImportHead::uses_kernel_ridge),
-        });
+        let mut snapshot = http::HeadSnapshot::new(Path::new(head_path), &head, scoring)?;
+        snapshot.health["dtype"] = serde_json::json!(model.dtype());
         drop(head);
         http::serve(
             address,
             jobs,
             token,
             &model,
-            import,
+            &architecture,
+            snapshot,
             store.as_ref(),
             &device,
             encoder_batch,
             &allowed_dirs,
-            health,
         )?;
         return Ok(true);
     }
+    drop(head);
     if let Some(jobs) = parallel {
-        let import = import
-            .as_ref()
-            .context("parallel stream requires an imported scoring head")?;
-        parallel_stream(jobs, &model, import, store.as_ref(), &device)?;
+        ensure!(
+            scoring.import.is_some(),
+            "parallel stream requires an imported scoring head"
+        );
+        parallel_stream(jobs, &model, &scoring, store.as_ref(), &device)?;
         return Ok(true);
     }
     let mut output = io::stdout().lock();
@@ -539,7 +560,7 @@ fn run() -> Result<bool> {
             let response = match serde_json::from_str::<String>(&line?) {
                 Ok(file) if file != "-" => match predict(
                     &model,
-                    import.as_ref(),
+                    &scoring,
                     store.as_ref(),
                     None,
                     None,
@@ -564,7 +585,7 @@ fn run() -> Result<bool> {
         let file = path.to_string_lossy();
         match predict(
             &model,
-            import.as_ref(),
+            &scoring,
             store.as_ref(),
             None,
             None,
@@ -600,7 +621,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{ImageTooLarge, image_input, load_image};
+    use super::{EncoderDtype, EncoderOptions, ImageTooLarge, image_input, load_image};
     use std::{
         ffi::OsString,
         fs::{self, File},
@@ -608,7 +629,7 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    fn unique_temp_dir(label: &str) -> std::path::PathBuf {
+    pub(super) fn unique_temp_dir(label: &str) -> std::path::PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -619,6 +640,40 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn encoder_precision_options() {
+        let parse = |values: &[&str]| {
+            let args = values.iter().map(OsString::from).collect::<Vec<_>>();
+            EncoderOptions::parse(&args).map(|(options, _)| options)
+        };
+        let default = parse(&["--model-info"]).unwrap();
+        assert_eq!(default.dtype, EncoderDtype::Fp32);
+        assert_eq!(serde_json::json!(default.dtype), "fp32");
+        assert!(parse(&["--dtype", "fp32", "--device", "cpu"]).is_ok());
+        for args in [&["--dtype"][..], &["--dtype", "bf16"]] {
+            assert!(parse(args).unwrap_err().to_string().contains("--dtype"));
+        }
+        for args in [
+            &["--dtype", "fp16"][..],
+            &["--device", "cpu", "--dtype", "fp16"],
+        ] {
+            assert!(
+                parse(args)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("--device metal")
+            );
+        }
+        let mixed = parse(&["--model-info", "--dtype", "fp16", "--device", "metal"]);
+        if cfg!(feature = "metal") {
+            let options = mixed.unwrap();
+            assert!(options.model_info && options.metal);
+            assert_eq!(serde_json::json!(options.dtype), "fp16");
+        } else {
+            assert!(mixed.unwrap_err().to_string().contains("metal feature"));
+        }
     }
 
     #[test]

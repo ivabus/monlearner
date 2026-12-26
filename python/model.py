@@ -344,6 +344,34 @@ class SeparateMLPHead(nn.Module):
         return torch.cat((self.x(features), self.y(features)), dim=-1)
 
 
+class SharedTrunkMLPHead(nn.Module):
+    """Train the first hidden layer jointly, then export two independent axes."""
+
+    def __init__(self, feature_dim=1792, *, hidden_widths=(512, 512), dropout=DEFAULT_SEPARATE_MLP_DROPOUT):
+        super().__init__()
+        if len(hidden_widths) < 2:
+            raise ValueError("Shared trunk requires a shared layer and at least one private layer.")
+        self.hidden_widths = tuple(hidden_widths)
+        self.dropout = dropout
+        axes = SeparateMLPHead(feature_dim, hidden_widths=hidden_widths, dropout=dropout)
+        # LayerNorm, Linear, GELU, Dropout. Sequential slices retain the export keys.
+        self.trunk = axes.x[:4]
+        self.x, self.y = axes.x[4:], axes.y[4:]
+
+    def forward(self, features):
+        shared = self.trunk(features)
+        return torch.cat((self.x(shared), self.y(shared)), dim=-1)
+
+    def to_separate_mlp_head(self):
+        first = self.trunk[1]
+        head = SeparateMLPHead(
+            first.in_features, hidden_widths=self.hidden_widths, dropout=self.dropout,
+        ).to(first.weight)
+        for axis in ("x", "y"):
+            getattr(head, axis).load_state_dict(self.trunk.state_dict() | getattr(self, axis).state_dict())
+        return head.train(self.training)
+
+
 def normalize(scores):
     return (scores - SCORE_MIN) / (SCORE_MAX - SCORE_MIN)
 

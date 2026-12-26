@@ -1,12 +1,93 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { Annotation } from "./annotation.ts";
-import { Router } from "./http.ts";
+import { key, Router } from "./http.ts";
 import { Inference } from "./inference.ts";
 import { Predictions } from "./predict.ts";
 import { Recommendations } from "./recommendations.ts";
 import { pairWindows, phashPairs, registerSimilar } from "./similar.ts";
 import { Ratings, ImportReviews } from "./storage.ts";
+
+Deno.test("similar removal checks every duplicate under lock and undoes legacy timestamps", async () => {
+  const dir = Deno.makeTempDirSync();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  try {
+    const store = new Ratings(dir);
+    const a = "a".repeat(32), b = "b".repeat(32), phash = "1".repeat(16);
+    const csv = [
+      "image_id,md5,x,y,timestamp,phash",
+      `1,${a},1,2,2026-01-01 10:15:00.123456+0300,${phash}`,
+      `2,${a},3,2,2026-01-02T10:15:00,${phash}`,
+      `2,${a},5,2,2026-01-03T10:15:00.001,${phash}`,
+      `3,${b},0,0,2026-01-01T10:15,${phash}`,
+      `4,${b},-4,2,2026-01-02 10:15:00-03:00,${phash}`,
+      "",
+    ].join("\r\n");
+    Deno.writeTextFileSync(store.csvPath, csv);
+    const annotation = new Annotation(store, [], async () => {}, reviews);
+    let beforeCommit = () => {};
+    annotation.details = entries => {
+      beforeCommit();
+      return Promise.resolve(new Map(entries.map(row => [key(row), {
+        name: row.md5, size: { width: row.md5 === a ? 100 : 200, height: 100, file_size: null },
+      }])));
+    };
+    const worker = new Inference(dir, []);
+    const source = () => annotation.source();
+    const router = new Router();
+    annotation.register(router);
+    registerSimilar(router, annotation, new Recommendations(source, new Predictions(worker, source, source),
+      reviews, join(dir, "report.csv"), join(dir, "import.pt"), false), worker);
+    const base = "http://localhost/api/";
+    const pair = async () => (await (await router.respond(new Request(base + "similar"))).json()).pairs[0];
+    const post = (path: string, body: object) => router.respond(new Request(base + path, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    }));
+    const { left, right, smaller, affected_count, affected_revision } = await pair();
+    assert.equal([left, right][smaller].md5, a);
+    assert.equal(affected_count, 3);
+    assert.ok(affected_revision);
+    const request = { entries: [left, right], smaller, x: -7 };
+    const confirmed = { ...request, affected_count, affected_revision };
+    await assert.rejects(post("similar/remove-smaller", request), { status: 409 });
+    await assert.rejects(post("similar/remove-smaller", { ...confirmed, affected_count: 2 }), { status: 409 });
+    assert.equal(store.export(), csv);
+
+    // The visible point and number of rows stay unchanged while metadata loads.
+    const edited = csv.replace(`1,${a},1,2,`, `1,${a},8,2,`);
+    beforeCommit = () => Deno.writeTextFileSync(store.csvPath, edited);
+    await assert.rejects(post("similar/save-and-remove", confirmed), { status: 409 });
+    assert.equal(store.export(), edited);
+    beforeCommit = () => {};
+    const refreshed = await pair();
+    assert.notEqual(refreshed.affected_revision, affected_revision);
+    const result = await (await post("similar/save-and-remove", {
+      ...confirmed, affected_revision: refreshed.affected_revision,
+    })).json();
+    assert.equal(result.affected_count, 3);
+    assert.equal(result.aliases.length, 2);
+    assert.equal(store.getByMd5(a), undefined);
+    assert.equal(store.getByMd5(b)?.x, -7);
+    assert.equal(store.export().trim().split(/\r?\n/).length, 3);
+    const restore = { ...result.removed, aliases: result.aliases, kept: result.kept };
+    await assert.rejects(post("rating-restore", { ...restore, timestamp: "invalid" }), { status: 400 });
+    for (let i = 0; i < 2; i++) {
+      assert.deepEqual(await (await post("rating-restore", restore)).json(), { count: 2 });
+      assert.deepEqual(store.export().trim().split(/\r?\n/).sort(), edited.trim().split(/\r?\n/).sort());
+    }
+
+    // Single-row requests from older clients need no extra fields.
+    store.update(() => {});
+    assert.equal((await pair()).affected_count, 1);
+    const single = await (await post("similar/remove-smaller", request)).json();
+    assert.equal(single.affected_count, 1);
+    assert.equal((await post("rating-restore", single.removed)).status, 200);
+    assert.equal(store.getByMd5(a)?.timestamp, "2026-01-03T10:15:00.001");
+  } finally {
+    reviews.close();
+    Deno.removeSync(dir, { recursive: true });
+  }
+});
 
 Deno.test("X/Y embedding pages invalidate on rating, model, source or filter changes", async () => {
   const dir = await Deno.makeTempDir();
@@ -150,4 +231,89 @@ Deno.test("pHash worker pages agree with exhaustive stable ordering, including t
   } finally {
     worker.terminate();
   }
+});
+
+Deno.test("global SFW verifies both sides of similar pairs and originals across mode changes", async () => {
+  const dir = await Deno.makeTempDir();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  try {
+    let sfw = false;
+    const store = new Ratings(dir);
+    const training = [1, 2, 3, 4].map(i => ({
+      image_id: String(i), md5: String(i).repeat(32), gallery: "default" as const,
+      phash: "1".repeat(16), label: i % 2,
+    }));
+    for (const { image_id, md5, phash } of training) {
+      store.saveOne({ image_id, md5, phash, x: Number(image_id) * 2, y: 1, timestamp: "" });
+    }
+    const annotation = new Annotation(store, ["default"], async () => {});
+    annotation.details = () => Promise.resolve(new Map());
+    const source = annotation.source();
+    annotation.source = () => source;
+    const ratings = ["general", "general", "explicit", ""];
+    source.matches = (hashes, field, query) => {
+      assert.equal(field, "md5");
+      assert.equal(query, "rating:general");
+      return Promise.resolve(training.map(({ image_id, md5, gallery }, i) => ({
+        id: image_id, md5, gallery, rating: ratings[i],
+      })).filter(row => hashes.includes(row.md5)));
+    };
+    source.original = md5 => Promise.resolve({
+      bytes: new Uint8Array([1]), mime: "image/png", page: "", row: { id: 1, md5 },
+    });
+    const worker = new Inference(dir, []);
+    worker.info = () => Promise.resolve({ xy: { revision: "r", backbone: "test", encoder_name: "test", image_size: 384,
+      axes: { x: "x", y: "y" }, fusion: true, oof_available: false, threshold: null, uncertainty: null }, import: null });
+    worker.similarity = (_kind, rows) => Promise.resolve({
+      count: 1, page: 1, pages: 1, covered: rows.length, pairs: [{ left: rows[0], right: rows.at(-1)! }],
+    });
+    const recommendations = new Recommendations(() => source, new Predictions(worker, () => source, () => source),
+      reviews, join(dir, "report.csv"), join(dir, "import.pt"), false);
+    recommendations.trainingImages = () => Promise.resolve(training);
+    const router = new Router();
+    registerSimilar(router, annotation, recommendations, worker, () => sfw);
+    const get = (path: string) => router.respond(new Request("http://localhost/api/similar" + path));
+    for (const mode of ["xy", "recommender"]) {
+      for (const metric of ["embedding", "phash"]) {
+        const data = async () => (await get(`?mode=${mode}&metric=${metric}&min_gap=1`)).json();
+        sfw = false;
+        assert.equal((await data()).rated, 4);
+        sfw = true;
+        const result = await data();
+        assert.equal(result.rated, 2);
+        assert.equal(result.count, 1);
+        assert.equal(result.pairs.length, 1);
+        const [{ left, right }] = result.pairs;
+        assert.deepEqual([left.image_id, right.image_id].sort(), ["1", "2"]);
+      }
+    }
+    const similarity = worker.similarity;
+    worker.similarity = (...args) => {
+      sfw = true;
+      return similarity(...args);
+    };
+    for (const mode of ["xy", "recommender"]) {
+      sfw = false;
+      const result = await (await get(`?mode=${mode}&metric=embedding&min_similarity=80`)).json();
+      assert.equal(sfw, true);
+      assert.deepEqual(result.pairs, []);
+      assert.equal(result.count, 0);
+      assert.equal(result.rated, 0);
+    }
+    for (const query of ["", "?gallery=default"]) {
+      const asset = (i: number) => get(`/original/${training[i].image_id}/${training[i].md5}${query}`);
+      assert.equal((await asset(0)).status, 200);
+      for (const i of [2, 3]) await assert.rejects(asset(i), { status: 403 });
+    }
+    source.original = md5 => {
+      sfw = true;
+      return Promise.resolve({
+        bytes: new Uint8Array([1]), mime: "image/png", page: "", row: { id: 3, md5, rating: "explicit" },
+      });
+    };
+    for (const query of ["", "?gallery=default"]) {
+      sfw = false;
+      await assert.rejects(get(`/image/3/${training[2].md5}${query}`), { status: 403 });
+    }
+  } finally { reviews.close(); await Deno.remove(dir, { recursive: true }); }
 });

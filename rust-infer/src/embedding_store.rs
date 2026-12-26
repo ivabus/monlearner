@@ -11,9 +11,15 @@ use std::{
 const FUSION_F32: &str = "application/vnd.monembeddb.fusion-f32-v1";
 const FUSION_DIM: usize = 1792;
 
-#[derive(Clone)]
+fn hex_digest<S: serde::Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&hex::encode(bytes))
+}
+
+#[derive(Clone, Serialize)]
 pub struct ImageDigest {
+    #[serde(serialize_with = "hex_digest")]
     pub sha256: [u8; 32],
+    #[serde(serialize_with = "hex_digest")]
     pub md5: [u8; 16],
     file_size: usize,
 }
@@ -37,16 +43,15 @@ pub struct Vectors {
 }
 
 impl Vectors {
-    pub fn from_tensor(tensor: &Tensor) -> Result<Self> {
-        let mut dino = tensor.squeeze(0)?.to_vec1::<f32>()?;
+    pub fn from_slice(row: &[f32]) -> Result<Self> {
         ensure!(
-            dino.len() == 1792 && dino.iter().all(|value| value.is_finite()),
+            row.len() == FUSION_DIM && row.iter().all(|value| value.is_finite()),
             "invalid fusion embedding"
         );
-        let siglip = dino.split_off(768);
+        let (dino, siglip) = row.split_at(768);
         Ok(Self {
-            dino: Some(dino),
-            siglip: Some(siglip),
+            dino: Some(dino.to_vec()),
+            siglip: Some(siglip.to_vec()),
         })
     }
 
@@ -114,6 +119,7 @@ fn read_fusion_batch(reader: impl Read, keys: &[[u8; 16]]) -> Result<Vec<Option<
 
 pub struct Store {
     endpoint: String,
+    metadata_endpoint: String,
     agent: ureq::Agent,
 }
 
@@ -138,26 +144,104 @@ enum LookupItem {
 
 #[derive(Serialize)]
 pub struct WriteItem {
-    md5: String,
-    sha256: String,
-    file_size: usize,
+    #[serde(flatten)]
+    pub digest: ImageDigest,
     embeddings: Vectors,
 }
 
 impl WriteItem {
     pub fn new(digest: ImageDigest, tensor: &Tensor) -> Result<Self> {
+        Self::from_slice(digest, &tensor.squeeze(0)?.to_vec1::<f32>()?)
+    }
+
+    pub fn from_slice(digest: ImageDigest, row: &[f32]) -> Result<Self> {
         Ok(Self {
-            md5: hex::encode(digest.md5),
-            sha256: hex::encode(digest.sha256),
-            file_size: digest.file_size,
-            embeddings: Vectors::from_tensor(tensor)?,
+            digest,
+            embeddings: Vectors::from_slice(row)?,
         })
     }
+}
+
+fn validate_write_response(reply: &serde_json::Value, count: usize) -> Result<()> {
+    let inserted = reply
+        .as_object()
+        .and_then(|object| object.get("inserted"))
+        .and_then(serde_json::Value::as_u64)
+        .context("invalid monembeddb write response")?;
+    ensure!(
+        inserted <= count as u64,
+        "invalid monembeddb insertion count"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_response_requires_object_with_bounded_unsigned_count() {
+        use serde_json::json;
+        for reply in [
+            json!([0]),
+            json!(null),
+            json!({}),
+            json!({"inserted": "0"}),
+            json!({"inserted": -1}),
+            json!({"inserted": 0.5}),
+            json!({"inserted": 2}),
+        ] {
+            assert!(validate_write_response(&reply, 1).is_err(), "{reply}");
+        }
+        for inserted in [0, 1] {
+            validate_write_response(&json!({"inserted": inserted}), 1).unwrap();
+        }
+    }
+
+    #[test]
+    fn writes_check_status_and_body_and_backfill_only_metadata() -> Result<()> {
+        use tiny_http::{Method, Response, Server};
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr());
+        let store = Store::new(&base)?;
+        let digest = ImageDigest::new(b"abc");
+        let metadata = serde_json::json!({"md5": hex::encode(digest.md5), "sha256": hex::encode(digest.sha256), "file_size": 3});
+        let worker = std::thread::spawn(move || {
+            for (status, body) in [
+                (302, r#"{"inserted":1}"#),
+                (200, "[0]"),
+                (200, r#"{"inserted":0}"#),
+                (204, ""),
+            ] {
+                let mut request = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(request.method(), &Method::Put);
+                let payload: serde_json::Value =
+                    serde_json::from_reader(request.as_reader()).unwrap();
+                if status == 204 {
+                    assert_eq!(request.url(), "/v1/metadata/batch");
+                    assert_eq!(payload, serde_json::json!({"items":[metadata]}));
+                } else {
+                    assert_eq!(request.url(), "/v1/embeddings/batch");
+                    assert_eq!(payload["items"][0]["md5"], metadata["md5"]);
+                    assert!(payload["items"][0]["embeddings"].is_object());
+                }
+                request
+                    .respond(Response::from_string(body).with_status_code(status))
+                    .unwrap();
+            }
+        });
+        let tensor = Tensor::zeros((1, FUSION_DIM), candle_core::DType::F32, &Device::Cpu)?;
+        let items = [WriteItem::new(digest.clone(), &tensor)?];
+        assert!(store.write(&items).is_err());
+        assert!(store.write(&items).is_err());
+        store.write(&items)?;
+        store.write_metadata(&[digest])?;
+        worker.join().unwrap();
+        Ok(())
+    }
 
     #[test]
     fn rejects_invalid_compact_records() {
@@ -185,19 +269,24 @@ impl Store {
             Err(std::env::VarError::NotPresent) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
+        Self::new(&endpoint).map(Some)
+    }
+
+    pub fn new(endpoint: &str) -> Result<Self> {
         let endpoint = endpoint.trim_end_matches('/');
         ensure!(
             endpoint.starts_with("http://") && endpoint.len() > "http://".len(),
             "MONEMBEDDB_URL must be an HTTP base URL"
         );
-        Ok(Some(Self {
+        Ok(Self {
             endpoint: format!("{endpoint}/v1/embeddings/batch"),
+            metadata_endpoint: format!("{endpoint}/v1/metadata/batch"),
             agent: ureq::AgentBuilder::new()
                 .redirects(0)
                 .timeout_connect(Duration::from_secs(2))
                 .timeout(Duration::from_secs(10))
                 .build(),
-        }))
+        })
     }
 
     pub fn lookup(&self, digests: &[[u8; 16]]) -> Result<Vec<Option<Cached>>> {
@@ -246,9 +335,36 @@ impl Store {
 
     pub fn write(&self, items: &[WriteItem]) -> Result<()> {
         if !items.is_empty() {
-            self.agent
+            let response = self
+                .agent
                 .put(&self.endpoint)
                 .send_json(serde_json::json!({"items": items}))?;
+            ensure!(
+                response.status() == 200,
+                "monembeddb write HTTP {}",
+                response.status()
+            );
+            let reply: serde_json::Value = response
+                .into_json()
+                .context("read monembeddb write response")?;
+            validate_write_response(&reply, items.len())?;
+        }
+        Ok(())
+    }
+
+    pub fn write_metadata(&self, items: &[ImageDigest]) -> Result<()> {
+        if !items.is_empty() {
+            let response = self
+                .agent
+                .put(&self.metadata_endpoint)
+                .send_json(serde_json::json!({"items": items}))?;
+            ensure!(
+                response.status() == 204,
+                "monembeddb metadata HTTP {}",
+                response.status()
+            );
+            // Read to EOF so ureq can return the connection to its pool.
+            std::io::copy(&mut response.into_reader(), &mut std::io::sink())?;
         }
         Ok(())
     }

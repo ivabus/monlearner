@@ -1,5 +1,5 @@
 import { errorMessage } from "./dom.js";
-import type { ActiveImport, DeployModelsResult, ModelConfig, ReloadResult } from "./contracts.js";
+import type { ActiveImport, DeployModelsResult, ModelConfig, ReloadResult, SfwConfig } from "./contracts.js";
 import { json } from "./api.js";
 
 export const annotationQueueSize = 8;
@@ -31,12 +31,102 @@ export function renderCheckpoint(badge: HTMLElement, model: ActiveImport | null,
   if (detailed) badge.append(document.createElement("br"), activated);
 }
 
+let sfwMode = false;
+let sfwVersion = -1;
+let sfwEpoch: string | undefined;
+const retiredEpochs = new Set<string>();
+let enablingSfw = false;
+let sfwRevision = 0;
+const sfwListeners = new Set<(sfw: boolean) => void>();
+const sfwChanges = typeof BroadcastChannel === "function" ? new BroadcastChannel("monlearner-sfw") : null;
+const sfwButton = document.querySelector<HTMLButtonElement>("[data-sfw-toggle]");
+const sfwState = document.querySelector<HTMLElement>("[data-sfw-state]");
+// Cover existing previews and any that finish loading before the server switches modes.
+const sfwCover = document.createElement("style");
+sfwCover.textContent = "img, video, canvas { visibility: hidden !important; }";
+
+export function isSfw(): boolean {
+  return sfwMode;
+}
+
+export function isEnablingSfw(): boolean {
+  return enablingSfw;
+}
+
+export function onSfwChange(listener: (sfw: boolean) => void): () => void {
+  sfwListeners.add(listener);
+  return () => sfwListeners.delete(listener);
+}
+
+function applySfw(next: boolean, notify: boolean, version?: number, epoch?: string, broadcast = false) {
+  if (epoch && epoch !== sfwEpoch) {
+    // A delayed response from the previous process must not roll the tab back.
+    if (retiredEpochs.has(epoch)) return false;
+    if (sfwEpoch) retiredEpochs.add(sfwEpoch);
+    sfwEpoch = epoch;
+    sfwVersion = -1;
+  }
+  if (typeof version === "number") {
+    if (version < sfwVersion) return false;
+    sfwVersion = version;
+  }
+  sfwRevision++;
+  sfwMode = next;
+  document.documentElement.dataset.sfw = String(next);
+  if (sfwButton) {
+    sfwButton.setAttribute("aria-pressed", String(next));
+    sfwButton.dataset.sfw = String(next);
+  }
+  if (sfwState) sfwState.textContent = next ? "вкл" : "выкл";
+  if (broadcast) sfwChanges?.postMessage({ sfw: next, version, epoch });
+  if (!enablingSfw && (notify || sfwCover.isConnected)) {
+    for (const listener of sfwListeners) {
+      try {
+        listener(next);
+      } catch (error) {
+        reportError(error);
+      }
+    }
+    sfwCover.remove();
+  }
+  return true;
+}
+
+sfwChanges?.addEventListener("message", ({ data }) => {
+  if (typeof data?.sfw === "boolean") applySfw(data.sfw, true, data.version, data.epoch);
+});
+
+sfwButton?.addEventListener("click", async () => {
+  const target = !sfwMode;
+  sfwButton.disabled = true;
+  enablingSfw = target;
+  try {
+    if (target) document.head.append(sfwCover);
+    const config = await json<SfwConfig>("/api/sfw", { sfw: target });
+    enablingSfw = false;
+    if (!applySfw(config.sfw, true, config.version, config.epoch, true) && target) await refreshCheckpoint(true);
+  } catch (error) {
+    enablingSfw = false;
+    await refreshCheckpoint(true);
+    window.alert(`Не удалось сохранить режим SFW: ${errorMessage(error)}`);
+  } finally {
+    sfwButton.disabled = false;
+  }
+});
+
 let configRequest = 0;
-async function refreshCheckpoint() {
+async function refreshCheckpoint(forceNotify = false) {
   const request = ++configRequest;
+  const revision = sfwRevision;
   const badges = () => document.querySelectorAll<HTMLElement>("[data-active-checkpoint]");
   try {
     const config = await json<ModelConfig>("/api/config");
+    // Older servers omit versions, so retain the local request ordering for them.
+    if (!enablingSfw && typeof config.sfw === "boolean" &&
+        ((typeof config.sfw_version === "number" && config.sfw_epoch === sfwEpoch) ||
+          (request === configRequest && revision === sfwRevision))) {
+      applySfw(config.sfw, forceNotify || config.sfw !== sfwMode, config.sfw_version, config.sfw_epoch);
+    }
     if (request !== configRequest) return;
     for (const badge of badges()) renderCheckpoint(badge, config.active_import, badge.dataset.activeCheckpoint === "details");
   } catch (error) {
@@ -50,7 +140,7 @@ async function refreshCheckpoint() {
 }
 
 const checkpointChanges = typeof BroadcastChannel === "function" ? new BroadcastChannel("monlearner-checkpoint") : null;
-checkpointChanges?.addEventListener("message", refreshCheckpoint);
+checkpointChanges?.addEventListener("message", () => void refreshCheckpoint());
 window.addEventListener("pageshow", event => { if (event.persisted) void refreshCheckpoint(); });
 void refreshCheckpoint();
 
@@ -157,6 +247,84 @@ export function guardDraft(isDirty: () => boolean) {
   });
   return () => !isDirty() || window.confirm("Сбросить несохранённые правки?");
 }
+
+function editingText(event: KeyboardEvent) {
+  return event.target instanceof HTMLElement &&
+    (event.target.isContentEditable || event.target.matches("input, textarea, select"));
+}
+
+export function onHistoryShortcut(view: HTMLElement, apply: (redo: boolean) => boolean) {
+  document.addEventListener("keydown", event => {
+    if (view.hidden || event.defaultPrevented || event.isComposing || event.altKey || !(event.ctrlKey || event.metaKey) ||
+        (event.code !== "KeyZ" && event.key.toLowerCase() !== "z") || editingText(event) ||
+        document.querySelector("dialog[open]")) return;
+    if (apply(event.shiftKey)) event.preventDefault();
+  });
+}
+
+function pageShortcuts() {
+  const page = document.querySelector(".screen-view:not([hidden])")?.id || location.pathname.slice(1);
+  const rows = [["Tab / Shift + Tab", "Перейти между элементами управления"]];
+  if (page === "annotation" || page === "outliers") {
+    rows.push(["Стрелки", "Сдвинуть точку на 0,1 на графике"], ["Shift + стрелки", "Сдвинуть на 1"],
+      ["Enter", "Сохранить оценку на графике"]);
+  }
+  if (page === "axis-view") {
+    rows.push(["← / →", "Выбрать соседнюю точку на оси"], ["Shift + ← / →", "Расширить выделение"],
+      ["Ctrl / ⌘ + клик", "Изменить состав выделения"], ["Shift + перетаскивание", "Переместить шкалу"]);
+  }
+  if (page === "annotation" || page === "axis-view") {
+    rows.push(["Ctrl / ⌘ + Z", "Отменить правку"], ["Ctrl / ⌘ + Shift + Z", "Повторить правку"]);
+  }
+  if (page === "map") rows.push(["Ctrl + колесо", "Изменить масштаб карты"], ["Enter", "Выполнить поиск в поле запроса"]);
+  if (page === "inference") {
+    rows.push(["Ctrl / ⌘ + V", "Вставить изображение"], ["Стрелки", "Переместить граф или указатель в матрице"],
+      ["+ / −", "Изменить масштаб графа"], ["0 / Home", "Показать весь граф"], ["Esc", "Снять выделение или закрыть слой"]);
+  }
+  if (page === "arena") {
+    rows.push(["← / A", "Выбрать слева"], ["→ / D", "Выбрать справа"], ["↓ / S", "Ничья"],
+      ["Пробел / N", "Пропустить пару"], ["Z / Backspace", "Отменить голос"], ["L", "Переключить лупу"]);
+  }
+  if (["import-review", "similar", "import-outliers"].includes(page)) rows.push(["Esc", "Отменить подтверждение"]);
+  rows.push(["? / Esc", "Закрыть подсказку"]);
+  return rows;
+}
+
+const shortcuts = document.createElement("dialog");
+shortcuts.setAttribute("aria-label", "Горячие клавиши");
+const heading = document.createElement("div");
+heading.className = "dialog-heading";
+const headingText = document.createElement("h2");
+headingText.textContent = "Горячие клавиши";
+const close = document.createElement("button");
+close.type = "button";
+close.textContent = "Закрыть";
+close.addEventListener("click", () => shortcuts.close());
+heading.append(headingText, close);
+const keys = document.createElement("dl");
+keys.className = "model-info";
+shortcuts.append(heading, keys);
+document.body.append(shortcuts);
+document.addEventListener("keydown", event => {
+  if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.altKey || event.metaKey) return;
+  if (shortcuts.open && (event.key === "?" || event.key === "Escape")) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (!event.repeat) shortcuts.close();
+  } else if (event.key === "?" && !event.repeat && !editingText(event) && !document.querySelector("dialog[open]")) {
+    event.preventDefault();
+    keys.replaceChildren(...pageShortcuts().flatMap(([key, description]) => {
+      const term = document.createElement("dt");
+      const binding = document.createElement("kbd");
+      binding.textContent = key;
+      term.append(binding);
+      const action = document.createElement("dd");
+      action.textContent = description;
+      return [term, action];
+    }));
+    shortcuts.showModal();
+  }
+}, true);
 
 function syncScoreSteps(input: HTMLInputElement) {
   const field = input.closest(".score-field");

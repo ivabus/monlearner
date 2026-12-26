@@ -29,6 +29,8 @@ from import_regressor import (
     MIN_REGRESSOR_EPOCHS,
     REGRESSOR_PATIENCE,
     ImportRegressorEnsemble,
+    _fit_regressor_ensemble_batched,
+    _regressor_predictions,
     arena_sample_weights,
     choose_regression_threshold,
     fit_regressor_ensemble,
@@ -81,6 +83,23 @@ class ImportRegressorTest(unittest.TestCase):
         torch.testing.assert_close(single.member_std(inputs), torch.zeros(12, 1))
         self.assertFalse(model.members[0].head[0].elementwise_affine)
         self.assertEqual(model.members[0].head[1].in_features, 8 + len(RATINGS) + 4)
+
+    def test_batched_predictions_share_member_outputs_for_score_and_std(self):
+        torch.manual_seed(32)
+        model = ImportRegressorEnsemble(6, (8,), 3).eval()
+        inputs = torch.randn(513, 8)
+        codes = torch.arange(len(inputs)) % len(RATINGS)
+        expected = import_scores(model, inputs, "cpu", codes)
+        expected_std = model.member_std(inputs, codes).flatten()
+        for tags in (None, codes.roll(1)):
+            with (self.subTest(visual=tags is not None),
+                  patch.object(model, "member_scores", wraps=model.member_scores) as members):
+                scores, tag_scores, std = _regressor_predictions(model, inputs, codes, "cpu", tags)
+                self.assertEqual(members.call_count, 3 if tags is None else 6)
+            torch.testing.assert_close(scores, expected)
+            torch.testing.assert_close(std, expected_std)
+            expected_tag = expected if tags is None else import_scores(model, inputs, "cpu", tags)
+            torch.testing.assert_close(tag_scores, expected_tag)
 
     def test_played_and_unplayed_weights(self):
         counts = torch.tensor([-1, 0, 1, 10])
@@ -149,6 +168,56 @@ class ImportRegressorTest(unittest.TestCase):
         reverse = pairwise_bt_loss(scores, left, right, torch.zeros(1), elo_half_span=400)
         self.assertLess(loss, reverse)
 
+    def test_tail_batches_receive_proportional_pairs_at_full_weight(self):
+        n = 544
+        data = torch.randn(n, 6), torch.zeros(n, dtype=torch.long), torch.zeros(n)
+        pairs = torch.arange(34), torch.arange(34) + 1, torch.ones(34)
+        original = torch.nn.functional.binary_cross_entropy_with_logits
+
+        def observe(logits, targets, **kwargs):
+            counts.append(logits.shape[-1])
+            loss = original(logits, targets, **kwargs)
+            # The derivative with respect to the mean BT loss is the configured weight.
+            loss.register_hook(lambda grad: gradients.append(grad.reshape(members, -1).sum(1)))
+            return loss
+
+        for members in (1, 3):
+            counts, gradients = [], []
+            with (self.subTest(members=members),
+                  patch("import_regressor.F.binary_cross_entropy_with_logits", side_effect=observe)):
+                fit_regressor_ensemble(*data, 4, (8,), epochs=1, member_count=members, batch_size=512,
+                                       pair_indices=pairs, pairwise_weight=.25)
+                self.assertEqual(counts, [32, 2])
+                torch.testing.assert_close(torch.stack(gradients), torch.full((2, members), .25))
+
+    def test_auxiliary_labels_mask_missing_rows_and_only_change_training(self):
+        inputs = torch.randn(12, 6, generator=torch.Generator().manual_seed(7))
+        data = inputs, torch.arange(12) % 4, torch.linspace(-3., 3., 12)
+        labels = torch.tensor([1., 0., -1.] + [-1.] * 9)
+
+        def fit(members, weight, labels):
+            model, _ = fit_regressor_ensemble(
+                *data, 4, (8,), epochs=3, member_count=members, batch_size=4, dropout=0.,
+                binary_labels=labels, binary_aux_weight=weight,
+            )
+            return model.state_dict()
+
+        for members in (1, 2):
+            with self.subTest(members=members):
+                baseline = fit(members, 0., labels)
+                joint = fit(members, .15, labels)
+                self.assertEqual(joint.keys(), baseline.keys())
+                ImportRegressorEnsemble(4, (8,), members).load_state_dict(joint, strict=True)
+                torch.testing.assert_close(fit(members, .15, None), baseline, rtol=0, atol=0)
+                torch.testing.assert_close(fit(members, .15, torch.full_like(labels, -1)), baseline, rtol=0, atol=0)
+                missing = labels.masked_fill(labels < 0, float("nan"))
+                torch.testing.assert_close(fit(members, .15, missing), joint, rtol=0, atol=0)
+                flipped = fit(members, .15, torch.where(labels < 0, labels, 1 - labels))
+                for i in range(members):
+                    key = f"members.{i}.head.1.weight"
+                    self.assertFalse(torch.equal(joint[key], baseline[key]))
+                    self.assertFalse(torch.equal(joint[key], flipped[key]))
+
     def test_fits_nonlinear_scores_with_and_without_matches(self):
         rng = torch.Generator().manual_seed(77)
         inputs = torch.randn(256, 10, generator=rng)
@@ -185,6 +254,27 @@ class ImportRegressorTest(unittest.TestCase):
         self.assertEqual(last[:3], ["Обучение", "Smooth L1", 2])
         self.assertEqual(last[-1], 2)
 
+    def test_batched_auxiliary_tuning_uses_only_inner_training_labels(self):
+        inputs = torch.arange(10.).unsqueeze(1).repeat(1, 5)
+        labels = torch.arange(10) % 2
+        groups = [[i, i + 1] for i in range(0, 10, 2)]
+        with (patch("import_regressor._fit_regressor_ensemble_batched", wraps=_fit_regressor_ensemble_batched) as fit,
+              patch("import_regressor.F.one_hot", wraps=torch.nn.functional.one_hot) as one_hot,
+              patch("import_regressor.MIN_REGRESSOR_EPOCHS", 1), patch("import_regressor.DEFAULT_REGRESSOR_EPOCHS", 2)):
+            _, epochs = fit_regressor_ensemble(
+                inputs, torch.zeros(10, dtype=torch.long), inputs[:, 0], 3, (4,), member_count=2,
+                lr=0., groups=groups, binary_labels=labels, binary_aux_weight=.15,
+            )
+        self.assertEqual(epochs, [1, 1])
+        # One encoding per partition, independent of the number of epochs.
+        self.assertEqual([len(call.args[0]) for call in one_hot.call_args_list], [8, 2, 10])
+        tune, refit = fit.call_args_list
+        ids = tune.args[0][0][:, 0].long()
+        held_out = tune.kwargs["validation"][0][:, 0].long().tolist()
+        self.assertEqual(set(ids.tolist()), set(range(10)) - set(held_out))
+        torch.testing.assert_close(tune.kwargs["binary_labels"], labels[ids])
+        torch.testing.assert_close(refit.kwargs["binary_labels"], labels)
+
     def test_adaptive_split_remaps_pairs_before_full_refit(self):
         inputs = torch.arange(10.).unsqueeze(1).repeat(1, 5)
         groups = [[i, i + 1] for i in range(0, 10, 2)]
@@ -194,6 +284,7 @@ class ImportRegressorTest(unittest.TestCase):
             _, epochs = fit_regressor_ensemble(
                 inputs, torch.zeros(10, dtype=torch.long), inputs[:, 0], 3, (4,), epochs=None,
                 lr=0., member_count=1, groups=groups, pair_indices=pairs, weights=torch.arange(1., 11.),
+                binary_labels=torch.arange(10) % 2, binary_aux_weight=.15,
             )
         self.assertEqual(epochs, [MIN_REGRESSOR_EPOCHS])
         tune, refit = fit.call_args_list
@@ -204,6 +295,7 @@ class ImportRegressorTest(unittest.TestCase):
             ids = call.args[0][0][:, 0].long()
             self.assertEqual(set(ids.tolist()), expected)
             torch.testing.assert_close(call.kwargs["weights"], ids.float() + 1)
+            torch.testing.assert_close(call.kwargs["binary_labels"], ids % 2)
             a, b, _ = call.kwargs["pair_indices"]
             self.assertCountEqual(zip(ids[a].tolist(), ids[b].tolist(), strict=True), combinations(sorted(expected), 2))
 
@@ -251,6 +343,11 @@ class RegressionMetricsTest(unittest.TestCase):
         _, _, outcomes = training_pairs([SimpleNamespace(md5=key) for key in "abc"], matches)
         self.assertEqual(outcomes.tolist(), [0., 1., 1., 0., .5])
 
+    def test_pairwise_accuracy_rejects_nonfinite_predictions(self):
+        for value in (float("nan"), float("inf"), -float("inf")):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                pairwise_match_accuracy({"a": value, "b": 1.}, [match("a", "b", "right")])
+
     def test_signed_threshold_uncertainty_and_missing_labels(self):
         scores = torch.tensor([-9., -6., -6., -5., 1., 9.])
         labels = torch.tensor([0, 0, 1, 1, 1, -1])
@@ -295,6 +392,47 @@ class ArenaTrainingTest(unittest.TestCase):
     def inputs(self, args, rows, encoder, score_model, source, *, use_oof_xy=False):
         self.assertTrue(use_oof_xy)
         return rows, self.features[[row.image_id for row in rows]], torch.zeros(len(rows), 2)
+
+    def test_independent_fold_epochs_and_matching_report_uncertainty(self):
+        items = [ArenaItem(f"{i:032x}", i, "default", label=i % 2) for i in range(1, 12)]
+        self.args.epochs = None
+        self.args.binary_aux_weight = .15
+        self.args.rating_checkpoint = None
+        choices = [[11, 40], [16, 20], [15, 25], [13, 30], [12, 19]]
+        expected_std = []
+
+        def fit(inputs, ratings, targets, dim, widths, epochs, *args, **kwargs):
+            index = len(expected_std)
+            self.assertEqual(epochs, None if index < 5 else [13, 25])
+            self.assertEqual(kwargs["binary_aux_weight"], .15)
+            torch.testing.assert_close(kwargs["binary_labels"], inputs[:, 0].long() % 2)
+            self.assertNotIn(11, inputs[:, 0].tolist())
+            model = ImportRegressorEnsemble(dim, widths, 2).eval()
+            with torch.no_grad():
+                for i, member in enumerate(model.members):
+                    member.head[-2].weight.zero_()
+                    member.head[-2].bias.fill_(i * (index + 1) / 4)
+                expected_std.append(model.member_std(inputs[:1], ratings[:1]).item())
+            return model, choices[index] if index < 5 else epochs
+
+        with (patch("import_regressor.import_inputs", side_effect=self.inputs),
+              patch("import_regressor.regression_metrics", wraps=regression_metrics) as metrics,
+              patch("import_regressor.fit_regressor_ensemble", side_effect=fit), redirect_stdout(StringIO())):
+            train_import_regressor(self.args, self.encoder, {}, None, items=items, matches=[],
+                                   validation_samples=[(items[-1].md5, "")])
+        self.assertEqual(len(expected_std), 6)
+        saved = torch.load(self.args.output, weights_only=True)
+        self.assertEqual(saved["ensemble_epochs"], [13, 25])
+        self.assertEqual(metrics.call_count, 3)
+        for split in ("train", "oof", "validation"):
+            self.assertEqual(saved["metrics"][split], saved["metrics"]["tag_" + split])
+        with self.args.report.open(newline="") as stream:
+            report = list(csv.DictReader(stream))
+        self.assertEqual(len(report), len(items))
+        for row in report:
+            fold = int(row["oof_fold"] or 6)
+            self.assertEqual(float(row["import_std"]), expected_std[fold - 1])
+            self.assertEqual(float(row["train_import_std"]), expected_std[-1])
 
     def test_unplayed_clone_weight_depends_on_partition_matches(self):
         items = [ArenaItem(f"{i:032x}", i, "default", phash=f"{i:016x}" if i in (0, 2) else "")
@@ -484,7 +622,7 @@ class ArenaTrainingTest(unittest.TestCase):
                 train_import_regressor(self.args, self.encoder, {}, object(), items=items, matches=matches,
                                        elo_scale=scale)
             saved = torch.load(self.args.output, weights_only=True)
-            self.assertEqual(len(fits), saved["evaluation"]["oof_folds"] + 2)
+            self.assertEqual(len(fits), 2 * saved["evaluation"]["oof_folds"] + 1)
             self.assertEqual(saved["rating_mode"], "gallery_only")
             self.assertEqual(saved["batch_size"], 512)
             self.assertEqual((saved["played_weight"], saved["unplayed_weight"], saved["match_weight_alpha"]),
@@ -501,6 +639,8 @@ class ArenaTrainingTest(unittest.TestCase):
 
     def test_invalid_options_and_missing_rating_checkpoint(self):
         for name, value, error in (("played_weight", -1., "неотрицательными"),
+                                   ("binary_aux_weight", -1., "неотрицательным"),
+                                   ("binary_aux_weight", float("nan"), "конечным"),
                                    ("unplayed_weight", 0., "положительным"),
                                    ("dropout", -.1, "Dropout"), ("dropout", 1., "Dropout")):
             with self.subTest(name=name, value=value), patch.object(self.args, name, value, create=True):

@@ -1,4 +1,5 @@
 import { digest, HttpError, IMAGE_QUERY, PHASH, readBytes } from "./http.ts";
+import { assertSfwAllowed, isGeneralRating, withSfwQuery } from "./sfw.ts";
 import type { SourceConfig } from "./storage.ts";
 
 export interface Tag {
@@ -11,6 +12,7 @@ export interface ImageRow {
   md5?: string;
   sha256?: string;
   phash?: string;
+  rating?: string | null;
   tags?: Tag[];
   width?: number;
   height?: number;
@@ -71,6 +73,13 @@ export interface MonbooruForward {
   port: number;
 }
 
+interface SearchPage {
+  results: (ImageRow & { gallery: string })[];
+  total?: number;
+  rawCount?: number;
+  rawLastId?: string;
+}
+
 // Keep the original URL as the key for queued decisions and review history.
 export function monbooruEndpoint(url: string, forward?: MonbooruForward) {
   const base = url.replace(/\/+$/, "");
@@ -78,7 +87,16 @@ export function monbooruEndpoint(url: string, forward?: MonbooruForward) {
 }
 
 export class Monbooru {
-  constructor(readonly config: SourceConfig, readonly galleries: string[], readonly forward?: MonbooruForward) {}
+  constructor(
+    readonly config: SourceConfig,
+    readonly galleries: string[],
+    readonly forward?: MonbooruForward,
+    private readonly sfwCheck: boolean | (() => boolean) = false,
+  ) {}
+
+  get sfw(): boolean {
+    return typeof this.sfwCheck === "function" ? this.sfwCheck() : this.sfwCheck;
+  }
 
   get url() {
     return this.config.url.replace(/\/+$/, "");
@@ -180,11 +198,13 @@ export class Monbooru {
     options: Record<string, string | number>,
     allowMissing = false,
     signal?: AbortSignal,
-  ) {
+    bypassSfw = false,
+  ): Promise<SearchPage> {
+    const enforceSfw = this.sfw && !bypassSfw;
     try {
       const response = await this.open("images/search", gallery, {
-        q,
         ...options,
+        q: withSfwQuery(q, enforceSfw),
       }, { signal });
       const { results, total } = await response.json() as {
         results: ImageRow[];
@@ -197,7 +217,9 @@ export class Monbooru {
         throw new Error("invalid search results");
       }
       return {
-        results: results.map((item) => ({
+        rawCount: results.length,
+        rawLastId: results.length ? String(results.at(-1)!.id) : undefined,
+        results: (enforceSfw ? results.filter(isGeneralRating) : results).map((item) => ({
           ...item,
           gallery: this.galleryFor(item, gallery),
         })),
@@ -208,7 +230,8 @@ export class Monbooru {
       if (error instanceof HttpError) {
         if (allowMissing && error.code === "invalid_gallery") {
           return {
-            results: [] as (ImageRow & { gallery: string })[],
+            results: [],
+            rawCount: 0,
             total: 0,
           };
         }
@@ -221,7 +244,7 @@ export class Monbooru {
     }
   }
 
-  async matches(values: string[], field = "md5", query = "", signal?: AbortSignal) {
+  async matches(values: string[], field = "md5", query = "", signal?: AbortSignal, bypassSfw = false) {
     if (!values.length) return [];
     const galleries = this.galleries.length ? this.galleries : [this.gallery];
     const found: ImageRow[] = [];
@@ -238,6 +261,7 @@ export class Monbooru {
             { sort: "id", limit: batch.length, include_total: "false" },
             galleries.length > 1,
             signal,
+            bypassSfw,
           )
         ),
       );
@@ -264,8 +288,14 @@ export class Monbooru {
     limit = 200,
     signal?: AbortSignal,
   ) {
+    function advance(id: string) {
+      if (cursor && (order === "asc" ? BigInt(id) <= BigInt(cursor) : BigInt(id) >= BigInt(cursor))) {
+        throw new HttpError(502, "monbooru вернул изображения в неверном порядке ID.");
+      }
+      cursor = id;
+    }
     while (true) {
-      const { results } = await this.search(
+      const { results, rawLastId } = await this.search(
         gallery,
         cursor ? `${q} id:${order === "asc" ? ">" : "<"}${cursor}` : q,
         {
@@ -277,21 +307,13 @@ export class Monbooru {
         false,
         signal,
       );
-      if (!results.length) return;
+      if (!results.length && !rawLastId) return;
       for (const row of results) {
-        const id = String(row.id);
-        if (
-          cursor &&
-          (order === "asc" ? BigInt(id) <= BigInt(cursor) : BigInt(id) >= BigInt(cursor))
-        ) {
-          throw new HttpError(
-            502,
-            "monbooru вернул изображения в неверном порядке ID.",
-          );
-        }
-        cursor = id;
+        advance(String(row.id));
         yield row;
       }
+      // The trailing rows (or the entire page) may have been filtered out.
+      if (rawLastId && rawLastId !== String(results.at(-1)?.id)) advance(rawLastId);
     }
   }
 
@@ -325,14 +347,29 @@ export class Monbooru {
     };
   }
 
-  async original(md5: string, gallery?: string, id?: string, signal?: AbortSignal) {
-    const candidates = gallery && id ? [{ id, gallery } as ImageRow] : await this.matches([md5], "md5", "", signal);
+  async original(md5: string, gallery?: string, id?: string, signal?: AbortSignal, bypassSfw = false) {
+    const direct = gallery && id ? { id, gallery } : undefined;
+    const candidates: ImageRow[] = direct ? [direct] : await this.matches([md5], "md5", "", signal, bypassSfw);
+    const details = async ({ id, gallery }: { id: string; gallery: string }): Promise<ImageRow> => {
+      const metadata = await this.open(`images/${id}`, gallery, {}, { signal });
+      return { ...await metadata.json(), id, gallery };
+    };
     let mismatched = false;
-    for (const row of candidates) {
-      if (row.is_missing) continue;
+    for (const candidate of candidates) {
+      if (candidate.is_missing) continue;
+      let row = candidate;
+      if (this.sfw && !bypassSfw) {
+        if (direct) row = await details(direct);
+        assertSfwAllowed(isGeneralRating(row), true);
+      }
       try {
         const { bytes, mime } = await this.file(row, false, signal);
         if (digest(bytes) === md5) {
+          if (this.sfw && !bypassSfw) {
+            // Direct requests started with SFW off have no rating yet.
+            if (direct && row === direct) row = await details(direct);
+            assertSfwAllowed(isGeneralRating(row), true);
+          }
           return {
             bytes,
             mime,
@@ -353,12 +390,14 @@ export class Monbooru {
     );
   }
 
-  async thumbnail(md5: string, signal?: AbortSignal) {
-    for (const row of await this.matches([md5], "md5", "", signal)) {
+  async thumbnail(md5: string, signal?: AbortSignal, bypassSfw = false) {
+    for (const row of await this.matches([md5], "md5", "", signal, bypassSfw)) {
       if (row.is_missing) continue;
+      assertSfwAllowed(isGeneralRating(row), this.sfw && !bypassSfw);
       try {
         const { bytes, mime } = await this.file(row, true, signal);
         if (mime === "image/jpeg" && bytes[0] === 255 && bytes[1] === 216) {
+          assertSfwAllowed(isGeneralRating(row), this.sfw && !bypassSfw);
           return bytes;
         }
       } catch (error) {

@@ -4,9 +4,11 @@ import math
 import tempfile
 from collections import Counter
 from datetime import UTC, datetime
+from functools import cache
 from itertools import chain, groupby
 from operator import itemgetter
 from pathlib import Path
+from statistics import median
 
 import torch
 from torch import nn
@@ -21,7 +23,6 @@ from import_model import (
     default_import_dataset,
     image_rating_model,
     import_inputs,
-    import_scores,
     tagged_validation_images,
     uncertainty_band,
 )
@@ -58,9 +59,12 @@ class ImportRegressorMember(nn.Module):
         self.rating = nn.Embedding(len(RATINGS), 4)
         self.head = mlp_axis(feature_dim + 2 + len(RATINGS) + 4, widths, dropout)
 
-    def forward(self, inputs, ratings):
+    def features(self, inputs, ratings):
         codes = F.one_hot(ratings, len(RATINGS)).to(inputs.dtype)
-        return self.head(torch.cat((inputs, codes, self.rating(ratings)), dim=1))
+        return torch.cat((inputs, codes, self.rating(ratings)), dim=1)
+
+    def forward(self, inputs, ratings):
+        return self.head(self.features(inputs, ratings))
 
 
 class ImportRegressorEnsemble(RatingImportHead):
@@ -81,6 +85,24 @@ class ImportRegressorEnsemble(RatingImportHead):
 
     def member_std(self, inputs, ratings=None):
         return denormalize(self.member_scores(inputs, ratings)).std(dim=0, unbiased=False)
+
+
+@torch.inference_mode()
+def _regressor_predictions(model, features, codes, device, tag_codes=None):
+    batches = []
+    for start in range(0, len(features), 256):
+        rows = slice(start, start + 256)
+        batch = features[rows].to(device)
+        p = model.member_scores(batch, codes[rows].to(device))
+        columns = [denormalize(p.mean(dim=0)), denormalize(p).std(dim=0, unbiased=False)]
+        if tag_codes is not None:
+            columns.append(model(batch, tag_codes[rows].to(device)))
+        batches.append(torch.cat(columns, dim=1))
+    predictions = torch.cat(batches).cpu()
+    if not torch.isfinite(predictions).all():
+        raise ValueError("Не удалось получить конечные прогнозы регрессора импорта.")
+    scores, std, *tag = predictions.unbind(dim=1)
+    return scores, tag[0] if tag else scores, std
 
 
 def average_ranks(values):
@@ -140,6 +162,8 @@ def matched_pairs(matches, lookup, *, include_draws=False):
 
 
 def pairwise_match_accuracy(scores_by_md5: dict[str, float], matches: list) -> dict:
+    if not all(math.isfinite(score) for score in scores_by_md5.values()):
+        raise ValueError("Для сравнения пар нужны конечные прогнозы импорта.")
     count = correct = ties = 0
     for left, right, left_won in matched_pairs(matches, scores_by_md5):
         count += 1
@@ -281,13 +305,71 @@ def subset_pairs(pair_indices, indices, size):
     return (left[keep], right[keep], targets[keep]) if keep.any() else None
 
 
+def _training_batches(n, batch_size, pair_total, generator, device):
+    batches = torch.randperm(n, generator=generator).to(device, non_blocking=True).split(batch_size)
+    pair_order = torch.randperm(pair_total, generator=generator).to(device, non_blocking=True) if pair_total else None
+    # Cumulative boundaries give the short final batch its share without dropping any pairs.
+    seen = start = 0
+    for batch in batches:
+        seen += len(batch)
+        end = seen * pair_total // n
+        yield batch, pair_order[start:end] if end > start else None
+        start = end
+
+
+@cache
+def _mps_fused_adamw_supported():
+    # Some PyTorch versions accept fused=True but reject the first step.
+    try:
+        probe = torch.zeros(1, device="mps")
+        probe.grad = torch.zeros_like(probe)
+        torch.optim.AdamW([probe], fused=True).step()
+    except (TypeError, ValueError, RuntimeError):
+        return False
+    return True
+
+
+def _regressor_optimizer(parameters, lr, device):
+    if torch.device(device).type == "mps" and _mps_fused_adamw_supported():
+        return torch.optim.AdamW(parameters, lr=lr, weight_decay=1e-4, fused=True)
+    return torch.optim.AdamW(parameters, lr=lr, weight_decay=1e-4)
+
+
+def _validate_binary_weight(weight):
+    if not math.isfinite(weight) or weight < 0:
+        raise ValueError("Вес бинарной функции потерь должен быть конечным и неотрицательным.")
+
+
+def _binary_targets(binary_labels, weight, n, device):
+    _validate_binary_weight(weight)
+    if not weight or binary_labels is None:
+        return None
+    labels = binary_labels.flatten()
+    if len(labels) != n:
+        raise ValueError("Число бинарных меток должно совпадать с числом изображений.")
+    known = (labels == 0) | (labels == 1)
+    if not known.any():
+        return None
+    return labels.to(device=device, dtype=torch.float32).masked_fill(~known.to(device), -1)
+
+
+def _binary_aux_loss(logits, labels):
+    # Mask before BCE so missing labels cannot produce NaNs, even in an entirely unlabelled batch.
+    known = labels >= 0
+    targets = labels.clamp_min(0).expand_as(logits)
+    losses = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")
+    return (losses * known).sum(dim=-1) / known.sum().clamp_min(1)
+
+
 def fit_regressor_member(
     data, feature_dim, widths, epochs, seed, device, lr, series, validation=None, *,
     dropout=DEFAULT_REGRESSOR_DROPOUT, weights=None, batch_size=DEFAULT_REGRESSOR_BATCH_SIZE,
     pair_indices=None, pairwise_weight=DEFAULT_PAIRWISE_WEIGHT, elo_half_span=400.0,
+    binary_labels=None, binary_aux_weight: float = 0.0,
 ):
     """Fit on signed Arena scores. Pair indices refer to rows in data only."""
     inputs, ratings, targets = data
+    labels = _binary_targets(binary_labels, binary_aux_weight, len(inputs), device)
     use_pairs = pairwise_weight > 0 and pair_indices is not None and len(pair_indices[0]) > 0
     # Normalize on CPU (MPS has no float64), scaling first to avoid overflow in the mean.
     weights = torch.ones(len(inputs), dtype=torch.float64) if weights is None else weights.flatten().cpu().double()
@@ -303,11 +385,17 @@ def fit_regressor_member(
     weights = weights.to(device=device, dtype=torch.float32)
     torch.manual_seed(seed)
     member = ImportRegressorMember(feature_dim, widths, dropout).to(device)
-    optimizer = torch.optim.AdamW(member.parameters(), lr=lr, weight_decay=1e-4)
+    parameters = list(member.parameters())
+    if labels is not None:
+        hidden, output = member.head[:-2], member.head[-2:]
+        binary_head = nn.Linear(member.head[-2].in_features, 1).to(device)
+        parameters.extend(binary_head.parameters())
+    optimizer = _regressor_optimizer(parameters, lr, device)
     criterion = nn.SmoothL1Loss(beta=1.5 / (SCORE_MAX - SCORE_MIN), reduction="none")
     inputs, ratings = inputs.to(device), ratings.to(device)
     targets = normalize(targets.flatten().float()).to(device)
     generator = torch.Generator().manual_seed(seed)
+    pair_total = 0
     if use_pairs:
         left, right, outcomes = (tensor.to(device) for tensor in pair_indices)
         pair_total = len(left)
@@ -319,30 +407,27 @@ def fit_regressor_member(
     for epoch in range(1, planned_epochs + 1):
         member.train()
         loss_sum = torch.zeros((), device=device) if REPORT_TRAINING_LOSS and series is not None else None
-        batches = torch.randperm(len(inputs), generator=generator).to(device).split(batch_size)
-        num_batches = len(batches)
-        pair_order = torch.randperm(pair_total, generator=generator).to(device) if use_pairs else None
-        for batch_index, batch in enumerate(batches):
-            selected = None
-            if use_pairs:
-                start = (batch_index * pair_total) // num_batches
-                end = ((batch_index + 1) * pair_total) // num_batches
-                if end > start:
-                    selected = pair_order[start:end]
-            if not has_point_weights and selected is None:
+        for batch, selected in _training_batches(len(inputs), batch_size, pair_total, generator, device):
+            if not has_point_weights and selected is None and labels is None:
                 continue
             optimizer.zero_grad(set_to_none=True)
             indices = batch
             if selected is not None:
                 indices = torch.cat((batch, left[selected], right[selected]))
-            predictions = member(inputs[indices], ratings[indices]).squeeze(1)
+            if labels is None:
+                predictions = member(inputs[indices], ratings[indices]).squeeze(1)
+            else:
+                h = hidden(member.features(inputs[indices], ratings[indices]))
+                predictions = output(h).squeeze(1)
             loss = (criterion(predictions[:len(batch)], targets[batch]) * weights[batch]).mean()
+            if labels is not None:
+                logits = binary_head(h[:len(batch)]).squeeze(1)
+                loss = loss + binary_aux_weight * _binary_aux_loss(logits, labels[batch])
             if selected is not None:
                 count = len(selected)
                 pair_left = torch.arange(count, device=device)
                 pair_right = pair_left + count
-                pair_scale = min(1.0, count / len(batch)) if has_point_weights else 1.0
-                loss = loss + pairwise_weight * pair_scale * pairwise_bt_loss(
+                loss = loss + pairwise_weight * pairwise_bt_loss(
                     predictions[len(batch):], pair_left, pair_right, outcomes[selected], elo_half_span=elo_half_span,
                 )
             loss.backward()
@@ -386,9 +471,11 @@ def _fit_regressor_ensemble_batched(
     member_count=DEFAULT_REGRESSOR_ENSEMBLE, dropout=DEFAULT_REGRESSOR_DROPOUT,
     weights=None, batch_size=DEFAULT_REGRESSOR_BATCH_SIZE, pair_indices=None,
     pairwise_weight=DEFAULT_PAIRWISE_WEIGHT, elo_half_span=400.0,
+    binary_labels=None, binary_aux_weight: float = 0.0,
 ):
     """Train all ensemble members simultaneously with batched matrix multiplications."""
     inputs, ratings, targets = data
+    labels = _binary_targets(binary_labels, binary_aux_weight, len(inputs), device)
     use_pairs = pairwise_weight > 0 and pair_indices is not None and len(pair_indices[0]) > 0
     weights = torch.ones(len(inputs), dtype=torch.float64) if weights is None else weights.flatten().cpu().double()
     if not torch.isfinite(weights).all():
@@ -402,10 +489,12 @@ def _fit_regressor_ensemble_batched(
         weights = weights / weights.mean()
     weights = weights.to(device=device, dtype=torch.float32)
 
-    members = []
+    members, binary_heads = [], []
     for index in range(member_count):
         torch.manual_seed(seed + index)
         members.append(ImportRegressorMember(feature_dim, widths, dropout).to(device))
+        if labels is not None:
+            binary_heads.append(nn.Linear(members[-1].head[-2].in_features, 1))
     linears = [[layer for layer in member.head if isinstance(layer, nn.Linear)] for member in members]
     num_layers = len(linears[0])
     rating_w = nn.Parameter(torch.stack([member.rating.weight.detach().clone() for member in members]))
@@ -417,18 +506,30 @@ def _fit_regressor_ensemble_batched(
         nn.Parameter(torch.stack([linears[m][i].bias.detach().unsqueeze(0).clone() for m in range(member_count)]))
         for i in range(num_layers)
     ]
-    optimizer = torch.optim.AdamW([rating_w, *layer_ws, *layer_bs], lr=lr, weight_decay=1e-4)
+    parameters = [rating_w, *layer_ws, *layer_bs]
+    if labels is not None:
+        # Training-only parameters stay outside snapshots and exported member state.
+        binary_w = nn.Parameter(torch.stack([head.weight.T for head in binary_heads]).to(device))
+        binary_b = nn.Parameter(torch.stack([head.bias for head in binary_heads]).to(device))
+        parameters.extend((binary_w, binary_b))
+    optimizer = _regressor_optimizer(parameters, lr, device)
     criterion = nn.SmoothL1Loss(beta=1.5 / (SCORE_MAX - SCORE_MIN), reduction="none")
-    inputs, ratings = inputs.to(device), ratings.to(device)
+
+    def pack_features(features, codes):
+        one_hot = F.one_hot(codes.to(features.device), len(RATINGS)).float()
+        return torch.cat((features, one_hot), dim=1).to(device), codes.to(device)
+
+    inputs, ratings = pack_features(inputs, ratings)
     targets = normalize(targets.flatten().float()).to(device)
     generator = torch.Generator().manual_seed(seed)
+    pair_total = 0
     if use_pairs:
         left, right, outcomes = (tensor.to(device) for tensor in pair_indices)
         pair_total = len(left)
     adaptive = epochs is None and validation is not None
     if adaptive:
-        valid_inputs, valid_ratings, valid_targets = (tensor.to(device) for tensor in validation)
-        valid_targets = valid_targets.flatten().float()
+        valid_inputs, valid_ratings = pack_features(*validation[:2])
+        valid_targets = validation[2].flatten().float().to(device)
     if isinstance(epochs, (list, tuple)):
         target_epochs = [int(value) for value in epochs]
         planned_epochs = max(target_epochs)
@@ -438,15 +539,14 @@ def _fit_regressor_ensemble_batched(
         planned_epochs = planned
 
     def forward_batch(xb, rb, *, training):
-        codes = F.one_hot(rb, len(RATINGS)).to(xb.dtype)
-        base = torch.cat((xb, codes), dim=1).unsqueeze(0).expand(member_count, -1, -1)
+        base = xb.unsqueeze(0).expand(member_count, -1, -1)
         h = torch.cat((base, rating_w[:, rb, :]), dim=2)
         h = F.layer_norm(h, (h.shape[-1],))
         for i in range(num_layers - 1):
             h = F.gelu(torch.bmm(h, layer_ws[i]) + layer_bs[i])
             if dropout > 0:
                 h = F.dropout(h, p=dropout, training=training)
-        return torch.sigmoid(torch.bmm(h, layer_ws[-1]) + layer_bs[-1]).squeeze(-1)
+        return torch.sigmoid(torch.bmm(h, layer_ws[-1]) + layer_bs[-1]).squeeze(-1), h
 
     def snapshot_member(m):
         return (
@@ -460,24 +560,18 @@ def _fit_regressor_ensemble_batched(
     best_states = [None] * member_count
     for epoch in range(1, planned_epochs + 1):
         loss_sum = torch.zeros((), device=device) if REPORT_TRAINING_LOSS and series is not None else None
-        batches = torch.randperm(len(inputs), generator=generator).to(device).split(batch_size)
-        num_batches = len(batches)
-        pair_order = torch.randperm(pair_total, generator=generator).to(device) if use_pairs else None
-        for batch_index, batch in enumerate(batches):
-            selected = None
-            if use_pairs:
-                start = (batch_index * pair_total) // num_batches
-                end = ((batch_index + 1) * pair_total) // num_batches
-                if end > start:
-                    selected = pair_order[start:end]
-            if not has_point_weights and selected is None:
+        for batch, selected in _training_batches(len(inputs), batch_size, pair_total, generator, device):
+            if not has_point_weights and selected is None and labels is None:
                 continue
             optimizer.zero_grad(set_to_none=True)
             indices = batch if selected is None else torch.cat((batch, left[selected], right[selected]))
-            predictions = forward_batch(inputs[indices], ratings[indices], training=True)
+            predictions, h = forward_batch(inputs[indices], ratings[indices], training=True)
             b_len = len(batch)
             member_losses = (criterion(predictions[:, :b_len], targets[batch].unsqueeze(0).expand(member_count, -1))
                              * weights[batch].unsqueeze(0)).mean(dim=1)
+            if labels is not None:
+                logits = torch.bmm(h[:, :b_len], binary_w).squeeze(-1) + binary_b
+                member_losses = member_losses + binary_aux_weight * _binary_aux_loss(logits, labels[batch])
             if selected is not None:
                 count = len(selected)
                 pred_pairs = predictions[:, b_len:]
@@ -486,8 +580,7 @@ def _fit_regressor_ensemble_batched(
                 bt_losses = F.binary_cross_entropy_with_logits(
                     delta_elo / ELO_LOGIT_SCALE, bt_targets, reduction="none",
                 ).mean(dim=1)
-                pair_scale = min(1.0, count / b_len) if has_point_weights else 1.0
-                member_losses = member_losses + (pairwise_weight * pair_scale) * bt_losses
+                member_losses = member_losses + pairwise_weight * bt_losses
             loss = member_losses.sum()
             loss.backward()
             optimizer.step()
@@ -498,7 +591,8 @@ def _fit_regressor_ensemble_batched(
         if adaptive:
             if epoch >= MIN_REGRESSOR_EPOCHS:
                 with torch.inference_mode():
-                    scores = denormalize(forward_batch(valid_inputs, valid_ratings, training=False))
+                    predictions, _ = forward_batch(valid_inputs, valid_ratings, training=False)
+                    scores = denormalize(predictions)
                     maes = (scores - valid_targets.unsqueeze(0)).abs().mean(dim=1).tolist()
                 for m, mae in enumerate(maes):
                     if not math.isfinite(mae):
@@ -534,6 +628,7 @@ def fit_regressor_ensemble(
     member_count=DEFAULT_REGRESSOR_ENSEMBLE, dropout=DEFAULT_REGRESSOR_DROPOUT,
     weights=None, batch_size=DEFAULT_REGRESSOR_BATCH_SIZE, pair_indices=None, pairwise_weight=DEFAULT_PAIRWISE_WEIGHT,
     elo_half_span=400.0, groups=None, tuning_partition=None,
+    binary_labels=None, binary_aux_weight: float = 0.0,
 ):
     """Choose epochs on an inner pHash split, then refit each member on the complete outer training set."""
     model = ImportRegressorEnsemble(feature_dim, widths, member_count, dropout)
@@ -552,20 +647,23 @@ def fit_regressor_ensemble(
             train_half_span = elo_half_span_from_scale(train_scale)
         train_data = inputs[train], ratings[train], train_targets
         train_pairs = subset_pairs(pair_indices, train, len(inputs))
+        train_labels = binary_labels[train] if binary_labels is not None else None
     if fit_regressor_member is _DEFAULT_FIT_REGRESSOR_MEMBER and member_count > 1:
         batched_options = dict(
             feature_dim=feature_dim, widths=widths, seed=seed, device=device, lr=lr,
             member_count=member_count, dropout=dropout, batch_size=batch_size, pairwise_weight=pairwise_weight,
+            binary_aux_weight=binary_aux_weight,
         )
         chosen = epochs
         if tuning:
             _, chosen = _fit_regressor_ensemble_batched(
                 train_data, epochs=None, series=f"{stage} · подбор эпох", validation=validation,
-                weights=train_weights, pair_indices=train_pairs, elo_half_span=train_half_span, **batched_options,
+                weights=train_weights, pair_indices=train_pairs, elo_half_span=train_half_span,
+                binary_labels=train_labels, **batched_options,
             )
         members, member_epochs = _fit_regressor_ensemble_batched(
             data, epochs=chosen, series=stage, weights=weights, pair_indices=pair_indices,
-            elo_half_span=elo_half_span, **batched_options,
+            elo_half_span=elo_half_span, binary_labels=binary_labels, **batched_options,
         )
         for index, member in enumerate(members):
             model.members[index] = member
@@ -574,16 +672,18 @@ def fit_regressor_ensemble(
     for index in range(member_count):
         series = f"{stage} · MLP {index + 1}/{member_count}"
         options = dict(feature_dim=feature_dim, widths=widths, seed=seed + index, device=device, lr=lr,
-                       dropout=dropout, batch_size=batch_size, pairwise_weight=pairwise_weight)
+                       dropout=dropout, batch_size=batch_size, pairwise_weight=pairwise_weight,
+                       binary_aux_weight=binary_aux_weight)
         count = epochs[index] if isinstance(epochs, (list, tuple)) else epochs
         if tuning:
             _, count = fit_regressor_member(
                 train_data, epochs=None, series=f"{series} · подбор эпох", validation=validation,
-                weights=train_weights, pair_indices=train_pairs, elo_half_span=train_half_span, **options,
+                weights=train_weights, pair_indices=train_pairs, elo_half_span=train_half_span,
+                binary_labels=train_labels, **options,
             )
         member, count = fit_regressor_member(
             data, epochs=count, series=series, weights=weights, pair_indices=pair_indices,
-            elo_half_span=elo_half_span, **options,
+            elo_half_span=elo_half_span, binary_labels=binary_labels, **options,
         )
         model.members[index] = member
         member_epochs.append(count)
@@ -591,12 +691,13 @@ def fit_regressor_ensemble(
 
 
 def write_regression_report(path, rows, scores, coordinates, threshold, *, train_scores=None, fold_numbers=None,
-                            band=None, tag_scores=None, target_scores=None, elos=None, match_counts=None):
+                            band=None, tag_scores=None, target_scores=None, elos=None, match_counts=None,
+                            import_std=None, train_import_std=None):
     fields = [
         "gallery", "image_id", "md5", "x", "y", "import_score", "recommend_import", "label", "label_source",
         "train_import_score", "oof_fold", "sha256", "phash", "rating", "threshold", "uncertain_low", "uncertain_high",
         "tag_import_score", "ingested_at", "meta_train", "meta_train_import", "meta_validation",
-        "score_mode", "target_score", "elo", "matches",
+        "score_mode", "target_score", "elo", "matches", "import_std", "train_import_std",
     ]
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
@@ -624,6 +725,8 @@ def write_regression_report(path, rows, scores, coordinates, threshold, *, train
                     "regression", float(target_scores[i]) if target_scores is not None else getattr(row, "score", ""),
                     float(elos[i]) if elos is not None else getattr(row, "elo", ""),
                     int(match_counts[i]) if match_counts is not None else getattr(row, "matches", ""),
+                    float(import_std[i]) if import_std is not None else "",
+                    float(train_import_std[i]) if train_import_std is not None else "",
                 ])
         temporary.replace(path)
     finally:
@@ -692,6 +795,7 @@ def arena_validation_images(directory, dataset=None, source=None, *, samples=Non
 
 
 def regressor_weights(args):
+    _validate_binary_weight(getattr(args, "binary_aux_weight", 0.0))
     pairwise_weight = getattr(args, "pairwise_weight", DEFAULT_PAIRWISE_WEIGHT)
     alpha = getattr(args, "match_weight_alpha", DEFAULT_MATCH_WEIGHT_ALPHA)
     played_weight = getattr(args, "played_weight", DEFAULT_PLAYED_WEIGHT)
@@ -705,7 +809,8 @@ def regressor_weights(args):
 
 def train_import_regressor(args, encoder, score_model, source, *, items=None, matches=None, elo_scale=None,
                            rating_mode=None, prior_std=arena_data.BT_PRIOR_STD,
-                           group_prior_std=arena_data.BT_GROUP_PRIOR_STD, validation_samples=None):
+                           group_prior_std=arena_data.BT_GROUP_PRIOR_STD, validation_samples=None,
+                           binary_aux_weight: float = 0.0):
     from import_training import import_progress, split_import_datasets
 
     rating_checkpoint = getattr(args, "rating_checkpoint", None)
@@ -720,6 +825,10 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
         batch_size = DEFAULT_REGRESSOR_BATCH_SIZE
     epochs = getattr(args, "epochs", None)
     pairwise_weight, alpha, played_weight, unplayed_weight = regressor_weights(args)
+    if binary_aux_weight == 0.0:
+        binary_aux_weight = getattr(args, "binary_aux_weight", 0.0)
+    else:
+        _validate_binary_weight(binary_aux_weight)
     if not 0 <= dropout < 1:
         raise ValueError("Dropout должен быть в диапазоне [0, 1).")
     if member_count < 1 or batch_size < 1 or (epochs is not None and epochs < 1):
@@ -774,7 +883,7 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
         classifier = torch.load(rating_checkpoint, map_location="cpu", weights_only=True)
         head = image_rating_model(classifier, encoder.signature, encoder.spec.token_dim).to(device)
         with torch.inference_mode():
-            visual = torch.cat([head(batch[:, :-2].to(device)).argmax(1).cpu() for batch in inputs.split(256)])
+            visual = torch.cat([head(batch[:, :-2].to(device)).argmax(1) for batch in inputs.split(256)]).cpu()
         del head
 
     n = len(rows)
@@ -806,8 +915,8 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
     pairs = training_pairs(rows, matches) if pairwise_weight > 0 else None
     folds = grouped_folds(groups, args.seed, fold_count=DEFAULT_REGRESSOR_FOLDS)
     fold_numbers = [None] * len(all_rows)
-    oof_scores, oof_tag = torch.empty(n), torch.empty(n)
-    tuned_epochs = epochs
+    oof_scores, oof_tag, oof_std = torch.empty(n), torch.empty(n), torch.empty(n)
+    outer_epochs = []
 
     def fit(groups, stage, *, target_epochs=None):
         indices = list(chain.from_iterable(groups))
@@ -817,33 +926,32 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
             inputs[indices], ratings[indices], local_targets, inputs.shape[1] - 2, widths, target_epochs, args.seed,
             device, lr, stage=stage, member_count=member_count, dropout=dropout, weights=weights,
             batch_size=batch_size, pair_indices=subset_pairs(pairs, indices, n), pairwise_weight=pairwise_weight,
+            binary_labels=labels[indices] if binary_aux_weight else None, binary_aux_weight=binary_aux_weight,
             elo_half_span=elo_half_span_from_scale(scale), groups=local_groups,
             tuning_partition=lambda train: partition([indices[i] for i in train])[1],
         )
         return model, member_epochs, scale
 
     def predict(model, indices):
-        features = inputs[indices]
-        scores = import_scores(model, features, device, visual[indices])
-        tag = import_scores(model, features, device, ratings[indices]) if classifier is not None else scores
-        return scores, tag
+        tag_codes = ratings[indices] if classifier is not None else None
+        return _regressor_predictions(model, inputs[indices], visual[indices], device, tag_codes)
 
     for number, fold in enumerate(folds):
         train = list(chain.from_iterable(folds[:number] + folds[number + 1:]))
         valid = list(chain.from_iterable(fold))
         stage = f"OOF, фолд {number + 1}/{len(folds)}"
-        model, fold_epochs, _ = fit(train, stage, target_epochs=tuned_epochs)
-        if tuned_epochs is None:
-            tuned_epochs = fold_epochs
-        oof_scores[valid], oof_tag[valid] = predict(model, valid)
+        model, fold_epochs, _ = fit(train, stage, target_epochs=epochs)
+        outer_epochs.append(fold_epochs)
+        oof_scores[valid], oof_tag[valid], oof_std[valid] = predict(model, valid)
         for i in valid:
             fold_numbers[i] = number + 1
         import_progress(f"✓ {stage} · MAE {float((oof_scores[valid] - targets[valid]).abs().mean()):.3f}")
-    # The caller's full-arena scale cannot describe the final training partition.
-    model, member_epochs, elo_scale = fit(groups, "Итоговая модель", target_epochs=tuned_epochs)
-    final_scores, final_tag = predict(model, slice(None))
-    if not torch.isfinite(final_scores).all() or (folds and not torch.isfinite(oof_scores).all()):
-        raise ValueError("Не удалось получить конечные прогнозы регрессора импорта.")
+    # Only the final refit can use choices from other folds.
+    final_epochs = epochs
+    if epochs is None and outer_epochs:
+        final_epochs = [round(median(counts)) for counts in zip(*outer_epochs, strict=True)]
+    model, member_epochs, elo_scale = fit(groups, "Итоговая модель", target_epochs=final_epochs)
+    final_scores, final_tag, final_std = predict(model, slice(None))
     threshold, band = choose_regression_threshold(oof_scores, labels[:n]) if folds else (0.0, None)
     tuned = bool(folds and (labels[:n] == 0).any() and (labels[:n] == 1).any())
 
@@ -857,16 +965,19 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
     metrics = {
         "train": evaluate(final_scores[:n], slice(n)),
         "oof": evaluate(oof_scores, slice(n)) if folds else None,
-        "tag_train": evaluate(final_tag[:n], slice(n)),
-        "tag_oof": evaluate(oof_tag, slice(n)) if folds else None,
     }
+    metrics["tag_train"] = metrics["train"] if classifier is None else evaluate(final_tag[:n], slice(n))
+    metrics["tag_oof"] = metrics["oof"] if classifier is None or not folds else evaluate(oof_tag, slice(n))
     if validation_rows:
         metrics["validation"] = evaluate(final_scores[n:], slice(n, None))
-        metrics["tag_validation"] = evaluate(final_tag[n:], slice(n, None))
+        metrics["tag_validation"] = (
+            metrics["validation"] if classifier is None else evaluate(final_tag[n:], slice(n, None))
+        )
     import_progress("Запись чекпойнта и отчёта")
     revision = regression_artifact(
         args, all_rows, torch.cat((oof_scores, final_scores[n:])) if folds else final_scores, coordinates, threshold,
         train_scores=final_scores, fold_numbers=fold_numbers, band=band,
+        import_std=torch.cat((oof_std, final_std[n:])) if folds else final_std, train_import_std=final_std,
         tag_scores=torch.cat((oof_tag, final_tag[n:])) if folds else final_tag, target_scores=targets,
         elos=[item.elo for item in available], match_counts=counts,
     )

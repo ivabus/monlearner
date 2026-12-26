@@ -22,7 +22,7 @@ function renderPoint(point: Point | null, marker: HTMLElement, ray?: HTMLElement
 
 interface ScorePlaneActions {
   getPoint(): Point | null;
-  change(point: Point): void;
+  change(point: Point, continuingDrag?: boolean): void;
   submit(): void;
 }
 
@@ -56,12 +56,12 @@ export function createScorePlane(plot: HTMLElement, { getPoint, change, submit }
     if (frame === null) {
       frame = requestAnimationFrame(() => {
         frame = null;
-        if (editable()) change(pendingPoint);
+        if (editable()) change(pendingPoint, true);
       });
     }
   });
   plot.addEventListener("pointerup", event => {
-    if (dragging(event)) change(fromPointer(event));
+    if (dragging(event)) change(fromPointer(event), true);
   });
   plot.addEventListener("lostpointercapture", () => {
     if (frame !== null) cancelAnimationFrame(frame);
@@ -80,8 +80,8 @@ export function createScorePlane(plot: HTMLElement, { getPoint, change, submit }
     const point = getPoint();
     const step = event.shiftKey ? 1 : 0.1;
     change({
-      x: score((point?.x ?? 0) + direction[0] * step),
-      y: score((point?.y ?? 0) + direction[1] * step),
+      x: direction[0] ? score((point?.x ?? 0) + direction[0] * step) : point?.x ?? 0,
+      y: direction[1] ? score((point?.y ?? 0) + direction[1] * step) : point?.y ?? 0,
     });
   });
 

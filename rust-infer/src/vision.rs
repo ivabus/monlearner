@@ -2,13 +2,30 @@ use candle_core::{Context, DType, Device, Result, Tensor};
 use candle_nn::{LayerNorm, Linear, Module, VarBuilder, layer_norm, linear, linear_no_bias, ops};
 use std::sync::{Arc, Mutex};
 
-use crate::head::{Architecture, MOE_EXPERTS, ScoreMode};
+use crate::head::{Architecture, ImportSpec, MOE_EXPERTS, ScoreMode};
 
 const PATCH: usize = 16;
 const DINO_DIM: usize = 768;
 const DINO_HEADS: usize = 12;
 const DINO_HEAD_DIM: usize = DINO_DIM / DINO_HEADS;
 const DINO_PREFIX: usize = 5;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EncoderDtype {
+    #[default]
+    Fp32,
+    Fp16,
+}
+
+impl EncoderDtype {
+    fn projections(self) -> DType {
+        match self {
+            Self::Fp32 => DType::F32,
+            Self::Fp16 => DType::F16,
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct VitShape {
@@ -41,13 +58,19 @@ impl VitShape {
     fn attend(self, q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
         let batch = q.dim(0)?;
         let tokens = q.dim(2)?;
-        let logits = q
-            .affine(1.0 / (self.head_dim() as f64).sqrt(), 0.0)?
-            .matmul(&k.transpose(2, 3)?)?;
-        ops::softmax_last_dim(&logits)?
-            .matmul(v)?
-            .transpose(1, 2)?
-            .reshape((batch, tokens, self.dim))
+        let scale = 1.0 / (self.head_dim() as f64).sqrt();
+        // Keep the single-query SigLIP attention pool on the original path.
+        let output = if q.device().is_metal()
+            && tokens > 1
+            && tokens == k.dim(2)?
+            && self.head_dim() == 64
+        {
+            ops::sdpa(q, k, v, None, false, scale as f32, 1.0)?
+        } else {
+            let logits = q.affine(scale, 0.0)?.matmul(&k.transpose(2, 3)?)?;
+            ops::softmax_last_dim(&logits)?.matmul(v)?
+        };
+        output.transpose(1, 2)?.reshape((batch, tokens, self.dim))
     }
 }
 
@@ -65,7 +88,10 @@ impl Mlp {
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        self.down.forward(&self.up.forward(x)?.gelu_erf()?)
+        let x = x.to_dtype(self.up.weight().dtype())?;
+        self.down
+            .forward(&self.up.forward(&x)?.gelu_erf()?)?
+            .to_dtype(DType::F32)
     }
 }
 
@@ -76,6 +102,8 @@ struct Rotary {
 
 impl Rotary {
     fn apply(&self, states: &Tensor) -> Result<Tensor> {
+        let dtype = states.dtype();
+        let states = states.to_dtype(DType::F32)?;
         let prefix = states.narrow(2, 0, DINO_PREFIX)?;
         let patches = states.narrow(2, DINO_PREFIX, self.sin.dim(0)?)?;
         let half = DINO_HEAD_DIM / 2;
@@ -83,7 +111,7 @@ impl Rotary {
         let right = patches.narrow(3, half, half)?.neg()?;
         let rotated = Tensor::cat(&[right, left], 3)?;
         let patches = (patches.broadcast_mul(&self.cos)? + rotated.broadcast_mul(&self.sin)?)?;
-        Tensor::cat(&[prefix, patches], 2)
+        Tensor::cat(&[prefix, patches], 2)?.to_dtype(dtype)
     }
 }
 
@@ -100,21 +128,24 @@ struct Block {
 impl Block {
     fn load(vb: VarBuilder<'_>, shape: VitShape, eps: f64, dino: bool) -> Result<Self> {
         let dim = shape.dim;
+        // Only projections use the selected dtype. Keep normalization, layer
+        // scales and the residual stream in FP32 across all transformer blocks.
+        let fp32 = vb.to_dtype(DType::F32);
         let qkv_path = vb.pp("attn.qkv");
         let (qkv, scale) = if dino {
             (
                 linear_no_bias(dim, 3 * dim, qkv_path)?,
-                Some((vb.get(dim, "gamma_1")?, vb.get(dim, "gamma_2")?)),
+                Some((fp32.get(dim, "gamma_1")?, fp32.get(dim, "gamma_2")?)),
             )
         } else {
             (linear(dim, 3 * dim, qkv_path)?, None)
         };
         Ok(Self {
             shape,
-            attention_norm: layer_norm(dim, eps, vb.pp("norm1"))?,
+            attention_norm: layer_norm(dim, eps, fp32.pp("norm1"))?,
             qkv,
             projection: linear(dim, dim, vb.pp("attn.proj"))?,
-            mlp_norm: layer_norm(dim, eps, vb.pp("norm2"))?,
+            mlp_norm: layer_norm(dim, eps, fp32.pp("norm2"))?,
             mlp: Mlp::load(vb.pp("mlp"), dim)?,
             scale,
         })
@@ -123,7 +154,10 @@ impl Block {
     fn forward(&self, input: &Tensor, rope: Option<&Rotary>) -> Result<Tensor> {
         let tokens = input.dim(1)?;
         let dim = self.shape.dim;
-        let qkv = self.qkv.forward(&self.attention_norm.forward(input)?)?;
+        let normalized = self.attention_norm.forward(input)?;
+        let qkv = self
+            .qkv
+            .forward(&normalized.to_dtype(self.qkv.weight().dtype())?)?;
         let mut q = self.shape.split_heads(&qkv.narrow(2, 0, dim)?, tokens)?;
         let mut k = self.shape.split_heads(&qkv.narrow(2, dim, dim)?, tokens)?;
         let v = self
@@ -133,7 +167,10 @@ impl Block {
             q = rope.apply(&q)?;
             k = rope.apply(&k)?;
         }
-        let mut attention = self.projection.forward(&self.shape.attend(&q, &k, &v)?)?;
+        let mut attention = self
+            .projection
+            .forward(&self.shape.attend(&q, &k, &v)?)?
+            .to_dtype(DType::F32)?;
         if let Some((gamma, _)) = &self.scale {
             attention = attention.broadcast_mul(gamma)?;
         }
@@ -168,7 +205,7 @@ impl Vit {
             shape,
             patch,
             blocks,
-            norm: layer_norm(dim, eps, vb.pp("norm"))?,
+            norm: layer_norm(dim, eps, vb.pp("norm").to_dtype(DType::F32))?,
         })
     }
 
@@ -180,7 +217,9 @@ impl Vit {
             .reshape((batch, 3, grid, PATCH, grid, PATCH))?
             .permute((0, 2, 4, 1, 3, 5))?
             .reshape((batch, self.shape.patches(), 3 * PATCH * PATCH))?;
-        self.patch.forward(&pixels)
+        self.patch
+            .forward(&pixels.to_dtype(self.patch.weight().dtype())?)?
+            .to_dtype(DType::F32)
     }
 
     fn features(&self, mut state: Tensor, rope: Option<&Rotary>) -> Result<Tensor> {
@@ -198,16 +237,11 @@ struct Dino {
 }
 
 impl Dino {
-    fn load(vb: VarBuilder<'_>, rope: VarBuilder<'_>, side: usize) -> Result<Self> {
-        let shape = VitShape {
-            side,
-            dim: DINO_DIM,
-            heads: DINO_HEADS,
-            depth: 12,
-        };
+    fn load(vb: VarBuilder<'_>, rope: VarBuilder<'_>, shape: VitShape) -> Result<Self> {
         let rope = rope.get((shape.patches(), 2 * DINO_HEAD_DIM), "dino.rope")?;
-        let cls = vb.get((1, 1, DINO_DIM), "cls_token")?;
-        let registers = vb.get((1, DINO_PREFIX - 1, DINO_DIM), "reg_token")?;
+        let fp32 = vb.to_dtype(DType::F32);
+        let cls = fp32.get((1, 1, shape.dim), "cls_token")?;
+        let registers = fp32.get((1, DINO_PREFIX - 1, shape.dim), "reg_token")?;
         Ok(Self {
             vit: Vit::load(vb, shape, 1e-5, true)?,
             prefix: Tensor::cat(&[cls, registers], 1)?,
@@ -221,7 +255,7 @@ impl Dino {
     fn encode(&self, input: &Tensor) -> Result<Tensor> {
         let prefix = self
             .prefix
-            .broadcast_as((input.dim(0)?, DINO_PREFIX, DINO_DIM))?;
+            .broadcast_as((input.dim(0)?, DINO_PREFIX, self.vit.shape.dim))?;
         let tokens = Tensor::cat(&[&prefix, &self.vit.patches(input)?], 1)?;
         let output = self.vit.features(tokens, Some(&self.rope))?;
         output
@@ -249,7 +283,7 @@ impl AttentionPool {
             query,
             kv: linear(dim, 2 * dim, vb.pp("kv"))?,
             projection: linear(dim, dim, vb.pp("proj"))?,
-            norm: layer_norm(dim, 1e-6, vb.pp("norm"))?,
+            norm: layer_norm(dim, 1e-6, vb.pp("norm").to_dtype(DType::F32))?,
             mlp: Mlp::load(vb.pp("mlp"), dim)?,
         })
     }
@@ -257,7 +291,9 @@ impl AttentionPool {
     fn forward(&self, features: &Tensor) -> Result<Tensor> {
         let dim = self.shape.dim;
         let patches = self.shape.patches();
-        let kv = self.kv.forward(features)?;
+        let kv = self
+            .kv
+            .forward(&features.to_dtype(self.kv.weight().dtype())?)?;
         let k = self.shape.split_heads(&kv.narrow(2, 0, dim)?, patches)?;
         let v = self.shape.split_heads(&kv.narrow(2, dim, dim)?, patches)?;
         let query = self.query.broadcast_as((
@@ -268,7 +304,8 @@ impl AttentionPool {
         ))?;
         let pooled = self
             .projection
-            .forward(&self.shape.attend(&query, &k, &v)?)?;
+            .forward(&self.shape.attend(&query, &k, &v)?)?
+            .to_dtype(DType::F32)?;
         (self.mlp.forward(&self.norm.forward(&pooled)?)? + pooled)?.squeeze(1)
     }
 }
@@ -283,7 +320,9 @@ impl Siglip {
     fn load(vb: VarBuilder<'_>, shape: VitShape) -> Result<Self> {
         Ok(Self {
             vit: Vit::load(vb.clone(), shape, 1e-6, false)?,
-            positions: vb.get((1, shape.patches(), shape.dim), "pos_embed")?,
+            positions: vb
+                .to_dtype(DType::F32)
+                .get((1, shape.patches(), shape.dim), "pos_embed")?,
             pool: AttentionPool::load(vb.pp("attn_pool"), shape)?,
         })
     }
@@ -361,19 +400,27 @@ pub struct Model {
     encoders: Mutex<Option<Arc<Encoders>>>,
     encoder_assets: crate::assets::EncoderAssets,
     device: Device,
+    dtype: EncoderDtype,
     side: usize,
     v03: bool,
-    fusion_norm: BareNorm,
-    head: Head,
 }
 
-impl Model {
+pub struct ScoringHead {
+    fusion_norm: BareNorm,
+    head: Head,
+    pub import: Option<ImportHead>,
+}
+
+impl ScoringHead {
     pub fn load(
         head: &[u8],
         architecture: &Architecture,
-        encoder_assets: crate::assets::EncoderAssets,
+        import_spec: Option<&ImportSpec>,
         device: &Device,
     ) -> Result<Self> {
+        let import = import_spec
+            .map(|spec| ImportHead::load(head, spec, architecture.head_inputs, device))
+            .transpose()?;
         let head_weights = VarBuilder::from_slice_safetensors(head, DType::F32, device)?;
         let inputs = architecture.head_inputs;
         let hidden = architecture.head_hidden;
@@ -390,14 +437,60 @@ impl Model {
             ]))
         };
         Ok(Self {
+            fusion_norm: BareNorm::new(inputs, device)?,
+            head,
+            import,
+        })
+    }
+
+    pub fn normalized_scores(&self, embedding: &Tensor) -> Result<Tensor> {
+        self.head.forward(&self.fusion_norm.forward(embedding)?)
+    }
+
+    pub fn warm_up(&self, inputs: usize, device: &Device) -> Result<()> {
+        let embedding = Tensor::zeros((1, inputs), DType::F32, device)?;
+        let xy = self.normalized_scores(&embedding)?;
+        if !xy
+            .squeeze(0)?
+            .to_vec1::<f32>()?
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            candle_core::bail!("invalid X/Y prediction during warm-up");
+        }
+        if let Some(import) = &self.import {
+            let score = import.scores(&embedding, &xy, &[None])?[0];
+            if !score.is_valid(import.score_mode) {
+                candle_core::bail!("invalid import prediction during warm-up");
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Model {
+    pub fn new(
+        architecture: &Architecture,
+        encoder_assets: crate::assets::EncoderAssets,
+        device: &Device,
+    ) -> Self {
+        Self {
             encoders: Mutex::new(None),
             encoder_assets,
             device: device.clone(),
+            dtype: EncoderDtype::default(),
             side: architecture.image_size,
             v03: architecture.uses_fusion_v03(),
-            fusion_norm: BareNorm::new(inputs, device)?,
-            head,
-        })
+        }
+    }
+
+    pub fn with_dtype(mut self, dtype: EncoderDtype) -> Self {
+        self.dtype = dtype;
+        self
+    }
+
+    pub fn dtype(&self) -> EncoderDtype {
+        self.dtype
     }
 
     fn load_encoders(&self) -> Result<Encoders> {
@@ -406,20 +499,40 @@ impl Model {
             .map_err(|error| candle_core::Error::Msg(format!("{error:#}")))?;
         // Safe: encoder files are read-only verified safetensors snapshots on disk.
         let dino = unsafe {
-            VarBuilder::from_mmaped_safetensors(&[&self.encoder_assets.dino], DType::F32, &self.device)?
+            VarBuilder::from_mmaped_safetensors(
+                &[&self.encoder_assets.dino],
+                self.dtype.projections(),
+                &self.device,
+            )?
         };
         let siglip = unsafe {
-            VarBuilder::from_mmaped_safetensors(&[&self.encoder_assets.siglip], DType::F32, &self.device)?
+            VarBuilder::from_mmaped_safetensors(
+                &[&self.encoder_assets.siglip],
+                self.dtype.projections(),
+                &self.device,
+            )?
         };
-        let rope =
-            VarBuilder::from_slice_safetensors(self.encoder_assets.rope(), DType::F32, &self.device)?;
+        let rope = VarBuilder::from_slice_safetensors(
+            self.encoder_assets.rope(),
+            DType::F32,
+            &self.device,
+        )?;
         let (dim, heads, depth) = if self.v03 {
             (1024, 16, 24)
         } else {
             (768, 12, 12)
         };
         Ok(Encoders {
-            dino: Dino::load(dino, rope, self.side)?,
+            dino: Dino::load(
+                dino,
+                rope,
+                VitShape {
+                    side: self.side,
+                    dim: DINO_DIM,
+                    heads: DINO_HEADS,
+                    depth: 12,
+                },
+            )?,
             siglip: Siglip::load(
                 siglip,
                 VitShape {
@@ -462,9 +575,18 @@ impl Model {
             .forward(&encoders.siglip.encode(siglip)?)?;
         Ok(Tensor::cat(&[dino, siglip], 1)?)
     }
+}
 
-    pub fn normalized_scores(&self, embedding: &Tensor) -> Result<Tensor> {
-        self.head.forward(&self.fusion_norm.forward(embedding)?)
+#[derive(Clone, Copy)]
+pub struct ImportScore {
+    pub score: f64,
+    pub std: Option<f64>,
+}
+
+impl ImportScore {
+    pub fn is_valid(self, mode: ScoreMode) -> bool {
+        mode.range().contains(&self.score)
+            && self.std.is_none_or(|std| std.is_finite() && std >= 0.)
     }
 }
 
@@ -486,21 +608,26 @@ struct ImportRegressorMember {
 }
 
 struct ImportRegressor {
+    input_norm: BareNorm,
     members: Vec<ImportRegressorMember>,
 }
 
 impl ImportRegressor {
     fn load(weights: VarBuilder<'_>, dim: usize, widths: &[usize], count: usize) -> Result<Self> {
+        let inputs = dim + 2 + 5 + 4;
         let mut members = Vec::with_capacity(count);
         for index in 0..count {
             let member = weights.pp(format!("members.{index}"));
             members.push(ImportRegressorMember {
                 rating_embed: member.get((5, 4), "rating.weight")?,
                 // mlp_axis starts with a parameter-free LayerNorm at index 0.
-                layers: load_dense_head(member.pp("head"), dim + 2 + 5 + 4, widths, 1, 1)?,
+                layers: load_dense_head(member.pp("head"), inputs, widths, 1, 1)?,
             });
         }
-        Ok(Self { members })
+        Ok(Self {
+            input_norm: BareNorm::new(inputs, weights.device())?,
+            members,
+        })
     }
 
     fn scores(
@@ -509,21 +636,37 @@ impl ImportRegressor {
         xy: &Tensor,
         codes: &Tensor,
         rating_indices: &Tensor,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<Vec<ImportScore>> {
         let mut scores = Vec::with_capacity(self.members.len());
         for member in &self.members {
             let rating = member.rating_embed.embedding(rating_indices)?;
             let z = Tensor::cat(&[embedding, xy, codes, &rating], 1)?;
-            let centered = z.broadcast_sub(&z.mean_keepdim(1)?)?;
-            let variance = centered.sqr()?.mean_keepdim(1)?;
-            let normalized = centered.broadcast_div(&(variance + 1e-5)?.sqrt()?)?;
+            let normalized = self.input_norm.forward(&z)?;
             scores.push(ops::sigmoid(&dense_logits(&member.layers, normalized)?)?);
         }
-        Tensor::stack(&scores, 0)?
+        Self::statistics(&Tensor::stack(&scores, 0)?)
+    }
+
+    fn statistics(members: &Tensor) -> Result<Vec<ImportScore>> {
+        // [members, batch, 1]. Keep the original mean and scale the population
+        // deviation by the slope of the same [-10, 10] transformation.
+        let mean = members.mean(0)?;
+        let std = members
+            .broadcast_sub(&mean)?
+            .sqr()?
             .mean(0)?
-            .affine(20.0, -10.0)?
-            .squeeze(1)?
-            .to_vec1::<f32>()
+            .sqrt()?
+            .affine(20., 0.)?;
+        let stats = Tensor::cat(&[mean.affine(20., -10.)?, std], 1)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        Ok(stats
+            .chunks_exact(2)
+            .map(|row| ImportScore {
+                score: row[0].into(),
+                std: Some(row[1].into()),
+            })
+            .collect())
     }
 }
 
@@ -555,7 +698,8 @@ impl ImportKernel {
         let mut out = Vec::new();
         let rows = queries.dim(0)?;
         // Keep the distance matrix bounded (~64 MiB) even with up to 65,536 supports.
-        let row_chunk = (16_777_216 / k.supports.max(1)).clamp(1, crate::batch::CACHE_REQUEST_LIMIT);
+        let row_chunk =
+            (16_777_216 / k.supports.max(1)).clamp(1, crate::batch::CACHE_REQUEST_LIMIT);
         for start in (0..rows).step_by(row_chunk) {
             let q = queries.narrow(0, start, (rows - start).min(row_chunk))?;
             let distance = q
@@ -763,41 +907,60 @@ impl ImportHead {
         )
     }
 
+    fn rating_indices(&self, embedding: &Tensor, ratings: &[Option<&str>]) -> Result<Vec<u32>> {
+        if ratings.len() != embedding.dim(0)? {
+            candle_core::bail!("rating batch size mismatch");
+        }
+        let predict = |classifier: &[Linear], features| {
+            dense_logits(classifier, features)?
+                .argmax(1)?
+                .to_vec1::<u32>()
+        };
+        if let Some(classifier) = &self.image_rating
+            && !ratings.is_empty()
+            && ratings.iter().all(Option::is_none)
+        {
+            return predict(classifier, embedding.clone());
+        }
+        let mut missing = Vec::new();
+        let mut indices = Vec::with_capacity(ratings.len());
+        for (row, rating) in ratings.iter().enumerate() {
+            indices.push(match rating {
+                Some("general") => 0,
+                Some("sensitive") => 1,
+                Some("questionable") => 2,
+                Some("explicit") => 3,
+                None if self.image_rating.is_some() => {
+                    missing.push(row as u32);
+                    4
+                }
+                _ => 4,
+            });
+        }
+        if let Some(classifier) = &self.image_rating
+            && !missing.is_empty()
+        {
+            let rows = Tensor::from_slice(&missing, missing.len(), embedding.device())?;
+            let predicted = predict(classifier, embedding.index_select(&rows, 0)?)?;
+            for (row, col) in missing.into_iter().zip(predicted) {
+                indices[row as usize] = col;
+            }
+        }
+        Ok(indices)
+    }
+
     pub fn scores(
         &self,
         embedding: &Tensor,
         normalized_xy: &Tensor,
         ratings: &[Option<&str>],
-    ) -> Result<Vec<f32>> {
+    ) -> Result<Vec<ImportScore>> {
         let xy = normalized_xy.affine(2.0, -1.0)?;
         let logits = if self.rating {
-            if ratings.len() != embedding.dim(0)? {
-                candle_core::bail!("rating batch size mismatch");
-            }
+            let rating_indices = self.rating_indices(embedding, ratings)?;
             let mut codes = vec![0f32; ratings.len() * 5];
-            let mut rating_indices = Vec::with_capacity(ratings.len());
-            let predicted = if ratings.iter().any(Option::is_none)
-                && let Some(classifier) = &self.image_rating
-            {
-                Some(
-                    dense_logits(classifier, embedding.clone())?
-                        .argmax(1)?
-                        .to_vec1::<u32>()?,
-                )
-            } else {
-                None
-            };
-            for (row, rating) in ratings.iter().enumerate() {
-                let col = match rating {
-                    Some("general") => 0,
-                    Some("sensitive") => 1,
-                    Some("questionable") => 2,
-                    Some("explicit") => 3,
-                    Some(_) => 4,
-                    None => predicted.as_ref().map_or(4, |cols| cols[row] as usize),
-                };
-                codes[row * 5 + col] = 1.;
-                rating_indices.push(col as u32);
+            for (row, &col) in rating_indices.iter().enumerate() {
+                codes[row * 5 + col as usize] = 1.;
             }
             let codes = Tensor::from_vec(codes, (ratings.len(), 5), embedding.device())?;
             if let Some(regressor) = &self.regressor {
@@ -818,7 +981,15 @@ impl ImportHead {
         } else {
             dense_logits(&self.layers, Tensor::cat(&[embedding, &xy], 1)?)?
         };
-        ops::sigmoid(&logits)?.squeeze(1)?.to_vec1::<f32>()
+        Ok(ops::sigmoid(&logits)?
+            .squeeze(1)?
+            .to_vec1::<f32>()?
+            .into_iter()
+            .map(|score| ImportScore {
+                score: score.into(),
+                std: None,
+            })
+            .collect())
     }
 }
 
@@ -826,23 +997,215 @@ impl ImportHead {
 mod tests {
     use super::*;
 
+    fn check_rating_gather(device: &Device) -> Result<()> {
+        let weights = Tensor::new(&[[1f32, 0.], [0., 1.], [-1., 0.], [0., -1.]], device)?;
+        let mut head = ImportHead {
+            score_mode: ScoreMode::Classification,
+            rating: true,
+            image_rating: Some(vec![Linear::new(weights, None)]),
+            layers: vec![],
+            moe: None,
+            kernel: None,
+            regressor: None,
+            threshold: 0.5,
+            band: None,
+        };
+        let embedding = Tensor::new(
+            &[[1f32, 0.], [0., -2.], [0., 2.], [-1., 0.], [0., 1.]],
+            device,
+        )?;
+        let full = head.rating_indices(&embedding, &[None; 5])?;
+        assert_eq!(full, [0, 3, 1, 2, 1]);
+        let mixed = [
+            Some("sensitive"),
+            None,
+            Some("unknown"),
+            None,
+            Some("general"),
+        ];
+        assert_eq!(
+            head.rating_indices(&embedding, &mixed)?,
+            [1, full[1], 4, full[3], 0]
+        );
+
+        // An empty classifier would fail if invoked for supplied ratings.
+        head.image_rating = Some(vec![]);
+        assert_eq!(
+            head.rating_indices(&embedding, &[Some("explicit"); 5])?,
+            [3; 5]
+        );
+        head.image_rating = None;
+        assert_eq!(head.rating_indices(&embedding, &mixed)?, [1, 4, 4, 4, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_rating_gather_matches_full_classifier() -> Result<()> {
+        check_rating_gather(&Device::Cpu)?;
+        #[cfg(feature = "metal")]
+        if !objc2_metal::MTLCopyAllDevices().is_empty() {
+            check_rating_gather(&Device::new_metal(0)?)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_fp16_encoders_match_fp32() -> Result<()> {
+        if objc2_metal::MTLCopyAllDevices().is_empty() {
+            eprintln!("no Metal device available");
+            return Ok(());
+        }
+        let metal = Device::new_metal(0)?;
+        let shape = VitShape {
+            side: 128,
+            dim: 128,
+            heads: 2,
+            depth: 1,
+        };
+        let load = |vb: VarBuilder<'_>| -> Result<_> {
+            Ok((
+                Dino::load(vb.pp("dino"), vb.to_dtype(DType::F32), shape)?,
+                Siglip::load(vb.pp("siglip"), shape)?,
+            ))
+        };
+
+        // Use the real loaders to discover shapes, then fill every parameter
+        // deterministically so the two runs share identical source weights.
+        let vars = candle_nn::VarMap::new();
+        load(VarBuilder::from_varmap(&vars, DType::F32, &Device::Cpu))?;
+        let mut weights = std::collections::HashMap::new();
+        for (name, var) in vars.data().lock().unwrap().iter() {
+            let tensor =
+                if (name.contains("norm") && name.ends_with("weight")) || name.contains("gamma_") {
+                    Tensor::ones(var.shape(), DType::F32, &metal)?
+                } else if name == "dino.rope" {
+                    let angles =
+                        Tensor::arange(0u32, (shape.patches() * DINO_HEAD_DIM) as u32, &metal)?
+                            .to_dtype(DType::F32)?
+                            .reshape((shape.patches(), DINO_HEAD_DIM))?
+                            .affine(0.01, 0.)?;
+                    Tensor::cat(&[angles.sin()?, angles.cos()?], 1)?
+                } else {
+                    let mut seed = name
+                        .bytes()
+                        .fold(0u32, |s, b| s.wrapping_mul(31).wrapping_add(b.into()));
+                    let data = (0..var.elem_count())
+                        .map(|_| {
+                            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                            (seed as f32 / u32::MAX as f32 - 0.5) * 0.1
+                        })
+                        .collect();
+                    Tensor::from_vec(data, var.shape(), &metal)?
+                };
+            weights.insert(name.clone(), tensor);
+        }
+        let weights = VarBuilder::from_tensors(weights, DType::F32, &metal);
+        let pixels = (0..2 * 3 * shape.side * shape.side)
+            .map(|i| ((i * 13) % 97) as f32 / 48. - 1.)
+            .collect();
+        let input = Tensor::from_vec(pixels, (2, 3, shape.side, shape.side), &metal)?;
+        let encode = |dtype: EncoderDtype| -> Result<_> {
+            let (dino, siglip) = load(weights.to_dtype(dtype.projections()))?;
+            for vit in [&dino.vit, &siglip.vit] {
+                assert_eq!(vit.patch.weight().dtype(), dtype.projections());
+                assert_eq!(vit.blocks[0].qkv.weight().dtype(), dtype.projections());
+                assert_eq!(vit.blocks[0].mlp.up.weight().dtype(), dtype.projections());
+                assert_eq!(vit.blocks[0].attention_norm.weight().dtype(), DType::F32);
+            }
+            assert_eq!(siglip.pool.query.dtype(), dtype.projections());
+            Ok([dino.encode(&input)?, siglip.encode(&input)?])
+        };
+        let reference = encode(EncoderDtype::Fp32)?;
+        let mixed = encode(EncoderDtype::Fp16)?;
+        for (expected, actual) in reference.iter().zip(&mixed) {
+            assert_eq!(actual.dtype(), DType::F32);
+            assert_eq!(actual.dims(), &[2, shape.dim]);
+            let expected = expected.flatten_all()?.to_vec1::<f32>()?;
+            let actual = actual.flatten_all()?.to_vec1::<f32>()?;
+            assert!(expected.iter().any(|v| v.abs() > 0.01));
+            for (&a, &b) in actual.iter().zip(&expected) {
+                assert!(a.is_finite() && b.is_finite());
+                assert!((a - b).abs() < 0.01, "fp16 {a} vs fp32 {b}");
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_self_attention_matches_cpu() -> Result<()> {
+        if objc2_metal::MTLCopyAllDevices().is_empty() {
+            eprintln!("no Metal device available");
+            return Ok(());
+        }
+        let metal = Device::new_metal(0)?;
+        let shape = VitShape {
+            side: 384,
+            dim: 128,
+            heads: 2,
+            depth: 1,
+        };
+        for tokens in [shape.patches(), shape.patches() + DINO_PREFIX] {
+            let dims = (1, shape.heads, tokens, shape.head_dim());
+            let tensor = |offset: usize| {
+                let data = (0..tokens * shape.dim)
+                    .map(|i| ((i * 13 + offset) % 97) as f32 / 48. - 1.)
+                    .collect();
+                Tensor::from_vec(data, dims, &Device::Cpu)
+            };
+            let (q, k, v) = (tensor(1)?, tensor(11)?, tensor(31)?);
+            let expected = shape.attend(&q, &k, &v)?;
+            let actual = shape.attend(
+                &q.to_device(&metal)?,
+                &k.to_device(&metal)?,
+                &v.to_device(&metal)?,
+            )?;
+            let error = (&actual.to_device(&Device::Cpu)? - expected)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            assert!(error < 1e-4, "{tokens} tokens: max error {error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn regression_uses_population_std_in_score_units() -> Result<()> {
+        let members = Tensor::new(&[[[0.25f32], [0.5]], [[0.75], [0.25]]], &Device::Cpu)?;
+        let scores = ImportRegressor::statistics(&members)?;
+        assert_eq!((scores[0].score, scores[0].std), (0., Some(5.)));
+        assert_eq!((scores[1].score, scores[1].std), (-2.5, Some(2.5)));
+        let single = ImportRegressor::statistics(&members.narrow(0, 0, 1)?)?;
+        assert_eq!((single[0].score, single[0].std), (-5., Some(0.)));
+        Ok(())
+    }
+
     #[test]
     fn regressor_matches_pytorch_with_mixed_ratings() -> Result<()> {
-        let cpu = &Device::Cpu;
+        check_regressor(&Device::Cpu)?;
+        #[cfg(feature = "metal")]
+        if !objc2_metal::MTLCopyAllDevices().is_empty() {
+            check_regressor(&Device::new_metal(0)?)?;
+        }
+        Ok(())
+    }
+
+    fn check_regressor(device: &Device) -> Result<()> {
         let mut members = Vec::new();
         for (scale, bias) in [(0.1f32, -2.0f32), (-0.2, 0.5)] {
             let table = (0..20).map(|i| (i - 8) as f32 * scale).collect();
             let weights = (0..26).map(|i| (i % 7 - 3) as f32 * 0.2).collect();
             members.push(ImportRegressorMember {
-                rating_embed: Tensor::from_vec(table, (5, 4), cpu)?,
+                rating_embed: Tensor::from_vec(table, (5, 4), device)?,
                 layers: vec![
                     Linear::new(
-                        Tensor::from_vec(weights, (2, 13), cpu)?,
-                        Some(Tensor::new(&[0.1f32, -0.3], cpu)?),
+                        Tensor::from_vec(weights, (2, 13), device)?,
+                        Some(Tensor::new(&[0.1f32, -0.3], device)?),
                     ),
                     Linear::new(
-                        Tensor::new(&[[1.2f32, -0.8]], cpu)?,
-                        Some(Tensor::new(&[bias], cpu)?),
+                        Tensor::new(&[[1.2f32, -0.8]], device)?,
+                        Some(Tensor::new(&[bias], device)?),
                     ),
                 ],
             });
@@ -851,23 +1214,26 @@ mod tests {
             score_mode: ScoreMode::Regression,
             rating: true,
             image_rating: Some(vec![Linear::new(
-                Tensor::zeros((4, 2), DType::F32, cpu)?,
-                Some(Tensor::new(&[0f32, 0., 1., 0.], cpu)?),
+                Tensor::zeros((4, 2), DType::F32, device)?,
+                Some(Tensor::new(&[0f32, 0., 1., 0.], device)?),
             )]),
             layers: vec![],
             moe: None,
             kernel: None,
-            regressor: Some(ImportRegressor { members }),
+            regressor: Some(ImportRegressor {
+                input_norm: BareNorm::new(13, device)?,
+                members,
+            }),
             threshold: -1.,
             band: None,
         };
         let embedding = Tensor::new(
             &[[0.5f32, -0.2], [-0.3, 1.1], [0., 0.], [1., 1.], [-0.1, 0.6]],
-            cpu,
+            device,
         )?;
         let xy = Tensor::new(
             &[[0.1f32, 0.3], [0.5, 0.5], [0.9, 0.2], [1., 0.], [0., 1.]],
-            cpu,
+            device,
         )?;
         let ratings = [
             Some("general"),
@@ -881,7 +1247,12 @@ mod tests {
         let expected = [-1.436164, -0.26150513, 1.7547655, -3.3716564, -1.727129];
         assert_eq!(scores.len(), expected.len());
         for (actual, reference) in scores.iter().zip(expected) {
-            assert!((actual - reference).abs() < 1e-4, "{actual} vs {reference}");
+            assert!(
+                (actual.score - reference).abs() < 1e-4,
+                "{} vs {reference}",
+                actual.score
+            );
+            assert!(actual.std.unwrap() > 0.);
         }
         Ok(())
     }

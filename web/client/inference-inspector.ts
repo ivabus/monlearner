@@ -106,6 +106,7 @@ function setupTensor() {
   canvas.addEventListener("pointerleave", clearCell);
   canvas.addEventListener("blur", clearCell);
   canvas.addEventListener("keydown", event => {
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
     const moves: Record<string, [number, number]> = { ArrowLeft: [0, -1], ArrowRight: [0, 1], ArrowUp: [-1, 0], ArrowDown: [1, 0] };
     const move = moves[event.key];
     if (!move) return;
@@ -269,6 +270,7 @@ export function setupInspector() {
   });
   get("inspector-close", "button").addEventListener("click", closeDetails);
   detail.addEventListener("keydown", event => {
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
     if (event.key === "Escape" && document.fullscreenElement !== frame) closeDetails();
   });
   retry.addEventListener("click", () => void loadWeights());
