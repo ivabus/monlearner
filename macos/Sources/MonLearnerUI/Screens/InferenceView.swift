@@ -248,14 +248,62 @@ private struct InferenceWorkspace: View {
     @ViewState private var importingFile = false
     #endif
 
-    private var headerLayout: AnyLayout {
+    private var isCompactPhone: Bool {
         #if os(iOS)
-        if sizeClass == .compact { return AnyLayout(VStackLayout(spacing: 8)) }
+        sizeClass == .compact
+        #else
+        false
         #endif
-        return AnyLayout(HStackLayout())
+    }
+
+    private var headerLayout: AnyLayout {
+        isCompactPhone ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout())
     }
 
     var body: some View {
+        Group {
+            if isCompactPhone {
+                compactBody
+            } else {
+                regularBody
+            }
+        }
+        .onChange(of: query) { UserDefaults.standard.set(query, forKey: "monlearner.inference.query") }
+        .onChange(of: gallery) { UserDefaults.standard.set(gallery, forKey: "monlearner.inference.gallery") }
+        .onChange(of: result?.prediction.md5, initial: true) { _, _ in syncInspector() }
+        .onChange(of: appState.showInspector) { _, _ in syncInspector() }
+        .onChange(of: appState.selectedSection) { _, _ in syncInspector() }
+        .task(id: appState.pendingInferenceTarget?.md5) {
+            guard let target = appState.pendingInferenceTarget else { return }
+            appState.pendingInferenceTarget = nil
+            query = target.md5
+            gallery = target.gallery
+            UserDefaults.standard.set(true, forKey: "monlearner.inference.heatmapVisible")
+            predict()
+        }
+        .onDrop(of: [.fileURL, .image], isTargeted: $targeted, perform: drop)
+        #if os(iOS)
+        .onChange(of: photoItem) { _, item in
+            guard let item else { return }
+            photoItem = nil
+            predict { try await Upload.photo(item) }
+        }
+        .fileImporter(isPresented: $importingFile, allowedContentTypes: imageTypes) { result in
+            switch result {
+            case .success(let url):
+                predict { try await Upload.read(url) }
+            case .failure(let error):
+                problem = error.localizedDescription
+            }
+        }
+        #endif
+        .onDisappear {
+            request?.cancel()
+            request = nil
+        }
+    }
+
+    private var regularBody: some View {
         VStack(spacing: 12) {
             headerLayout {
                 HStack {
@@ -295,38 +343,65 @@ private struct InferenceWorkspace: View {
             }
         }
         .padding(16)
-        .onChange(of: query) { UserDefaults.standard.set(query, forKey: "monlearner.inference.query") }
-        .onChange(of: gallery) { UserDefaults.standard.set(gallery, forKey: "monlearner.inference.gallery") }
-        .onChange(of: result?.prediction.md5, initial: true) { _, _ in syncInspector() }
-        .onChange(of: appState.showInspector) { _, _ in syncInspector() }
-        .onChange(of: appState.selectedSection) { _, _ in syncInspector() }
-        .task(id: appState.pendingInferenceTarget?.md5) {
-            guard let target = appState.pendingInferenceTarget else { return }
-            appState.pendingInferenceTarget = nil
-            query = target.md5
-            gallery = target.gallery
-            UserDefaults.standard.set(true, forKey: "monlearner.inference.heatmapVisible")
-            predict()
-        }
-        .onDrop(of: [.fileURL, .image], isTargeted: $targeted, perform: drop)
-        #if os(iOS)
-        .onChange(of: photoItem) { _, item in
-            guard let item else { return }
-            photoItem = nil
-            predict { try await Upload.photo(item) }
-        }
-        .fileImporter(isPresented: $importingFile, allowedContentTypes: imageTypes) { result in
-            switch result {
-            case .success(let url):
-                predict { try await Upload.read(url) }
-            case .failure(let error):
-                problem = error.localizedDescription
+    }
+
+    private var compactBody: some View {
+        ScrollView {
+            VStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    inputActions
+                        .controlSize(.small)
+                        .disabled(request != nil)
+                    Spacer(minLength: 0)
+                    RuntimePill(refresh: refresh)
+                }
+
+                HStack(spacing: 6) {
+                    queryField
+                        .textFieldStyle(.roundedBorder)
+                    submit
+                        .controlSize(.small)
+                }
+                .disabled(request != nil)
+
+                if let problem {
+                    Label(problem, systemImage: "exclamationmark.triangle")
+                        .font(.caption).foregroundStyle(.red)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                stage
+                    .frame(minHeight: 320)
+
+                detailsCompact
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
         }
-        #endif
-        .onDisappear {
-            request?.cancel()
-            request = nil
+    }
+
+    private var detailsCompact: some View {
+        VStack(spacing: 10) {
+            Picker("Раздел", selection: tabSelection) {
+                ForEach(InferenceTab.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
+
+            switch tab {
+            case .result:
+                if let result {
+                    PredictionSummary(prediction: result.prediction)
+                } else {
+                    HIGEmptyState("Нет прогноза", symbol: "chart.xyaxis.line",
+                                  message: "После расчёта здесь появятся оценки X и Y и рекомендация к импорту.")
+                }
+            case .layers:
+                NetworkPanel(prediction: result?.prediction)
+            case .compare:
+                ComparisonPanel(forbidden: forbidden)
+            }
         }
     }
 
@@ -805,6 +880,9 @@ private struct PatchOverlay: View {
 private struct PreviewStage: View {
     @Environment(AppState.self) private var appState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    #endif
     let result: PredictionResult
     let loading: Bool
     let editing: Bool
@@ -833,8 +911,16 @@ private struct PreviewStage: View {
         })
     }
 
+    private var isCompactPhone: Bool {
+        #if os(iOS)
+        sizeClass == .compact
+        #else
+        false
+        #endif
+    }
+
     var body: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: 8) {
             Image(decorative: result.image, scale: 1)
                 .resizable()
                 .scaledToFit()
@@ -846,10 +932,13 @@ private struct PreviewStage: View {
                     }
                 }
                 .accessibilityLabel(result.prediction.name)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(maxWidth: .infinity, minHeight: isCompactPhone ? 240 : nil, maxHeight: isCompactPhone ? 360 : .infinity)
                 .overlay(alignment: .bottom) {
-                    if !loading { controls.padding(.bottom, 8) }
+                    if !loading && !isCompactPhone { controls.padding(.bottom, 8) }
                 }
+            if !loading && isCompactPhone {
+                compactControls
+            }
             if visible && !loading { feedback }
         }
         .padding(8)
@@ -860,6 +949,45 @@ private struct PreviewStage: View {
         .task(id: "\(visible && !loading)-\(head)-\(retry)") {
             if visible && !loading { await load() }
         }
+    }
+
+    private var compactControls: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Picker("Прогноз", selection: $head) {
+                    ForEach(PredictionHead.allCases, id: \.self) { target in
+                        Text(target.title).tag(target).disabled(result.prediction.revision(for: target) == nil)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .onChange(of: head) { visible = true }
+
+                Picker("Слой", selection: layerSelection) {
+                    ForEach(AttributionLayer.allCases, id: \.self) { item in
+                        Text(item.rawValue).tag(item).disabled(map?.values(item) == nil)
+                    }
+                }
+                .labelsHidden()
+                .fixedSize()
+                .disabled(!visible || map == nil)
+            }
+            HStack(spacing: 8) {
+                visibility.labelStyle(.iconOnly)
+                refinementToggles.labelStyle(.iconOnly)
+                Slider(value: $opacity, in: 0...1) { Text("Непрозрачность") }
+                    .labelsHidden()
+                    .disabled(!visible || map == nil)
+                Text(percent(opacity, digits: 0))
+                    .font(.caption.monospacedDigit())
+                    .frame(width: 38, alignment: .trailing)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .controlSize(.small)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .higContentCard(cornerRadius: 10)
     }
 
     private var controls: some View {
@@ -1050,19 +1178,27 @@ private struct PredictionSummary: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text(prediction.name).font(.headline).lineLimit(1).truncationMode(.middle)
+            HStack(spacing: 8) {
+                Text(prediction.name)
+                    .font(.headline)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .minimumScaleFactor(0.85)
                     .help(prediction.name)
-                Spacer()
+                Spacer(minLength: 4)
                 if let page = prediction.page, let url = URL(string: page),
                    url.scheme == "https" || url.scheme == "http" {
                     Link(destination: url) { Image(systemName: "arrow.up.right.square") }
                         .help("Открыть в Monbooru")
                         .accessibilityLabel("Открыть в Monbooru")
                 }
-                Button("Объяснить", systemImage: "sparkle.magnifyingglass") {
+                Button("Инспектор", systemImage: "info.circle") {
                     appState.inspect(prediction.inspected(sfwVerified: appState.sfw))
                 }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .fixedSize()
+                .layoutPriority(1)
             }
             HStack(spacing: 24) {
                 plane.frame(width: 142, height: 142)
