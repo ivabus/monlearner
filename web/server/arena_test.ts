@@ -2198,3 +2198,63 @@ Deno.test("Arena Monbooru query filters pairs, promotes external default items o
   assert.equal(direct.added, 1);
   assert.equal(temp.store.readItems().find((row) => row.image_id === "13")?.label, 0);
 });
+
+Deno.test("Arena chains API groups match components, filters, expands details, and enforces SFW", async () => {
+  using temp = temporaryStore();
+  let sfw = false;
+  const rows = [
+    { ...item(1, 1800), rating: "general" as const },
+    { ...item(2, 1600), rating: "general" as const },
+    { ...item(3, 1400), rating: "explicit" as const },
+    { ...item(4, 1550), rating: "general" as const },
+    { ...item(5, 1450), rating: "general" as const },
+    { ...item(6, 1500), rating: "general" as const }, // Unplayed singleton — must not form a chain.
+  ];
+  temp.store.upsertItems(rows);
+  // Component A: 1-2-3 with a cycle (3 nodes, 3 matches -> 1 cycle)
+  temp.store.recordVote({ leftMd5: rows[0].md5, rightMd5: rows[1].md5, outcome: "left", mode: "mixed" });
+  temp.store.recordVote({ leftMd5: rows[1].md5, rightMd5: rows[2].md5, outcome: "left", mode: "mixed" });
+  temp.store.recordVote({ leftMd5: rows[0].md5, rightMd5: rows[2].md5, outcome: "left", mode: "mixed" });
+  // Component B: 4-5 (2 nodes, 1 match -> tree, 0 cycles)
+  temp.store.recordVote({ leftMd5: rows[3].md5, rightMd5: rows[4].md5, outcome: "draw", mode: "random" });
+  // Undone match linking A and B must be ignored.
+  temp.store.recordVote({ leftMd5: rows[1].md5, rightMd5: rows[3].md5, outcome: "left", mode: "smart" });
+  temp.store.undoLastVote("bt-map");
+
+  await using client = api(temp, { isSfw: () => sfw });
+  const all = await client.request("chains?sort=size_desc");
+  assert.equal(all.summary.total_chains, 2);
+  assert.equal(all.summary.total_nodes, 5);
+  assert.equal(all.summary.total_matches, 4);
+  assert.equal(all.summary.largest_size, 3);
+  assert.equal(all.summary.chains_ge_3, 1);
+  assert.equal(all.summary.isolated_pairs, 1);
+  assert.deepEqual(all.chains.map((c: { size: number; cycles: number }) => [c.size, c.cycles]), [[3, 1], [2, 0]]);
+
+  const largeOnly = await client.request("chains?min_size=3");
+  assert.equal(largeOnly.total, 1);
+  assert.equal(largeOnly.chains[0].size, 3);
+
+  const search = await client.request("chains?q=5");
+  assert.equal(search.total, 1);
+  assert.equal(search.chains[0].size, 2);
+  assert.deepEqual(search.chains[0].matched_md5s, [rows[4].md5]);
+
+  const detail = await client.request(`chain?id=${all.chains[0].id}`);
+  assert.equal(detail.size, 3);
+  assert.equal(detail.matches_count, 3);
+  assert.equal(detail.edges.length, 3);
+  assert.deepEqual(detail.nodes.map((n: { image_id: string }) => n.image_id), ["1", "2", "3"]);
+
+  // In SFW mode, explicit #3 and its two edges are stripped completely from both list and detail.
+  sfw = true;
+  const sfwChains = await client.request("chains");
+  assert.equal(sfwChains.summary.total_chains, 2);
+  assert.equal(sfwChains.summary.total_nodes, 4);
+  assert.equal(sfwChains.summary.total_matches, 2);
+  assert.deepEqual(sfwChains.chains.map((c: { size: number }) => c.size), [2, 2]);
+  const sfwDetail = await client.request(`chain?id=${rows[0].md5}`);
+  assert.deepEqual(sfwDetail.nodes.map((n: { image_id: string }) => n.image_id), ["1", "2"]);
+  assert.equal(sfwDetail.edges.length, 1);
+  await assert.rejects(client.request(`chain?id=${rows[2].md5}`), { status: 404 });
+});

@@ -11,6 +11,7 @@ function ArenaControls() {
         <div className="arena-tabs" role="group" aria-label="Раздел арены">
           <Action type="button" data-arena-tab="battle" selected aria-controls="arena-stage">Бой</Action>
           <Action type="button" data-arena-tab="leaderboard" selected={false} aria-controls="arena-leaderboard">Рейтинг</Action>
+          <Action type="button" data-arena-tab="chains" selected={false} aria-controls="arena-chains">Цепи</Action>
         </div>
         <SelectField aria-label="Источник" data-filter-source="">
           <option value="all">Весь пул</option>
@@ -171,6 +172,38 @@ function Leaderboard() {
   );
 }
 
+function ChainsView() {
+  return (
+    <section id="arena-chains" className="arena-chains" data-arena-chains="" aria-label="Цепи боёв" hidden>
+      <div className="arena-chains-summary" data-chains-summary="" aria-live="polite"></div>
+      <div className="actions arena-board-controls">
+        <SelectField data-chains-sort="" aria-label="Сортировка цепей">
+          <option value="size_desc">Сначала большие</option>
+          <option value="size_asc">Сначала маленькие</option>
+          <option value="matches_desc">Больше боёв</option>
+          <option value="top_elo_desc">Выше топ Elo</option>
+          <option value="recent_desc">Недавно игравшие</option>
+        </SelectField>
+        <SelectField data-chains-min-size="" aria-label="Минимальный размер цепи">
+          <option value="2">Все цепи (от 2)</option>
+          <option value="3">Цепи от 3 картинок</option>
+          <option value="5">Цепи от 5 картинок</option>
+          <option value="10">Крупные (от 10)</option>
+        </SelectField>
+        <Field id="arena-chains-query" data-chains-query="" type="search" aria-label="Поиск картинки в цепях по ID или MD5" placeholder="ID или MD5" autoComplete="off" />
+        <p className="status" role="status" data-chains-status=""></p>
+        <Action type="button" data-retry-chains="" hidden>Повторить загрузку</Action>
+      </div>
+      <div className="arena-chains-list" data-chains-list=""></div>
+      <div className="actions arena-pages" data-chains-pagination="" hidden>
+        <Action type="button" data-chains-prev="" disabled>Назад</Action>
+        <span data-chains-page="" aria-live="polite"></span>
+        <Action type="button" data-chains-next="" disabled>Вперёд</Action>
+      </div>
+    </section>
+  );
+}
+
 export default function Page() {
   return (
     <main className="shell arena-shell">
@@ -205,6 +238,7 @@ export default function Page() {
       </Panel>
       <BattleStage />
       <Leaderboard />
+      <ChainsView />
     </main>
   );
 }

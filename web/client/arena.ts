@@ -90,6 +90,56 @@ interface Leaderboard {
   items: RankedItem[];
   total: number;
 }
+interface ChainsSummary {
+  total_chains: number;
+  total_nodes: number;
+  total_matches: number;
+  largest_size: number;
+  isolated_pairs: number;
+  chains_ge_3: number;
+}
+interface ChainPreview {
+  id: string;
+  rank: number;
+  size: number;
+  matches_count: number;
+  cycles: number;
+  min_elo: number;
+  max_elo: number;
+  span_elo: number;
+  last_match_at: string;
+  preview_items: Item[];
+  has_more_items: boolean;
+  matched_md5s: string[];
+}
+interface ChainsResponse {
+  summary: ChainsSummary;
+  total: number;
+  limit: number;
+  offset: number;
+  chains: ChainPreview[];
+}
+type ChainNode = Item & { degree: number; rank: number };
+interface ChainEdge {
+  match_id: string;
+  left_md5: string;
+  right_md5: string;
+  outcome: Outcome;
+  timestamp: string;
+  mode: Pair["mode"];
+}
+interface ChainDetail {
+  id: string;
+  size: number;
+  matches_count: number;
+  cycles: number;
+  min_elo: number;
+  max_elo: number;
+  span_elo: number;
+  last_match_at: string;
+  nodes: ChainNode[];
+  edges: ChainEdge[];
+}
 
 const endpoint = "/api/arena";
 const sides = ["left", "right"] as const;
@@ -101,6 +151,7 @@ const button = (name: string) => find<HTMLButtonElement>(`[data-${name}]`);
 const select = (name: string) => find<HTMLSelectElement>(`[data-${name}]`);
 const stage = get("arena-stage");
 const board = get("arena-leaderboard");
+const chainsSection = get("arena-chains");
 const status = find("[data-arena-status]");
 const reload = button("reload-state");
 const filters = {
@@ -241,6 +292,7 @@ function syncSfwFilter(sfw: boolean) {
     undoHistory.length = 0;
     result.hidden = true;
     entries.replaceChildren();
+    chainsList.replaceChildren();
   } else {
     if (savedRatingFilter !== null) {
       filters.rating.value = savedRatingFilter;
@@ -258,6 +310,7 @@ function changeSfw(sfw: boolean) {
   failedMd5s.clear();
   resetPairs();
   if (!board.hidden) void loadBoard(0);
+  if (!chainsSection.hidden) void loadChains(0);
 }
 
 function enforceArenaSfw(sfw?: boolean) {
@@ -600,6 +653,7 @@ async function loadState() {
     renderJob(data.bootstrap_job);
     resetPairs();
     if (!board.hidden) void loadBoard();
+    if (!chainsSection.hidden) void loadChains();
   } catch (error) {
     reload.hidden = false;
     if (!stats) find("[data-pair-status]").textContent = "Арена недоступна.";
@@ -859,6 +913,438 @@ async function loadBoard(start = 0) {
   }
 }
 
+const chainsPageSize = 20;
+const chainsSummaryEl = find("[data-chains-summary]");
+const chainsSort = select("chains-sort");
+const chainsMinSize = select("chains-min-size");
+const chainsQuery = get("arena-chains-query", "input");
+const chainsList = find("[data-chains-list]");
+const chainsPrev = button("chains-prev");
+const chainsNext = button("chains-next");
+let chainsOffset = 0;
+let chainsRequest: AbortController | undefined;
+let chainsSearchTimer: number | undefined;
+
+function renderChainSvg(
+  detail: ChainDetail,
+  selectedMd5: string | null,
+  onSelect: (md5: string | null) => void,
+) {
+  const ns = "http://www.w3.org/2000/svg";
+  const el = <K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string, string | number> = {}) => {
+    const node = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+    return node;
+  };
+  const n = detail.nodes.length;
+  const cols = Math.min(8, Math.max(2, Math.ceil(Math.sqrt(n * 1.6))));
+  const rowsPerCol = Math.ceil(n / cols);
+  const nodeW = 92, nodeH = 34, gapX = 44, gapY = 16, pad = 20;
+  const width = pad * 2 + cols * nodeW + (cols - 1) * gapX;
+  const height = pad * 2 + rowsPerCol * nodeH + Math.max(0, rowsPerCol - 1) * gapY;
+
+  const svg = el("svg", {
+    class: "arena-chain-graph",
+    viewBox: `0 0 ${width} ${height}`,
+    width,
+    height,
+    role: "img",
+    "aria-label": `Граф цепи из ${n} картинок`,
+  });
+
+  const defs = el("defs");
+  for (const [id, color] of [
+    ["chain-arrow", "var(--model)"],
+    ["chain-arrow-upset", "#f59e0b"],
+    ["chain-arrow-active", "var(--accent)"],
+  ]) {
+    const marker = el("marker", {
+      id: `${id}-${detail.id}`,
+      viewBox: "0 0 10 10",
+      refX: 8,
+      refY: 5,
+      markerWidth: 6,
+      markerHeight: 6,
+      orient: "auto-start-reverse",
+    });
+    marker.append(el("path", { d: "M 0 1.5 L 8.5 5 L 0 8.5 z", fill: color }));
+    defs.append(marker);
+  }
+  svg.append(defs);
+
+  const pos = new Map<string, { x: number; y: number; cx: number; cy: number; node: ChainNode }>();
+  detail.nodes.forEach((node, index) => {
+    const col = Math.min(cols - 1, Math.floor((index * cols) / n));
+    const colStart = Math.ceil((col * n) / cols);
+    const colEnd = Math.ceil(((col + 1) * n) / cols);
+    const countInCol = Math.max(1, colEnd - colStart);
+    const rowInCol = index - colStart;
+    const x = pad + col * (nodeW + gapX);
+    const totalColH = countInCol * nodeH + (countInCol - 1) * gapY;
+    const startY = (height - totalColH) / 2;
+    const y = startY + rowInCol * (nodeH + gapY);
+    pos.set(node.md5, { x, y, cx: x + nodeW / 2, cy: y + nodeH / 2, node });
+  });
+
+  const neighbors = new Set<string>();
+  if (selectedMd5) {
+    neighbors.add(selectedMd5);
+    for (const edge of detail.edges) {
+      if (edge.left_md5 === selectedMd5) neighbors.add(edge.right_md5);
+      else if (edge.right_md5 === selectedMd5) neighbors.add(edge.left_md5);
+    }
+  }
+
+  const edgeLayer = el("g");
+  for (const edge of detail.edges) {
+    const a = pos.get(edge.left_md5), b = pos.get(edge.right_md5);
+    if (!a || !b) continue;
+    const isDraw = edge.outcome === "draw";
+    const from = edge.outcome === "right" ? b : a;
+    const to = edge.outcome === "right" ? a : b;
+    const isUpset = !isDraw && from.node.elo < to.node.elo;
+    const isActive = selectedMd5 !== null && (edge.left_md5 === selectedMd5 || edge.right_md5 === selectedMd5);
+    const isDim = selectedMd5 !== null && !isActive;
+
+    const dx = to.cx - from.cx, dy = to.cy - from.cy;
+    const dist = Math.hypot(dx, dy) || 1;
+    const x1 = from.cx + (dx / dist) * (nodeW * 0.48);
+    const y1 = from.cy + (dy / dist) * (nodeH * 0.48);
+    const x2 = to.cx - (dx / dist) * (nodeW * 0.52);
+    const y2 = to.cy - (dy / dist) * (nodeH * 0.52);
+    const bend = Math.abs(dx) < 5 ? 26 : Math.min(28, dist * 0.14) * (dy >= 0 ? 1 : -1);
+    const mx = (x1 + x2) / 2 - (dy / dist) * bend;
+    const my = (y1 + y2) / 2 + (dx / dist) * bend;
+
+    const classes = ["arena-chain-edge"];
+    if (isDraw) classes.push("is-draw");
+    else if (isUpset) classes.push("is-upset");
+    if (isActive) classes.push("is-active");
+    if (isDim) classes.push("is-dim");
+
+    const path = el("path", {
+      d: `M ${x1.toFixed(1)} ${y1.toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${x2.toFixed(1)} ${y2.toFixed(1)}`,
+      class: classes.join(" "),
+    });
+    if (!isDraw) {
+      const markerId = isActive ? "chain-arrow-active" : isUpset ? "chain-arrow-upset" : "chain-arrow";
+      path.setAttribute("marker-end", `url(#${markerId}-${detail.id})`);
+    }
+    edgeLayer.append(path);
+  }
+  svg.append(edgeLayer);
+
+  const nodeLayer = el("g");
+  for (const [md5, box] of pos) {
+    const classes = ["arena-chain-node"];
+    if (selectedMd5 === md5) classes.push("is-selected");
+    else if (selectedMd5 && !neighbors.has(md5)) classes.push("is-dim");
+    const g = el("g", { class: classes.join(" "), tabindex: 0 });
+    g.append(el("rect", { x: box.x, y: box.y, width: nodeW, height: nodeH, rx: 6 }));
+    const label = el("text", { x: box.x + 7, y: box.y + 14 });
+    label.textContent = `#${box.node.image_id}`;
+    const sub = el("text", { x: box.x + 7, y: box.y + 27, class: "is-sub" });
+    sub.textContent = `${Math.round(box.node.elo)} · ${signed(box.node.score, 1)}`;
+    const title = el("title");
+    title.textContent = `${nameOf(box.node)} · ${Math.round(box.node.elo)} Elo (${signed(box.node.score)}) · боёв ${box.node.degree}`;
+    g.append(label, sub, title);
+    const toggle = () => onSelect(selectedMd5 === md5 ? null : md5);
+    g.addEventListener("click", toggle);
+    g.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        toggle();
+      }
+    });
+    nodeLayer.append(g);
+  }
+  svg.append(nodeLayer);
+  return svg;
+}
+
+function renderChainDetail(container: HTMLElement, detail: ChainDetail) {
+  let selectedMd5: string | null = null;
+  let matchLimit = 60;
+  const byMd5 = new Map(detail.nodes.map((node) => [node.md5, node]));
+
+  function draw() {
+    container.replaceChildren();
+    const graphWrap = document.createElement("div");
+    graphWrap.className = "arena-chain-graph-wrap";
+    if (detail.nodes.length <= 64) {
+      graphWrap.append(renderChainSvg(detail, selectedMd5, (md5) => {
+        selectedMd5 = md5;
+        matchLimit = 60;
+        draw();
+      }));
+      const legend = document.createElement("p");
+      legend.className = "plot-hint";
+      legend.textContent = "Стрелка ведёт от победителя к проигравшему · оранжевая — апсет (ниже Elo победил выше) · пунктир — ничья · клик по узлу фильтрует бои";
+      container.append(graphWrap, legend);
+    } else {
+      const note = document.createElement("p");
+      note.className = "status";
+      note.textContent = `Большая цепь (${numbers.format(detail.size)} узлов) — кликните по картинке ниже, чтобы отфильтровать её прямые бои.`;
+      container.append(note);
+    }
+
+    const bar = document.createElement("div");
+    bar.className = "arena-chain-detail-bar";
+    const selectedNode = selectedMd5 ? byMd5.get(selectedMd5) : undefined;
+    const filteredEdges = selectedMd5
+      ? detail.edges.filter((edge) => edge.left_md5 === selectedMd5 || edge.right_md5 === selectedMd5)
+      : detail.edges;
+    const info = document.createElement("span");
+    info.textContent = selectedNode
+      ? `Выбрана ${nameOf(selectedNode)} (${Math.round(selectedNode.elo)} Elo) · боёв в цепи: ${numbers.format(filteredEdges.length)}`
+      : `Участники по убыванию Elo (${numbers.format(detail.nodes.length)}) · всего боёв: ${numbers.format(detail.edges.length)}`;
+    bar.append(info);
+    if (selectedNode) {
+      const resetBtn = document.createElement("button");
+      resetBtn.type = "button";
+      resetBtn.className = "g-button g-button_view_flat-secondary g-button_size_s";
+      resetBtn.textContent = "Показать все бои цепи";
+      resetBtn.addEventListener("click", () => {
+        selectedMd5 = null;
+        matchLimit = 60;
+        draw();
+      });
+      bar.append(resetBtn);
+    }
+    container.append(bar);
+
+    const grid = document.createElement("div");
+    grid.className = "arena-chain-nodes-grid";
+    for (const node of detail.nodes) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "arena-chain-chip";
+      chip.setAttribute("aria-pressed", String(selectedMd5 === node.md5));
+      const img = document.createElement("img");
+      img.loading = "lazy";
+      img.alt = "";
+      img.src = node.preview_url;
+      const text = document.createElement("span");
+      text.textContent = `#${node.image_id} · ${Math.round(node.elo)} (${node.degree})`;
+      chip.append(img, text);
+      chip.addEventListener("click", () => {
+        selectedMd5 = selectedMd5 === node.md5 ? null : node.md5;
+        matchLimit = 60;
+        draw();
+      });
+      grid.append(chip);
+    }
+    container.append(grid);
+
+    const matchesEl = document.createElement("div");
+    matchesEl.className = "arena-chain-matches";
+    for (const edge of filteredEdges.slice(0, matchLimit)) {
+      const left = byMd5.get(edge.left_md5), right = byMd5.get(edge.right_md5);
+      if (!left || !right) continue;
+      const row = document.createElement("div");
+      row.className = "arena-chain-match";
+      const makeSide = (item: ChainNode, winner: boolean, rightSide: boolean) => {
+        const link = document.createElement("a");
+        link.className = `arena-chain-match-side${winner ? " is-winner" : ""}${rightSide ? " is-right" : ""}`;
+        link.href = item.page;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        const img = document.createElement("img");
+        img.loading = "lazy";
+        img.alt = "";
+        img.src = item.preview_url;
+        const label = document.createElement("span");
+        label.textContent = `${nameOf(item)} · ${Math.round(item.elo)} Elo`;
+        if (rightSide) link.append(label, img);
+        else link.append(img, label);
+        return link;
+      };
+      const outcomeBadge = document.createElement("span");
+      outcomeBadge.className = "arena-chain-outcome";
+      outcomeBadge.textContent = edge.outcome === "left" ? ">" : edge.outcome === "right" ? "<" : "=";
+      outcomeBadge.title = edge.outcome === "left" ? "Победа левой" : edge.outcome === "right" ? "Победа правой" : "Ничья";
+      row.append(
+        makeSide(left, edge.outcome === "left", false),
+        outcomeBadge,
+        makeSide(right, edge.outcome === "right", true),
+      );
+      matchesEl.append(row);
+    }
+    container.append(matchesEl);
+
+    if (filteredEdges.length > matchLimit) {
+      const moreBtn = document.createElement("button");
+      moreBtn.type = "button";
+      moreBtn.className = "g-button g-button_view_outlined g-button_size_s";
+      moreBtn.textContent = `Показать ещё бои (${numbers.format(filteredEdges.length - matchLimit)})`;
+      moreBtn.addEventListener("click", () => {
+        matchLimit += 100;
+        draw();
+      });
+      container.append(moreBtn);
+    }
+  }
+
+  draw();
+}
+
+function chainCard(chain: ChainPreview) {
+  const card = document.createElement("article");
+  card.className = "arena-chain-card";
+
+  const head = document.createElement("div");
+  head.className = "arena-chain-head";
+  const rankBadge = document.createElement("strong");
+  rankBadge.className = "arena-badge";
+  rankBadge.textContent = `Цепь № ${chain.rank}`;
+  const sizeBadge = document.createElement("span");
+  sizeBadge.className = "arena-badge arena-score";
+  sizeBadge.textContent = `${numbers.format(chain.size)} картинок`;
+  const matchesBadge = document.createElement("span");
+  matchesBadge.className = "arena-badge";
+  matchesBadge.textContent = `${numbers.format(chain.matches_count)} боёв`;
+  const topoBadge = document.createElement("span");
+  topoBadge.className = "arena-badge";
+  topoBadge.textContent = chain.cycles > 0 ? `циклов · ${numbers.format(chain.cycles)}` : "дерево";
+  const eloSpan = document.createElement("span");
+  eloSpan.textContent = `${Math.round(chain.min_elo)}–${Math.round(chain.max_elo)} Elo (Δ ${Math.round(chain.span_elo)})`;
+
+  const toggleBtn = document.createElement("button");
+  toggleBtn.type = "button";
+  toggleBtn.className = "g-button g-button_view_outlined g-button_size_s arena-chain-toggle";
+  toggleBtn.textContent = "Граф и бои";
+  head.append(rankBadge, sizeBadge, matchesBadge, topoBadge, eloSpan, toggleBtn);
+  card.append(head);
+
+  const matchedSet = new Set(chain.matched_md5s);
+  const strip = document.createElement("div");
+  strip.className = "arena-chain-strip";
+  chain.preview_items.forEach((item, idx) => {
+    if (idx > 0) {
+      const arrow = document.createElement("span");
+      arrow.className = "arena-chain-arrow";
+      arrow.textContent = "›";
+      strip.append(arrow);
+    }
+    const tile = document.createElement("a");
+    tile.className = `arena-chain-thumb${matchedSet.has(item.md5) ? " arena-chain-hit" : ""}`;
+    tile.href = item.page;
+    tile.target = "_blank";
+    tile.rel = "noopener noreferrer";
+    tile.title = `${nameOf(item)} · ${Math.round(item.elo)} Elo · боёв ${item.matches}`;
+    const img = document.createElement("img");
+    img.loading = "lazy";
+    img.alt = "";
+    img.src = item.preview_url;
+    const meta = document.createElement("div");
+    meta.className = "arena-chain-thumb-meta";
+    const sc = document.createElement("strong");
+    sc.textContent = signed(item.score);
+    const elText = document.createElement("span");
+    elText.textContent = `${Math.round(item.elo)}`;
+    meta.append(sc, elText);
+    const idLine = document.createElement("span");
+    idLine.textContent = `#${item.image_id} · ${item.wins}В/${item.losses}П`;
+    tile.append(img, meta, idLine);
+    strip.append(tile);
+  });
+  if (chain.has_more_items) {
+    const more = document.createElement("div");
+    more.className = "arena-chain-more";
+    more.textContent = `+${numbers.format(chain.size - chain.preview_items.length)}`;
+    strip.append(more);
+  }
+  card.append(strip);
+
+  const detailEl = document.createElement("div");
+  detailEl.className = "arena-chain-detail";
+  detailEl.hidden = true;
+  card.append(detailEl);
+
+  let loadedDetail: ChainDetail | null = null;
+  let loadingDetail = false;
+  toggleBtn.addEventListener("click", async () => {
+    if (!detailEl.hidden) {
+      detailEl.hidden = true;
+      toggleBtn.textContent = "Граф и бои";
+      return;
+    }
+    detailEl.hidden = false;
+    toggleBtn.textContent = "Свернуть";
+    if (loadedDetail || loadingDetail) return;
+    loadingDetail = true;
+    detailEl.textContent = "Загружаю граф цепи…";
+    try {
+      const response = await request(`${endpoint}/chain?id=${encodeURIComponent(chain.id)}`);
+      loadedDetail = await response.json();
+      if (loadedDetail) renderChainDetail(detailEl, loadedDetail);
+    } catch (error) {
+      detailEl.textContent = errorMessage(error);
+    } finally {
+      loadingDetail = false;
+    }
+  });
+  return card;
+}
+
+async function loadChains(start = 0) {
+  clearTimeout(chainsSearchTimer);
+  chainsRequest?.abort();
+  if (chainsSection.hidden) return;
+  const controller = chainsRequest = new AbortController();
+  chainsOffset = start;
+  const params = parameters();
+  params.set("sort", chainsSort.value);
+  params.set("min_size", chainsMinSize.value);
+  const q = chainsQuery.value.trim();
+  if (q) params.set("q", q);
+  params.set("limit", String(chainsPageSize));
+  params.set("offset", String(start));
+  const output = find("[data-chains-status]");
+  output.textContent = "Загружаю цепи…";
+  output.dataset.error = "false";
+  chainsList.setAttribute("aria-busy", "true");
+  chainsPrev.disabled = chainsNext.disabled = true;
+  button("retry-chains").hidden = true;
+  try {
+    const response = await request(`${endpoint}/chains?${params}`, { signal: controller.signal });
+    const data: ChainsResponse = await response.json();
+    if (controller.signal.aborted) return;
+    const s = data.summary;
+    chainsSummaryEl.replaceChildren();
+    for (const [label, value] of [
+      ["Цепей", numbers.format(s.total_chains)],
+      ["Картинок", numbers.format(s.total_nodes)],
+      ["Боёв", numbers.format(s.total_matches)],
+      ["Главная цепь", numbers.format(s.largest_size)],
+      ["Цепей ≥ 3", numbers.format(s.chains_ge_3)],
+      ["Пар (2)", numbers.format(s.isolated_pairs)],
+    ]) {
+      const item = document.createElement("span");
+      item.append(`${label} · `);
+      const strong = document.createElement("strong");
+      strong.textContent = value;
+      item.append(strong);
+      chainsSummaryEl.append(item);
+    }
+    chainsList.replaceChildren(...data.chains.map(chainCard));
+    output.textContent = data.total ? `Показано цепей · ${numbers.format(data.total)}` : "Цепей по фильтру нет.";
+    find("[data-chains-pagination]").hidden = data.total <= chainsPageSize;
+    find("[data-chains-page]").textContent = `${start + 1}–${start + data.chains.length} из ${numbers.format(data.total)}`;
+    chainsPrev.disabled = !start;
+    chainsNext.disabled = start + data.chains.length >= data.total;
+  } catch (error) {
+    if (controller.signal.aborted) return;
+    chainsList.replaceChildren();
+    find("[data-chains-pagination]").hidden = true;
+    output.textContent = errorMessage(error);
+    output.dataset.error = "true";
+    button("retry-chains").hidden = false;
+  } finally {
+    if (chainsRequest === controller) chainsList.setAttribute("aria-busy", "false");
+  }
+}
+
 const tabs = root.querySelectorAll<HTMLButtonElement>("[data-arena-tab]");
 for (const tab of tabs) {
   tab.addEventListener("click", () => {
@@ -867,13 +1353,16 @@ for (const tab of tabs) {
       other.setAttribute("aria-pressed", String(other === tab));
       other.classList.toggle("g-button_selected", other === tab);
     }
-    stage.hidden = find("[data-battle-controls]").hidden = tab.dataset.arenaTab === "leaderboard";
-    board.hidden = !stage.hidden;
+    const mode = tab.dataset.arenaTab;
+    stage.hidden = find("[data-battle-controls]").hidden = mode !== "battle";
+    board.hidden = mode !== "leaderboard";
+    chainsSection.hidden = mode !== "chains";
     renderPairBadge();
-    if (board.hidden) {
-      boardRequest?.abort();
-      void fillQueue();
-    } else void loadBoard();
+    if (board.hidden) boardRequest?.abort();
+    if (chainsSection.hidden) chainsRequest?.abort();
+    if (mode === "battle") void fillQueue();
+    else if (mode === "leaderboard") void loadBoard();
+    else if (mode === "chains") void loadChains();
   });
 }
 
@@ -890,6 +1379,7 @@ function applyQueryFilter() {
   undoHistory.length = 0;
   resetPairs();
   if (!board.hidden) void loadBoard(0);
+  if (!chainsSection.hidden) void loadChains(0);
 }
 
 for (const filter of Object.values(filters)) {
@@ -931,6 +1421,19 @@ query.addEventListener("input", () => {
 previous.addEventListener("click", () => loadBoard(Math.max(0, offset - pageSize)));
 next.addEventListener("click", () => loadBoard(offset + pageSize));
 button("retry-board").addEventListener("click", () => loadBoard(offset));
+chainsSort.addEventListener("change", () => loadChains(0));
+chainsMinSize.addEventListener("change", () => loadChains(0));
+chainsQuery.addEventListener("input", () => {
+  chainsRequest?.abort();
+  clearTimeout(chainsSearchTimer);
+  chainsOffset = 0;
+  button("retry-chains").hidden = true;
+  chainsPrev.disabled = chainsNext.disabled = true;
+  chainsSearchTimer = window.setTimeout(() => loadChains(0), 250);
+});
+chainsPrev.addEventListener("click", () => loadChains(Math.max(0, chainsOffset - chainsPageSize)));
+chainsNext.addEventListener("click", () => loadChains(chainsOffset + chainsPageSize));
+button("retry-chains").addEventListener("click", () => loadChains(chainsOffset));
 button("retry-pairs").addEventListener("click", retryPairs);
 reload.addEventListener("click", refresh);
 skip.addEventListener("click", advance);

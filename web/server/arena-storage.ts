@@ -707,6 +707,109 @@ export const SORT_FIELDS = [
   "updated_at",
 ] as const;
 
+export const CHAIN_SORTS = [
+  "size_desc",
+  "size_asc",
+  "matches_desc",
+  "top_elo_desc",
+  "recent_desc",
+] as const;
+
+export type ChainSort = typeof CHAIN_SORTS[number];
+
+export interface ChainsOptions extends ArenaFilters {
+  sfw?: boolean;
+  sort?: ChainSort;
+  min_size?: number;
+  q?: string;
+  limit?: number;
+  offset?: number;
+  preview_limit?: number;
+}
+
+interface RawChain {
+  id: string;
+  nodes: ArenaItem[];
+  edges: ArenaMatch[];
+  degrees: Map<string, number>;
+  size: number;
+  matches_count: number;
+  cycles: number;
+  min_elo: number;
+  max_elo: number;
+  span_elo: number;
+  last_match_at: string;
+}
+
+function buildMatchChains(items: readonly ArenaItem[], matches: readonly ArenaMatch[], sfw = false): RawChain[] {
+  const byMd5 = new Map<string, ArenaItem>();
+  for (const item of items) {
+    if (sfw && item.rating !== "general") continue;
+    byMd5.set(item.md5, item);
+  }
+  const adj = new Map<string, ArenaMatch[]>();
+  for (const match of matches) {
+    if (match.undone) continue;
+    if (!byMd5.has(match.left_md5) || !byMd5.has(match.right_md5)) continue;
+    if (match.left_md5 === match.right_md5) continue;
+    let leftList = adj.get(match.left_md5);
+    if (!leftList) adj.set(match.left_md5, leftList = []);
+    leftList.push(match);
+    let rightList = adj.get(match.right_md5);
+    if (!rightList) adj.set(match.right_md5, rightList = []);
+    rightList.push(match);
+  }
+  const visited = new Set<string>();
+  const chains: RawChain[] = [];
+  for (const startMd5 of adj.keys()) {
+    if (visited.has(startMd5)) continue;
+    const queue = [startMd5];
+    visited.add(startMd5);
+    const nodes: ArenaItem[] = [];
+    const seenMatches = new Set<string>();
+    const edges: ArenaMatch[] = [];
+    const degrees = new Map<string, number>();
+    let minMd5 = startMd5;
+    for (let head = 0; head < queue.length; head++) {
+      const md5 = queue[head];
+      if (md5 < minMd5) minMd5 = md5;
+      const item = byMd5.get(md5)!;
+      nodes.push(item);
+      const incident = adj.get(md5)!;
+      degrees.set(md5, incident.length);
+      for (const match of incident) {
+        if (!seenMatches.has(match.match_id)) {
+          seenMatches.add(match.match_id);
+          edges.push(match);
+        }
+        const other = match.left_md5 === md5 ? match.right_md5 : match.left_md5;
+        if (!visited.has(other)) {
+          visited.add(other);
+          queue.push(other);
+        }
+      }
+    }
+    nodes.sort((a, b) => (b.elo !== a.elo ? b.elo - a.elo : a.md5.localeCompare(b.md5)));
+    edges.sort((a, b) => (b.timestamp !== a.timestamp ? b.timestamp.localeCompare(a.timestamp) : a.match_id.localeCompare(b.match_id)));
+    const max_elo = nodes[0].elo;
+    const min_elo = nodes[nodes.length - 1].elo;
+    chains.push({
+      id: minMd5,
+      nodes,
+      edges,
+      degrees,
+      size: nodes.length,
+      matches_count: edges.length,
+      cycles: Math.max(0, edges.length - (nodes.length - 1)),
+      min_elo,
+      max_elo,
+      span_elo: max_elo - min_elo,
+      last_match_at: edges[0]?.timestamp ?? "",
+    });
+  }
+  return chains;
+}
+
 interface LeaderboardOptions extends ArenaFilters {
   sort?: typeof SORT_FIELDS[number];
   order?: "asc" | "desc";
@@ -1277,5 +1380,129 @@ export class ArenaStore {
     const limit = Math.max(1, Math.min(200, Math.trunc(opts.limit ?? 50)));
     const offset = Math.max(0, Math.trunc(opts.offset ?? ((opts.page ?? 1) - 1) * limit));
     return { total: rows.length, limit, offset, items: rows.slice(offset, offset + limit) };
+  }
+
+  chains(opts: ChainsOptions = {}) {
+    const { items, matches } = this.readSnapshot();
+    const sfw = Boolean(opts.sfw || opts.rating === "general");
+    const allChains = buildMatchChains(items, matches, sfw);
+    const q = opts.q?.trim().toLowerCase() ?? "";
+    const hasItemFilter = Boolean(
+      q || opts.allowedMd5s ||
+      (opts.source && opts.source !== "all") ||
+      (opts.gallery && opts.gallery !== "all") ||
+      (opts.rating && opts.rating !== "all") ||
+      (opts.label !== undefined && opts.label !== "all"),
+    );
+    const matchedByChain = new Map<string, Set<string>>();
+    const matching = hasItemFilter
+      ? allChains.filter((chain) => {
+        const subset = filterItems(chain.nodes, opts).filter((item) =>
+          !q || item.image_id.includes(q) || item.md5.includes(q)
+        );
+        if (!subset.length) return false;
+        matchedByChain.set(chain.id, new Set(subset.map((item) => item.md5)));
+        return true;
+      })
+      : allChains;
+
+    let total_nodes = 0, total_matches = 0, largest_size = 0, isolated_pairs = 0, chains_ge_3 = 0;
+    for (const chain of matching) {
+      total_nodes += chain.size;
+      total_matches += chain.matches_count;
+      if (chain.size > largest_size) largest_size = chain.size;
+      if (chain.size === 2) isolated_pairs++;
+      if (chain.size >= 3) chains_ge_3++;
+    }
+
+    const minSize = Math.max(2, Math.trunc(opts.min_size ?? 2));
+    const filtered = matching.filter((chain) => chain.size >= minSize);
+    const sort: ChainSort = opts.sort ?? "size_desc";
+    filtered.sort((a, b) => {
+      if (sort === "size_asc") {
+        return a.size - b.size || a.matches_count - b.matches_count || b.max_elo - a.max_elo || a.id.localeCompare(b.id);
+      }
+      if (sort === "matches_desc") {
+        return b.matches_count - a.matches_count || b.size - a.size || b.max_elo - a.max_elo || a.id.localeCompare(b.id);
+      }
+      if (sort === "top_elo_desc") {
+        return b.max_elo - a.max_elo || b.size - a.size || a.id.localeCompare(b.id);
+      }
+      if (sort === "recent_desc") {
+        return b.last_match_at.localeCompare(a.last_match_at) || b.size - a.size || a.id.localeCompare(b.id);
+      }
+      return b.size - a.size || b.matches_count - a.matches_count || b.max_elo - a.max_elo || a.id.localeCompare(b.id);
+    });
+
+    const limit = Math.max(1, Math.min(50, Math.trunc(opts.limit ?? 20)));
+    const offset = Math.max(0, Math.trunc(opts.offset ?? 0));
+    const previewLimit = Math.max(2, Math.min(24, Math.trunc(opts.preview_limit ?? 12)));
+    const page = filtered.slice(offset, offset + limit).map((chain, i) => {
+      const matched = matchedByChain.get(chain.id);
+      let preview = chain.nodes.slice(0, previewLimit);
+      if (q && matched?.size) {
+        // Ensure a searched ID/MD5 is always visible in the chain preview strip.
+        const inPreview = new Set(preview.map((item) => item.md5));
+        const extra = chain.nodes.filter((item) => matched.has(item.md5) && !inPreview.has(item.md5));
+        if (extra.length) preview = [...extra.slice(0, 3), ...preview].slice(0, previewLimit);
+      }
+      return {
+        id: chain.id,
+        rank: offset + i + 1,
+        size: chain.size,
+        matches_count: chain.matches_count,
+        cycles: chain.cycles,
+        min_elo: chain.min_elo,
+        max_elo: chain.max_elo,
+        span_elo: chain.span_elo,
+        last_match_at: chain.last_match_at,
+        preview_items: preview,
+        has_more_items: chain.size > preview.length,
+        matched_md5s: q && matched ? [...matched] : [],
+      };
+    });
+    return {
+      summary: {
+        total_chains: matching.length,
+        total_nodes,
+        total_matches,
+        largest_size,
+        isolated_pairs,
+        chains_ge_3,
+      },
+      total: filtered.length,
+      limit,
+      offset,
+      chains: page,
+    };
+  }
+
+  chainDetail(chainId: string, opts: { sfw?: boolean } = {}) {
+    const id = chainId.trim().toLowerCase();
+    if (!/^[0-9a-f]{32}$/.test(id)) throw new HttpError(400, "Некорректный идентификатор цепи.");
+    const { items, matches } = this.readSnapshot();
+    const chain = buildMatchChains(items, matches, Boolean(opts.sfw)).find((entry) =>
+      entry.id === id || entry.degrees.has(id)
+    );
+    if (!chain) throw new HttpError(404, "Цепь не найдена.");
+    return {
+      id: chain.id,
+      size: chain.size,
+      matches_count: chain.matches_count,
+      cycles: chain.cycles,
+      min_elo: chain.min_elo,
+      max_elo: chain.max_elo,
+      span_elo: chain.span_elo,
+      last_match_at: chain.last_match_at,
+      nodes: chain.nodes.map((item) => ({ item, degree: chain.degrees.get(item.md5) ?? 0 })),
+      edges: chain.edges.map((match) => ({
+        match_id: match.match_id,
+        left_md5: match.left_md5,
+        right_md5: match.right_md5,
+        outcome: match.outcome,
+        timestamp: match.timestamp,
+        mode: match.mode,
+      })),
+    };
   }
 }

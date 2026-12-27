@@ -9,6 +9,7 @@ import {
   arenaMetadata,
   type ArenaStore,
   BT_PRIOR_STD,
+  CHAIN_SORTS,
   choice,
   ELO_CENTER,
   ELO_LOGIT_SCALE,
@@ -1202,6 +1203,45 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
     return json({
       ...board,
       items: board.items.map((item, i) => ({ ...card(item, source), rank: board.offset + i + 1 })),
+    });
+  });
+  router.get("/api/arena/chains", async ({ url, request }) => {
+    const params = url.searchParams;
+    const enabled = sfw();
+    const filter = filters(params, enabled);
+    const { allowedMd5s } = await resolveQueryFilter(
+      params.get("monbooru_query") ?? "", filter.gallery, false, request.signal,
+    );
+    const data = store.chains({
+      ...filter,
+      sfw: enabled,
+      allowedMd5s,
+      sort: choice(params.get("sort") ?? "size_desc", CHAIN_SORTS, "sort"),
+      min_size: integer(params.get("min_size"), 2),
+      q: params.get("q") ?? params.get("query") ?? "",
+      limit: integer(params.get("limit"), 20),
+      offset: integer(params.get("offset"), 0),
+    });
+    const source = deps.getMonbooru();
+    return json({
+      ...data,
+      chains: data.chains.map((chain) => ({
+        ...chain,
+        preview_items: chain.preview_items.map((item) => card(item, source)),
+      })),
+    });
+  });
+  router.get("/api/arena/chain", ({ url }) => {
+    const id = url.searchParams.get("id") ?? "";
+    const detail = store.chainDetail(id, { sfw: sfw() });
+    const source = deps.getMonbooru();
+    return json({
+      ...detail,
+      nodes: detail.nodes.map(({ item, degree }, i) => ({
+        ...card(item, source),
+        degree,
+        rank: i + 1,
+      })),
     });
   });
   router.post("/api/arena/ingest", async ({ request }) => {
