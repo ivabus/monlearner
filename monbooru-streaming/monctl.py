@@ -32,32 +32,58 @@ ARENA_EXPORT_FILES = (
     'arena-variants.json',
     'arena-validation.json',
 )
-STATE_EXPORT_FILES = ('ratings.csv', *ARENA_EXPORT_FILES)
+STATE_EXPORT_DB = 'dataset.sqlite3'
+STATE_EXPORT_FILES = ('ratings.csv', *ARENA_EXPORT_FILES, STATE_EXPORT_DB)
 
 STATE_EXPORT_WORKER = r"""
-from contextlib import ExitStack
-import fcntl, os, sys, tarfile
+from contextlib import ExitStack, closing
+import fcntl, os, sqlite3, sys, tarfile
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 state = Path(sys.argv[1]).expanduser()
 ratings = state / 'ratings.csv'
 if not ratings.is_file():
     raise SystemExit(f'Не найден ratings.csv в {state}')
 files = ['ratings.csv', *(name for name in sys.argv[2:] if (state / name).is_file())]
+db_path = state / 'dataset.sqlite3'
 
-with ExitStack() as stack:
-    for lock_name in ('ratings.csv.lock', 'arena.lock'):
-        lock_path = state / lock_name
-        if lock_path.is_file():
-            lock_file = stack.enter_context(lock_path.open('rb'))
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_SH)
-    with tarfile.open(fileobj=sys.stdout.buffer, mode='w|') as archive:
+with tarfile.open(fileobj=sys.stdout.buffer, mode='w|') as archive:
+    with ExitStack() as stack:
+        for lock_name in ('ratings.csv.lock', 'arena.lock'):
+            lock_path = state / lock_name
+            if lock_path.is_file():
+                lock_file = stack.enter_context(lock_path.open('rb'))
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_SH)
         for name in files:
             path = state / name
             with path.open('rb') as source:
                 info = archive.gettarinfo(fileobj=source, arcname=name)
                 archive.addfile(info, source)
+    if db_path.is_file():
+        with TemporaryDirectory(prefix='monctl-db-') as tmp:
+            snapshot = Path(tmp) / 'dataset.sqlite3'
+            try:
+                source_conn = sqlite3.connect(db_path.resolve().as_uri() + '?mode=ro', uri=True, timeout=30)
+            except sqlite3.OperationalError:
+                source_conn = sqlite3.connect(str(db_path), timeout=30)
+            with closing(source_conn) as src, closing(sqlite3.connect(str(snapshot))) as dst:
+                src.backup(dst)
+            with snapshot.open('rb') as source:
+                info = archive.gettarinfo(fileobj=source, arcname='dataset.sqlite3')
+                archive.addfile(info, source)
 """
+
+
+def backup_sqlite(source, target):
+    from contextlib import closing
+
+    try:
+        conn = sqlite3.connect(source.resolve().as_uri() + '?mode=ro', uri=True, timeout=30)
+    except sqlite3.OperationalError:
+        conn = sqlite3.connect(str(source), timeout=30)
+    with closing(conn) as src, closing(sqlite3.connect(str(target))) as dst:
+        src.backup(dst)
 
 
 # The release installer's status mode opens a lock file, even for a shared lock.
@@ -428,6 +454,11 @@ def export_csv(args):
                     shutil.copyfile(candidate, stage / name)
                     copied_sources[name] = candidate
                     state_files.append(name)
+            db_candidate = arena_dir / STATE_EXPORT_DB
+            if db_candidate.is_file():
+                backup_sqlite(db_candidate, stage / STATE_EXPORT_DB)
+                copied_sources[STATE_EXPORT_DB] = db_candidate
+                state_files.append(STATE_EXPORT_DB)
         else:
             state_files = extract_remote_state(stage, remote_dir)
         with (stage / 'rows').open('w+', encoding='utf-8', newline='') as rows:
@@ -542,7 +573,7 @@ def main(argv=None):
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(description='MonLearner · управление общим Metal-скорером')
     modes = parser.add_subparsers(dest='mode', required=True)
-    export = modes.add_parser('export', help='выгрузить default.csv, import.csv, ratings.csv и файлы Арены')
+    export = modes.add_parser('export', help='выгрузить default.csv, import.csv, ratings.csv, Арену и dataset.sqlite3')
     export.add_argument('--output-dir', type=Path, default=Path('export'), help='каталог результата (export)')
     export.add_argument('--data', type=Path, help='читать локальные базы default/ и streaming/ вместо SSH')
     export.add_argument('--ratings', type=Path, help='путь к локальному ratings.csv')

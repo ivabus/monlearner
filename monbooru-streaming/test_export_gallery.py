@@ -72,12 +72,21 @@ class ExportTest(unittest.TestCase):
             (state / 'arena-items.csv').write_text('md5,score\nm1,5.0\n')
             (state / 'arena-matches.csv').write_text('left_md5,right_md5,winner\nm1,m2,left\n')
             (state / 'arena-variant-groups.json').write_text('{"groups":[]}\n')
+            local_db = sqlite3.connect(state / 'dataset.sqlite3')
+            local_db.execute('PRAGMA journal_mode=WAL')
+            local_db.execute('CREATE TABLE import_reviews(md5 TEXT, label INTEGER)')
+            local_db.execute("INSERT INTO import_reviews VALUES ('m1', 1)")
+            local_db.commit()
             out = root / 'export'
             export_csv(SimpleNamespace(output_dir=out, data=root, ratings=state / 'ratings.csv'))
+            local_db.close()
             self.assertEqual((out / 'arena-items.csv').read_text(), 'md5,score\nm1,5.0\n')
             self.assertEqual((out / 'arena-matches.csv').read_text(), 'left_md5,right_md5,winner\nm1,m2,left\n')
             self.assertEqual((out / 'arena-variant-groups.json').read_text(), '{"groups":[]}\n')
             self.assertFalse((out / 'arena-meta.json').exists())
+            exported_db = sqlite3.connect(out / 'dataset.sqlite3')
+            self.assertEqual(exported_db.execute('SELECT md5, label FROM import_reviews').fetchall(), [('m1', 1)])
+            exported_db.close()
 
     def test_remote_state_export_streams_ratings_and_arena_snapshot(self):
         with TemporaryDirectory() as tmp:
@@ -91,6 +100,11 @@ class ExportTest(unittest.TestCase):
             (remote_state / 'arena-matches.csv').write_text('left_md5,right_md5,winner\nm1,m2,left\n')
             (remote_state / 'arena-meta.json').write_text('{"matches":1}\n')
             (remote_state / 'ignored-secret.txt').write_text('secret')
+            remote_db = sqlite3.connect(remote_state / 'dataset.sqlite3')
+            remote_db.execute('PRAGMA journal_mode=WAL')
+            remote_db.execute('CREATE TABLE import_reviews(md5 TEXT, label INTEGER)')
+            remote_db.execute("INSERT INTO import_reviews VALUES ('m1', 1)")
+            remote_db.commit()
 
             real_run = subprocess.run
 
@@ -112,12 +126,16 @@ class ExportTest(unittest.TestCase):
                 export_csv(SimpleNamespace(
                     output_dir=out, data=None, ratings=None, arena_dir=None, local=False, remote_dir=str(remote_state),
                 ))
+            remote_db.close()
             self.assertEqual(run.call_count, 2)
             self.assertEqual((out / 'ratings.csv').read_text(), 'image_id,md5,x,y\n1,m1,4,5\n')
             self.assertEqual((out / 'arena-items.csv').read_text(), 'md5,score\nm1,7.5\n')
             self.assertEqual((out / 'arena-matches.csv').read_text(), 'left_md5,right_md5,winner\nm1,m2,left\n')
             self.assertEqual((out / 'arena-meta.json').read_text(), '{"matches":1}\n')
             self.assertFalse((out / 'ignored-secret.txt').exists())
+            exported_db = sqlite3.connect(out / 'dataset.sqlite3')
+            self.assertEqual(exported_db.execute('SELECT md5, label FROM import_reviews').fetchall(), [('m1', 1)])
+            exported_db.close()
 
     def test_remote_state_export_rejects_unexpected_tar_member(self):
         buf = io.BytesIO()
