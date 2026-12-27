@@ -265,7 +265,7 @@ function saveFilters(userId: number, settings: SavedSettings) {
   savedFilters = snapshot;
 }
 
-const allowedUsers = (Deno.env.get("TELEGRAM_USER_IDS") ?? "421488552")
+const allowedUsers = env("TELEGRAM_USER_IDS")
   .split(",").map((id) => id.trim());
 if (allowedUsers.some((id) => !/^[1-9][0-9]*$/.test(id))) {
   throw new Error(

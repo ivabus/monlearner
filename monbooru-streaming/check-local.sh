@@ -20,9 +20,14 @@ web_pid=$!
 
 (
     cargo test --locked --manifest-path monembeddb/Cargo.toml
-    cargo test --locked --manifest-path rust-infer/Cargo.toml
+    cargo test --locked --manifest-path rust-infer/Cargo.toml --all-features
 ) &
 rust_pid=$!
+
+(
+    swift test --package-path macos --disable-xctest --enable-swift-testing
+) &
+swift_pid=$!
 
 bot=${MONBOT_DIR:-$root/monbot}
 if [[ -z "${MONBOT_DIR:-}" && ! -f "$bot/deno.json" ]]; then
@@ -55,4 +60,5 @@ if [[ -n "${bot_pid:-}" ]]; then
     wait_suite Monbot "$bot_pid"
 fi
 wait_suite Rust "$rust_pid"
+wait_suite Swift "$swift_pid"
 exit "$failed"

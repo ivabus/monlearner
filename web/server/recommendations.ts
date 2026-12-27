@@ -1380,19 +1380,120 @@ export class Recommendations {
         : row?.gallery === "default" || labels?.has("meta:import") ? 1 : null;
       const image_id = row && identity(row.id, hit.md5).image_id;
       const sha256 = row?.sha256 ?? hit.sha256;
+      const preview_url = image_id
+        ? (row?.gallery === "default" || row?.gallery === "streaming")
+          ? `/api/import-outliers/thumbnail/${image_id}/${hit.md5}?gallery=${row.gallery}`
+          : row?.gallery
+          ? `/api/viewer/thumbnail/${encodeURIComponent(image_id)}/${hit.md5}?gallery=${encodeURIComponent(row.gallery)}`
+          : null
+        : null;
+      const page = sha256
+        ? `${source.url}/i/${sha256}`
+        : image_id && row?.gallery
+        ? `${source.url}/images/${encodeURIComponent(image_id)}?gallery=${encodeURIComponent(row.gallery)}`
+        : null;
       return {
-        md5: hit.md5, similarity: hit.similarity, sha256, image_id, gallery: row?.gallery, label,
+        md5: hit.md5, similarity: hit.similarity, sha256, image_id, gallery: row?.gallery,
+        rating: row?.rating ?? null, label,
         ...details(hit.md5, row),
-        preview_url: image_id && (row?.gallery === "default" || row?.gallery === "streaming")
-          ? `/api/import-outliers/thumbnail/${image_id}/${hit.md5}?gallery=${row.gallery}` : null,
-        page: sha256 ? `${source.endpoint}/i/${sha256}` : null,
+        preview_url,
+        page,
       };
     });
+
+    const targetLabels = target && tags(target);
+    const targetLabel: 0 | 1 | null = targetLabels?.has("meta:no_import")
+      ? 0
+      : target?.gallery === "default" || targetLabels?.has("meta:import")
+      ? 1
+      : null;
+    const categoryOrder: Record<string, number> = {
+      artist: 0, character: 1, copyright: 2, meta: 3, general: 4,
+    };
+    const sortedTags = Array.isArray(target?.tags)
+      ? [...target.tags]
+        .filter((t) => Boolean(t?.name))
+        .sort((a, b) =>
+          (categoryOrder[a.category] ?? 9) - (categoryOrder[b.category] ?? 9) ||
+          a.name.localeCompare(b.name)
+        )
+        .slice(0, 48)
+        .map((t) => ({ category: t.category || "general", name: t.name }))
+      : [];
+
+    const arenaItem = this.arena?.itemByMd5(md5);
+    const arenaInfo = arenaItem && (!sfw || arenaItem.rating === "general")
+      ? {
+        elo: arenaItem.elo,
+        score: arenaItem.score,
+        matches: arenaItem.matches,
+        wins: arenaItem.wins,
+        losses: arenaItem.losses,
+        draws: arenaItem.draws,
+      }
+      : null;
+
+    // Compute real artist import/reject statistics for up to 3 artist tags when Monbooru is connected.
+    const artistNames = sortedTags.filter((t) => t.category === "artist").map((t) => t.name).slice(0, 3);
+    const artist_stats: { artist: string; imported: number; rejected: number; rate: number }[] = [];
+    if (artistNames.length && source.config.token) {
+      const countQuery = async (g: string, q: string) => {
+        try {
+          const fullQ = sfw ? `${SFW_QUERY} ${q}` : q;
+          const res = await source.open("images/search", g, { q: fullQ, limit: 1, page: 1 }, { signal });
+          const body = await res.json() as { total?: number };
+          return Number(body.total) || 0;
+        } catch {
+          return 0;
+        }
+      };
+      await Promise.all(artistNames.map(async (artist) => {
+        const safeTag = `artist:${artist.replace(/\s+/g, "_")}`;
+        const [defCount, strImp, strRej] = await Promise.all([
+          countQuery("default", `${safeTag} -meta:no_import`),
+          countQuery("streaming", `${safeTag} meta:import -meta:no_import`),
+          countQuery("streaming", `${safeTag} meta:no_import`),
+        ]);
+        const imported = defCount + strImp;
+        const rejected = strRej;
+        const total = imported + rejected;
+        if (total > 0) {
+          artist_stats.push({ artist, imported, rejected, rate: imported / total });
+        }
+      }));
+      artist_stats.sort((a, b) => (b.imported + b.rejected) - (a.imported + a.rejected));
+    }
+
+    const targetId = target ? identity(target.id, md5).image_id : undefined;
+    const targetPage = target?.sha256
+      ? `${source.url}/i/${target.sha256}`
+      : targetId && target?.gallery
+      ? `${source.url}/images/${encodeURIComponent(targetId)}?gallery=${encodeURIComponent(target.gallery)}`
+      : null;
+    const axes = this.ratings?.config.axes ?? xy?.axes ?? null;
+
     assertSfwAllowed(sfw, this.isSfw());
     return {
-      md5, available: result.available, problem: result.problem, ...details(md5, target), neighbors,
+      md5,
+      available: result.available,
+      problem: result.problem,
+      image_id: targetId ?? null,
+      gallery: target?.gallery ?? null,
+      rating: target?.rating ?? null,
+      width: typeof target?.width === "number" ? target.width : null,
+      height: typeof target?.height === "number" ? target.height : null,
+      file_size: typeof target?.file_size === "number" ? target.file_size : null,
+      label: targetLabel,
+      page: targetPage,
+      threshold: typeof model?.threshold === "number" ? model.threshold : null,
+      axes,
+      tags: sortedTags,
+      arena: arenaInfo,
+      ...details(md5, target),
+      neighbors,
       default_neighbors: neighbors.filter(row => row.label === 1),
       rejected_neighbors: neighbors.filter(row => row.label === 0),
+      artist_stats,
     };
   }
 

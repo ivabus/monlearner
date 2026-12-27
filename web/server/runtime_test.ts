@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { digest, HttpError, readJson, Router } from "./http.ts";
 import { Inference, type ModelInfo } from "./inference.ts";
-import { resolveMonEmbedDB } from "./main.ts";
+import { createApp, isAllowedHost, resolveMonEmbedDB } from "./main.ts";
 import { registerModels } from "./model-routes.ts";
 import { Monbooru } from "./monbooru.ts";
 import { options, ROOT } from "./options.ts";
@@ -22,6 +22,124 @@ function postJson(path: string, body: unknown) {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
   });
 }
+
+Deno.test("server defaults to loopback and accepts explicit LAN options without env access", {
+  permissions: { env: false },
+}, () => {
+  const local = options([]);
+  assert.equal(local.lan, false);
+  assert.equal(local.host, "127.0.0.1");
+  assert.equal(local.apiToken, undefined);
+  assert.equal(options(["--lan"]).host, "0.0.0.0");
+  const remote = options(["--host", "100.64.1.2", "--lan", "--api-token", "secret"]);
+  assert.equal(remote.lan, true);
+  assert.equal(remote.host, "100.64.1.2");
+  assert.equal(remote.apiToken, "secret");
+  assert.throws(() => options(["--lan", "--lan"]));
+  assert.throws(() => options(["--host", "--lan"]));
+  assert.throws(() => options(["--api-token"]));
+  assert.throws(() => options(["--api-token", "one", "--api-token", "two"]));
+});
+
+Deno.test("server reads LAN and token from the environment, with CLI overrides", {
+  ignore: Deno.permissions.querySync({ name: "env" }).state !== "granted",
+}, () => {
+  const keys = ["MONLEARNER_LAN", "MONLEARNER_API_TOKEN"];
+  const saved = keys.map((key) => Deno.env.get(key));
+  try {
+    Deno.env.set("MONLEARNER_API_TOKEN", "from-env");
+    for (const value of ["true", "1"]) {
+      Deno.env.set("MONLEARNER_LAN", value);
+      const settings = options([]);
+      assert.equal(settings.lan, true);
+      assert.equal(settings.host, "0.0.0.0");
+      assert.equal(settings.apiToken, "from-env");
+    }
+    Deno.env.set("MONLEARNER_LAN", "false");
+    assert.equal(options([]).lan, false);
+    const settings = options(["--lan", "--api-token", "from-cli"]);
+    assert.equal(settings.lan, true);
+    assert.equal(settings.apiToken, "from-cli");
+  } finally {
+    keys.forEach((key, index) => {
+      const value = saved[index];
+      if (value === undefined) Deno.env.delete(key);
+      else Deno.env.set(key, value);
+    });
+  }
+});
+
+Deno.test("Host allows only loopback by default and private addresses or single-label mDNS on LAN", () => {
+  for (const host of ["127.0.0.1", "localhost", "LOCALHOST", "[::1]"]) {
+    for (const lan of [false, true]) {
+      assert(isAllowedHost(host, lan), host);
+      assert(isAllowedHost(host + ":8766", lan), host);
+    }
+  }
+  for (const host of [
+    "10.0.0.0", "10.255.255.255", "172.16.0.0", "172.31.255.255", "192.168.0.1", "192.168.255.255",
+    "100.64.0.0", "100.100.10.11", "100.127.255.255", "a.local", "My-Mac.LOCAL", "x".repeat(63) + ".local",
+  ]) {
+    for (const value of [host, host + ":8766"]) {
+      assert.equal(isAllowedHost(value, false), false, value);
+      assert.equal(isAllowedHost(value, true), true, value);
+    }
+  }
+  for (const host of [
+    "", "0.0.0.0", "127.0.0.2", "8.8.8.8", "169.254.1.2", "172.15.255.255", "172.32.0.0",
+    "192.169.0.1", "100.63.255.255", "100.128.0.0", "10.0.0.256", "192.168.01.1", "10.1", "10.0.0.-1",
+    "::1", "[::]", "[::ffff:127.0.0.1]", "[::1]:bad", "localhost:", "localhost:80:90", "localhost.evil.org",
+    "127.0.0.1@evil.org", "10.0.0.1.evil.org:8766", "evil.org", "https://mac.local", "mac.local.evil.org",
+    "a.b.local", "mac.local.", "-mac.local", "mac-.local", "my_mac.local", "x".repeat(64) + ".local",
+    "mac.local:foo", "mac.local/path", "mac.local,localhost", " localhost",
+  ]) {
+    for (const lan of [false, true]) assert.equal(isAllowedHost(host, lan), false, host);
+  }
+});
+
+Deno.test("API Bearer authentication covers local and LAN requests and preserves origin checks", {
+  permissions: { env: false, read: "inherit", write: "inherit" },
+}, async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const args = [
+      "--ratings-dir", dir, "--arena-dir", dir, "--reviews-db", join(dir, "reviews.sqlite"),
+      "--checkpoint", join(dir, "head.pt"), "--import-checkpoint", join(dir, "import.pt"), "--no-monembeddb",
+    ];
+    const local = createApp(options(args));
+    try {
+      assert.equal((await local.fetch(new Request("http://localhost/api/sfw"))).status, 200);
+      assert.equal((await local.fetch(new Request("http://mac.local/api/sfw"))).status, 400);
+    } finally { await local.close(); }
+
+    const app = createApp(options([...args, "--lan", "--api-token", "test-token"]));
+    try {
+      const url = "http://mac.local:8766/api/sfw";
+      const authorization = "Bearer test-token";
+      for (const value of ["", "Basic test-token", "bearer test-token", "Bearer test-tokeN", "Bearer test-token2"]) {
+        const headers = new Headers();
+        if (value) headers.set("Authorization", value);
+        const response = await app.fetch(new Request(url, { headers }));
+        assert.equal(response.status, 401);
+        assert.equal(response.headers.get("cache-control"), "no-store");
+        assert.equal(typeof (await response.json()).error, "string");
+      }
+      assert.equal((await app.fetch(postJson("sfw", { sfw: true }))).status, 401);
+      assert.equal((await app.fetch(new Request(url, { method: "HEAD" }))).status, 401);
+      assert.equal((await app.fetch(new Request("http://localhost/api/unknown"))).status, 401);
+      assert.equal((await app.fetch(new Request("http://localhost/unknown"))).status, 404);
+      const ok = await app.fetch(new Request(url, { headers: { authorization } }));
+      assert.equal(ok.status, 200);
+      assert.equal((await ok.json()).sfw, false);
+      const badHost = new Request(url, { headers: { host: "evil.org", authorization } });
+      assert.equal((await app.fetch(badHost)).status, 400);
+      const crossSite = new Request(url, { headers: { "sec-fetch-site": "cross-site", authorization } });
+      assert.equal((await app.fetch(crossSite)).status, 403);
+      const crossOrigin = new Request(url, { method: "POST", headers: { origin: "http://evil.org", authorization } });
+      assert.equal((await app.fetch(crossOrigin)).status, 403);
+    } finally { await app.close(); }
+  } finally { await Deno.remove(dir, { recursive: true }); }
+});
 
 Deno.test("JSON ingress rejects unpaired surrogates in nested keys and values, including heatmaps", async () => {
   const router = new Router();

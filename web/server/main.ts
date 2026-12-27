@@ -1,4 +1,6 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import { statSync } from "node:fs";
+import { isIPv4 } from "node:net";
 import { extname, join } from "node:path";
 import { Annotation } from "./annotation.ts";
 import { ArenaStore } from "./arena-storage.ts";
@@ -8,7 +10,7 @@ import { base64, Inference } from "./inference.ts";
 import { registerMaps } from "./maps.ts";
 import { registerModels } from "./model-routes.ts";
 import { Monbooru } from "./monbooru.ts";
-import { type Options, options, ROOT, STATIC } from "./options.ts";
+import { env, type Options, options, ROOT, STATIC } from "./options.ts";
 import { Predictions } from "./predict.ts";
 import { Recommendations } from "./recommendations.ts";
 import { registerRuntime, RUNTIME_HOST, trainingOutput } from "./runtime.ts";
@@ -123,22 +125,38 @@ export function challengerScorer(worker: Inference, path: string) {
   };
 }
 
+export function isAllowedHost(host: string, lan: boolean): boolean {
+  const hostname = host.replace(/:\d+$/, "");
+  if (/^(?:127\.0\.0\.1|localhost|\[::1\])$/i.test(hostname)) return true;
+  if (!lan) return false;
+  if (/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.local$/i.test(hostname)) return true;
+  if (!isIPv4(hostname)) return false;
+  const [first, second] = hostname.split(".").map(Number);
+  return first === 10 ||
+    (first === 172 && second >= 16 && second <= 31) ||
+    (first === 192 && second === 168) ||
+    (first === 100 && second >= 64 && second <= 127);
+}
+
+// Compare fixed-size byte arrays even when the supplied token has a different length.
+function authorizationDigest(value: string) {
+  return createHash("sha256").update(value).digest();
+}
+
 export function createApp(settings: Options) {
+  const authorization = settings.apiToken ? authorizationDigest("Bearer " + settings.apiToken) : undefined;
   const store = new Ratings(settings.store);
   store.recoverLegacyEdit();
   const reviews = new ImportReviews(settings.reviews);
   const config = readConfig(settings.config);
-  const env = Deno.env.get("MONBOORU_TOKEN");
-  let envMonEmbedDB: string | undefined;
-  try {
-    envMonEmbedDB = Deno.env.get("MONEMBEDDB_URL");
-  } catch { /* Optional when running under restricted --allow-env. */ }
-  const explicit = settings.config || settings.url || env
+  const monbooruToken = env("MONBOORU_TOKEN");
+  const envMonEmbedDB = env("MONEMBEDDB_URL");
+  const explicit = settings.config || settings.url || monbooruToken
     ? {
       ...DEFAULT_SOURCE,
       ...config,
       url: settings.url ?? config.url ?? DEFAULT_SOURCE.url,
-      token: env || config.token || "",
+      token: monbooruToken || config.token || "",
     }
     : undefined;
   const source = () =>
@@ -266,8 +284,14 @@ export function createApp(settings: Options) {
       const url = new URL(request.url);
       try {
         const host = request.headers.get("host") ?? url.host;
-        if (!/^(?:127\.0\.0\.1|localhost)(?::\d+)?$/i.test(host)) {
+        if (!isAllowedHost(host, Boolean(settings.lan))) {
           throw new HttpError(400, "Недопустимый адрес сервера.");
+        }
+        if (authorization && url.pathname.startsWith("/api/")) {
+          const supplied = request.headers.get("authorization") ?? "";
+          if (!timingSafeEqual(authorization, authorizationDigest(supplied))) {
+            throw new HttpError(401, "Требуется действительный токен API.");
+          }
         }
         const fetchSite = request.headers.get("sec-fetch-site");
         if (
@@ -320,7 +344,7 @@ export function createApp(settings: Options) {
 if (import.meta.main) {
   if (Deno.args.includes("--help")) {
     console.log(
-      "deno task serve [--port 8766] [--checkpoint PATH] [--device auto|cpu|mps|cuda] [--monbooru-config PATH] [--monbooru-url URL --monbooru-forward-port PORT] [--import-dataset PATH] [--arena-dir PATH] [--scorer-url URL] [--scorer-token-file PATH]",
+      "deno task serve [--lan] [--host HOST] [--port 8766] [--api-token TOKEN] [--checkpoint PATH] [--device auto|cpu|mps|cuda] [--monbooru-config PATH] [--monbooru-url URL --monbooru-forward-port PORT] [--import-dataset PATH] [--arena-dir PATH] [--scorer-url URL] [--scorer-token-file PATH]",
     );
   } else {
     const settings = options(Deno.args);
@@ -332,9 +356,15 @@ if (import.meta.main) {
     }
     const app = createApp(settings);
     const server = Deno.serve(
-      { hostname: "127.0.0.1", port: settings.port },
+      { hostname: settings.host ?? "127.0.0.1", port: settings.port },
       app.fetch,
     );
+    if (settings.lan) {
+      console.log(
+        `LAN: ${settings.host}:${settings.port}. На устройстве откройте http://<имя-Mac>.local:${settings.port} ` +
+          "или укажите IP-адрес Mac в Wi-Fi или Tailscale.",
+      );
+    }
     for (const signal of ["SIGINT", "SIGTERM"] as const) {
       Deno.addSignalListener(signal, () => {
         void server.shutdown();

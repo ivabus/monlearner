@@ -1,0 +1,494 @@
+#if os(macOS)
+import AppKit
+#elseif os(iOS)
+import UIKit
+#endif
+import MonLearnerCore
+import SwiftUI
+
+public struct AppShellView: View {
+    @Environment(AppState.self) private var appState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ViewState private var columnVisibility: NavigationSplitViewVisibility = .all
+
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @ViewState private var showingSettings = false
+    @ViewState private var showingMoreRoot = false
+    #endif
+
+    public init() {}
+
+    public var body: some View {
+        #if os(macOS)
+        let activeNotification = NSApplication.didBecomeActiveNotification
+        #elseif os(iOS)
+        let activeNotification = UIApplication.didBecomeActiveNotification
+        #endif
+
+        Group {
+            #if os(macOS)
+            splitView
+            #elseif os(iOS)
+            if horizontalSizeClass == .compact {
+                compactView
+            } else {
+                splitView
+            }
+            #endif
+        }
+        #if os(iOS)
+        .sheet(isPresented: $showingSettings) {
+            NavigationStack {
+                SettingsView()
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Закрыть") { showingSettings = false }
+                        }
+                    }
+            }
+        }
+        #endif
+        .task {
+            await appState.bootstrap()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: activeNotification)) { _ in
+            Task { await appState.refreshSfwIfConnected() }
+        }
+    }
+
+    private var splitView: some View {
+        @Bindable var state = appState
+
+        return NavigationSplitView(columnVisibility: $columnVisibility) {
+            sidebar
+        } detail: {
+            detailContent
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(HIGColor.windowBackground)
+                .navigationTitle(appState.selectedSection.title)
+                .overlay(alignment: .top) { toastOverlay }
+                .inspector(isPresented: inspectorPresented) {
+                    ImageInspectorView()
+                        .inspectorColumnWidth(min: 300, ideal: 340, max: 440)
+                }
+                .toolbar {
+                    ToolbarItemGroup(placement: .automatic) {
+                        if appState.selectedSection == .arena {
+                            Picker("Раздел Арены", selection: $state.arenaTab) {
+                                ForEach(ArenaSubTab.allCases) { tab in
+                                    Label(tab.title, systemImage: tab.symbol).tag(tab)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                        }
+                    }
+                    ToolbarItemGroup(placement: .primaryAction) {
+                        sfwButton
+
+                        Button {
+                            withAnimation(reduceMotion ? nil : HIGMotion.snappy) {
+                                appState.showInspector.toggle()
+                            }
+                        } label: {
+                            Label("Инспектор", systemImage: "sidebar.trailing")
+                        }
+                        .disabled(appState.suppressInspector)
+                        #if os(macOS)
+                        .help("Показать или скрыть инспектор (⌥⌘I)")
+                        #endif
+                    }
+                    #if os(iOS)
+                    ToolbarItem(placement: .primaryAction) { settingsButton }
+                    #endif
+                }
+        }
+        .navigationSplitViewStyle(.balanced)
+    }
+
+    private var toastOverlay: some View {
+        ZStack {
+            if let toast = appState.toast {
+                ToastBanner(toast: toast)
+                    .id(toast.id)
+                    .transition(reduceMotion ? .identity : .move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .padding(.top, 12)
+        .allowsHitTesting(false)
+        .animation(reduceMotion ? nil : HIGMotion.snappy, value: appState.toast?.id)
+    }
+
+    private var sfwButton: some View {
+        Button {
+            Task { await appState.toggleSfw() }
+        } label: {
+            Label(
+                appState.sfw ? "SFW вкл" : "SFW",
+                systemImage: appState.sfw ? "shield.checkered" : "shield"
+            )
+            .symbolEffect(.bounce, value: reduceMotion ? false : appState.sfw)
+        }
+        .tint(appState.sfw ? .green : nil)
+        .disabled(appState.isTogglingSfw)
+        .help("Глобальный режим SFW: только rating:general")
+    }
+
+    #if os(iOS)
+    private var settingsButton: some View {
+        Button("Настройки", systemImage: "gearshape") {
+            showingSettings = true
+        }
+    }
+
+    private enum CompactTab: Hashable {
+        case main(AppSection)
+        case more
+    }
+
+    private static let moreSections: [AppSection] = [
+        .annotation, .axisView, .similar, .outliers, .importOutliers, .inference, .training,
+    ]
+
+    // Keep programmatic navigation and size-class changes in sync with the sidebar selection.
+    private var compactSelection: Binding<CompactTab> {
+        Binding {
+            if showingMoreRoot || Self.moreSections.contains(appState.selectedSection) { return .more }
+            return .main(appState.selectedSection)
+        } set: { tab in
+            switch tab {
+            case .main(let section):
+                showingMoreRoot = false
+                appState.selectedSection = section
+            case .more:
+                showingMoreRoot = true
+                appState.clearInspector()
+            }
+        }
+    }
+
+    private var morePath: Binding<[AppSection]> {
+        Binding {
+            let section = appState.selectedSection
+            return !showingMoreRoot && Self.moreSections.contains(section) ? [section] : []
+        } set: { path in
+            if let section = path.last {
+                showingMoreRoot = false
+                appState.selectedSection = section
+            } else if Self.moreSections.contains(appState.selectedSection) {
+                showingMoreRoot = true
+                appState.clearInspector()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var compactView: some View {
+        if case .connected = appState.serverStatus {
+            compactTabs
+                .overlay(alignment: .top) { toastOverlay }
+                .sheet(isPresented: inspectorPresented) {
+                    ImageInspectorView(isSheet: true) {
+                        appState.showInspector = false
+                    }
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                }
+                .onDisappear { showingMoreRoot = false }
+        } else {
+            detailContent
+                .overlay(alignment: .top) { toastOverlay }
+        }
+    }
+
+    private var compactTabs: some View {
+        @Bindable var state = appState
+        let hideBarInLandscape = verticalSizeClass == .compact
+        return TabView(selection: compactSelection) {
+            Tab("Арена", systemImage: "trophy", value: CompactTab.main(.arena)) {
+                NavigationStack {
+                    sectionView(.arena)
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar(hideBarInLandscape ? .hidden : .visible, for: .tabBar)
+                        .toolbar(hideBarInLandscape && state.arenaTab == .battle ? .hidden : .visible, for: .navigationBar)
+                        .toolbar {
+                            ToolbarItem(placement: .principal) {
+                                Picker("Раздел Арены", selection: $state.arenaTab) {
+                                    ForEach(ArenaSubTab.allCases) { tab in
+                                        Text(tab.title).tag(tab)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                            }
+                        }
+                }
+            }
+            Tab("Лента", systemImage: "checklist", value: CompactTab.main(.importReview)) {
+                compactScreen(.importReview, title: "Лента", hideBarInLandscape: hideBarInLandscape)
+            }
+            Tab("Просмотр", systemImage: "photo.stack", value: CompactTab.main(.viewer)) {
+                compactScreen(.viewer, title: "Просмотр", hideBarInLandscape: hideBarInLandscape)
+            }
+            Tab("Карта", systemImage: "chart.xyaxis.line", value: CompactTab.main(.map)) {
+                compactScreen(.map, title: "Карта", hideBarInLandscape: false)
+            }
+            Tab("Ещё", systemImage: "ellipsis.circle", value: CompactTab.more) {
+                moreNavigation
+            }
+        }
+    }
+
+    private func compactScreen(_ section: AppSection, title: String, hideBarInLandscape: Bool) -> some View {
+        NavigationStack {
+            sectionView(section)
+                .navigationTitle(title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar(hideBarInLandscape ? .hidden : .visible, for: .tabBar)
+                .toolbar { ToolbarItem(placement: .primaryAction) { sfwButton } }
+        }
+    }
+
+    private var moreNavigation: some View {
+        NavigationStack(path: morePath) {
+            List {
+                ForEach(Self.moreSections) { section in
+                    NavigationLink(value: section) {
+                        Label(section == .training ? "Модели" : section.title, systemImage: section.symbol)
+                    }
+                }
+                Section {
+                    settingsButton
+                }
+            }
+            .navigationTitle("Ещё")
+            .toolbar { ToolbarItem(placement: .primaryAction) { sfwButton } }
+            .navigationDestination(for: AppSection.self) { section in
+                sectionView(section)
+                    .navigationTitle(section.title)
+                    .navigationBarTitleDisplayMode(.inline)
+            }
+        }
+    }
+    #endif
+
+    private var inspectorPresented: Binding<Bool> {
+        Binding(
+            get: {
+                #if os(iOS)
+                if horizontalSizeClass == .compact && appState.inspectedImage == nil { return false }
+                #endif
+                return !appState.suppressInspector && appState.showInspector
+            },
+            set: { presented in
+                if !appState.suppressInspector { appState.showInspector = presented }
+            }
+        )
+    }
+
+    private var sidebar: some View {
+        #if os(macOS)
+        @Bindable var state = appState
+        let selection = $state.selectedSection
+        #elseif os(iOS)
+        let selection = Binding<AppSection?>(
+            get: { appState.selectedSection },
+            set: { if let section = $0 { appState.selectedSection = section } }
+        )
+        #endif
+
+        return List(selection: selection) {
+            Section("Основное") {
+                ForEach(AppSection.primarySections) { section in
+                    Label(section.title, systemImage: section.symbol)
+                        .tag(section)
+                }
+            }
+            Section("Анализ и модели") {
+                ForEach(AppSection.analysisSections) { section in
+                    Label(section.title, systemImage: section.symbol)
+                        .tag(section)
+                }
+            }
+        }
+        .listStyle(.sidebar)
+        .navigationSplitViewColumnWidth(min: 190, ideal: 224, max: 270)
+        .safeAreaInset(edge: .bottom) {
+            VStack(alignment: .leading, spacing: 8) {
+                Divider()
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(connectionColor)
+                        .frame(width: 8, height: 8)
+                    Text(connectionLabel)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                    switch appState.serverStatus {
+                    case .failed, .disconnected:
+                        Button {
+                            Task { await appState.reconnect() }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        .buttonStyle(.borderless)
+                        .controlSize(.small)
+                        .accessibilityLabel("Повторить подключение")
+                        .help("Повторить подключение")
+                    case .starting, .connected:
+                        EmptyView()
+                    }
+                }
+
+                if let active = appState.config?.active_import {
+                    Button {
+                        appState.selectedSection = .training
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 5) {
+                                Image(systemName: "sparkles")
+                                    .font(.caption2)
+                                    .foregroundStyle(.tint)
+                                Text(active.mode == "regression" ? "Регрессор [−10…+10]" : "Классификатор")
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                            }
+                            Text(String(active.revision.prefix(8)))
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(8)
+                        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 10)
+        }
+    }
+
+    @ViewBuilder
+    private var detailContent: some View {
+        switch appState.serverStatus {
+        case .starting:
+            VStack(spacing: 12) {
+                ProgressView()
+                Text("Подключаюсь к серверу MonLearner…")
+                    .foregroundStyle(.secondary)
+            }
+        case .failed(let message):
+            HIGEmptyState(
+                "Сервер недоступен",
+                symbol: "bolt.slash",
+                message: message,
+                actionTitle: "Повторить подключение"
+            ) {
+                Task { await appState.reconnect() }
+            }
+        case .disconnected:
+            ContentUnavailableView {
+                Label("Нет подключения к серверу", systemImage: "network.slash")
+            } description: {
+                #if os(macOS)
+                Text("Проверьте, запущен ли сервер на \(appState.serverURLString), или включите автозапуск в настройках.")
+                #elseif os(iOS)
+                Text("Проверьте адрес \(appState.serverURLString), API-токен и доступность Mac по сети.")
+                #endif
+            } actions: {
+                Button("Подключиться") {
+                    Task { await appState.reconnect() }
+                }
+                .buttonStyle(.borderedProminent)
+                #if os(macOS)
+                SettingsLink { Text("Открыть настройки") }
+                #elseif os(iOS)
+                Button("Открыть настройки") { showingSettings = true }
+                #endif
+            }
+        case .connected:
+            sectionView(appState.selectedSection)
+        }
+    }
+
+    @ViewBuilder
+    private func sectionView(_ section: AppSection) -> some View {
+        switch section {
+        case .arena:
+            switch appState.arenaTab {
+            case .battle:
+                ArenaBattleView()
+            case .leaderboard:
+                ArenaLeaderboardView()
+            case .chains:
+                ArenaChainsView()
+            case .variants:
+                ArenaVariantsView()
+            }
+        case .importReview:
+            ImportReviewView()
+        case .viewer:
+            ViewerView()
+        case .annotation:
+            AnnotationView()
+        case .map:
+            MapConceptsView()
+        case .axisView:
+            AxisView()
+        case .similar:
+            SimilarView()
+        case .outliers:
+            OutliersView()
+        case .importOutliers:
+            ImportOutliersView()
+        case .inference:
+            InferenceView()
+        case .training:
+            TrainingView()
+        }
+    }
+
+    private var connectionColor: Color {
+        switch appState.serverStatus {
+        case .connected: return .green
+        case .starting: return .orange
+        case .disconnected, .failed: return .red
+        }
+    }
+
+    private var connectionLabel: String {
+        switch appState.serverStatus {
+        case .connected(let managed):
+            return managed ? "Локальный сервер" : "Подключено"
+        case .starting:
+            #if os(macOS)
+            return "Запуск сервера…"
+            #elseif os(iOS)
+            return "Подключение…"
+            #endif
+        case .disconnected:
+            return "Отключено"
+        case .failed:
+            return "Ошибка подключения"
+        }
+    }
+}
+
+private struct ToastBanner: View {
+    let toast: ToastMessage
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: toast.symbol)
+                .foregroundStyle(toast.isError ? Color.red : Color.green)
+            Text(toast.text)
+                .font(.callout.weight(.medium))
+                .lineLimit(2)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .floatingGlassChrome(in: Capsule())
+    }
+}

@@ -167,12 +167,28 @@ public struct ChallengerSummaryDTO: Codable, Sendable, Equatable {
 
 // MARK: - Explain / Neighbors DTO (shared by Inspector, Import Review, Outliers)
 
+public struct ExplainTagDTO: Codable, Sendable, Identifiable, Equatable {
+    public var id: String { "\(category):\(name)" }
+    public let category: String
+    public let name: String
+}
+
+public struct ExplainArenaDTO: Codable, Sendable, Equatable {
+    public let elo: Double
+    public let score: Double
+    public let matches: Int
+    public let wins: Int
+    public let losses: Int
+    public let draws: Int
+}
+
 public struct ExplainNeighborDTO: Codable, Sendable, Identifiable, Equatable {
     public var id: String { md5 }
     public let md5: String
     public let image_id: String?
     public let gallery: String?
     public let sha256: String?
+    public let rating: String?
     public let similarity: Double
     public let label: Int?
     public let x: Double?
@@ -194,6 +210,18 @@ public struct ExplainResultDTO: Codable, Sendable, Equatable {
     public let md5: String
     public let available: Bool
     public let problem: String?
+    public let image_id: String?
+    public let gallery: String?
+    public let rating: String?
+    public let width: Int?
+    public let height: Int?
+    public let file_size: Int?
+    public let label: Int?
+    public let page: String?
+    public let threshold: Double?
+    public let axes: Axes?
+    public let tags: [ExplainTagDTO]?
+    public let arena: ExplainArenaDTO?
     public let import_score: Double?
     public let import_std: Double?
     public let x: Double?
@@ -221,6 +249,7 @@ public struct InspectedImage: Sendable, Equatable, Identifiable {
     public let matches: Int?
     public let label: Int?
     public let sfwVerified: Bool
+    public let hideScores: Bool
 
     public init(
         md5: String,
@@ -235,7 +264,8 @@ public struct InspectedImage: Sendable, Equatable, Identifiable {
         modelScore: Double? = nil,
         matches: Int? = nil,
         label: Int? = nil,
-        sfwVerified: Bool = false
+        sfwVerified: Bool = false,
+        hideScores: Bool = false
     ) {
         self.md5 = md5
         self.imageID = imageID
@@ -250,6 +280,7 @@ public struct InspectedImage: Sendable, Equatable, Identifiable {
         self.matches = matches
         self.label = label
         self.sfwVerified = sfwVerified
+        self.hideScores = hideScores
     }
 
     public init(arena item: ArenaItemDTO, hideScores: Bool = false) {
@@ -266,7 +297,8 @@ public struct InspectedImage: Sendable, Equatable, Identifiable {
             modelScore: hideScores ? nil : item.model_score,
             matches: hideScores ? nil : item.matches,
             label: hideScores ? nil : item.label,
-            sfwVerified: item.rating == "general"
+            sfwVerified: item.rating == "general",
+            hideScores: hideScores
         )
     }
 }

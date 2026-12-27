@@ -1,4 +1,9 @@
+#if os(macOS)
 import AppKit
+#elseif os(iOS)
+import PhotosUI
+import UIKit
+#endif
 import MonLearnerCore
 import SwiftUI
 import UniformTypeIdentifiers
@@ -163,19 +168,22 @@ private struct Upload: Sendable {
     }
 
     @MainActor
-    static func pasted() async throws -> Self {
-        let board = NSPasteboard.general
-        if let url = NSURL(from: board) as URL?, url.isFileURL {
-            return try await read(url)
-        }
-        let types = board.types?.filter { UTType($0.rawValue)?.conforms(to: .image) == true } ?? []
-        // Prefer original compressed bytes over a synthesized TIFF, especially for SFW hash checks.
-        guard let type = types.first(where: { $0 != .tiff }) ?? types.first,
-              let data = board.data(forType: type) else {
+    static func pasted() throws -> Self {
+        guard let image = HIGClipboard.readImageData() else {
             throw APIError(status: 400, message: "В буфере обмена нет изображения.")
         }
-        return try Self(name: "Из буфера обмена", data: data)
+        return try Self(name: image.name, data: image.data)
     }
+
+    #if os(iOS)
+    static func photo(_ item: PhotosPickerItem) async throws -> Self {
+        guard let data = try await item.loadTransferable(type: Data.self) else {
+            throw APIError(status: 400, message: "Не удалось загрузить изображение из Фото.")
+        }
+        let type = item.supportedContentTypes.first { $0.conforms(to: .image) }
+        return try Self(name: "photo.\(type?.preferredFilenameExtension ?? "image")", data: data)
+    }
+    #endif
 
     @MainActor
     static func dropped(_ provider: NSItemProvider) async throws -> Self {
@@ -234,21 +242,28 @@ private struct InferenceWorkspace: View {
     @ViewState private var request: Task<Void, Never>?
     @ViewState private var problem: String?
     @ViewState private var refresh = 0
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @ViewState private var photoItem: PhotosPickerItem?
+    @ViewState private var importingFile = false
+    #endif
+
+    private var headerLayout: AnyLayout {
+        #if os(iOS)
+        if sizeClass == .compact { return AnyLayout(VStackLayout(spacing: 8)) }
+        #endif
+        return AnyLayout(HStackLayout())
+    }
 
     var body: some View {
         VStack(spacing: 12) {
-            HStack {
-                Text("Инференс").font(.title2.bold())
-                Spacer()
-                RuntimePill(refresh: refresh)
-                Button("Вставить", systemImage: "doc.on.clipboard") {
-                    predict { try await Upload.pasted() }
+            headerLayout {
+                HStack {
+                    Text("Инференс").font(.title2.bold())
+                    Spacer()
+                    RuntimePill(refresh: refresh)
                 }
-                .keyboardShortcut(focusedField == nil ? KeyboardShortcut("v", modifiers: .command) : nil)
-                .help("Вставить изображение из буфера обмена (⌘V)")
-                .disabled(request != nil)
-                Button("Выбрать файл…", systemImage: "folder", action: chooseFile)
-                    .disabled(request != nil)
+                inputActions.disabled(request != nil)
             }
             ViewThatFits(in: .horizontal) {
                 HStack {
@@ -282,10 +297,64 @@ private struct InferenceWorkspace: View {
         .padding(16)
         .onChange(of: query) { UserDefaults.standard.set(query, forKey: "monlearner.inference.query") }
         .onChange(of: gallery) { UserDefaults.standard.set(gallery, forKey: "monlearner.inference.gallery") }
+        .onChange(of: result?.prediction.md5, initial: true) { _, _ in syncInspector() }
+        .onChange(of: appState.showInspector) { _, _ in syncInspector() }
+        .onChange(of: appState.selectedSection) { _, _ in syncInspector() }
+        .task(id: appState.pendingInferenceTarget?.md5) {
+            guard let target = appState.pendingInferenceTarget else { return }
+            appState.pendingInferenceTarget = nil
+            query = target.md5
+            gallery = target.gallery
+            UserDefaults.standard.set(true, forKey: "monlearner.inference.heatmapVisible")
+            predict()
+        }
         .onDrop(of: [.fileURL, .image], isTargeted: $targeted, perform: drop)
+        #if os(iOS)
+        .onChange(of: photoItem) { _, item in
+            guard let item else { return }
+            photoItem = nil
+            predict { try await Upload.photo(item) }
+        }
+        .fileImporter(isPresented: $importingFile, allowedContentTypes: imageTypes) { result in
+            switch result {
+            case .success(let url):
+                predict { try await Upload.read(url) }
+            case .failure(let error):
+                problem = error.localizedDescription
+            }
+        }
+        #endif
         .onDisappear {
             request?.cancel()
             request = nil
+        }
+    }
+
+    private func syncInspector() {
+        guard appState.selectedSection == .inference, !appState.isTogglingSfw, appState.showInspector else { return }
+        if let prediction = result?.prediction {
+            let item = prediction.inspected(sfwVerified: appState.sfw)
+            if appState.inspectedImage != item {
+                appState.inspect(item, openPanel: false)
+            }
+        }
+    }
+
+    private var inputActions: some View {
+        HStack {
+            Button("Вставить", systemImage: "doc.on.clipboard") {
+                predict { try Upload.pasted() }
+            }
+            .keyboardShortcut(focusedField == nil ? KeyboardShortcut("v", modifiers: .command) : nil)
+            .help("Вставить изображение из буфера обмена (⌘V)")
+            #if os(macOS)
+            Button("Выбрать файл…", systemImage: "folder", action: chooseFile)
+            #elseif os(iOS)
+            PhotosPicker(selection: $photoItem, matching: .images, preferredItemEncoding: .current) {
+                Label("Фото", systemImage: "photo.on.rectangle")
+            }
+            Button("Файлы", systemImage: "folder") { importingFile = true }
+            #endif
         }
     }
 
@@ -320,7 +389,11 @@ private struct InferenceWorkspace: View {
                     Image(systemName: "photo.badge.plus")
                         .font(.system(size: 36)).foregroundStyle(Color.accentColor)
                         .symbolEffect(.bounce, value: !reduceMotion && targeted)
+                    #if os(macOS)
                     Text("Перетащите изображение").font(.headline)
+                    #elseif os(iOS)
+                    Text("Выберите изображение").font(.headline)
+                    #endif
                     Text(appState.sfw ? "В режиме SFW доступны только проверенные изображения general."
                          : "Или найдите изображение в Monbooru по ID или MD5.")
                         .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
@@ -342,7 +415,7 @@ private struct InferenceWorkspace: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 14))
+        .background(HIGColor.controlBackground, in: RoundedRectangle(cornerRadius: 14))
         .overlay {
             RoundedRectangle(cornerRadius: 14)
                 .strokeBorder(targeted ? Color.accentColor : Color.secondary.opacity(0.25),
@@ -395,15 +468,21 @@ private struct InferenceWorkspace: View {
         .pickerStyle(.segmented).labelsHidden().controlSize(.small)
     }
 
+    private var imageTypes: [UTType] {
+        [.image] + [UTType(filenameExtension: "jxl")].compactMap { $0 }
+    }
+
+    #if os(macOS)
     private func chooseFile() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.image] + [UTType(filenameExtension: "jxl")].compactMap { $0 }
+        panel.allowedContentTypes = imageTypes
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let url = panel.url {
             predict { try await Upload.read(url) }
         }
     }
+    #endif
 
     private func drop(_ providers: [NSItemProvider]) -> Bool {
         guard request == nil, let provider = providers.first else { return false }
@@ -802,6 +881,15 @@ private struct PreviewStage: View {
                     strength
                 }
             }
+            VStack(spacing: 5) {
+                HStack(spacing: 6) { selectors }
+                HStack(spacing: 8) {
+                    visibility
+                    refinementToggles
+                    strength
+                }
+                .labelStyle(.iconOnly)
+            }
         }
         .controlSize(.small)
         .padding(.horizontal, 12).padding(.vertical, 7)
@@ -836,7 +924,9 @@ private struct PreviewStage: View {
     }
 
     private func cycleHeatmap() {
+        #if os(macOS)
         guard !(NSApp.keyWindow?.firstResponder is NSTextView) else { return }
+        #endif
         if !visible {
             head = .x
             visible = true
@@ -1291,18 +1381,31 @@ private struct TensorPanel: View {
                         .allowsHitTesting(false)
                 }
             }
+            .contentShape(Rectangle())
+            #if os(macOS)
             .onContinuousHover { phase in
-                guard case .active(let point) = phase, width > 0, height > 0,
-                      CGRect(origin: .zero, size: proxy.size).contains(point) else {
-                    hover = nil
-                    return
-                }
-                let index = Int(point.y / height) * columns + Int(point.x / width)
-                hover = tensor.values.indices.contains(index) ? index : nil
+                guard case .active(let point) = phase else { hover = nil; return }
+                inspect(point, in: tensor, size: proxy.size, rows: rows, columns: columns)
             }
+            #elseif os(iOS)
+            .onTapGesture { point in
+                inspect(point, in: tensor, size: proxy.size, rows: rows, columns: columns)
+            }
+            #endif
         }
         .frame(height: min(170, max(32, CGFloat(rows) * 8)))
         .accessibilityLabel("\(title), \(tensor.title), сетка \(rows) на \(columns)")
+    }
+
+    private func inspect(_ point: CGPoint, in tensor: Tensor, size: CGSize, rows: Int, columns: Int) {
+        guard size.width > 0, size.height > 0, CGRect(origin: .zero, size: size).contains(point) else {
+            hover = nil
+            return
+        }
+        let row = Int(point.y / size.height * CGFloat(rows))
+        let column = Int(point.x / size.width * CGFloat(columns))
+        let index = row * columns + column
+        hover = tensor.values.indices.contains(index) ? index : nil
     }
 }
 

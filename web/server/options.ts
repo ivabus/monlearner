@@ -10,11 +10,20 @@ const STATE = join(ROOT, ".monlearner");
 const DEFAULT_IMPORT = join(STATE, "import-model.pt");
 const DEFAULT_STORE = exists(join(ROOT, "../monscorer")) ? join(ROOT, "../monscorer") : STATE;
 
+export function env(key: string) {
+  try {
+    return Deno.env.get(key);
+  } catch { /* Optional under restricted --allow-env. */ }
+}
+
 export function options(args: string[]) {
   const values = new Map<string, string>();
+  const flags = new Set<string>();
   const galleries: string[] = [];
   const allowed = new Set([
     "--port",
+    "--host",
+    "--api-token",
     "--device",
     "--weights",
     "--monbooru-config",
@@ -34,12 +43,11 @@ export function options(args: string[]) {
     "--ratings-dir",
     "--reviews-db",
   ]);
-  let noMonembeddb = false;
   for (let i = 0; i < args.length;) {
     const name = args[i];
-    if (name === "--no-monembeddb") {
-      if (noMonembeddb) throw new Error(`Аргумент ${name} указан несколько раз.`);
-      noMonembeddb = true;
+    if (name === "--no-monembeddb" || name === "--lan") {
+      if (flags.has(name)) throw new Error(`Аргумент ${name} указан несколько раз.`);
+      flags.add(name);
       i += 1;
       continue;
     }
@@ -53,6 +61,7 @@ export function options(args: string[]) {
     } else values.set(name, value);
     i += 2;
   }
+  const noMonembeddb = flags.has("--no-monembeddb");
   const embedModes = [values.has("--monembeddb-url"), values.has("--monembeddb-ssh"), noMonembeddb].filter(Boolean).length;
   if (embedModes > 1) {
     throw new Error("Укажите не более одного флага: --monembeddb-url, --monembeddb-ssh или --no-monembeddb.");
@@ -68,11 +77,9 @@ export function options(args: string[]) {
   if (galleries.some((gallery) => !gallery || gallery.length > 256)) {
     throw new Error("Укажите непустое имя каждой галереи.");
   }
-  function env(key: string) {
-    try {
-      return Deno.env.get(key);
-    } catch { /* Optional under restricted --allow-env. */ }
-  }
+  const lan = flags.has("--lan") || /^(?:1|true)$/i.test(env("MONLEARNER_LAN") ?? "");
+  const host = values.get("--host") ?? (lan ? "0.0.0.0" : "127.0.0.1");
+  const apiToken = values.get("--api-token") ?? (env("MONLEARNER_API_TOKEN") || undefined);
   const cwd = env("INIT_CWD") ?? Deno.cwd();
   const scorerUrl = (values.get("--scorer-url") ?? env("MONLEARNER_SCORER_URL"))?.trim().replace(/\/+$/, "");
   const scorerToken = values.get("--scorer-token-file") ?? env("MONLEARNER_SCORER_TOKEN_FILE");
@@ -95,6 +102,9 @@ export function options(args: string[]) {
   }
   return {
     port,
+    lan,
+    host,
+    apiToken,
     device,
     galleries: galleries.length ? [...new Set(galleries)] : DEFAULT_GALLERIES,
     checkpoint: path("--checkpoint", DEFAULT_CHECKPOINT),

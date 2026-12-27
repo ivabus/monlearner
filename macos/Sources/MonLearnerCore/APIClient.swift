@@ -121,10 +121,16 @@ public struct HTTPResponseMeta: Sendable {
 
 public final class APIClient: Sendable {
     public let baseURL: URL
+    public let apiToken: String
     private let session: URLSession
 
-    public init(baseURL: URL = URL(string: "http://127.0.0.1:8766")!, timeout: TimeInterval = 60) {
+    public convenience init(baseURL: URL = URL(string: "http://127.0.0.1:8766")!, apiToken: String = "") {
+        self.init(baseURL: baseURL, apiToken: apiToken, timeout: 60)
+    }
+
+    public init(baseURL: URL = URL(string: "http://127.0.0.1:8766")!, apiToken: String = "", timeout: TimeInterval) {
         self.baseURL = baseURL
+        self.apiToken = apiToken
         let config = URLSessionConfiguration.default
         config.httpMaximumConnectionsPerHost = 12
         config.timeoutIntervalForRequest = timeout
@@ -223,14 +229,22 @@ public final class APIClient: Sendable {
         try await requestData(method: "GET", path: path, query: query, body: nil, contentType: nil)
     }
 
+    func request(path: String, query: [URLQueryItem] = [], extraHeaders: [String: String] = [:]) -> URLRequest {
+        var request = URLRequest(url: url(path: path, query: query))
+        for (name, value) in extraHeaders {
+            request.setValue(value, forHTTPHeaderField: name)
+        }
+        if !apiToken.isEmpty {
+            request.setValue("Bearer \(apiToken)", forHTTPHeaderField: "Authorization")
+        }
+        return request
+    }
+
     public func streamLines(_ path: String, query: [URLQueryItem] = []) -> AsyncThrowingStream<String, Error> {
-        let targetURL = url(path: path, query: query)
+        let req = request(path: path, query: query, extraHeaders: ["Accept": "text/event-stream"])
         return AsyncThrowingStream { continuation in
             let task = Task {
                 do {
-                    var req = URLRequest(url: targetURL)
-                    req.httpMethod = "GET"
-                    req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
                     let (bytes, response) = try await self.session.bytes(for: req)
                     guard let http = response as? HTTPURLResponse else {
                         throw APIError(status: 0, message: "Некорректный ответ сервера.")
@@ -259,14 +273,11 @@ public final class APIClient: Sendable {
         contentType: String?,
         extraHeaders: [String: String] = [:]
     ) async throws -> (Data, HTTPResponseMeta) {
-        var req = URLRequest(url: url(path: path, query: query))
+        var req = request(path: path, query: query, extraHeaders: extraHeaders)
         req.httpMethod = method
         req.httpBody = body
         if let contentType {
             req.setValue(contentType, forHTTPHeaderField: "Content-Type")
-        }
-        for (k, v) in extraHeaders {
-            req.setValue(v, forHTTPHeaderField: k)
         }
         let (data, response) = try await session.data(for: req)
         guard let http = response as? HTTPURLResponse else {

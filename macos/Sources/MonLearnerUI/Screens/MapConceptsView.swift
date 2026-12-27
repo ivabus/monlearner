@@ -1,4 +1,12 @@
+#if os(macOS)
 import AppKit
+private typealias PlatformColor = NSColor
+private typealias PlatformFont = NSFont
+#elseif os(iOS)
+import UIKit
+private typealias PlatformColor = UIColor
+private typealias PlatformFont = UIFont
+#endif
 import Metal
 import MonLearnerCore
 import SceneKit
@@ -350,15 +358,24 @@ private struct MapSession: View {
         VStack(spacing: 9) {
             ViewThatFits(in: .horizontal) {
                 HStack {
-                    modePicker.fixedSize()
+                    modePicker.pickerStyle(.segmented).fixedSize()
                     Spacer(minLength: 10)
                     searchBar.frame(minWidth: 270)
                     if mode != .concepts { colorPicker }
                     refreshButton
                 }
                 VStack(spacing: 8) {
-                    HStack { modePicker; Spacer(); refreshButton }
-                    HStack { searchBar; if mode != .concepts { colorPicker } }
+                    HStack { modePicker.pickerStyle(.segmented).fixedSize(); Spacer(); refreshButton }
+                    HStack { searchBar.frame(minWidth: 250); if mode != .concepts { colorPicker } }
+                }
+                VStack(spacing: 8) {
+                    HStack {
+                        modePicker.pickerStyle(.menu)
+                        Spacer(minLength: 0)
+                        if mode != .concepts { colorPicker }
+                        refreshButton
+                    }
+                    searchBar
                 }
             }
             if excluding {
@@ -378,7 +395,7 @@ private struct MapSession: View {
         Picker("Режим", selection: $mode) {
             ForEach(MapMode.allCases, id: \.self) { Text($0.title).tag($0) }
         }
-        .labelsHidden().pickerStyle(.segmented).fixedSize()
+        .labelsHidden()
     }
 
     private var colorPicker: some View {
@@ -387,7 +404,7 @@ private struct MapSession: View {
                 if item != .semantic || semantic != nil || color == .semantic { Text(item.title).tag(item) }
             }
         }
-        .labelsHidden().frame(width: 174)
+        .labelsHidden().frame(idealWidth: 174, maxWidth: 174)
         .help("Цвет точек")
     }
 
@@ -608,7 +625,7 @@ private struct MapSession: View {
                 HStack { key("no_import", .red); key("import", .green) }
             } else {
                 Button("Показать метки рекомендателя") { dataset = .recommender }
-                    .buttonStyle(.link).disabled(dataset == .recommender)
+                    .buttonStyle(.borderless).disabled(dataset == .recommender)
             }
         case .semantic where semantic == nil:
             Text("Введите запрос, чтобы выделить совпадения").foregroundStyle(.secondary)
@@ -685,7 +702,7 @@ private struct MapSession: View {
                     }
             }
         }
-        .background(Color(nsColor: .controlBackgroundColor))
+        .background(HIGColor.controlBackground)
         .clipped()
         .overlay(alignment: .topLeading) {
             if let selected, plot.points.indices.contains(selected) {
@@ -1198,6 +1215,7 @@ private final class OrbitSCNView: SCNView {
     var onZoom: ((CGFloat) -> Void)?
     var onPick: ((CGPoint) -> Void)?
     var onBackingChange: (() -> Void)?
+    #if os(macOS)
     var reduceMotion = false
 
     override func viewDidMoveToWindow() {
@@ -1286,7 +1304,69 @@ private final class OrbitSCNView: SCNView {
         onPan?(p.x - prev.x, -(p.y - prev.y))
         lastDrag = p
     }
+    #endif
 }
+
+#if os(iOS)
+extension OrbitSCNView: UIGestureRecognizerDelegate {
+    func installGestures() {
+        isMultipleTouchEnabled = true
+        let orbit = UIPanGestureRecognizer(target: self, action: #selector(orbit(_:)))
+        orbit.minimumNumberOfTouches = 1
+        orbit.maximumNumberOfTouches = 1
+        addGestureRecognizer(orbit)
+
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(pan(_:)))
+        pan.minimumNumberOfTouches = 2
+        pan.maximumNumberOfTouches = 2
+        let pinch = UIPinchGestureRecognizer(target: self, action: #selector(pinch(_:)))
+        let rotation = UIRotationGestureRecognizer(target: self, action: #selector(rotate(_:)))
+        for gesture in [pan, pinch, rotation] {
+            gesture.delegate = self
+            addGestureRecognizer(gesture)
+        }
+        addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(pick(_:))))
+        registerForTraitChanges([UITraitDisplayScale.self]) { (view: OrbitSCNView, _: UITraitCollection) in
+            view.onBackingChange?()
+        }
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        // Only the two-finger camera gestures share this delegate.
+        other.view === self && other.delegate === self
+    }
+
+    @objc private func orbit(_ gesture: UIPanGestureRecognizer) {
+        let delta = gesture.translation(in: self)
+        gesture.setTranslation(.zero, in: self)
+        guard gesture.numberOfTouches == 1 else { return }
+        onOrbit?(-delta.x * 0.008, delta.y * 0.008)
+    }
+
+    @objc private func pan(_ gesture: UIPanGestureRecognizer) {
+        let delta = gesture.translation(in: self)
+        gesture.setTranslation(.zero, in: self)
+        guard gesture.numberOfTouches == 2 else { return }
+        onPan?(delta.x, delta.y)
+    }
+
+    @objc private func pinch(_ gesture: UIPinchGestureRecognizer) {
+        guard gesture.scale > 0 else { return }
+        onZoom?(1 - 1 / gesture.scale)
+        gesture.scale = 1
+    }
+
+    @objc private func rotate(_ gesture: UIRotationGestureRecognizer) {
+        onOrbit?(-gesture.rotation, 0)
+        gesture.rotation = 0
+    }
+
+    @objc private func pick(_ gesture: UITapGestureRecognizer) {
+        onPick?(gesture.location(in: self))
+    }
+}
+#endif
 
 private struct TasteShaderParams {
     var fogColor: SIMD4<Float>
@@ -1754,7 +1834,41 @@ private enum TasteBuffers: Sendable {
     }
 }
 
-private struct TasteScene: NSViewRepresentable {
+#if os(macOS)
+extension TasteScene: NSViewRepresentable {
+    func makeNSView(context: Context) -> OrbitSCNView {
+        makeSceneView(coordinator: context.coordinator)
+    }
+
+    func updateNSView(_ view: OrbitSCNView, context: Context) {
+        view.reduceMotion = context.environment.accessibilityReduceMotion
+        updateScene(context: context)
+    }
+
+    static func dismantleNSView(_ view: OrbitSCNView, coordinator: Coordinator) {
+        coordinator.invalidateLayers()
+    }
+}
+#elseif os(iOS)
+extension TasteScene: UIViewRepresentable {
+    func makeUIView(context: Context) -> OrbitSCNView {
+        let view = makeSceneView(coordinator: context.coordinator)
+        view.installGestures()
+        return view
+    }
+
+    func updateUIView(_ view: OrbitSCNView, context: Context) {
+        updateScene(context: context)
+    }
+
+    static func dismantleUIView(_ view: OrbitSCNView, coordinator: Coordinator) {
+        coordinator.invalidateLayers()
+    }
+}
+#endif
+
+@MainActor
+private struct TasteScene {
     let plot: MapPlot
     let axes: Axes
     let selected: Int?
@@ -1765,15 +1879,14 @@ private struct TasteScene: NSViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    func makeNSView(context: Context) -> OrbitSCNView {
-        let view = OrbitSCNView(frame: .zero)
+    private func makeSceneView(coordinator: Coordinator) -> OrbitSCNView {
+        let view = OrbitSCNView(frame: .zero, options: nil)
         view.backgroundColor = .clear
         let scene = SCNScene()
         view.scene = scene
         view.preferredFramesPerSecond = 120
         view.antialiasingMode = .multisampling4X
         view.allowsCameraControl = false
-        let coordinator = context.coordinator
         coordinator.view = view
         coordinator.setupLights(in: scene)
         scene.rootNode.addChildNode(coordinator.shadowPlinth)
@@ -1802,15 +1915,10 @@ private struct TasteScene: NSViewRepresentable {
         return view
     }
 
-    static func dismantleNSView(_ view: OrbitSCNView, coordinator: Coordinator) {
-        coordinator.invalidateLayers()
-    }
-
-    func updateNSView(_ view: OrbitSCNView, context: Context) {
+    private func updateScene(context: Context) {
         let coordinator = context.coordinator
         coordinator.select = select
         coordinator.reduceMotion = context.environment.accessibilityReduceMotion
-        view.reduceMotion = coordinator.reduceMotion
         if coordinator.lastReset != reset {
             coordinator.resetCamera(animated: coordinator.lastReset != nil)
             coordinator.lastReset = reset
@@ -1902,12 +2010,12 @@ private struct TasteScene: NSViewRepresentable {
         func updateLights(for scheme: ColorScheme) {
             let isDark = scheme == .dark
             keyLightNode.light?.color = isDark
-                ? NSColor(calibratedRed: 1.0, green: 0.97, blue: 0.94, alpha: 1)
-                : NSColor(calibratedRed: 1.0, green: 0.99, blue: 0.97, alpha: 1)
+                ? PlatformColor(red: 1.0, green: 0.97, blue: 0.94, alpha: 1)
+                : PlatformColor(red: 1.0, green: 0.99, blue: 0.97, alpha: 1)
             keyLightNode.light?.intensity = isDark ? 1050 : 880
             fillLightNode.light?.color = isDark
-                ? NSColor(calibratedRed: 0.56, green: 0.74, blue: 1.0, alpha: 1)
-                : NSColor(calibratedRed: 0.78, green: 0.88, blue: 1.0, alpha: 1)
+                ? PlatformColor(red: 0.56, green: 0.74, blue: 1.0, alpha: 1)
+                : PlatformColor(red: 0.78, green: 0.88, blue: 1.0, alpha: 1)
             fillLightNode.light?.intensity = isDark ? 480 : 420
             ambientLightNode.light?.intensity = isDark ? 290 : 420
         }
@@ -1937,9 +2045,9 @@ private struct TasteScene: NSViewRepresentable {
             let rightX = cos(yaw), rightZ = -sin(yaw)
             let fwdX = -sin(yaw), fwdZ = -cos(yaw)
             target = SCNVector3(
-                max(-12, min(12, target.x - dx * scale * rightX + dy * scale * fwdX)),
-                max(-12, min(12, target.y)),
-                max(-12, min(12, target.z - dx * scale * rightZ + dy * scale * fwdZ))
+                max(-12, min(12, CGFloat(target.x) - dx * scale * rightX + dy * scale * fwdX)),
+                max(-12, min(12, CGFloat(target.y))),
+                max(-12, min(12, CGFloat(target.z) - dx * scale * rightZ + dy * scale * fwdZ))
             )
             applyCamera(animated: false)
         }
@@ -1947,9 +2055,9 @@ private struct TasteScene: NSViewRepresentable {
         private func applyCamera(animated: Bool) {
             let horiz = distance * cos(pitch)
             let pos = SCNVector3(
-                target.x + horiz * sin(yaw),
-                target.y + distance * sin(pitch),
-                target.z + horiz * cos(yaw)
+                CGFloat(target.x) + horiz * sin(yaw),
+                CGFloat(target.y) + distance * sin(pitch),
+                CGFloat(target.z) + horiz * cos(yaw)
             )
             SCNTransaction.begin()
             SCNTransaction.animationDuration = animated ? 0.25 : 0.0
@@ -2022,7 +2130,11 @@ private struct TasteScene: NSViewRepresentable {
 
         func refreshPointStyle() {
             guard let material = cloud.geometry?.firstMaterial, material.program != nil, let scheme else { return }
+            #if os(macOS)
             let backingScale = Float(view?.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2)
+            #elseif os(iOS)
+            let backingScale = Float(view?.traitCollection.displayScale ?? 2.0)
+            #endif
             let isDark = scheme == .dark
             let fogRGB: SIMD3<Float> = isDark
                 ? TasteBuffers.srgbToLinear(SIMD3(0.11, 0.12, 0.15))
@@ -2041,7 +2153,7 @@ private struct TasteScene: NSViewRepresentable {
             let geometry = mesh.geometry()
             let material = SCNMaterial()
             material.lightingModel = .blinn
-            material.specular.contents = NSColor(white: isDark ? 0.55 : 0.72, alpha: 1)
+            material.specular.contents = PlatformColor(white: isDark ? 0.55 : 0.72, alpha: 1)
             material.shininess = 0.28
             material.isDoubleSided = true
             material.writesToDepthBuffer = false
@@ -2124,13 +2236,14 @@ private struct TasteScene: NSViewRepresentable {
             for (title, start, end, tint) in labels {
                 lines([start, end], tint.opacity(0.68))
                 let text = SCNText(string: title, extrusionDepth: 0)
-                text.font = .systemFont(ofSize: 12, weight: .semibold)
+                text.font = PlatformFont.systemFont(ofSize: 12, weight: .semibold)
                 text.flatness = 0.2
                 text.firstMaterial?.lightingModel = .constant
                 text.firstMaterial?.diffuse.contents = tint.resolve(in: environment).cgColor
                 let node = SCNNode(geometry: text)
                 let box = node.boundingBox
-                node.pivot = SCNMatrix4MakeTranslation((box.min.x + box.max.x) / 2, box.min.y, 0)
+                let centerX = (CGFloat(box.min.x) + CGFloat(box.max.x)) / 2
+                node.pivot = SCNMatrix4MakeTranslation(.init(centerX), .init(box.min.y), 0)
                 node.scale = SCNVector3(0.068, 0.068, 0.068)
                 node.position = end
                 node.constraints = [SCNBillboardConstraint()]
@@ -2155,7 +2268,7 @@ private struct TasteScene: NSViewRepresentable {
             dropPosition = pos
             dropLine.childNodes.forEach { $0.removeFromParentNode() }
             let accent = Color.accentColor.resolve(in: environment).cgColor
-            let floorPoint = SCNVector3(pos.x, Self.floorY + 0.02, pos.z)
+            let floorPoint = SCNVector3(CGFloat(pos.x), Self.floorY + 0.02, CGFloat(pos.z))
             let lineElem = SCNGeometryElement(indices: [UInt16(0), UInt16(1)], primitiveType: .line)
             let lineGeom = SCNGeometry(sources: [SCNGeometrySource(vertices: [pos, floorPoint])], elements: [lineElem])
             let lineMat = SCNMaterial()
@@ -2182,9 +2295,14 @@ private struct TasteScene: NSViewRepresentable {
             let camera = cameraNode.presentation
             let origin = view.projectPoint(camera.convertPosition(SCNVector3(0, 0, -5), to: nil))
             let above = view.projectPoint(camera.convertPosition(SCNVector3(0, 1, -5), to: nil))
-            guard origin.x > 0, origin.y > 0 else { return }
-            let scaleX = view.bounds.midX / origin.x, scaleY = view.bounds.midY / origin.y
-            let flip = (above.y < origin.y) != view.isFlipped
+            let originX = CGFloat(origin.x), originY = CGFloat(origin.y)
+            guard originX > 0, originY > 0 else { return }
+            let scaleX = view.bounds.midX / originX, scaleY = view.bounds.midY / originY
+            #if os(macOS)
+            let flip = (CGFloat(above.y) < originY) != view.isFlipped
+            #elseif os(iOS)
+            let flip = CGFloat(above.y) > originY
+            #endif
             // The shader scales pixel diameters by the backing scale. The cursor is already in points.
             let style = Self.pointStyle(scale: 1)
             let slop: CGFloat = 5
@@ -2194,14 +2312,15 @@ private struct TasteScene: NSViewRepresentable {
             var bestDepth = CGFloat.infinity
             for (index, point) in plot.points.enumerated() {
                 let projected = view.projectPoint(point.position)
-                guard (0...1).contains(projected.z) else { continue }
-                let x = projected.x * scaleX
-                let y = flip ? view.bounds.height - projected.y * scaleY : projected.y * scaleY
+                guard (0...1).contains(CGFloat(projected.z)) else { continue }
+                let x = CGFloat(projected.x) * scaleX
+                let projectedY = CGFloat(projected.y) * scaleY
+                let y = flip ? view.bounds.height - projectedY : projectedY
                 let dx = x - cursor.x, dy = y - cursor.y
                 let distance = dx * dx + dy * dy
                 guard distance <= maxRadius * maxRadius, view.bounds.contains(CGPoint(x: x, y: y)) else { continue }
                 // Camera-space depth matches the vertex shader regardless of reverse-Z projection.
-                let depth = -camera.convertPosition(point.position, from: nil).z
+                let depth = -CGFloat(camera.convertPosition(point.position, from: nil).z)
                 guard depth > 0 else { continue }
                 let diameter = style.x * point.sizeScale * 28 / max(0.5, Float(depth))
                 let radius = CGFloat(min(style.z, max(style.y, diameter))) / 2 + slop
@@ -2212,6 +2331,9 @@ private struct TasteScene: NSViewRepresentable {
                     bestDepth = depth
                 }
             }
+            #if os(iOS)
+            if best != nil { HIGHaptics.selection() }
+            #endif
             select?(best)
         }
     }
@@ -2265,7 +2387,7 @@ private struct TasteVocabulary: View {
                 ProgressView("Загрузка словаря…").frame(maxWidth: .infinity)
             }
         }
-        .padding(16).frame(width: 380)
+        .padding(16).frame(idealWidth: 380, maxWidth: 380)
         .task {
             do {
                 let result: TasteVocabularyResult = try await app.client.get("/api/search/taste-vocabulary")
@@ -2427,7 +2549,7 @@ private struct AxisDirection: View {
             if let results {
                 HStack {
                     Text("streaming · \(results.count)").font(.subheadline.weight(.medium))
-                    Button("Скрыть") { self.results = nil }.buttonStyle(.link)
+                    Button("Скрыть") { self.results = nil }.buttonStyle(.borderless)
                 }
                 if results.isEmpty { Text("Совпадений нет.").foregroundStyle(.secondary) }
                 else { ConceptStrip(items: results) }
@@ -2475,7 +2597,7 @@ private struct ConceptStrip: View {
                                     }
                                 }
                                 .frame(width: 78, height: 78)
-                                .background(Color(nsColor: .windowBackgroundColor))
+                                .background(HIGColor.windowBackground)
                                 .clipShape(RoundedRectangle(cornerRadius: 8))
                                 Text(metric(item.similarity ?? item.projection))
                                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary)

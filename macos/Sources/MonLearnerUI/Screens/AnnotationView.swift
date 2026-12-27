@@ -1,4 +1,3 @@
-import AppKit
 import MonLearnerCore
 import SwiftUI
 
@@ -361,13 +360,13 @@ private struct RatingPlane: View {
                                        lineWidth: index == 10 ? 1 : 1 / scale)
                     }
                 }
-                .background(Color(nsColor: .controlBackgroundColor))
+                .background(HIGColor.controlBackground)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
                 .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(.secondary.opacity(0.25)) }
                 axisLabels(size)
                 if let modelPoint {
                     Rectangle().fill(.blue)
-                        .overlay { Rectangle().strokeBorder(Color(nsColor: .controlBackgroundColor), lineWidth: 1.5) }
+                        .overlay { Rectangle().strokeBorder(HIGColor.controlBackground, lineWidth: 1.5) }
                         .frame(width: 12, height: 12)
                         .rotationEffect(.degrees(45))
                         .position(location(modelPoint, size))
@@ -376,7 +375,7 @@ private struct RatingPlane: View {
                     RatingRay(x: point.x, y: point.y)
                         .stroke(Color.accentColor.opacity(0.65), lineWidth: 1.5)
                     Circle().fill(Color.accentColor)
-                        .overlay { Circle().strokeBorder(Color(nsColor: .controlBackgroundColor), lineWidth: 2) }
+                        .overlay { Circle().strokeBorder(HIGColor.controlBackground, lineWidth: 2) }
                         .frame(width: 15, height: 15)
                         .position(location(point, size))
                 }
@@ -388,10 +387,14 @@ private struct RatingPlane: View {
                 func coordinate(_ raw: Double) -> Double {
                     (min(10, max(-10, raw)) * 100).rounded() / 100
                 }
-                draft = RatingDraft(RatingPoint(
-                    x: coordinate(event.location.x / size.width * 20 - 10),
-                    y: coordinate(10 - event.location.y / size.height * 20)
-                ))
+                withTransaction(\.disablesAnimations, true) {
+                    draft = RatingDraft(RatingPoint(
+                        x: coordinate(event.location.x / size.width * 20 - 10),
+                        y: coordinate(10 - event.location.y / size.height * 20)
+                    ))
+                }
+            }.onEnded { _ in
+                HIGHaptics.selection()
             })
         }
         .aspectRatio(1, contentMode: .fit)
@@ -500,6 +503,10 @@ private struct AnnotationWorkspace: View {
             }
         }
         .onChange(of: loupe) { UserDefaults.standard.set(loupe, forKey: "monlearner.annotation.loupe") }
+        .onChange(of: image?.entry.md5, initial: true) { _, _ in syncInspector() }
+        .onChange(of: audit) { _, _ in syncInspector() }
+        .onChange(of: appState.showInspector) { _, _ in syncInspector() }
+        .onChange(of: appState.selectedSection) { _, _ in syncInspector() }
         .task(id: operation) {
             if let operation { await perform(operation) }
         }
@@ -593,7 +600,9 @@ private struct AnnotationWorkspace: View {
         .help(queueError ?? (queueEnded ? "Конец очереди" : "Загруженные изображения"))
     }
 
+    @ViewBuilder
     private var loupeButton: some View {
+        #if os(macOS)
         Button {
             loupe.toggle()
         } label: {
@@ -602,6 +611,7 @@ private struct AnnotationWorkspace: View {
         .keyboardShortcut(focusedAxis == nil ? KeyboardShortcut("l", modifiers: []) : nil)
         .higGlassButton(prominent: loupe)
         .help("Масштаб 100% (L)")
+        #endif
     }
 
     private func metadata(_ image: AnnotationImage) -> some View {
@@ -624,12 +634,7 @@ private struct AnnotationWorkspace: View {
                 .help("Загрузить изображение и оценку заново")
                 .disabled(busy)
                 Button {
-                    appState.inspect(InspectedImage(
-                        md5: entry.md5, imageID: entry.image_id, gallery: entry.gallery,
-                        previewURL: "/api/map/thumbnail/\(entry.image_id)/\(entry.md5)",
-                        originalURL: appState.client.url(path: entry.path, query: entry.query).absoluteString,
-                        pageURL: image.page, sfwVerified: appState.sfw
-                    ))
+                    appState.inspect(inspectedImage(for: image))
                 } label: {
                     Label("Инспектор", systemImage: "sidebar.trailing")
                 }
@@ -638,6 +643,32 @@ private struct AnnotationWorkspace: View {
         }
         .buttonStyle(.borderless).labelStyle(.iconOnly)
         .padding(.horizontal, 14).padding(.vertical, 10)
+    }
+
+    private func inspectedImage(for image: AnnotationImage) -> InspectedImage {
+        let entry = image.entry
+        return InspectedImage(
+            md5: entry.md5,
+            imageID: entry.image_id,
+            gallery: entry.gallery,
+            previewURL: "/api/map/thumbnail/\(entry.image_id)/\(entry.md5)",
+            originalURL: appState.client.url(path: entry.path, query: entry.query).absoluteString,
+            pageURL: image.page,
+            sfwVerified: appState.sfw,
+            hideScores: audit
+        )
+    }
+
+    private func syncInspector() {
+        guard appState.selectedSection == .annotation, !appState.isTogglingSfw, appState.showInspector else { return }
+        if let image {
+            let item = inspectedImage(for: image)
+            if appState.inspectedImage != item {
+                appState.inspect(item, openPanel: false)
+            }
+        } else {
+            appState.clearInspector()
+        }
     }
 
     private var panel: some View {
@@ -701,7 +732,7 @@ private struct AnnotationWorkspace: View {
                     Text("\(done) из \(total)").monospacedDigit()
                 } else if let progressError {
                     Button("Повторить") { progressRevision += 1 }
-                        .buttonStyle(.link).help(progressError)
+                        .buttonStyle(.borderless).help(progressError)
                 } else {
                     Text("—")
                 }
@@ -801,6 +832,7 @@ private extension AnnotationWorkspace {
                         saved = true
                         current.saved = point
                         image = current
+                        HIGHaptics.notify(.success)
                         saves += 1
                         if !audit { progressRevision += 1 }
                         if current.lookup {
@@ -1096,7 +1128,10 @@ private struct AnnotationSettings: View {
             }
             .disabled(saving)
         }
-        .padding(20).frame(width: 490, height: 480)
+        .padding(20)
+        #if os(macOS)
+        .frame(width: 490, height: 480)
+        #endif
         .interactiveDismissDisabled(saving || changed)
         .task(id: saving) {
             if saving { await apply() }
@@ -1182,7 +1217,7 @@ private struct RestoreRatingView: View {
             }
             .disabled(saving)
         }
-        .padding(20).frame(width: 460)
+        .padding(20).frame(idealWidth: 460, maxWidth: 460)
         .interactiveDismissDisabled(saving)
         .task(id: saving) {
             guard saving, let payload else { return }
@@ -1302,7 +1337,10 @@ private struct AxisGallery: View {
                         search
                     }
                     VStack(spacing: 10) {
-                        HStack { ordering; Spacer() }
+                        ViewThatFits(in: .horizontal) {
+                            HStack { ordering; Spacer() }
+                            VStack(spacing: 6) { ordering }
+                        }
                         search
                     }
                 }
@@ -1463,7 +1501,7 @@ private struct AxisTile: View {
                 ))
             } label: {
                 VStack(alignment: .leading, spacing: 8) {
-                    Rectangle().fill(Color(nsColor: .windowBackgroundColor))
+                    Rectangle().fill(HIGColor.windowBackground)
                         .aspectRatio(4 / 3, contentMode: .fit)
                         .overlay {
                             RemoteImageView(path: row.thumbnail, maxPixelSize: 480, contentMode: .fit)
@@ -1488,7 +1526,8 @@ private struct AxisTile: View {
                 .popover(isPresented: $editing) {
                     AxisRatingEditor(row: row) { updated in
                         editing = false
-                        onSave(updated)
+                        HIGHaptics.notify(.success)
+                onSave(updated)
                     }
                 }
             }
@@ -1554,6 +1593,7 @@ private struct AxisRatingEditor: View {
                 guard let updated = reply.ratings.first, updated.id == row.id else {
                     throw APIError(status: 200, message: "Обновите список оценок.")
                 }
+                HIGHaptics.notify(.success)
                 onSave(updated)
             } catch {
                 if !Task.isCancelled {

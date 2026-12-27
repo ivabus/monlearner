@@ -1,4 +1,6 @@
 import AppKit
+import MonLearnerCore
+import MonLearnerUI
 import SwiftUI
 
 final class AppDelegate: NSObject, NSApplicationDelegate {

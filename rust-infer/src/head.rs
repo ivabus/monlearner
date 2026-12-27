@@ -424,9 +424,12 @@ fn validate_tensor(tensors: &SafeTensors<'_>, key: &str, shape: &[usize]) -> Res
         "{key} must be F32 with shape {shape:?}",
     );
     ensure!(
-        tensor.data().chunks_exact(4).all(|bytes| {
-            f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]).is_finite()
-        }),
+        tensor
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|bytes| f32::from_le_bytes(*bytes).is_finite()),
         "{key} contains non-finite values",
     );
     Ok(())

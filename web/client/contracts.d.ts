@@ -406,6 +406,7 @@ export interface ExplainNeighbor {
   image_id?: string | null;
   gallery?: string | null;
   sha256?: string | null;
+  rating?: string | null;
   similarity: number;
   label?: 0 | 1 | null;
   x?: number | null;
@@ -415,10 +416,31 @@ export interface ExplainNeighbor {
   page?: string | null;
 }
 
+export interface ExplainArenaInfo {
+  elo: number;
+  score: number;
+  matches: number;
+  wins: number;
+  losses: number;
+  draws: number;
+}
+
 export interface ExplainResult {
   md5: string;
   available: boolean;
   problem?: string | null;
+  image_id?: string | null;
+  gallery?: string | null;
+  rating?: string | null;
+  width?: number | null;
+  height?: number | null;
+  file_size?: number | null;
+  label?: 0 | 1 | null;
+  page?: string | null;
+  threshold?: number | null;
+  axes?: { x: string; y: string } | null;
+  tags?: { category: string; name: string }[];
+  arena?: ExplainArenaInfo | null;
   import_score?: number | null;
   import_std?: number | null;
   x?: number | null;

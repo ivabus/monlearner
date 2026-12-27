@@ -255,6 +255,8 @@ impl Writes {
     }
 }
 
+type PendingWrite = (Vec<[u8; 16]>, Receiver<()>);
+
 pub struct Scorer<'a> {
     pub model: &'a vision::Model,
     pub store: Option<&'a Store>,
@@ -263,7 +265,7 @@ pub struct Scorer<'a> {
     pub encoder_batch: usize,
     pub allowed_dirs: &'a [PathBuf],
     pub writer: Option<SyncSender<(Writes, mpsc::Sender<()>)>>,
-    pub pending_writes: std::cell::RefCell<Vec<(Vec<[u8; 16]>, Receiver<()>)>>,
+    pub pending_writes: std::cell::RefCell<Vec<PendingWrite>>,
 }
 
 impl Scorer<'_> {
@@ -643,7 +645,7 @@ impl Scorer<'_> {
                 return;
             }
         };
-        for ((hit, xy), score) in hits.into_iter().zip(xy.chunks_exact(2)).zip(scores) {
+        for ((hit, xy), score) in hits.into_iter().zip(xy.as_chunks::<2>().0.iter()).zip(scores) {
             if !score.is_valid(import.score_mode) || xy.iter().any(|value| !value.is_finite()) {
                 hit.work.error("invalid prediction");
                 continue;
@@ -679,7 +681,10 @@ mod tests {
         let xy = Tensor::new(&[[0.1f32, 0.3, 0.5], [0.2, 0.4, 0.6]], &Device::Cpu)?.t()?;
         let flat = read_batch(&xy, 3, 2)?;
         assert!(
-            flat.chunks_exact(2)
+            flat.as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
                 .eq([[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]])
         );
         assert!(read_batch(&xy.t()?, 3, 2).is_err());
@@ -691,7 +696,7 @@ mod tests {
         let check = |device: &Device| -> Result<()> {
             let fused = Tensor::arange(0f32, 3584., device)?.reshape((2, 1792))?;
             let flat = read_batch(&fused, 2, 1792)?;
-            for (index, row) in flat.chunks_exact(1792).enumerate() {
+            for (index, row) in flat.as_chunks::<1792>().0.iter().enumerate() {
                 let vectors = serde_json::to_value(Vectors::from_slice(row)?)?;
                 let offset = (index * 1792) as f32;
                 let dino = &vectors["dinov3_b16_384_v1"];

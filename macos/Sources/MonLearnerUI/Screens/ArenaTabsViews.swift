@@ -1,4 +1,3 @@
-import AppKit
 import Foundation
 import MonLearnerCore
 import SwiftUI
@@ -138,22 +137,23 @@ private struct ArenaFilterButton: View {
 private struct ArenaRow: Layout {
     var spacing: CGFloat = 8
 
-    private func arrange(_ subviews: Subviews, width: CGFloat) -> ([CGPoint], CGSize) {
-        var origins: [CGPoint] = []
+    private func arrange(_ subviews: Subviews, width: CGFloat) -> ([CGRect], CGSize) {
+        var frames: [CGRect] = []
         var x: CGFloat = 0, y: CGFloat = 0, rowHeight: CGFloat = 0, used: CGFloat = 0
         for view in subviews {
-            let size = view.sizeThatFits(.unspecified)
+            let ideal = view.sizeThatFits(.unspecified)
+            let size = ideal.width > width ? view.sizeThatFits(ProposedViewSize(width: width, height: nil)) : ideal
             if x > 0, x + size.width > width {
                 x = 0
                 y += rowHeight + spacing
                 rowHeight = 0
             }
-            origins.append(CGPoint(x: x, y: y))
+            frames.append(CGRect(origin: CGPoint(x: x, y: y), size: size))
             rowHeight = max(rowHeight, size.height)
             used = max(used, x + size.width)
             x += size.width + spacing
         }
-        return (origins, CGSize(width: used, height: y + rowHeight))
+        return (frames, CGSize(width: used, height: y + rowHeight))
     }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
@@ -161,9 +161,10 @@ private struct ArenaRow: Layout {
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let origins = arrange(subviews, width: bounds.width).0
-        for (view, origin) in zip(subviews, origins) {
-            view.place(at: CGPoint(x: bounds.minX + origin.x, y: bounds.minY + origin.y), proposal: .unspecified)
+        let frames = arrange(subviews, width: bounds.width).0
+        for (view, frame) in zip(subviews, frames) {
+            view.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
+                       proposal: ProposedViewSize(frame.size))
         }
     }
 }
@@ -288,6 +289,7 @@ private final class ArenaFeed<Page: ArenaPage> {
 
 private struct ArenaBrowser<Page: ArenaPage, Controls: View, Content: View>: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Binding var filters: ArenaFilters
     let path: String
     let limit: Int
@@ -300,11 +302,12 @@ private struct ArenaBrowser<Page: ArenaPage, Controls: View, Content: View>: Vie
 
     var body: some View {
         let query = filters.query(sfw: appState.sfw, monbooru: monbooru) + parameters
+        let compact = horizontalSizeClass == .compact
         VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: compact ? 6 : 10) {
                 HStack {
                     TextField("ID или MD5", text: $filters.searchQuery)
-                    if monbooru {
+                    if monbooru && !compact {
                         TextField("Запрос Monbooru", text: $filters.monbooruQuery)
                     }
                     ArenaFilterButton(filters: Binding(
@@ -318,13 +321,29 @@ private struct ArenaBrowser<Page: ArenaPage, Controls: View, Content: View>: Vie
                         .labelStyle(.iconOnly)
                         .help("Обновить")
                 }
-                .textFieldStyle(.roundedBorder)
-                ArenaRow(spacing: 10) { controls() }
-                    .controlSize(.small)
-                    .labelsHidden()
+                if compact {
+                    if monbooru {
+                        TextField("Запрос Monbooru", text: $filters.monbooruQuery)
+                    }
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 10) { controls() }
+                            .labelsHidden()
+                    }
+                    .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+                    .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    ArenaRow(spacing: 10) { controls() }
+                        .controlSize(.small)
+                        .labelsHidden()
+                }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .textFieldStyle(.roundedBorder)
+            .autocorrectionDisabled()
+            #if os(iOS)
+            .textInputAutocapitalization(.never)
+            #endif
+            .padding(.horizontal, compact ? 10 : 16)
+            .padding(.vertical, compact ? 6 : 12)
             Divider()
             if appState.isTogglingSfw {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -419,10 +438,18 @@ public struct ArenaLeaderboardView: View {
                 Text("Elo по убыванию").tag("elo_desc")
                 Text("Elo по возрастанию").tag("elo_asc")
             }
-            Toggle("Только с матчами", isOn: $playedOnly).toggleStyle(.checkbox).labelsVisibility(.visible)
-            Toggle("Объединять варианты", isOn: $collapseVariants).toggleStyle(.checkbox).labelsVisibility(.visible)
+            Group {
+                Toggle("Только с матчами", isOn: $playedOnly)
+                Toggle("Объединять варианты", isOn: $collapseVariants)
+            }
+            #if os(macOS)
+            .toggleStyle(.checkbox)
+            #else
+            .toggleStyle(.button)
+            #endif
+            .labelsVisibility(.visible)
         } content: { (page: LeaderboardPage, _) in
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 165, maximum: 220), spacing: 12)], spacing: 12) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 150, maximum: 220), spacing: 12)], spacing: 12) {
                 ForEach(page.rows) { item in
                     LeaderboardCard(item: item)
                 }
@@ -503,8 +530,7 @@ private struct LeaderboardCard: View {
                 }
             }
             Button("Копировать MD5", systemImage: "doc.on.doc") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(item.md5, forType: .string)
+                HIGClipboard.copy(item.md5)
             }
         }
     }
@@ -782,7 +808,7 @@ private struct ChainGraph: View {
                 if let selected {
                     let count = layout.links.count { $0.incident(to: selected) }
                     Text("Матчей · \(count)").monospacedDigit().contentTransition(.numericText())
-                    Button("Снять выделение") { self.selected = nil }.buttonStyle(.link)
+                    Button("Снять выделение") { self.selected = nil }.buttonStyle(.borderless)
                 }
             }
             .font(.caption)
@@ -1131,6 +1157,7 @@ private struct VariantSelection {
 
 private struct VariantCard: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     let cluster: VariantCluster
     let save: (VariantAction) -> Void
     @ViewState private var selection = VariantSelection()
@@ -1152,7 +1179,7 @@ private struct VariantCard: View {
                 MetricPill("ΔElo \(Int(cluster.span_elo.rounded()))")
                 MetricPill("Матчей · \(cluster.total_matches)")
             }
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 138, maximum: 175), spacing: 10)], spacing: 10) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 132, maximum: 175), spacing: 10)], spacing: 10) {
                 ForEach(cluster.members) { member in
                     tile(member)
                 }
@@ -1195,7 +1222,12 @@ private struct VariantCard: View {
                             }
                         }
                     ))
+                    #if os(macOS)
                     .toggleStyle(.checkbox)
+                    #else
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    #endif
                     Spacer(minLength: 0)
                     star(member, selected: isPrimary, compact: true) {
                         withAnimation(reduceMotion ? nil : HIGMotion.snappy) {
@@ -1205,15 +1237,21 @@ private struct VariantCard: View {
                 }
             case let .group(id, _):
                 HStack {
-                    star(member, selected: isPrimary, compact: false) {
+                    star(member, selected: isPrimary, compact: horizontalSizeClass == .compact) {
                         save(.primary(group: id, member: md5))
                     }
                     Spacer(minLength: 0)
                     Divider().frame(height: 14)
-                    Button("Удалить из группы", systemImage: "minus.circle", role: .destructive) {
+                    Button(role: .destructive) {
                         removalTarget = member
+                    } label: {
+                        Label("Удалить из группы", systemImage: "minus.circle")
+                            .labelStyle(.iconOnly)
+                            #if os(iOS)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                            #endif
                     }
-                    .labelStyle(.iconOnly)
                     .help("Удалить #\(member.image_id) из группы…")
                 }
             }
@@ -1228,6 +1266,10 @@ private struct VariantCard: View {
                 if !compact { Text("Главный") }
             }
             .foregroundStyle(selected ? Color.orange : Color.secondary)
+            #if os(iOS)
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+            #endif
         }
         .disabled(selected)
         .accessibilityLabel(selected ? "Главный" : "Сделать #\(member.image_id) главным")

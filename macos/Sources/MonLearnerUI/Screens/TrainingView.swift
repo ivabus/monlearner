@@ -1,4 +1,3 @@
-import AppKit
 import Foundation
 import MonLearnerCore
 import SwiftUI
@@ -170,7 +169,7 @@ private struct TrainingSession: View {
                 .help("Обслуживание рантайма")
                 .disabled(locked)
             }
-            if #available(macOS 26.0, *) {
+            if #available(macOS 26.0, iOS 26.0, *) {
                 ToolbarSpacer(.fixed, placement: .primaryAction)
             }
             ToolbarItem(placement: .primaryAction) {
@@ -216,7 +215,11 @@ private struct TrainingSession: View {
                     if previous?.status == .running, previous?.run_id == job.run_id,
                        job.status == .succeeded || job.status == .failed {
                         let failed = job.status == .failed
+                        #if os(macOS)
                         _ = NSSound(named: failed ? "Basso" : "Glass")?.play()
+                        #elseif os(iOS)
+                        HIGHaptics.notify(failed ? .error : .success)
+                        #endif
                         appState.showToast("\(kind.title) · \(job.status.title)", isError: failed)
                         completed = true
                     }
@@ -267,7 +270,7 @@ private struct TrainingSession: View {
                 message = "\(kind.title) · чекпойнт активирован локально."
             case .deploy:
                 refreshConfig = true
-                let runtime = APIClient(baseURL: client.baseURL, timeout: 600)
+                let runtime = APIClient(baseURL: client.baseURL, apiToken: client.apiToken, timeout: 600)
                 let deployment: RuntimeResult = try await runtime.post("/api/runtime/deploy-models")
                 message = deployment.message ?? "Модели загружены на рантайм."
                 if let warning = deployment.warning { message += " " + warning }
@@ -279,7 +282,7 @@ private struct TrainingSession: View {
                     message += " " + failures.joined(separator: ". ")
                 }
             case .restart:
-                let runtime = APIClient(baseURL: client.baseURL, timeout: 600)
+                let runtime = APIClient(baseURL: client.baseURL, apiToken: client.apiToken, timeout: 600)
                 let _: RuntimeResult = try await runtime.post("/api/runtime/restart")
                 message = "Рантайм перезапущен."
             }
@@ -630,7 +633,6 @@ private struct LaunchForm: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            .toggleStyle(.checkbox)
             .padding(8)
         }
     }
@@ -762,17 +764,21 @@ private struct TrainingMetrics: View {
         if !main.isEmpty || !slices.isEmpty {
             DisclosureGroup("Метрики активной модели", isExpanded: isExpanded) {
                 VStack(alignment: .leading, spacing: 12) {
-                    if !main.isEmpty { table(headers, rows: main) }
+                    if !main.isEmpty { adaptiveTable(headers, rows: main) }
                     if !slices.isEmpty {
                         Text("Срезы по оценкам и рейтингу").font(.headline)
-                        ViewThatFits(in: .horizontal) {
-                            table(sliceHeaders, rows: slices).fixedSize(horizontal: true, vertical: false)
-                            ScrollView(.horizontal) { table(sliceHeaders, rows: slices).padding(.bottom, 8) }
-                        }
+                        adaptiveTable(sliceHeaders, rows: slices)
                     }
                 }
                 .padding(.vertical, 8)
             }
+        }
+    }
+
+    private func adaptiveTable(_ titles: [String], rows: [[String]]) -> some View {
+        ViewThatFits(in: .horizontal) {
+            table(titles, rows: rows).fixedSize(horizontal: true, vertical: false)
+            ScrollView(.horizontal) { table(titles, rows: rows).padding(.bottom, 8) }
         }
     }
 
@@ -814,15 +820,15 @@ private struct TrainingLog: View {
         let text = lines.joined(separator: "\n")
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Toggle("Прокручивать вниз", isOn: $follow).toggleStyle(.checkbox)
+                Toggle("Прокручивать вниз", isOn: $follow)
                 Spacer()
                 Button("Скопировать", systemImage: "doc.on.doc") {
-                    let pasteboard = NSPasteboard.general
-                    pasteboard.clearContents()
-                    if pasteboard.setString(text, forType: .string) {
-                        appState.showToast("Журнал скопирован", symbol: "doc.on.doc")
-                    }
+                    HIGClipboard.copy(text)
+                    appState.showToast("Журнал скопирован", symbol: "doc.on.doc")
                 }
+                #if os(iOS)
+                .labelStyle(.iconOnly)
+                #endif
             }
             .controlSize(.small)
             ScrollViewReader { reader in
@@ -839,7 +845,7 @@ private struct TrainingLog: View {
                 }
                 .frame(height: 184)
                 .defaultScrollAnchor(.bottom, for: .initialOffset)
-                .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+                .background(HIGColor.windowBackground, in: RoundedRectangle(cornerRadius: 8))
                 .onChange(of: text, initial: true) {
                     if follow { reader.scrollTo("end", anchor: .bottom) }
                 }

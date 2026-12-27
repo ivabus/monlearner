@@ -32,7 +32,11 @@ web/.build-*/
 monembeddb/data/
 monembeddb/target/
 macos/.build/
+macos/.swiftpm/
 macos/build/
+DerivedData/
+xcuserdata/
+*.xcuserstate
 
 # OS / editor junk
 .DS_Store

@@ -1,4 +1,8 @@
+#if os(macOS)
 import AppKit
+#elseif os(iOS)
+import UIKit
+#endif
 import Foundation
 import MonLearnerCore
 import Observation
@@ -137,6 +141,14 @@ public final class AppState {
 
     public private(set) var serverURLString: String
 
+    public var apiToken: String {
+        didSet {
+            guard apiToken != oldValue else { return }
+            UserDefaults.standard.set(apiToken, forKey: "monlearner.apiToken")
+            rebuildClient()
+        }
+    }
+
     public var autoStartServer: Bool {
         didSet { UserDefaults.standard.set(autoStartServer, forKey: "monlearner.autoStartServer") }
     }
@@ -165,9 +177,12 @@ public final class AppState {
     }
     public var suppressInspector: Bool = false
     public var inspectedImage: InspectedImage?
+    public var inspectorHistory: [InspectedImage] = []
     public var explainResult: ExplainResultDTO?
     public var isLoadingExplain: Bool = false
     public var explainError: String?
+    public var pendingInferenceTarget: (md5: String, gallery: String)?
+    public var pendingViewerQuery: String?
 
     public var toast: ToastMessage?
     private var toastTask: Task<Void, Never>?
@@ -179,7 +194,12 @@ public final class AppState {
     public init() {
         let savedURL = UserDefaults.standard.string(forKey: "monlearner.serverURL") ?? ""
         let url = Self.validatedServerURL(savedURL) ?? URL(string: "http://127.0.0.1:8766")!
+        let savedToken = UserDefaults.standard.string(forKey: "monlearner.apiToken") ?? ""
+        #if os(macOS)
         let savedAuto = UserDefaults.standard.object(forKey: "monlearner.autoStartServer") as? Bool ?? true
+        #elseif os(iOS)
+        let savedAuto = false
+        #endif
         let savedCache = UserDefaults.standard.object(forKey: "monlearner.imageCacheLimitMB") as? Int ?? 256
         if let rawSection = UserDefaults.standard.string(forKey: "monlearner.selectedSection"),
            let restored = AppSection(rawValue: rawSection) {
@@ -191,11 +211,12 @@ public final class AppState {
         }
         self.showInspector = UserDefaults.standard.bool(forKey: "monlearner.showInspector")
         self.serverURLString = url.absoluteString
+        self.apiToken = savedToken
         self.autoStartServer = savedAuto
         let cacheLimit = max(64, min(2048, savedCache))
         self.imageCacheLimitMB = cacheLimit
 
-        let api = APIClient(baseURL: url)
+        let api = APIClient(baseURL: url, apiToken: savedToken)
         self.client = api
         self.imageCache = ImageCache(client: api, memoryLimitMB: cacheLimit)
         serverManager.onUnexpectedExit = { [weak self] in
@@ -236,8 +257,18 @@ public final class AppState {
         }
     }
 
-    public func updateServerURLAndReconnect(_ rawURL: String) async {
-        guard applyServerURL(rawURL) else { return }
+    public func updateServerURLAndReconnect(_ rawURL: String, apiToken token: String? = nil) async {
+        guard let url = Self.validatedServerURL(rawURL) else {
+            showToast("Укажите полный адрес, например http://127.0.0.1:8766", isError: true)
+            return
+        }
+        serverURLString = url.absoluteString
+        UserDefaults.standard.set(serverURLString, forKey: "monlearner.serverURL")
+        if let token, token != apiToken {
+            apiToken = token
+        } else {
+            rebuildClient()
+        }
         await bootstrap()
     }
 
@@ -245,27 +276,21 @@ public final class AppState {
         await updateServerURLAndReconnect(serverURLString)
     }
 
-    private func applyServerURL(_ rawURL: String) -> Bool {
-        guard let url = Self.validatedServerURL(rawURL) else {
-            showToast("Укажите полный адрес, например http://127.0.0.1:8766", isError: true)
-            return false
-        }
-        if url != client.baseURL {
+    private func rebuildClient() {
+        guard let url = Self.validatedServerURL(serverURLString) else { return }
+        if url != client.baseURL || apiToken != client.apiToken {
             config = nil
             sfw = false
             sfwEpoch = ""
             sfwVersion = 0
             retiredSfwEpochs.removeAll()
         }
-        serverURLString = url.absoluteString
-        UserDefaults.standard.set(serverURLString, forKey: "monlearner.serverURL")
         clearInspector()
         isTogglingSfw = false
         imageCache.purgeAll()
-        client = APIClient(baseURL: url)
+        client = APIClient(baseURL: url, apiToken: apiToken)
         imageCache = ImageCache(client: client, memoryLimitMB: imageCacheLimitMB)
         sfwNonce += 1
-        return true
     }
 
     public func refreshConfig(forceSfwReconcile: Bool = false) async {
@@ -386,10 +411,12 @@ public final class AppState {
     public func clearInspector() {
         cancelExplain()
         inspectedImage = nil
+        inspectorHistory.removeAll()
     }
 
     private func clearInspectorIfUnsafe() {
         cancelExplain()
+        inspectorHistory.removeAll { $0.rating != "general" && !$0.sfwVerified }
         if let item = inspectedImage, item.rating != "general" && !item.sfwVerified {
             inspectedImage = nil
         }
@@ -400,11 +427,48 @@ public final class AppState {
         if sfw, image.rating != "general" && !image.sfwVerified {
             return
         }
+        let previous = inspectedImage
+        let identityChanged = previous?.md5 != image.md5
+        let privacyChanged = previous?.hideScores != image.hideScores
+        if identityChanged {
+            inspectorHistory.removeAll()
+        }
         inspectedImage = image
         if openPanel && !suppressInspector {
             showInspector = true
         }
-        loadExplain(for: image.md5)
+        if image.hideScores {
+            cancelExplain()
+        } else if identityChanged || privacyChanged || (explainResult == nil && !isLoadingExplain) {
+            loadExplain(for: image)
+        }
+    }
+
+    public func inspectNeighbor(_ image: InspectedImage) {
+        guard !isTogglingSfw else { return }
+        if sfw, image.rating != "general" && !image.sfwVerified {
+            return
+        }
+        if let current = inspectedImage, current.md5 != image.md5 {
+            inspectorHistory.append(current)
+            if inspectorHistory.count > 20 { inspectorHistory.removeFirst() }
+        }
+        inspectedImage = image
+        if image.hideScores {
+            cancelExplain()
+        } else {
+            loadExplain(for: image)
+        }
+    }
+
+    public func popInspector() {
+        guard let previous = inspectorHistory.popLast() else { return }
+        inspectedImage = previous
+        if previous.hideScores {
+            cancelExplain()
+        } else {
+            loadExplain(for: previous)
+        }
     }
 
     public func openConfirmedVariantGroup(query: String) {
@@ -413,12 +477,38 @@ public final class AppState {
         arenaTab = .variants
     }
 
+    public func openInInference(md5: String, gallery: String = "") {
+        pendingInferenceTarget = (md5: md5, gallery: gallery)
+        selectedSection = .inference
+    }
+
+    public func openInViewer(query: String) {
+        pendingViewerQuery = query
+        selectedSection = .viewer
+    }
+
     public func loadExplain(for md5: String) {
+        if let item = inspectedImage, item.md5 == md5 {
+            loadExplain(for: item)
+            return
+        }
+        loadExplain(for: InspectedImage(md5: md5, imageID: md5, gallery: "", previewURL: ""))
+    }
+
+    public func loadExplain(for item: InspectedImage) {
         cancelExplain()
         let requestID = explainRequestID
         isLoadingExplain = true
         let expectedNonce = sfwNonce
-        explainTask = Task { [client] in
+        var queryItems: [URLQueryItem] = []
+        if !item.gallery.isEmpty {
+            queryItems.append(URLQueryItem(name: "gallery", value: item.gallery))
+        }
+        if !item.imageID.isEmpty, item.imageID.allSatisfy(\.isNumber) {
+            queryItems.append(URLQueryItem(name: "image_id", value: item.imageID))
+        }
+        let md5 = item.md5
+        explainTask = Task { [client, queryItems] in
             defer {
                 if requestID == explainRequestID {
                     isLoadingExplain = false
@@ -427,7 +517,7 @@ public final class AppState {
             }
             do {
                 try Task.checkCancellation()
-                let res: ExplainResultDTO = try await client.get("/api/explain/\(md5)")
+                let res: ExplainResultDTO = try await client.get("/api/explain/\(md5)", query: queryItems)
                 guard !Task.isCancelled, requestID == explainRequestID, expectedNonce == sfwNonce else { return }
                 explainResult = res
             } catch {
@@ -449,7 +539,11 @@ public final class AppState {
 
     public func openExternalURL(_ string: String?) {
         guard let string, !string.isEmpty, let url = URL(string: string) else { return }
+        #if os(macOS)
         NSWorkspace.shared.open(url)
+        #elseif os(iOS)
+        UIApplication.shared.open(url)
+        #endif
     }
 
     public func shutdown() {

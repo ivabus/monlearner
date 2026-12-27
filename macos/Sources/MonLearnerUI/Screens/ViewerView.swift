@@ -1,4 +1,4 @@
-import AppKit
+import Foundation
 import MonLearnerCore
 import Observation
 import SwiftUI
@@ -279,6 +279,7 @@ private struct ViewerSession: View {
     @Environment(AppState.self) private var appState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     let nonce: Int
 
@@ -338,6 +339,8 @@ private struct ViewerSession: View {
 
     @FocusState private var focusedField: ViewerFocus?
 
+    private var compactWidth: Bool { horizontalSizeClass == .compact }
+
     private var activeItem: ViewerItem? {
         items.indices.contains(currentIndex) ? items[currentIndex] : nil
     }
@@ -348,7 +351,7 @@ private struct ViewerSession: View {
 
     private var stageWithHUD: some View {
         ZStack {
-            Color(nsColor: .windowBackgroundColor)
+            HIGColor.windowBackground
                 .ignoresSafeArea()
 
             contentStage
@@ -370,11 +373,16 @@ private struct ViewerSession: View {
                             Spacer(minLength: 0)
                             if mode == .slides, !items.isEmpty { slideControlsPill }
                         }
-                        VStack(alignment: .leading, spacing: 6) {
-                            statusPill
+                        VStack(alignment: compactWidth ? .center : .leading, spacing: 6) {
+                            ViewThatFits(in: .horizontal) {
+                                statusPill
+                                ScrollView(.horizontal) { statusPill }
+                                    .scrollIndicators(.hidden)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                             if mode == .slides, !items.isEmpty { slideControlsPill }
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(maxWidth: .infinity, alignment: compactWidth ? .center : .leading)
                     }
                     .padding(12)
                 }
@@ -442,7 +450,7 @@ private struct ViewerSession: View {
     }
 
     private func syncInspector() {
-        guard appState.showInspector, nonce == appState.sfwNonce else { return }
+        guard appState.selectedSection == .viewer, appState.showInspector, nonce == appState.sfwNonce else { return }
         if let item = activeItem {
             inspect(item, openPanel: false)
         } else {
@@ -460,8 +468,9 @@ private struct ViewerSession: View {
                     slideSwipe.offset = 0
                 }
             }
-            .onChange(of: activeItem?.uniqueKey) { syncInspector() }
+            .onChange(of: activeItem?.uniqueKey, initial: true) { syncInspector() }
             .onChange(of: appState.showInspector) { syncInspector() }
+            .onChange(of: appState.selectedSection) { syncInspector() }
             .onChange(of: loupeEnabled) { UserDefaults.standard.set(loupeEnabled, forKey: ViewerDefaults.loupeEnabled) }
             .onChange(of: intervalSeconds) { UserDefaults.standard.set(intervalSeconds, forKey: ViewerDefaults.interval) }
             .onChange(of: autoPlay) { UserDefaults.standard.set(autoPlay, forKey: ViewerDefaults.autoPlay) }
@@ -482,6 +491,16 @@ private struct ViewerSession: View {
                 if focusedField == .search { scheduleSuggestions() }
             }
             .task {
+                if let pending = appState.pendingViewerQuery {
+                    appState.pendingViewerQuery = nil
+                    query = pending
+                }
+                startFreshSearch()
+            }
+            .onChange(of: appState.pendingViewerQuery) { _, pending in
+                guard let pending else { return }
+                appState.pendingViewerQuery = nil
+                query = pending
                 startFreshSearch()
             }
             .task(id: "\(mode.rawValue)|\(autoPlay)|\(intervalSeconds)|\(scenePhase)|\(reduceMotion)|\(searchGeneration)") {
@@ -602,7 +621,9 @@ private struct ViewerSession: View {
                             onSwipeEnded: { finalX in
                                 withAnimation(reduceMotion ? nil : HIGMotion.snappy) { slideSwipe.offset = 0 }
                                 if abs(finalX) >= 65 {
+                                    let previousIndex = currentIndex
                                     stepSlide(finalX < 0 ? 1 : -1)
+                                    if currentIndex != previousIndex { HIGHaptics.selection() }
                                 }
                             }
                         )
@@ -661,6 +682,11 @@ private struct ViewerSession: View {
                     .font(.callout)
                 TextField("Теги и фильтры Monbooru", text: $query)
                     .textFieldStyle(.plain)
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .submitLabel(.search)
+                    #endif
                     .focused($focusedField, equals: .search)
                     .frame(minWidth: 0, idealWidth: 260, maxWidth: 340)
                     .onKeyPress(keys: [.upArrow, .downArrow, .escape], phases: [.down, .repeat]) { key in
@@ -706,7 +732,7 @@ private struct ViewerSession: View {
 
             Button("Найти", action: submitSearch)
                 .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .controlSize(compactWidth ? .regular : .small)
         }
     }
 
@@ -719,13 +745,15 @@ private struct ViewerSession: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .fixedSize()
+            .fixedSize(horizontal: !compactWidth, vertical: true)
 
             Button {
                 dismissSuggestions()
                 showOptions.toggle()
             } label: {
                 Label("Опции", systemImage: "slider.horizontal.3")
+                    .frame(minWidth: compactWidth ? 44 : nil, minHeight: compactWidth ? 44 : nil)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
             .controlSize(.small)
@@ -739,6 +767,8 @@ private struct ViewerSession: View {
                 withAnimation(reduceMotion ? nil : HIGMotion.snappy) { hideHUD = true }
             } label: {
                 Image(systemName: "eye.slash")
+                    .frame(width: compactWidth ? 44 : nil, height: compactWidth ? 44 : nil)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
             .controlSize(.small)
@@ -796,7 +826,7 @@ private struct ViewerSession: View {
                 if let selected { proxy.scrollTo(selected) }
             }
         }
-        .frame(maxWidth: 380, maxHeight: 280)
+        .frame(maxWidth: compactWidth ? 340 : 380, maxHeight: 280)
         .higContentCard(cornerRadius: 12)
         .shadow(color: .black.opacity(0.18), radius: 14, y: 6)
     }
@@ -927,7 +957,7 @@ private struct ViewerSession: View {
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
                 Button("Повторить") { loadNextPage() }
-                    .buttonStyle(.link)
+                    .buttonStyle(.borderless)
             } else if totalMatches > 0 {
                 if mode == .slides {
                     Text("\(min(currentIndex + 1, items.count)) / \(items.count) · всего \(totalMatches)")
@@ -968,40 +998,48 @@ private struct ViewerSession: View {
         return "Автопоказ каждые \(String(format: "%.1f", intervalSeconds)) с (Пробел)"
     }
 
+    private func playbackIcon(_ symbol: String) -> some View {
+        Image(systemName: symbol)
+            .frame(width: compactWidth ? 44 : nil, height: compactWidth ? 44 : nil)
+            .contentShape(Rectangle())
+    }
+
     private var slideControlsPill: some View {
-        GlassActionGroup(spacing: 6) {
-            Button { stepSlide(-1) } label: { Image(systemName: "chevron.left") }
+        GlassActionGroup(spacing: compactWidth ? 2 : 6) {
+            Button { stepSlide(-1) } label: { playbackIcon("chevron.left") }
                 .disabled(currentIndex <= 0)
                 .accessibilityLabel("Предыдущее изображение")
                 .help("Предыдущее (←)")
 
             Button { autoPlay.toggle() } label: {
-                Image(systemName: autoPlay && !reduceMotion ? "pause.fill" : "play.fill")
+                playbackIcon(autoPlay && !reduceMotion ? "pause.fill" : "play.fill")
             }
             .disabled(reduceMotion)
             .accessibilityLabel(autoPlay && !reduceMotion ? "Приостановить автопоказ" : "Начать автопоказ")
             .accessibilityHint(autoplayHelp)
             .help(autoplayHelp)
 
-            Button { stepSlide(1) } label: { Image(systemName: "chevron.right") }
+            Button { stepSlide(1) } label: { playbackIcon("chevron.right") }
                 .disabled(currentIndex >= items.count - 1 && !hasMore)
                 .accessibilityLabel("Следующее изображение")
                 .help("Следующее (→)")
 
             Divider().frame(height: 15)
 
+            #if os(macOS)
             Button { loupeEnabled.toggle() } label: {
-                Image(systemName: loupeEnabled ? "minus.magnifyingglass" : "plus.magnifyingglass")
+                playbackIcon(loupeEnabled ? "minus.magnifyingglass" : "plus.magnifyingglass")
                     .foregroundStyle(loupeEnabled ? Color.accentColor : Color.primary)
             }
             .accessibilityLabel(loupeEnabled ? "Выключить лупу" : "Включить лупу 100%")
             .help("Лупа 100% (L)")
+            #endif
 
             if let item = activeItem {
                 Button {
                     inspect(item)
                 } label: {
-                    Image(systemName: "info.circle")
+                    playbackIcon("info.circle")
                 }
                 .accessibilityLabel("Открыть инспектор")
                 .help("Инспектор (I)")
@@ -1009,16 +1047,16 @@ private struct ViewerSession: View {
                 Button {
                     appState.openExternalURL(item.page)
                 } label: {
-                    Image(systemName: "safari")
+                    playbackIcon("safari")
                 }
                 .accessibilityLabel("Открыть в Monbooru")
                 .help("Открыть в Monbooru")
             }
         }
         .buttonStyle(.borderless)
-        .controlSize(.small)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+        .controlSize(compactWidth ? .regular : .small)
+        .padding(.horizontal, compactWidth ? 8 : 12)
+        .padding(.vertical, compactWidth ? 2 : 6)
         .floatingGlassChrome(in: Capsule())
     }
 

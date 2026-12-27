@@ -1,14 +1,109 @@
+#if os(macOS)
 import AppKit
+import UniformTypeIdentifiers
+#elseif os(iOS)
+import UIKit
+#endif
 import CoreGraphics
 import MonLearnerCore
 import SwiftUI
 
 // MARK: - macOS 27.0 CommandLineTools SwiftUI Property Wrapper Alias
-// In MacOSX27.0.sdk, bare `@State` resolves to `SwiftUIMacros.StateMacro` (Xcode-only plugin),
+// In MacOSX27.0.sdk, the State attribute resolves to `SwiftUIMacros.StateMacro` (Xcode-only plugin),
 // while the underlying `@frozen @propertyWrapper struct State<Value>` is directly usable via typealias.
 public typealias ViewState<Value> = SwiftUI.State<Value>
 
-// MARK: - Apple macOS HIG Motion & Semantic Tokens
+// MARK: - Apple HIG Motion & Semantic Tokens
+
+public enum HIGColor {
+    public static var windowBackground: Color {
+        #if os(macOS)
+        Color(nsColor: .windowBackgroundColor)
+        #elseif os(iOS)
+        Color(uiColor: .systemBackground)
+        #endif
+    }
+
+    public static var controlBackground: Color {
+        #if os(macOS)
+        Color(nsColor: .controlBackgroundColor)
+        #elseif os(iOS)
+        Color(uiColor: .secondarySystemBackground)
+        #endif
+    }
+
+    public static var separator: Color {
+        #if os(macOS)
+        Color(nsColor: .separatorColor)
+        #elseif os(iOS)
+        Color(uiColor: .separator)
+        #endif
+    }
+}
+
+@MainActor
+public enum HIGHaptics {
+    public enum ImpactStyle: Sendable { case light, medium, soft }
+    public enum NoticeKind: Sendable { case success, warning, error }
+
+    public static func impact(_ style: ImpactStyle = .light) {
+        #if os(iOS)
+        let feedback: UIImpactFeedbackGenerator.FeedbackStyle = switch style {
+        case .light: .light
+        case .medium: .medium
+        case .soft: .soft
+        }
+        UIImpactFeedbackGenerator(style: feedback).impactOccurred()
+        #endif
+    }
+
+    public static func selection() {
+        #if os(iOS)
+        UISelectionFeedbackGenerator().selectionChanged()
+        #endif
+    }
+
+    public static func notify(_ kind: NoticeKind) {
+        #if os(iOS)
+        let feedback: UINotificationFeedbackGenerator.FeedbackType = switch kind {
+        case .success: .success
+        case .warning: .warning
+        case .error: .error
+        }
+        UINotificationFeedbackGenerator().notificationOccurred(feedback)
+        #endif
+    }
+}
+
+@MainActor
+public enum HIGClipboard {
+    public static func copy(_ string: String) {
+        #if os(macOS)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(string, forType: .string)
+        #elseif os(iOS)
+        UIPasteboard.general.string = string
+        #endif
+    }
+
+    public static func readImageData() -> (name: String, data: Data)? {
+        #if os(macOS)
+        let board = NSPasteboard.general
+        // Preserve compressed image bytes when the pasteboard also offers a synthesized TIFF.
+        let types = board.types?.filter { UTType($0.rawValue)?.conforms(to: .image) == true } ?? []
+        if let type = types.first(where: { $0 != .tiff }) ?? types.first,
+           let data = board.data(forType: type) {
+            let ext = UTType(type.rawValue)?.preferredFilenameExtension ?? "image"
+            return ("clipboard.\(ext)", data)
+        }
+        guard let data = NSImage(pasteboard: board)?.tiffRepresentation else { return nil }
+        return ("clipboard.tiff", data)
+        #elseif os(iOS)
+        guard let data = UIPasteboard.general.image?.pngData() else { return nil }
+        return ("clipboard.png", data)
+        #endif
+    }
+}
 
 public enum HIGMotion {
     public static let snappy = Animation.snappy(duration: 0.22, extraBounce: 0.05)
@@ -43,7 +138,7 @@ public enum HIGScoreColor {
     }
 }
 
-// MARK: - Native Liquid Glass Helpers (macOS 26+ HIG: floating chrome & controls ONLY)
+// MARK: - Native Liquid Glass Helpers (macOS and iOS 26+: floating chrome & controls ONLY)
 
 public struct GlassActionGroup<Content: View>: View {
     private let spacing: CGFloat
@@ -55,7 +150,7 @@ public struct GlassActionGroup<Content: View>: View {
     }
 
     public var body: some View {
-        if #available(macOS 26.0, *) {
+        if #available(macOS 26.0, iOS 26.0, *) {
             GlassEffectContainer(spacing: spacing) {
                 HStack(spacing: spacing) {
                     content()
@@ -70,11 +165,11 @@ public struct GlassActionGroup<Content: View>: View {
 }
 
 public extension View {
-    /// Applies native Liquid Glass to floating control chrome on macOS 26+ (and regularMaterial on macOS 15).
+    /// Applies native Liquid Glass to floating control chrome on macOS and iOS 26+ with a material fallback.
     /// Per Apple HIG, use ONLY on floating bars/HUDs/toasts — never on content cards or images.
     @ViewBuilder
     func floatingGlassChrome<S: InsettableShape>(in shape: S = Capsule(), interactive: Bool = false) -> some View {
-        if #available(macOS 26.0, *) {
+        if #available(macOS 26.0, iOS 26.0, *) {
             if interactive {
                 self.glassEffect(.regular.interactive(), in: shape)
             } else {
@@ -83,14 +178,14 @@ public extension View {
         } else {
             self
                 .background(.regularMaterial, in: shape)
-                .overlay(shape.strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.5))
+                .overlay(shape.strokeBorder(HIGColor.separator.opacity(0.6), lineWidth: 0.5))
                 .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
         }
     }
 
     @ViewBuilder
     func higGlassButton(prominent: Bool = false) -> some View {
-        if #available(macOS 26.0, *) {
+        if #available(macOS 26.0, iOS 26.0, *) {
             if prominent {
                 self.buttonStyle(.glassProminent)
             } else {
@@ -109,12 +204,12 @@ public extension View {
         self
             .background(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(Color(nsColor: .controlBackgroundColor))
+                    .fill(HIGColor.controlBackground)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .strokeBorder(
-                        selected ? Color.accentColor : Color(nsColor: .separatorColor).opacity(0.55),
+                        selected ? Color.accentColor : HIGColor.separator.opacity(0.55),
                         lineWidth: selected ? 2 : 0.75
                     )
             )
@@ -251,6 +346,7 @@ public struct RemoteImageView: View {
     }
 }
 
+#if os(macOS)
 // MARK: - Native AppKit Pinch-to-Zoom & 100% Loupe Image Viewer
 
 public struct ZoomableImageView: NSViewRepresentable {
@@ -451,3 +547,190 @@ public struct ZoomableImageView: NSViewRepresentable {
         }
     }
 }
+#elseif os(iOS)
+// MARK: - Native UIKit Pinch-to-Zoom & 100% Loupe Image Viewer
+
+public struct ZoomableImageView: UIViewRepresentable {
+    public let cgImage: CGImage?
+    public var loupe100: Bool
+    public var onClick: (() -> Void)?
+    public var onSwipeChanged: ((CGFloat) -> Void)?
+    public var onSwipeEnded: ((CGFloat) -> Void)?
+
+    public init(
+        cgImage: CGImage?,
+        loupe100: Bool = false,
+        onClick: (() -> Void)? = nil,
+        onSwipeChanged: ((CGFloat) -> Void)? = nil,
+        onSwipeEnded: ((CGFloat) -> Void)? = nil
+    ) {
+        self.cgImage = cgImage
+        self.loupe100 = loupe100
+        self.onClick = onClick
+        self.onSwipeChanged = onSwipeChanged
+        self.onSwipeEnded = onSwipeEnded
+    }
+
+    public func makeCoordinator() -> Coordinator { Coordinator() }
+
+    public func makeUIView(context: Context) -> UIScrollView {
+        let scroll = ZoomScrollView()
+        scroll.delegate = context.coordinator
+        scroll.minimumZoomScale = 1.0
+        scroll.maximumZoomScale = 8.0
+        scroll.contentInsetAdjustmentBehavior = .never
+        scroll.showsHorizontalScrollIndicator = false
+        scroll.showsVerticalScrollIndicator = false
+        scroll.imageView.contentMode = .scaleAspectFit
+        scroll.addSubview(scroll.imageView)
+
+        scroll.singleTapGesture.addTarget(scroll, action: #selector(ZoomScrollView.singleTap))
+        scroll.doubleTapGesture.addTarget(scroll, action: #selector(ZoomScrollView.doubleTap(_:)))
+        scroll.doubleTapGesture.numberOfTapsRequired = 2
+        scroll.singleTapGesture.require(toFail: scroll.doubleTapGesture)
+        scroll.addGestureRecognizer(scroll.singleTapGesture)
+        scroll.addGestureRecognizer(scroll.doubleTapGesture)
+
+        scroll.swipe.delegate = context.coordinator
+        scroll.swipe.maximumNumberOfTouches = 1
+        scroll.addGestureRecognizer(scroll.swipe)
+        scroll.panGestureRecognizer.require(toFail: scroll.swipe)
+        return scroll
+    }
+
+    public func updateUIView(_ uiView: UIScrollView, context: Context) {
+        guard let scroll = uiView as? ZoomScrollView else { return }
+        scroll.onClick = onClick
+        scroll.onSwipeChanged = onSwipeChanged
+        scroll.onSwipeEnded = onSwipeEnded
+        scroll.reduceMotion = context.environment.accessibilityReduceMotion
+        scroll.syncTapGestures()
+        if scroll.imageView.image?.cgImage !== cgImage || scroll.loupeEnabled != loupe100 {
+            scroll.imageView.image = cgImage.map { UIImage(cgImage: $0) }
+            scroll.loupeEnabled = loupe100
+            scroll.resetLayout()
+        }
+    }
+
+    @MainActor
+    public final class Coordinator: NSObject, UIScrollViewDelegate, UIGestureRecognizerDelegate {
+        public func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+            (scrollView as? ZoomScrollView)?.imageView
+        }
+
+        public func scrollViewDidZoom(_ scrollView: UIScrollView) {
+            guard let scroll = scrollView as? ZoomScrollView else { return }
+            scroll.centerImage()
+            scroll.syncTapGestures()
+        }
+
+        public func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
+            // A second finger can turn a horizontal drag into a pinch.
+            guard let scroll = scrollView as? ZoomScrollView else { return }
+            scroll.swipe.isEnabled = false
+            scroll.swipe.isEnabled = true
+        }
+
+        public func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let scroll = gestureRecognizer.view as? ZoomScrollView, scroll.canSwipe else { return false }
+            let velocity = scroll.swipe.velocity(in: scroll)
+            return abs(velocity.x) > abs(velocity.y) * 1.1
+        }
+
+        public func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            otherGestureRecognizer === (gestureRecognizer.view as? UIScrollView)?.pinchGestureRecognizer
+        }
+    }
+
+    private final class ZoomScrollView: UIScrollView {
+        let imageView = UIImageView()
+        let singleTapGesture = UITapGestureRecognizer()
+        let doubleTapGesture = UITapGestureRecognizer()
+        lazy var swipe = UIPanGestureRecognizer(target: self, action: #selector(handleSwipe(_:)))
+        var loupeEnabled = false
+        var reduceMotion = false
+        var onClick: (() -> Void)?
+        var onSwipeChanged: ((CGFloat) -> Void)?
+        var onSwipeEnded: ((CGFloat) -> Void)?
+        private var viewport: CGSize = .zero
+        private var displayScale: CGFloat = 0
+
+        func syncTapGestures() {
+            singleTapGesture.isEnabled = (onClick != nil)
+            // When single-tap is an active action (e.g. Arena voting), disable double-tap at rest
+            // so UIKit fires singleTap in 0 ms instead of waiting ~350 ms for double-tap failure.
+            // Pinch-to-zoom remains active; once zoomed in, double-tap re-enables to reset zoom.
+            doubleTapGesture.isEnabled = (onClick == nil) || zoomScale > 1.01
+        }
+
+        private var atRest: Bool {
+            !loupeEnabled && zoomScale <= 1.01 && !isZooming && !isZoomBouncing
+        }
+
+        var canSwipe: Bool {
+            atRest && (onSwipeChanged != nil || onSwipeEnded != nil)
+        }
+
+        @objc func singleTap() {
+            if atRest { onClick?() }
+        }
+
+        @objc func doubleTap(_ tap: UITapGestureRecognizer) {
+            if zoomScale > 1.01 {
+                setZoomScale(minimumZoomScale, animated: !reduceMotion)
+            } else {
+                let point = tap.location(in: imageView)
+                let size = CGSize(width: bounds.width / 2.5, height: bounds.height / 2.5)
+                zoom(to: CGRect(x: point.x - size.width / 2, y: point.y - size.height / 2,
+                                width: size.width, height: size.height), animated: !reduceMotion)
+            }
+        }
+
+        @objc private func handleSwipe(_ pan: UIPanGestureRecognizer) {
+            switch pan.state {
+            case .cancelled:
+                onSwipeEnded?(0)
+            case .began, .changed:
+                if canSwipe { onSwipeChanged?(pan.translation(in: self).x) }
+            case .ended:
+                if canSwipe { onSwipeEnded?(pan.translation(in: self).x) }
+            default:
+                break
+            }
+        }
+
+        func resetLayout() {
+            viewport = .zero
+            setNeedsLayout()
+            syncTapGestures()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            let scale = max(1, traitCollection.displayScale)
+            guard bounds.width > 0, bounds.height > 0,
+                  viewport != bounds.size || displayScale != scale else { return }
+            viewport = bounds.size
+            displayScale = scale
+            setZoomScale(minimumZoomScale, animated: false)
+            let pixels = imageView.image?.size ?? .zero
+            let factor = loupeEnabled ? 1 / scale : min(viewport.width / max(1, pixels.width),
+                                                        viewport.height / max(1, pixels.height))
+            let size = CGSize(width: pixels.width * factor, height: pixels.height * factor)
+            imageView.frame = CGRect(origin: .zero, size: size)
+            contentSize = size
+            centerImage()
+            contentOffset = CGPoint(x: (size.width - viewport.width) / 2, y: (size.height - viewport.height) / 2)
+        }
+
+        func centerImage() {
+            let x = max(0, (bounds.width - imageView.frame.width) / 2)
+            let y = max(0, (bounds.height - imageView.frame.height) / 2)
+            contentInset = UIEdgeInsets(top: y, left: x, bottom: y, right: x)
+        }
+    }
+}
+#endif

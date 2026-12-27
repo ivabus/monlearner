@@ -98,8 +98,10 @@ fn read_fusion_batch(reader: impl Read, keys: &[[u8; 16]]) -> Result<Vec<Option<
         };
         reader.read_exact(&mut values)?;
         let vector: Vec<_> = values
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
             .collect();
         ensure!(
             vector.iter().all(|v| v.is_finite()),
@@ -173,93 +175,6 @@ fn validate_write_response(reply: &serde_json::Value, count: usize) -> Result<()
         "invalid monembeddb insertion count"
     );
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn write_response_requires_object_with_bounded_unsigned_count() {
-        use serde_json::json;
-        for reply in [
-            json!([0]),
-            json!(null),
-            json!({}),
-            json!({"inserted": "0"}),
-            json!({"inserted": -1}),
-            json!({"inserted": 0.5}),
-            json!({"inserted": 2}),
-        ] {
-            assert!(validate_write_response(&reply, 1).is_err(), "{reply}");
-        }
-        for inserted in [0, 1] {
-            validate_write_response(&json!({"inserted": inserted}), 1).unwrap();
-        }
-    }
-
-    #[test]
-    fn writes_check_status_and_body_and_backfill_only_metadata() -> Result<()> {
-        use tiny_http::{Method, Response, Server};
-        let server = Server::http("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", server.server_addr());
-        let store = Store::new(&base)?;
-        let digest = ImageDigest::new(b"abc");
-        let metadata = serde_json::json!({"md5": hex::encode(digest.md5), "sha256": hex::encode(digest.sha256), "file_size": 3});
-        let worker = std::thread::spawn(move || {
-            for (status, body) in [
-                (302, r#"{"inserted":1}"#),
-                (200, "[0]"),
-                (200, r#"{"inserted":0}"#),
-                (204, ""),
-            ] {
-                let mut request = server
-                    .recv_timeout(Duration::from_secs(5))
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(request.method(), &Method::Put);
-                let payload: serde_json::Value =
-                    serde_json::from_reader(request.as_reader()).unwrap();
-                if status == 204 {
-                    assert_eq!(request.url(), "/v1/metadata/batch");
-                    assert_eq!(payload, serde_json::json!({"items":[metadata]}));
-                } else {
-                    assert_eq!(request.url(), "/v1/embeddings/batch");
-                    assert_eq!(payload["items"][0]["md5"], metadata["md5"]);
-                    assert!(payload["items"][0]["embeddings"].is_object());
-                }
-                request
-                    .respond(Response::from_string(body).with_status_code(status))
-                    .unwrap();
-            }
-        });
-        let tensor = Tensor::zeros((1, FUSION_DIM), candle_core::DType::F32, &Device::Cpu)?;
-        let items = [WriteItem::new(digest.clone(), &tensor)?];
-        assert!(store.write(&items).is_err());
-        assert!(store.write(&items).is_err());
-        store.write(&items)?;
-        store.write_metadata(&[digest])?;
-        worker.join().unwrap();
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_invalid_compact_records() {
-        let key = [3; 16];
-        for (tag, payload) in [
-            (9, vec![]),
-            (1, vec![0; 4]),
-            (2, vec![0; 31]),
-            (0, vec![7]),
-            (1, f32::NAN.to_le_bytes().repeat(FUSION_DIM)),
-        ] {
-            let mut body = key.to_vec();
-            body.push(tag);
-            body.extend(payload);
-            assert!(read_fusion_batch(body.as_slice(), &[key]).is_err());
-        }
-        assert!(read_fusion_batch(&[0u8; 17][..], &[key]).is_err());
-    }
 }
 
 impl Store {
@@ -367,5 +282,92 @@ impl Store {
             std::io::copy(&mut response.into_reader(), &mut std::io::sink())?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_response_requires_object_with_bounded_unsigned_count() {
+        use serde_json::json;
+        for reply in [
+            json!([0]),
+            json!(null),
+            json!({}),
+            json!({"inserted": "0"}),
+            json!({"inserted": -1}),
+            json!({"inserted": 0.5}),
+            json!({"inserted": 2}),
+        ] {
+            assert!(validate_write_response(&reply, 1).is_err(), "{reply}");
+        }
+        for inserted in [0, 1] {
+            validate_write_response(&json!({"inserted": inserted}), 1).unwrap();
+        }
+    }
+
+    #[test]
+    fn writes_check_status_and_body_and_backfill_only_metadata() -> Result<()> {
+        use tiny_http::{Method, Response, Server};
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr());
+        let store = Store::new(&base)?;
+        let digest = ImageDigest::new(b"abc");
+        let metadata = serde_json::json!({"md5": hex::encode(digest.md5), "sha256": hex::encode(digest.sha256), "file_size": 3});
+        let worker = std::thread::spawn(move || {
+            for (status, body) in [
+                (302, r#"{"inserted":1}"#),
+                (200, "[0]"),
+                (200, r#"{"inserted":0}"#),
+                (204, ""),
+            ] {
+                let mut request = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(request.method(), &Method::Put);
+                let payload: serde_json::Value =
+                    serde_json::from_reader(request.as_reader()).unwrap();
+                if status == 204 {
+                    assert_eq!(request.url(), "/v1/metadata/batch");
+                    assert_eq!(payload, serde_json::json!({"items":[metadata]}));
+                } else {
+                    assert_eq!(request.url(), "/v1/embeddings/batch");
+                    assert_eq!(payload["items"][0]["md5"], metadata["md5"]);
+                    assert!(payload["items"][0]["embeddings"].is_object());
+                }
+                request
+                    .respond(Response::from_string(body).with_status_code(status))
+                    .unwrap();
+            }
+        });
+        let tensor = Tensor::zeros((1, FUSION_DIM), candle_core::DType::F32, &Device::Cpu)?;
+        let items = [WriteItem::new(digest.clone(), &tensor)?];
+        assert!(store.write(&items).is_err());
+        assert!(store.write(&items).is_err());
+        store.write(&items)?;
+        store.write_metadata(&[digest])?;
+        worker.join().unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_compact_records() {
+        let key = [3; 16];
+        for (tag, payload) in [
+            (9, vec![]),
+            (1, vec![0; 4]),
+            (2, vec![0; 31]),
+            (0, vec![7]),
+            (1, f32::NAN.to_le_bytes().repeat(FUSION_DIM)),
+        ] {
+            let mut body = key.to_vec();
+            body.push(tag);
+            body.extend(payload);
+            assert!(read_fusion_batch(body.as_slice(), &[key]).is_err());
+        }
+        assert!(read_fusion_batch(&[0u8; 17][..], &[key]).is_err());
     }
 }

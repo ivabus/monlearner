@@ -573,7 +573,7 @@ impl Model {
         let siglip = encoders
             .siglip_norm
             .forward(&encoders.siglip.encode(siglip)?)?;
-        Ok(Tensor::cat(&[dino, siglip], 1)?)
+        Tensor::cat(&[dino, siglip], 1)
     }
 }
 
@@ -661,7 +661,9 @@ impl ImportRegressor {
             .flatten_all()?
             .to_vec1::<f32>()?;
         Ok(stats
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|row| ImportScore {
                 score: row[0].into(),
                 std: Some(row[1].into()),
@@ -682,7 +684,7 @@ impl ImportKernel {
         let k = &self.spec;
         let normalize = |part: Tensor| -> Result<Tensor> {
             let norm = part.sqr()?.sum_keepdim(1)?.sqrt()?.clamp(1e-12, f32::MAX)?;
-            Ok(part.broadcast_div(&norm)?)
+            part.broadcast_div(&norm)
         };
         let dino = normalize(embedding.narrow(1, 0, k.dino_dim)?)?;
         let siglip = normalize(embedding.narrow(1, k.dino_dim, embedding.dim(1)? - k.dino_dim)?)?;
@@ -711,7 +713,7 @@ impl ImportKernel {
             let raw = distance.affine(-k.gamma, 0.)?.exp()?.matmul(&self.alpha)?;
             out.push(raw.affine(k.slope, k.prior * k.slope + k.bias)?);
         }
-        Ok(Tensor::cat(&out, 0)?)
+        Tensor::cat(&out, 0)
     }
 }
 

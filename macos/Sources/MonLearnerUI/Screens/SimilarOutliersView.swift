@@ -343,7 +343,7 @@ private struct ReviewThumbnail: View {
         RemoteImageView(path: path)
             .frame(maxWidth: .infinity)
             .frame(height: height)
-            .background(Color(nsColor: .windowBackgroundColor))
+            .background(HIGColor.windowBackground)
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             .accessibilityHidden(true)
     }
@@ -1211,7 +1211,7 @@ private struct DecisionPopover: View {
                 ProgressView("Проверка тегов Monbooru…").controlSize(.small)
             }
         }
-        .padding(16).frame(width: 350)
+        .padding(16).frame(idealWidth: 350, maxWidth: 350)
         .task(id: retry) {
             failure = nil
             do {
@@ -1289,7 +1289,9 @@ private struct ImportOutlierCard: View {
             if row.editable {
                 HStack {
                     Button("Отклонить") { choice = .reject }
+                        .tint(.red)
                     Button("Импортировать") { choice = .approve }
+                        .tint(.green)
                 }
                 .popover(item: $choice) { selection in
                     DecisionPopover(row: row, choice: selection) { body in

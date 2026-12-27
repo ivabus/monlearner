@@ -143,6 +143,7 @@ fn embedding(
     Ok((embedding, sha))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn predict<'a>(
     model: &vision::Model,
     head: &vision::ScoringHead,

@@ -9,15 +9,17 @@ public enum ServerStatus: Sendable, Equatable {
 
 public final class ServerManager: @unchecked Sendable {
     private let lock = NSLock()
+    #if os(macOS)
     // Serialize retirement without holding the state lock while waiting for Deno.
     private let shutdownLock = NSLock()
     private var generation: UInt64 = 0
-    private var startupURL: URL?
+    private var startupClient: APIClient?
     private var managedURL: URL?
     private var process: Process?
     private var logPipe: Pipe?
     private var logTail: [String] = []
     private var startupTask: Task<ServerStatus, Never>?
+    #endif
 
     private var exitCallback: (@Sendable () -> Void)?
     public var onUnexpectedExit: (@Sendable () -> Void)? {
@@ -35,6 +37,7 @@ public final class ServerManager: @unchecked Sendable {
         probeSession = URLSession(configuration: config)
     }
 
+    #if os(macOS)
     public func isManaging(_ url: URL) -> Bool {
         lock.withLock { managedURL == url && process?.isRunning == true }
     }
@@ -69,10 +72,16 @@ public final class ServerManager: @unchecked Sendable {
         return nil
     }
 
+    #elseif os(iOS)
+    public func isManaging(_ url: URL) -> Bool { false }
+    public static func resolveDefaultWorkspace() -> URL? { nil }
+    public static func resolveDenoBinary() -> String? { nil }
+    #endif
+
     public func isReachable(client: APIClient) async -> Bool {
         if Task.isCancelled { return false }
         do {
-            let (data, response) = try await probeSession.data(from: client.url(path: "/api/sfw"))
+            let (data, response) = try await probeSession.data(for: client.request(path: "/api/sfw"))
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                 return false
             }
@@ -86,10 +95,20 @@ public final class ServerManager: @unchecked Sendable {
     public func ensureRunning(
         client: APIClient,
         autoStart: Bool,
-        workspace: URL? = nil
+        workspaceRoot: URL? = nil
     ) async -> ServerStatus {
+        await ensureRunning(client: client, autoStart: autoStart, workspace: workspaceRoot)
+    }
+
+    public func ensureRunning(
+        client: APIClient,
+        autoStart: Bool,
+        workspace: URL?
+    ) async -> ServerStatus {
+        #if os(macOS)
         let sharedTask: Task<ServerStatus, Never> = lock.withLock {
-            if let existing = startupTask, startupURL == client.baseURL {
+            if let existing = startupTask, startupClient?.baseURL == client.baseURL,
+               startupClient?.apiToken == client.apiToken {
                 return existing
             }
             startupTask?.cancel()
@@ -118,7 +137,7 @@ public final class ServerManager: @unchecked Sendable {
                     return result
                 }
             }
-            startupURL = client.baseURL
+            startupClient = client
             startupTask = created
             return created
         }
@@ -126,12 +145,16 @@ public final class ServerManager: @unchecked Sendable {
         lock.withLock {
             if startupTask == sharedTask {
                 startupTask = nil
-                startupURL = nil
+                startupClient = nil
             }
         }
         return sharedTask.isCancelled ? .disconnected : status
+        #elseif os(iOS)
+        return await isReachable(client: client) ? .connected(managed: false) : .disconnected
+        #endif
     }
 
+    #if os(macOS)
     private func performEnsureRunning(
         client: APIClient,
         autoStart: Bool,
@@ -196,7 +219,7 @@ public final class ServerManager: @unchecked Sendable {
                 generation &+= 1
                 startupTask?.cancel()
                 startupTask = nil
-                startupURL = nil
+                startupClient = nil
                 return detachProcess()
             }
             terminate(proc)
@@ -295,6 +318,11 @@ public final class ServerManager: @unchecked Sendable {
             logPipe = pipe
         }
     }
+
+    #elseif os(iOS)
+    public func recentLogs() -> [String] { [] }
+    public func stop() {}
+    #endif
 
     deinit {
         stop()

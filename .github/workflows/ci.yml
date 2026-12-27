@@ -1,0 +1,186 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  web:
+    name: Web & Server (Deno + TS)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: 2.x
+
+      - name: Install web client dependencies
+        run: npm --prefix web ci
+
+      - name: Typecheck server & client
+        run: deno task --config web/deno.json check
+
+      - name: Lint server
+        run: deno lint --config web/deno.json
+
+      - name: Run server tests
+        run: deno task --config web/deno.json test
+
+      - name: Build web client bundle
+        run: deno task --config web/deno.json build
+
+  monbot:
+    name: Monbot (Deno)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: monbot
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: 2.x
+
+      - name: Format, lint & typecheck
+        run: deno task check
+
+      - name: Run bot tests
+        run: deno test --frozen
+
+  python:
+    name: Python ML & Streaming
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      # Needed by python/test_cross_parity.py for Python <-> TypeScript Arena parity tests.
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: 2.x
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Sync Python environment
+        run: uv sync --locked --python 3.12
+
+      - name: Bytecode syntax check
+        run: uv run --locked python -m compileall -q python monbooru-streaming rust-infer
+
+      - name: Run Python ML & cross-parity tests
+        run: uv run --locked python -m unittest discover -s python -p "test_*.py" -v
+
+      - name: Run monbooru-streaming & release tests
+        run: uv run --locked python -m unittest discover -s monbooru-streaming -p "test_*.py" -v
+
+      - name: Verify synthetic v0.6 regressor export
+        run: uv run --locked python rust-infer/verify_regressor.py
+
+  monembeddb:
+    name: MonEmbedDB (Rust)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: monembeddb -> target
+
+      - name: Clippy
+        run: cargo clippy --locked --manifest-path monembeddb/Cargo.toml --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --locked --manifest-path monembeddb/Cargo.toml
+
+  rust-infer:
+    name: Rust Inference Engine (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-infer -> target
+
+      - name: Clippy (all features)
+        run: cargo clippy --locked --manifest-path rust-infer/Cargo.toml --all-targets --all-features -- -D warnings
+
+      - name: Test (CPU + Metal tests)
+        run: cargo test --locked --manifest-path rust-infer/Cargo.toml --all-features
+
+      - name: Check v0.6 Metal release target
+        run: cargo check --locked --manifest-path rust-infer/Cargo.toml --release --features "v06,metal"
+
+  apple-apps:
+    name: Native Apps (macOS + iOS)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain versions
+        run: |
+          xcodebuild -version
+          swift --version
+          echo "macOS SDK: $(xcrun --sdk macosx --show-sdk-version)"
+          echo "iOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
+
+      - name: Cache SwiftPM build artifacts
+        uses: actions/cache@v4
+        with:
+          path: macos/.build
+          key: swiftpm-${{ runner.os }}-${{ hashFiles('macos/Package.swift', 'macos/Sources/**/*.swift') }}
+          restore-keys: |
+            swiftpm-${{ runner.os }}-
+
+      - name: Run Swift core tests
+        run: swift test --package-path macos
+
+      - name: Build macOS release app bundle
+        run: |
+          bash macos/scripts/bundle-app.sh release
+          test -x macos/build/MonLearner.app/Contents/MacOS/MonLearnerApp
+          lipo -info macos/build/MonLearner.app/Contents/MacOS/MonLearnerApp
+
+      - name: Build iOS universal app
+        run: |
+          IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-version)"
+          xcodebuild -project ios/MonLearnerIOS.xcodeproj \
+            -scheme MonLearnerIOS \
+            -configuration Debug \
+            -destination 'generic/platform=iOS' \
+            IPHONEOS_DEPLOYMENT_TARGET="$IOS_SDK" \
+            CODE_SIGNING_ALLOWED=NO \
+            build

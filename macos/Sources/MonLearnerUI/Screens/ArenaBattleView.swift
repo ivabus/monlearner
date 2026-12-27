@@ -1,10 +1,12 @@
-import AppKit
+import Foundation
 import MonLearnerCore
 import SwiftUI
 
 public struct ArenaBattleView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @FocusState private var stageFocused: Bool
 
     @ViewState private var mode = ArenaSubTab.battle.savedValue("mode", default: "mixed", allowed: [
@@ -29,7 +31,10 @@ public struct ArenaBattleView: View {
     @ViewState private var undoHistory: [PlayedPair] = []
     @ViewState private var lastResult: VoteResult?
     @ViewState private var ratings: [String: RatingChange] = [:]
-    @ViewState private var pendingVote: VoteRequest?
+    @ViewState private var pendingVote: QueuedVote?
+    @ViewState private var voteQueue: [QueuedVote] = []
+    @ViewState private var voteTask: Task<Void, Never>?
+    @ViewState private var inspectedSide: Outcome = .left
     @ViewState private var highlight: Outcome?
     @ViewState private var hoveredSide: Outcome?
     @ViewState private var undoPulse = 0
@@ -50,39 +55,49 @@ public struct ArenaBattleView: View {
     private var isCurrent: Bool { activeNonce == appState.sfwNonce }
     private var locked: Bool { operation != nil || pendingVote != nil || !isCurrent || appState.isTogglingSfw }
     private var canVote: Bool { !locked && currentPair != nil && leftImage != nil && rightImage != nil }
-    private var canUndo: Bool { !locked && stats?.can_undo == true && stats?.last_match != nil }
+    private var canUndo: Bool {
+        !locked && ((stats?.can_undo == true && stats?.last_match != nil) || !voteQueue.isEmpty || voteTask != nil)
+    }
+
+    private var isPhoneLandscape: Bool {
+        #if os(iOS)
+        verticalSizeClass == .compact
+        #else
+        false
+        #endif
+    }
+
+    private var isPhone: Bool {
+        #if os(iOS)
+        horizontalSizeClass == .compact || verticalSizeClass == .compact
+        #else
+        false
+        #endif
+    }
 
     public var body: some View {
         GeometryReader { proxy in
             let compact = proxy.size.width < 750
-            VStack(spacing: 10) {
-                controls(compact: compact)
-                if let stats, isCurrent {
-                    statusRow(stats, width: proxy.size.width)
-                }
-                if mode == "challenger" { challengerBanner }
-                stage
-                if let pendingVote, operation == nil, isCurrent {
-                    HStack {
-                        Text("Голос не подтверждён · \(pendingVote.outcome.title)")
-                        Button("Повторить отправку") { sendVote(pendingVote) }
-                        Button("Обновить") {
-                            self.pendingVote = nil
-                            clearPairs()
-                            reload()
-                        }
-                        .help("Сверить состояние с сервером без повторной отправки")
+            if isPhone {
+                phoneLayout(proxy: proxy)
+            } else {
+                VStack(spacing: 10) {
+                    controls(compact: compact, narrow: proxy.size.width < 500)
+                    if let stats, isCurrent {
+                        statusRow(stats, width: proxy.size.width)
                     }
-                    .font(.callout)
+                    if mode == "challenger" { challengerBanner }
+                    stage(size: proxy.size, overlayCards: false)
+                    pendingVoteBar
+                    ViewThatFits(in: .horizontal) {
+                        actionBar(compact: false)
+                        actionBar(compact: true)
+                    }
                 }
-                ViewThatFits(in: .horizontal) {
-                    actionBar(compact: false)
-                    actionBar(compact: true)
-                }
+                .padding(.horizontal, compact ? 10 : 16)
+                .padding(.vertical, 12)
+                .frame(width: proxy.size.width, height: proxy.size.height)
             }
-            .padding(.horizontal, compact ? 10 : 16)
-            .padding(.vertical, 12)
-            .frame(width: proxy.size.width, height: proxy.size.height)
         }
         .defaultFocus($stageFocused, true)
         .onChange(of: loupeEnabled) { ArenaSubTab.battle.save(loupeEnabled, for: "loupeEnabled") }
@@ -93,13 +108,218 @@ public struct ArenaBattleView: View {
             refreshSummary()
         }
         .onChange(of: appState.sfwNonce) { _, _ in synchronizeSession() }
+        .onChange(of: appState.showInspector) { _, shown in
+            if shown { syncInspector(onlyIfEmpty: true) }
+        }
+        .onChange(of: appState.selectedSection) { _, _ in syncInspector() }
+        .onChange(of: appState.arenaTab) { _, _ in syncInspector() }
         .task(id: appState.sfwNonce) { synchronizeSession() }
         .onDisappear { clearSession() }
     }
 
+    @ViewBuilder
+    private var pendingVoteBar: some View {
+        if let pendingVote, operation == nil, voteTask == nil, isCurrent {
+            HStack {
+                Text("Голос не подтверждён · \(pendingVote.request.outcome.title)")
+                Button("Повторить") { retryPendingVote() }
+                Button("Обновить") {
+                    self.pendingVote = nil
+                    voteQueue.removeAll()
+                    clearPairs()
+                    reload()
+                }
+                .help("Сверить состояние с сервером без повторной отправки")
+            }
+            .font(.callout)
+        }
+    }
+
+    private func phoneLayout(proxy: GeometryProxy) -> some View {
+        ZStack(alignment: .bottom) {
+            VStack(spacing: isPhoneLandscape ? 4 : 6) {
+                if !isPhoneLandscape {
+                    phoneCompactHeader
+                }
+                if mode == "challenger" { challengerBanner }
+                stage(size: proxy.size, overlayCards: true)
+                pendingVoteBar
+            }
+            .padding(.horizontal, isPhoneLandscape ? 6 : 6)
+            .padding(.top, isPhoneLandscape ? 2 : 4)
+            .padding(.bottom, isPhoneLandscape ? 4 : 6)
+            .frame(width: proxy.size.width, height: proxy.size.height)
+
+            // Floating translucent Liquid Glass pill over the bottom edge — zero wasted vertical strip!
+            phoneFloatingBar
+                .padding(.bottom, isPhoneLandscape ? 6 : 8)
+        }
+        .overlay(alignment: .topTrailing) {
+            if isPhoneLandscape {
+                phoneLandscapeCornerControls
+                    .padding(.top, 4)
+                    .padding(.trailing, 8)
+            }
+        }
+    }
+
+    private var phoneCompactHeader: some View {
+        HStack(spacing: 6) {
+            Picker("Подбор пары", selection: $mode) {
+                Text("Смешанный").tag("mixed")
+                Text("Умный").tag("smart")
+                Text("Связать цепи").tag("bridge")
+                Text("Топ").tag("top")
+                Text("Близкий Elo").tag("balanced")
+                Text("Случайный").tag("random")
+                Text("Турнир моделей").tag("challenger")
+            }
+            .labelsHidden()
+            .fixedSize()
+
+            if let stats, isCurrent {
+                let reached = stats.today_matches >= stats.daily_goal
+                MetricPill("\(stats.today_matches)/\(stats.daily_goal)", tint: reached ? .green : .accentColor)
+            }
+
+            Spacer(minLength: 0)
+
+            Toggle(isOn: mode == "challenger" ? .constant(false) : $showScores) {
+                Image(systemName: showScores && mode != "challenger" ? "eye" : "eye.slash")
+            }
+            .toggleStyle(.button)
+            .disabled(mode == "challenger")
+
+            Button {
+                filtersPresented = true
+            } label: {
+                Image(systemName: filters != filters.cleared(sfw: appState.sfw)
+                      ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+            }
+            .buttonStyle(.borderless)
+            .popover(isPresented: $filtersPresented) {
+                BattleFilterForm(filters: filters, sfw: appState.sfw) { updated in
+                    filtersPresented = false
+                    guard updated != filters else { return }
+                    filters = updated
+                    updated.save(sfw: appState.sfw)
+                    resetPairs()
+                }
+            }
+
+            phoneOverflowMenu
+        }
+        .controlSize(.small)
+        .disabled(locked || stats == nil)
+    }
+
+    private var phoneLandscapeCornerControls: some View {
+        HStack(spacing: 6) {
+            Button {
+                filtersPresented = true
+            } label: {
+                Image(systemName: filters != filters.cleared(sfw: appState.sfw)
+                      ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+            }
+            .buttonStyle(.borderless)
+            .popover(isPresented: $filtersPresented) {
+                BattleFilterForm(filters: filters, sfw: appState.sfw) { updated in
+                    filtersPresented = false
+                    guard updated != filters else { return }
+                    filters = updated
+                    updated.save(sfw: appState.sfw)
+                    resetPairs()
+                }
+            }
+            phoneOverflowMenu
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .floatingGlassChrome(in: Capsule())
+        .controlSize(.small)
+    }
+
+    private var phoneOverflowMenu: some View {
+        @Bindable var state = appState
+        return Menu {
+            if isPhoneLandscape {
+                Picker("Раздел Арены", selection: $state.arenaTab) {
+                    ForEach(ArenaSubTab.allCases) { tab in
+                        Label(tab.title, systemImage: tab.symbol).tag(tab)
+                    }
+                }
+                Divider()
+                Picker("Подбор пары", selection: $mode) {
+                    Text("Смешанный").tag("mixed")
+                    Text("Умный").tag("smart")
+                    Text("Связать цепи").tag("bridge")
+                    Text("Топ").tag("top")
+                    Text("Близкий Elo").tag("balanced")
+                    Text("Случайный").tag("random")
+                    Text("Турнир моделей").tag("challenger")
+                }
+                Toggle("Показывать оценки", isOn: mode == "challenger" ? .constant(false) : $showScores)
+                    .disabled(mode == "challenger")
+                Divider()
+            }
+            ratingPicker
+            Divider()
+            if let stats {
+                Section("Статистика") {
+                    Text("Сегодня: \(stats.today_matches) / \(stats.daily_goal)")
+                    Text("Пул: \(stats.items_count) · Боёв: \(stats.active_matches)")
+                    Text("Сравнено: \(stats.compared_items)")
+                }
+                Divider()
+            }
+            maintenanceButtons
+        } label: {
+            Image(systemName: "ellipsis.circle")
+        }
+        .menuIndicator(.hidden)
+        .fixedSize()
+    }
+
+    private var phoneFloatingBar: some View {
+        HStack(spacing: 14) {
+            Button {
+                vote(.draw)
+            } label: {
+                Image(systemName: "equal")
+                    .font(.body.weight(.semibold))
+                    .frame(width: 34, height: 30)
+            }
+            .disabled(!canVote)
+            .accessibilityLabel("Ничья")
+
+            Button {
+                advance()
+            } label: {
+                Image(systemName: "forward.end")
+                    .font(.body)
+                    .frame(width: 34, height: 30)
+            }
+            .disabled(locked || currentPair == nil)
+            .accessibilityLabel("Пропустить")
+
+            Button(action: undo) {
+                Image(systemName: "arrow.uturn.backward")
+                    .font(.body)
+                    .symbolEffect(.bounce, value: reduceMotion ? 0 : undoPulse)
+                    .frame(width: 34, height: 30)
+            }
+            .disabled(!canUndo)
+            .accessibilityLabel("Отменить")
+        }
+        .buttonStyle(.borderless)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .floatingGlassChrome(in: Capsule())
+    }
+
     // MARK: - Filters and progress
 
-    private func controls(compact: Bool) -> some View {
+    private func controls(compact: Bool, narrow: Bool) -> some View {
         HStack(spacing: 8) {
             Picker("Подбор пары", selection: $mode) {
                 Text("Смешанный").tag("mixed")
@@ -114,16 +334,12 @@ public struct ArenaBattleView: View {
             .frame(maxWidth: 165)
             .help("Подбор пары")
 
-            Picker("Расчёт рейтинга", selection: Binding(
-                get: { ratingMode },
-                set: selectRatingMode
-            )) {
-                Text("Bradley–Terry").tag(BattleRatingMode.bradleyTerry)
-                Text("Elo").tag(BattleRatingMode.elo)
+            if !narrow {
+                ratingPicker
+                    .labelsHidden()
+                    .frame(maxWidth: 130)
+                    .help("Расчёт рейтинга для голосования и отмены")
             }
-            .labelsHidden()
-            .frame(maxWidth: 130)
-            .help("Расчёт рейтинга для голосования и отмены")
 
             Toggle(isOn: mode == "challenger" ? .constant(false) : $showScores) {
                 Label("Показывать оценки", systemImage: showScores && mode != "challenger" ? "eye" : "eye.slash")
@@ -163,7 +379,13 @@ public struct ArenaBattleView: View {
             if operation != nil && currentPair != nil && pendingVote == nil {
                 ProgressView().controlSize(.small)
             } else if compact {
-                Menu("Действия", systemImage: "ellipsis.circle") { maintenanceButtons }
+                Menu("Действия", systemImage: "ellipsis.circle") {
+                    if narrow {
+                        ratingPicker
+                        Divider()
+                    }
+                    maintenanceButtons
+                }
                     .labelStyle(.iconOnly)
                     .menuIndicator(.hidden)
                     .fixedSize()
@@ -173,6 +395,13 @@ public struct ArenaBattleView: View {
         }
         .controlSize(.small)
         .disabled(locked || stats == nil)
+    }
+
+    private var ratingPicker: some View {
+        Picker("Расчёт рейтинга", selection: Binding(get: { ratingMode }, set: selectRatingMode)) {
+            Text("Bradley–Terry").tag(BattleRatingMode.bradleyTerry)
+            Text("Elo").tag(BattleRatingMode.elo)
+        }
     }
 
     @ViewBuilder private var maintenanceButtons: some View {
@@ -244,13 +473,40 @@ public struct ArenaBattleView: View {
 
     // MARK: - Image stage
 
-    private var stage: some View {
+    private func fitArea(aspect: CGFloat, in box: CGSize) -> CGFloat {
+        guard box.width > 1, box.height > 1 else { return 0 }
+        let boxAspect = box.width / box.height
+        if aspect > boxAspect {
+            return box.width * (box.width / aspect)
+        } else {
+            return (box.height * aspect) * box.height
+        }
+    }
+
+    private func shouldStackVertically(in size: CGSize) -> Bool {
+        // Landscape is always side-by-side. In portrait iPhone, pick whichever arrangement maximizes
+        // total visible artwork area (portrait anime art fits 2x larger side-by-side; wide art fits better stacked).
+        guard horizontalSizeClass == .compact, size.height > size.width * 1.15 else { return false }
+        let aAspect = leftImage.map { CGFloat($0.width) / max(1, CGFloat($0.height)) } ?? 0.72
+        let bAspect = rightImage.map { CGFloat($0.width) / max(1, CGFloat($0.height)) } ?? 0.72
+        let hBox = CGSize(width: max(1, (size.width - 6) / 2), height: max(1, size.height))
+        let vBox = CGSize(width: max(1, size.width), height: max(1, (size.height - 6) / 2))
+        let areaH = fitArea(aspect: aAspect, in: hBox) + fitArea(aspect: bAspect, in: hBox)
+        let areaV = fitArea(aspect: aAspect, in: vBox) + fitArea(aspect: bAspect, in: vBox)
+        return areaV > areaH * 1.06
+    }
+
+    private func stage(size: CGSize, overlayCards: Bool) -> some View {
+        let stacked = shouldStackVertically(in: size)
+        let layout = stacked
+            ? AnyLayout(VStackLayout(spacing: overlayCards ? 6 : 8))
+            : AnyLayout(HStackLayout(spacing: overlayCards ? 6 : 10))
         // Keep one focus target as loading, error and battle content replace each other.
-        ZStack {
+        return ZStack {
             if isCurrent, !appState.isTogglingSfw, let pair = currentPair, allowed(pair) {
-                HStack(spacing: 10) {
-                    card(pair.left, side: .left, image: $leftImage)
-                    card(pair.right, side: .right, image: $rightImage)
+                layout {
+                    card(pair.left, side: .left, image: $leftImage, overlayChrome: overlayCards)
+                    card(pair.right, side: .right, image: $rightImage, overlayChrome: overlayCards)
                 }
                 .onDisappear { hoveredSide = nil }
             } else if !isCurrent || operation != nil || pairTask != nil || appState.isTogglingSfw {
@@ -272,7 +528,7 @@ public struct ArenaBattleView: View {
         .onKeyPress(phases: .down, action: handleKey)
     }
 
-    private func card(_ item: ArenaItemDTO, side: Outcome, image: Binding<CGImage?>) -> some View {
+    private func card(_ item: ArenaItemDTO, side: Outcome, image: Binding<CGImage?>, overlayChrome: Bool) -> some View {
         let selected = highlight == side || highlight == .draw
         let canSelect = canVote && !loupeEnabled
         let hovered = canSelect && hoveredSide == side
@@ -301,21 +557,64 @@ public struct ArenaBattleView: View {
                 if inside { hoveredSide = side }
                 else if hoveredSide == side { hoveredSide = nil }
             }
-            Divider()
-            caption(item, side: side)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 7)
+            if !overlayChrome {
+                Divider()
+                caption(item, side: side)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 7)
+            }
         }
         .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(alignment: .topLeading) {
+            if overlayChrome {
+                phoneCardCornerBadge(item, side: side)
+                    .padding(6)
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if overlayChrome {
+                Button {
+                    inspect(item, side: side)
+                } label: {
+                    Image(systemName: "info.circle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.primary)
+                        .padding(6)
+                        .background(.ultraThinMaterial, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Сведения об изображении \(choice)")
+                .padding(6)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: overlayChrome ? 10 : 12, style: .continuous))
         .higContentCard(selected: selected)
         .overlay {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: overlayChrome ? 10 : 12, style: .continuous)
                 .strokeBorder(Color.accentColor.opacity(hovered ? 0.5 : 0), lineWidth: 1.5)
                 .allowsHitTesting(false)
                 .animation(reduceMotion ? nil : HIGMotion.gentle, value: hovered)
         }
         .animation(reduceMotion ? nil : HIGMotion.snappy, value: selected)
+    }
+
+    private func phoneCardCornerBadge(_ item: ArenaItemDTO, side: Outcome) -> some View {
+        let score = ratings[item.md5]?.score_after ?? item.score
+        let elo = ratings[item.md5]?.elo_after ?? item.elo
+        return HStack(spacing: 4) {
+            Text(side == .left ? "A" : "B")
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(Color.accentColor)
+            if showScores && mode != "challenger" {
+                Text(String(format: "%.0f · %+.1f", elo, score))
+                    .font(.caption2.monospacedDigit().weight(.medium))
+                    .foregroundStyle(.primary)
+            }
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(.ultraThinMaterial, in: Capsule())
+        .allowsHitTesting(false)
     }
 
     private func caption(_ item: ArenaItemDTO, side: Outcome) -> some View {
@@ -340,12 +639,12 @@ public struct ArenaBattleView: View {
                     appState.openExternalURL(appState.client.url(path: page).absoluteString)
                 }
             }
-            .buttonStyle(.link)
+            .buttonStyle(.borderless)
             .disabled(item.page?.isEmpty != false)
             .help("Открыть в Monbooru")
         }
         let info = Button("Инспектор", systemImage: "info.circle") {
-            inspect(item)
+            inspect(item, side: side)
         }
         .buttonStyle(.borderless)
         .labelStyle(.iconOnly)
@@ -362,33 +661,46 @@ public struct ArenaBattleView: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func inspect(_ item: ArenaItemDTO) {
+    private func inspect(_ item: ArenaItemDTO, side: Outcome) {
         guard isCurrent, !appState.isTogglingSfw, !appState.sfw || item.rating == "general" else { return }
-        let image = InspectedImage(arena: item, hideScores: mode == "challenger")
-        if mode == "challenger" {
-            // The normal inspector also fetches a model score from /api/explain.
+        inspectedSide = side
+        appState.inspect(InspectedImage(arena: item, hideScores: mode == "challenger"))
+    }
+
+    private func syncInspector(onlyIfEmpty: Bool = false) {
+        guard isCurrent, !appState.isTogglingSfw,
+              appState.selectedSection == .arena, appState.arenaTab == .battle,
+              appState.showInspector else { return }
+        guard let pair = currentPair, allowed(pair) else {
             appState.clearInspector()
-            appState.inspectedImage = image
-            if !appState.suppressInspector { appState.showInspector = true }
-        } else {
-            appState.inspect(image)
+            return
+        }
+        if onlyIfEmpty, let existing = appState.inspectedImage,
+           existing.md5 == pair.left.md5 || existing.md5 == pair.right.md5 {
+            return
+        }
+        let item = inspectedSide == .right ? pair.right : pair.left
+        let inspected = InspectedImage(arena: item, hideScores: mode == "challenger")
+        if appState.inspectedImage != inspected {
+            appState.inspect(inspected, openPanel: false)
         }
     }
 
     // MARK: - Floating controls
 
     private func actionBar(compact: Bool) -> some View {
-        HStack(spacing: compact ? 6 : 12) {
-            GlassActionGroup(spacing: compact ? 5 : 8) {
-                voteButton(.left, symbol: "arrow.left", compact: compact)
-                voteButton(.draw, symbol: "arrow.down", compact: compact)
-                voteButton(.right, symbol: "arrow.right", compact: compact)
+        HStack(spacing: compact ? 4 : 12) {
+            GlassActionGroup(spacing: compact ? 4 : 8) {
+                voteButton(.left, symbol: compact ? "a.circle" : "arrow.left", compact: compact)
+                voteButton(.draw, symbol: compact ? "equal.circle" : "arrow.down", compact: compact)
+                voteButton(.right, symbol: compact ? "b.circle" : "arrow.right", compact: compact)
             }
+            .battleButtonStyle(compact: compact)
             .controlSize(compact ? .regular : .large)
 
             Divider().frame(height: 24)
 
-            GlassActionGroup(spacing: compact ? 5 : 8) {
+            GlassActionGroup(spacing: compact ? 4 : 8) {
                 Button {
                     advance()
                 } label: {
@@ -398,7 +710,6 @@ public struct ArenaBattleView: View {
                         Label("Пропустить", systemImage: "forward.end")
                     }
                 }
-                .higGlassButton()
                 .accessibilityLabel("Пропустить")
                 .help("Пропустить пару (Пробел или N)")
                 .disabled(locked || currentPair == nil)
@@ -410,13 +721,14 @@ public struct ArenaBattleView: View {
                         if !compact { Text("Отменить") }
                     }
                 }
-                .higGlassButton()
                 .accessibilityLabel("Отменить последний бой")
                 .help("Отменить последний бой (Z)")
                 .disabled(!canUndo)
             }
+            .battleButtonStyle(compact: compact)
             .controlSize(compact ? .regular : .large)
 
+            #if os(macOS)
             Divider().frame(height: 24)
 
             Button {
@@ -428,8 +740,8 @@ public struct ArenaBattleView: View {
                     if !compact { Text("Лупа 100%").monospacedDigit() }
                 }
                 .foregroundStyle(loupeEnabled ? Color.accentColor : Color.primary)
-                .padding(.horizontal, 12)
-                .frame(height: 32)
+                .padding(.horizontal, compact ? 0 : 12)
+                .frame(width: compact ? 44 : nil, height: compact ? 44 : 32)
                 .contentShape(Capsule())
             }
             .buttonStyle(.plain)
@@ -438,6 +750,7 @@ public struct ArenaBattleView: View {
             .accessibilityValue(loupeEnabled ? "Включена" : "Выключена")
             .help("Лупа 100% (L) · Масштаб можно менять жестом")
             .disabled(currentPair == nil)
+            #endif
         }
     }
 
@@ -447,13 +760,10 @@ public struct ArenaBattleView: View {
         } label: {
             HStack(spacing: 5) {
                 if outcome != .right { voteIcon(symbol, outcome: outcome) }
-                if !compact || outcome != .draw {
-                    Text(compact ? (outcome == .left ? "A" : "B") : outcome.title)
-                }
+                if !compact { Text(outcome.title) }
                 if outcome == .right { voteIcon(symbol, outcome: outcome) }
             }
         }
-        .higGlassButton()
         .accessibilityLabel(outcome.title)
         .help(outcome.hint)
         .disabled(!canVote)
@@ -488,8 +798,8 @@ public struct ArenaBattleView: View {
     }
 
     private func handleKey(_ press: KeyPress) -> KeyPress.Result {
-        guard stageFocused, !filtersPresented, press.modifiers.intersection([.command, .control, .option, .shift]).isEmpty,
-              !(NSApp.keyWindow?.firstResponder is NSTextView) else { return .ignored }
+        guard stageFocused, !filtersPresented,
+              press.modifiers.intersection([.command, .control, .option, .shift]).isEmpty else { return .ignored }
         switch press.key {
         case "a", .leftArrow: vote(.left)
         case "d", .rightArrow: vote(.right)
@@ -500,6 +810,29 @@ public struct ArenaBattleView: View {
         default: return .ignored
         }
         return .handled
+    }
+}
+
+private struct BattleIconButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.title3)
+            .frame(width: 44, height: 44)
+            .contentShape(Circle())
+            .floatingGlassChrome(in: Circle(), interactive: true)
+            .opacity(isEnabled ? (configuration.isPressed ? 0.6 : 1) : 0.4)
+    }
+}
+
+private extension View {
+    @ViewBuilder func battleButtonStyle(compact: Bool) -> some View {
+        if compact {
+            buttonStyle(BattleIconButtonStyle())
+        } else {
+            higGlassButton()
+        }
     }
 }
 
@@ -524,6 +857,9 @@ private extension ArenaBattleView {
         summary = nil
         summaryError = nil
         pendingVote = nil
+        if appState.sfwNonce != activeNonce {
+            voteQueue.removeAll()
+        }
         highlight = nil
         failedMD5s.removeAll()
         clearPairs()
@@ -598,11 +934,8 @@ private extension ArenaBattleView {
         currentPair = pair
         leftImage = pair.flatMap { cachedBitmap($0.left) }
         rightImage = pair.flatMap { cachedBitmap($0.right) }
+        syncInspector()
         guard let pair else { return }
-        if mode == "challenger", let inspected = appState.inspectedImage,
-           inspected.md5 == pair.left.md5 || inspected.md5 == pair.right.md5 {
-            appState.clearInspector()
-        }
         appState.imageCache.prefetch(
             paths: [pair.left.original_url, pair.right.original_url],
             maxPixelSize: BattleBitmap.displaySize
@@ -617,8 +950,8 @@ private extension ArenaBattleView {
     }
 
     func prefetchPreviews() {
-        let upcomingOriginals = queue.prefix(2).flatMap { [$0.left.original_url, $0.right.original_url] }
-        let upcomingPreviews = queue.prefix(5).flatMap { [$0.left.preview_url, $0.right.preview_url] }
+        let upcomingOriginals = queue.prefix(3).flatMap { [$0.left.original_url, $0.right.original_url] }
+        let upcomingPreviews = queue.prefix(6).flatMap { [$0.left.preview_url, $0.right.preview_url] }
         appState.imageCache.prefetch(paths: upcomingPreviews, maxPixelSize: BattleBitmap.previewSize)
         appState.imageCache.prefetch(paths: upcomingOriginals, maxPixelSize: BattleBitmap.displaySize)
     }
@@ -635,6 +968,7 @@ private extension ArenaBattleView {
 
     func advance() {
         guard !locked, currentPair != nil else { return }
+        HIGHaptics.selection()
         displayNext()
     }
 
@@ -644,7 +978,7 @@ private extension ArenaBattleView {
     }
 
     func refill() {
-        guard isCurrent, pairTask == nil, queue.count <= 4 else { return }
+        guard isCurrent, pairTask == nil, queue.count <= 5 else { return }
         let reserved = [currentPair?.id].compactMap { $0 } + queue.map(\.id)
         var query = filters.parameters(mode: mode, sfw: appState.sfw, excluding: reserved)
         if !failedMD5s.isEmpty {
@@ -721,66 +1055,104 @@ private extension ArenaBattleView {
 
     func vote(_ outcome: Outcome) {
         guard canVote, let pair = currentPair else { return }
-        sendVote(VoteRequest(
+        HIGHaptics.impact(.light)
+        let request = VoteRequest(
             match_id: UUID().uuidString,
             left_md5: pair.left.md5,
             right_md5: pair.right.md5,
             outcome: outcome,
             mode: pair.mode,
             rating_mode: ratingMode.rawValue
-        ))
+        )
+        // Optimistically advance to the prefetched next pair immediately (0 ms perceived latency),
+        // while committing votes strictly in FIFO order in the background.
+        undoHistory.append(PlayedPair(id: request.match_id, pair: pair))
+        if undoHistory.count > 10 { undoHistory.removeFirst() }
+        voteQueue.append(QueuedVote(request: request, pair: pair))
+        displayNext()
+        startVoteWorkerIfNeeded()
     }
 
-    func sendVote(_ request: VoteRequest) {
-        guard let pair = currentPair, isCurrent, allowed(pair), operation == nil else { return }
-        pendingVote = request
-        highlight = request.outcome
-        perform(reconcileConflict: true) {
-            let result: VoteResult = try await appState.client.post("/api/arena/vote", body: request)
-            try checkSession()
-            guard result.match?.match_id == request.match_id,
-                  result.left.md5 == pair.left.md5, result.right.md5 == pair.right.md5 else {
-                throw APIError(status: 200, message: "Сервер не подтвердил запись боя.")
-            }
-            pendingVote = nil
-            highlight = nil
-            updateStats(result.state)
-            guard isCurrent else { return }
-            if result.match?.undone == true {
-                resetPairs()
-                appState.showToast("Этот бой уже отменён.")
-                return
-            }
-            undoHistory.append(PlayedPair(id: request.match_id, pair: pair))
-            if undoHistory.count > 5 { undoHistory.removeFirst() }
-            lastResult = result
-            updateRatings(result)
-            displayNext()
+    func retryPendingVote() {
+        guard let failed = pendingVote, isCurrent, operation == nil else { return }
+        pendingVote = nil
+        voteQueue.insert(failed, at: 0)
+        startVoteWorkerIfNeeded()
+    }
 
-            var notes: [String] = []
-            if let added = result.pool_added, added > 0 { notes.append("В пул Арены +\(added)") }
-            if let tagged = result.train_import_tagged, !tagged.isEmpty {
-                notes.append("meta:train_import · +\(tagged.count)")
-            }
-            if let warning = result.train_import_warning { notes.append(warning) }
-            if !notes.isEmpty {
-                appState.showToast(notes.joined(separator: " · "), isError: result.train_import_warning != nil)
+    func startVoteWorkerIfNeeded() {
+        guard voteTask == nil, !voteQueue.isEmpty, pendingVote == nil else { return }
+        let expectedNonce = appState.sfwNonce
+        let client = appState.client
+        voteTask = Task {
+            defer { voteTask = nil }
+            while !voteQueue.isEmpty {
+                guard pendingVote == nil, appState.sfwNonce == expectedNonce else { break }
+                let item = voteQueue.removeFirst()
+                do {
+                    let result: VoteResult = try await client.post("/api/arena/vote", body: item.request)
+                    guard result.match?.match_id == item.request.match_id,
+                          result.left.md5 == item.pair.left.md5, result.right.md5 == item.pair.right.md5 else {
+                        throw APIError(status: 200, message: "Сервер не подтвердил запись боя.")
+                    }
+                    guard isCurrent, appState.sfwNonce == expectedNonce else { continue }
+                    updateStats(result.state)
+                    guard isCurrent else { continue }
+                    if result.match?.undone == true {
+                        resetPairs()
+                        appState.showToast("Этот бой уже отменён.")
+                        continue
+                    }
+                    lastResult = result
+                    updateRatings(result)
+
+                    var notes: [String] = []
+                    if let added = result.pool_added, added > 0 { notes.append("В пул Арены +\(added)") }
+                    if let tagged = result.train_import_tagged, !tagged.isEmpty {
+                        notes.append("meta:train_import · +\(tagged.count)")
+                    }
+                    if let warning = result.train_import_warning { notes.append(warning) }
+                    if !notes.isEmpty {
+                        appState.showToast(notes.joined(separator: " · "), isError: result.train_import_warning != nil)
+                    }
+                } catch {
+                    guard isCurrent, appState.sfwNonce == expectedNonce else { break }
+                    appState.showToast(error.localizedDescription, isError: true)
+                    if let apiError = error as? APIError, [400, 403, 404, 409, 422].contains(apiError.status) {
+                        voteQueue.removeAll()
+                        pendingVote = nil
+                        if [403, 404, 409].contains(apiError.status) {
+                            clearPairs()
+                            stats = nil
+                            reload()
+                        }
+                    } else {
+                        pendingVote = item
+                    }
+                    break
+                }
             }
         }
     }
 
     func updateRatings(_ result: VoteResult) {
         // A prefetched pair can contain an image whose rating just changed.
-        let queued = Set(queue.flatMap { [$0.left.md5, $0.right.md5] })
+        let queued = Set(queue.flatMap { [$0.left.md5, $0.right.md5] }
+                         + (currentPair.map { [$0.left.md5, $0.right.md5] } ?? []))
         ratings = ratings.filter { queued.contains($0.key) }
         ratings[result.left.md5] = result.left
         ratings[result.right.md5] = result.right
     }
 
     func undo() {
-        guard canUndo, let id = stats?.last_match?.match_id else { return }
-        let request = UndoRequest(expected_match_id: id, rating_mode: ratingMode.rawValue)
+        guard canUndo else { return }
+        HIGHaptics.notify(.warning)
         perform(reconcileConflict: true) {
+            // Wait for any in-flight optimistic vote to commit so undo always targets the true latest match.
+            if let activeVote = voteTask { await activeVote.value }
+            try checkSession()
+            guard pendingVote == nil, let id = stats?.last_match?.match_id else { return }
+            let request = UndoRequest(expected_match_id: id, rating_mode: ratingMode.rawValue)
             let result: VoteResult = try await appState.client.post("/api/arena/undo", body: request)
             try checkSession()
             guard result.undone_match_id == id else {
@@ -812,6 +1184,8 @@ private extension ArenaBattleView {
     func ingest() {
         let request = IngestRequest(rating_mode: ratingMode.rawValue)
         perform {
+            if let activeVote = voteTask { await activeVote.value }
+            try checkSession()
             let result: IngestResult = try await appState.client.post("/api/arena/ingest", body: request)
             try checkSession()
             appState.showToast("Добавлено из ленты · \(result.added)")
@@ -821,6 +1195,8 @@ private extension ArenaBattleView {
 
     func recompute() {
         perform {
+            if let activeVote = voteTask { await activeVote.value }
+            try checkSession()
             let result: RecomputeResult = try await appState.client.post(
                 "/api/arena/recompute", body: RecomputeRequest(rating_mode: BattleRatingMode.bradleyTerry.rawValue)
             )
@@ -1050,6 +1426,11 @@ private enum Outcome: String, Codable, Sendable {
 
 private struct PlayedPair {
     let id: String
+    let pair: ArenaPairDTO
+}
+
+private struct QueuedVote {
+    let request: VoteRequest
     let pair: ArenaPairDTO
 }
 

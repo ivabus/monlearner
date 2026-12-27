@@ -5,10 +5,12 @@ let package = Package(
     name: "MonLearner",
     defaultLocalization: "ru",
     platforms: [
-        .macOS(.v15)
+        .macOS(.v15),
+        .iOS(.v18),
     ],
     products: [
         .library(name: "MonLearnerCore", targets: ["MonLearnerCore"]),
+        .library(name: "MonLearnerUI", targets: ["MonLearnerUI"]),
         .executable(name: "MonLearnerApp", targets: ["MonLearnerApp"]),
     ],
     targets: [
@@ -19,9 +21,17 @@ let package = Package(
                 .enableUpcomingFeature("StrictConcurrency")
             ]
         ),
+        .target(
+            name: "MonLearnerUI",
+            dependencies: ["MonLearnerCore"],
+            path: "Sources/MonLearnerUI",
+            swiftSettings: [
+                .enableUpcomingFeature("StrictConcurrency")
+            ]
+        ),
         .executableTarget(
             name: "MonLearnerApp",
-            dependencies: ["MonLearnerCore"],
+            dependencies: ["MonLearnerCore", "MonLearnerUI"],
             path: "Sources/MonLearnerApp",
             swiftSettings: [
                 .enableUpcomingFeature("StrictConcurrency")
