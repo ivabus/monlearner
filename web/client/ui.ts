@@ -41,6 +41,39 @@ const sfwListeners = new Set<(sfw: boolean) => void>();
 const sfwChanges = typeof BroadcastChannel === "function" ? new BroadcastChannel("monlearner-sfw") : null;
 const sfwButton = document.querySelector<HTMLButtonElement>("[data-sfw-toggle]");
 const sfwState = document.querySelector<HTMLElement>("[data-sfw-state]");
+const sidebarCollapseButton = document.querySelector<HTMLButtonElement>("[data-sidebar-collapse-wrap] button");
+const SIDEBAR_STORAGE_KEY = "monlearner-sidebar-compact";
+
+function readSidebarCompact(): boolean {
+  try {
+    return localStorage.getItem(SIDEBAR_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function applySidebarCompact(compact: boolean, persist = false) {
+  document.documentElement.dataset.sidebarCompact = compact ? "true" : "false";
+  if (sidebarCollapseButton) {
+    const label = compact ? "Развернуть меню" : "Свернуть меню";
+    sidebarCollapseButton.setAttribute("aria-label", label);
+    sidebarCollapseButton.setAttribute("aria-expanded", String(!compact));
+    sidebarCollapseButton.title = label;
+  }
+  if (persist) {
+    try {
+      localStorage.setItem(SIDEBAR_STORAGE_KEY, compact ? "1" : "0");
+    } catch { /* Ignore storage errors in restricted contexts. */ }
+  }
+}
+
+applySidebarCompact(readSidebarCompact());
+sidebarCollapseButton?.addEventListener("click", () => {
+  applySidebarCompact(document.documentElement.dataset.sidebarCompact !== "true", true);
+});
+window.addEventListener("storage", (event) => {
+  if (event.key === SIDEBAR_STORAGE_KEY) applySidebarCompact(event.newValue === "1");
+});
 // Cover existing previews and any that finish loading before the server switches modes.
 const sfwCover = document.createElement("style");
 sfwCover.textContent = "img, video, canvas { visibility: hidden !important; }";

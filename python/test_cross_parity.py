@@ -3,10 +3,14 @@
 import json
 import random
 import subprocess
+import sys
 import unittest
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+
+if __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from arena_data import (
     ARENA_ITEMS_FILENAME, ARENA_MATCHES_FILENAME, ArenaItem, ArenaMatch,
@@ -43,6 +47,7 @@ def deno_ratings(graphs, mode, **options):
         console.log(JSON.stringify(input.graphs.map(({ items, matches }) => {
             const result = recomputeArenaRatings(
                 items, matches, input.mode, input.prior_std, input.group_prior_std, input.variant_pairs,
+                input.variant_groups, input.dismissed_pairs,
             );
             return { items, ...result };
         })));
@@ -158,34 +163,43 @@ class CrossParityTest(unittest.TestCase):
                         elif row.phash and not row.matches:
                             self.assertNotEqual(row.elo, row.init_elo)
 
-    def test_bt_map_mixed_phash_and_variant_springs_match_deno(self):
+    def test_bt_map_phash_confirmed_and_auto_variant_springs_match_deno(self):
         rng = random.Random(20261227)
-        hashes = ["0" * 16, "0" * 15 + "1", "f" * 16, "f" * 15 + "e"] + [""] * 6
+        hashes = ["0" * 16, "0" * 15 + "1", "f" * 16, "f" * 15 + "e"] + [""] * 8 + [f"{0x3ff:016x}"]
         items = [replace(item(i, rng.uniform(1200, 1800), rng.uniform(-200, 200)), phash=h)
                  for i, h in enumerate(hashes, 1)]
-        a, clone_a, b, clone_b, c, d, x, y, z, idle = items
+        a, clone_a, b, clone_b, c, d, x, y, z, idle, loose, dismissed, false_clone = items
         matches = [
             match(1, a, c, "left"), match(2, c, a, "draw"), match(3, d, b, "right"),
             match(4, b, d, "draw"), match(5, a, c, "right"), match(6, x, idle, "left", undone=True),
         ]
-        # A clique joins the two match components. Only played items can expand it.
+        # A's confirmed group overlaps its pHash group. B's replaces its pHash group.
+        groups = [[z.md5, a.md5], [clone_b.md5, b.md5]]
+        exclusions = [(false_clone.md5, clone_a.md5), (dismissed.md5, b.md5)]
         pairs = [
-            (a.md5, b.md5, .95), (a.md5, x.md5, .96), (a.md5, y.md5, .93),
-            (b.md5, x.md5, .942), (b.md5, y.md5, .981), (x.md5, y.md5, .938),
-            (x.md5, a.md5, .94), (a.md5, clone_a.md5, .99), (clone_b.md5, x.md5, .953),
-            (z.md5, c.md5, .954), (z.md5, idle.md5, .97),
+            (a.md5, loose.md5, .95), (a.md5, x.md5, .96), (b.md5, y.md5, .981),
+            (x.md5, y.md5, .97), (x.md5, a.md5, .94), (clone_b.md5, x.md5, .97),
+            (a.md5, clone_a.md5, .99), (a.md5, z.md5, .99), (b.md5, clone_b.md5, 1.),
+            (b.md5, dismissed.md5, .99), (z.md5, idle.md5, .97),
         ]
         rng.shuffle(items)
         rng.shuffle(matches)
         rng.shuffle(pairs)
-        options = dict(prior_std=175., group_prior_std=65., variant_pairs=pairs)
-        result, = deno_ratings([(items, matches)], "bt-map", **options)
-        rows = self.assert_ratings(items, matches, result, "bt-map", 1e-4, score_delta=1e-5, **options)
-        by_md5 = {row.md5: row for row in rows}
-        for sibling in (clone_a, clone_b, x, y, z):
-            self.assertEqual(by_md5[sibling.md5].matches, 0)
-            self.assertNotEqual(by_md5[sibling.md5].elo, sibling.init_elo)
-        self.assertEqual(by_md5[idle.md5].elo, idle.init_elo)
+        graphs = [(items, matches), (items[::-1], matches[::-1])]
+        for std in (65., 0, None):
+            options = dict(prior_std=175., group_prior_std=std, variant_pairs=pairs,
+                           variant_groups=groups, dismissed_pairs=exclusions)
+            results = deno_ratings(graphs, "bt-map", **options)
+            for graph, result in zip(graphs, results, strict=True):
+                with self.subTest(group_prior_std=std, first=graph[0][0].md5):
+                    rows = self.assert_ratings(*graph, result, "bt-map", 1e-4, score_delta=1e-5, **options)
+                    by_md5 = {row.md5: row for row in rows}
+                    for sibling in (clone_a, clone_b, x, y, z):
+                        row = by_md5[sibling.md5]
+                        self.assertEqual(row.matches, 0)
+                        self.assertEqual(row.elo != sibling.init_elo, bool(std))
+                    for excluded in (idle, loose, dismissed, false_clone):
+                        self.assertEqual(by_md5[excluded.md5].elo, excluded.init_elo)
 
     def test_normalization_compresses_both_tails_smoothly(self):
         items = [item(1, 500), item(2, 2500), item(3, 3200)] + [item(i) for i in range(4, 24)]

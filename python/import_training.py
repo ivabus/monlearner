@@ -392,7 +392,7 @@ def validate_import_training_paths(args, *, regression, bootstrap=False, offline
         items, matches, items.parent / "arena.lock", items.parent / "sfw.json",
         arena_data.arena_lock_path(items), arena_data.arena_lock_path(matches),
         items.parent / arena_data.ARENA_META_FILENAME, items.parent / arena_data.ARENA_VALIDATION_FILENAME,
-        items.parent / arena_data.ARENA_VARIANTS_FILENAME,
+        items.parent / arena_data.ARENA_VARIANTS_FILENAME, items.parent / arena_data.ARENA_VARIANT_GROUPS_FILENAME,
         getattr(args, "checkpoint", None), getattr(args, "rating_checkpoint", None),
     ]
     if bootstrap:
@@ -424,13 +424,10 @@ def _arena_ratings_locked(items_path, matches_path, mode, prior_std=None):
     group_prior_std = meta.get("group_prior_std", arena_data.BT_GROUP_PRIOR_STD)
     scale = None
     if items and (persist or matches):
-        variant_pairs = (
-            arena_data.read_arena_variants(items_path.parent / arena_data.ARENA_VARIANTS_FILENAME)
-            if mode == "bt-map" and group_prior_std else []
-        )
+        variants = arena_data.read_arena_variant_inputs(items_path.parent, mode, group_prior_std)
         items, scale = arena_data.recompute_arena_ratings(
             items, matches, mode=mode, prior_std=prior_std, group_prior_std=group_prior_std,
-            variant_pairs=variant_pairs,
+            **variants,
         )
         if persist:
             arena_data.write_arena_checkpoint(

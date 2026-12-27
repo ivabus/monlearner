@@ -26,6 +26,7 @@ import {
   validatePrior,
   VARIANT_HARD_SIMILARITY,
   VARIANT_MIN_SIMILARITY,
+  type VariantGroup,
   type VariantPair,
 } from "./arena-storage.ts";
 import {
@@ -96,6 +97,8 @@ interface PairOptions extends ArenaFilters {
   validationMd5s?: ReadonlySet<string>;
   anchorMd5s?: ReadonlySet<string>;
   variantPairs?: readonly VariantPair[];
+  variantGroups?: readonly VariantGroup[];
+  dismissedPairs?: readonly [string, string][];
   modelScores?: ReadonlyMap<string, number>;
   getArenaSignals?: () => Promise<{
     uncertaintyByMd5?: ReadonlyMap<string, number>;
@@ -130,6 +133,28 @@ function bitCount(bits: bigint) {
 
 function pairKey(a: string, b: string) {
   return a < b ? `${a}:${b}` : `${b}:${a}`;
+}
+
+function compareMd5(a: string, b: string) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function byRating(a: ArenaItem, b: ArenaItem) {
+  return b.elo - a.elo || compareMd5(a.md5, b.md5);
+}
+
+function representatives(pool: ArenaItem[], groups?: readonly VariantGroup[], anchors?: ReadonlySet<string>) {
+  if (!groups?.length) return pool;
+  const visible = new Map(pool.map(item => [item.md5, item]));
+  for (const group of groups) {
+    const members = group.members.flatMap(md5 => visible.get(md5) ?? []);
+    if (members.length < 2) continue;
+    const anchored = anchors?.size ? members.filter(item => anchors.has(item.md5)) : [];
+    const eligible = anchored.length ? anchored : members;
+    const keep = eligible.find(item => item.md5 === group.primary_md5) ?? eligible.sort(byRating)[0];
+    for (const item of members) if (item !== keep) visible.delete(item.md5);
+  }
+  return [...visible.values()];
 }
 
 function weighted(items: number[], weight: (item: number) => number, rng: () => number) {
@@ -405,7 +430,10 @@ function challengerSummary(store: ArenaStore, scores: ChallengerScores, sfw: boo
   if (!available) return summary;
   const { items, matches, validationMd5s } = store.readSnapshot({ withValidation: true });
   const variantPairs = store.readVariants();
-  const pool = items.filter(item => (!sfw || item.rating === "general") && !validationMd5s?.has(item.md5));
+  const { groups, dismissed } = store.readVariantGroups();
+  const dismissedSet = new Set(dismissed.map(([a, b]) => pairKey(a, b)));
+  const visible = items.filter(item => (!sfw || item.rating === "general") && !validationMd5s?.has(item.md5));
+  const pool = representatives(visible, groups);
   const rows = challengerRows(pool, scores);
   const byMd5 = new Map(rows.map(row => [pool[row.i].md5, row]));
   summary.reversals = reversals(rows).total;
@@ -427,9 +455,16 @@ function challengerSummary(store: ArenaStore, scores: ChallengerScores, sfw: boo
       }
     }
   }
+  // Restore explicit exceptions after the bulk subtraction for identical hashes.
+  for (const [left, right] of dismissed) {
+    const a = byMd5.get(left), b = byMd5.get(right);
+    if (!a || !b || Math.sign(a.active - b.active) === Math.sign(a.candidate - b.candidate)) continue;
+    const dist = phashDistance(pool[a.i].phash, pool[b.i].phash);
+    if (dist !== null && dist <= PHASH_GROUP_MAX_BITS) summary.reversals++;
+  }
   if (summary.reversals > 0 && variantPairs.length) {
     for (const [md5A, md5B, sim] of variantPairs) {
-      if (sim < VARIANT_HARD_SIMILARITY) continue;
+      if (sim < VARIANT_HARD_SIMILARITY || dismissedSet.has(pairKey(md5A, md5B))) continue;
       const a = byMd5.get(md5A), b = byMd5.get(md5B);
       if (!a || !b) continue;
       if (Math.sign(a.active - b.active) === Math.sign(a.candidate - b.candidate)) continue;
@@ -439,9 +474,13 @@ function challengerSummary(store: ArenaStore, scores: ChallengerScores, sfw: boo
     }
     if (summary.reversals < 0) summary.reversals = 0;
   }
+  // A change of representative must not erase votes from earlier tournaments.
+  const voteRows = groups.length
+    ? new Map(challengerRows(visible, scores).map(row => [visible[row.i].md5, row]))
+    : byMd5;
   for (const match of matches) {
     if (match.undone || match.mode !== "challenger") continue;
-    const left = byMd5.get(match.left_md5), right = byMd5.get(match.right_md5);
+    const left = voteRows.get(match.left_md5), right = voteRows.get(match.right_md5);
     if (!left || !right) continue;
     const active = Math.sign(left.active - right.active), candidate = Math.sign(left.candidate - right.candidate);
     if (active === candidate) continue;
@@ -596,7 +635,9 @@ export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: Pai
     for (const md5 of entry.split(",").filter(Boolean)) omitted.add(checksum(md5));
   }
   const filtered = filterItems(items, opts);
-  const pool = omitted.size ? filtered.filter((item) => !omitted.has(item.md5)) : filtered;
+  const available = omitted.size ? filtered.filter((item) => !omitted.has(item.md5)) : filtered;
+  const requestedMode = opts.mode ?? "mixed";
+  const pool = requestedMode === "variants" ? available : representatives(available, opts.variantGroups, opts.anchorMd5s);
   const pairs: (PairMetadata & { pair_id: string; mode: ArenaMatchMode; left: ArenaItem; right: ArenaItem })[] = [];
   function present(left: ArenaItem, right: ArenaItem, mode: ArenaMatchMode, meta?: PairMetadata) {
     // One independent flip per presentation, including rematches. The key stays unordered.
@@ -643,7 +684,6 @@ export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: Pai
     groups.set(phash, bits);
     return bits;
   });
-  const requestedMode = opts.mode ?? "mixed";
   const count = Math.min(12, Math.max(1, Math.trunc(opts.count ?? 6)));
   if (requestedMode === "variants") {
     const batch = variantBatch(pool, phashBits, matches, opts, blocked, recent, count);
@@ -652,9 +692,10 @@ export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: Pai
     }
     return pairs;
   }
+  const dismissedSet = new Set((opts.dismissedPairs ?? []).map(([a, b]) => pairKey(a, b)));
   const samples = groups.size <= groupLimit ? [...groups.values()] : phashBits;
   const isolated = new Set<bigint | null>();
-  if (samples.every((bits) => bits !== null)) {
+  if (!dismissedSet.size && samples.every((bits) => bits !== null)) {
     // By the triangle inequality every pair in this ball is at most 8 bits apart.
     const pivot = samples[0];
     if (samples.every((bits) => bitCount(bits ^ pivot) <= 4)) return pairs;
@@ -678,7 +719,7 @@ export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: Pai
     const inPool = new Set(pool.map((item) => item.md5));
     hardVariants = new Map();
     for (const [a, b, sim] of opts.variantPairs) {
-      if (sim >= VARIANT_HARD_SIMILARITY && inPool.has(a) && inPool.has(b)) {
+      if (sim >= VARIANT_HARD_SIMILARITY && inPool.has(a) && inPool.has(b) && !dismissedSet.has(pairKey(a, b))) {
         block(a, b, hardVariants);
         block(b, a, hardVariants);
       }
@@ -688,6 +729,7 @@ export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: Pai
     ? smartBatch(items, matches, pool, indices, opts)
     : undefined;
   function distinct(a: number, b: number) {
+    if (dismissedSet.size && dismissedSet.has(pairKey(pool[a].md5, pool[b].md5))) return true;
     if (hardVariants?.get(pool[a].md5)?.has(pool[b].md5)) return false;
     const left = phashBits[a], right = phashBits[b];
     return left === null || right === null || bitCount(left ^ right) > PHASH_GROUP_MAX_BITS;
@@ -890,6 +932,136 @@ export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: Pai
     present(left, right, mode);
   }
   return pairs;
+}
+
+function variantMetrics(members: ArenaItem[]) {
+  let min_elo = Infinity, max_elo = -Infinity, total_matches = 0;
+  for (const item of members) {
+    min_elo = Math.min(min_elo, item.elo);
+    max_elo = Math.max(max_elo, item.elo);
+    total_matches += item.matches;
+  }
+  return { min_elo, max_elo, span_elo: max_elo - min_elo, total_matches };
+}
+
+type SimilarityGraph = Map<string, Map<string, number>>;
+
+function* partitionVariants(nodes: string[], graph: SimilarityGraph, dismissedSet: ReadonlySet<string>) {
+  const conflicts = (a: string, b: string) => dismissedSet.size > 0 && dismissedSet.has(pairKey(a, b));
+  if (nodes.length <= 16) {
+    let clean = true;
+    for (let i = 0; clean && i < nodes.length; i++) {
+      for (let j = i + 1; j < nodes.length; j++) {
+        if (conflicts(nodes[i], nodes[j])) {
+          clean = false;
+          break;
+        }
+      }
+    }
+    if (clean) {
+      yield nodes;
+      return;
+    }
+  }
+  // Update incident weights as each card is removed, without rescanning all edges.
+  const remaining = new Map<string, number>();
+  for (const node of nodes) {
+    let sum = 0;
+    for (const sim of graph.get(node)!.values()) sum += sim;
+    remaining.set(node, sum);
+  }
+  while (remaining.size > 1) {
+    let seed = "", best = 0;
+    for (const [node, sum] of remaining) {
+      if (sum > best || (sum === best && node < seed)) {
+        seed = node;
+        best = sum;
+      }
+    }
+    if (best < VARIANT_MIN_SIMILARITY / 2) break; // Only isolated nodes and rounding error remain.
+    const neighbors = [...graph.get(seed)!].filter(([node]) => remaining.has(node))
+      .sort(([a, x], [b, y]) => y - x || compareMd5(a, b));
+    const card = [seed];
+    for (const [node] of neighbors) {
+      if (card.length >= 16) break;
+      if (card.some((member) => conflicts(member, node))) continue;
+      card.push(node);
+    }
+    if (card.length >= 2) yield card;
+    for (const node of card) remaining.delete(node);
+    for (const node of card) {
+      for (const [other, sim] of graph.get(node)!) {
+        if (remaining.has(other)) remaining.set(other, remaining.get(other)! - sim);
+      }
+    }
+  }
+}
+
+export function buildVariantCandidateClusters(
+  visibleByMd5: ReadonlyMap<string, ArenaItem>,
+  variantPairs: readonly VariantPair[],
+  minSim = VARIANT_HARD_SIMILARITY,
+  dismissedSet: ReadonlySet<string> = new Set(),
+  groupedMd5s: ReadonlySet<string> = new Set(),
+) {
+  const graph: SimilarityGraph = new Map();
+  function connect(a: string, b: string, sim: number) {
+    if (!graph.has(a)) graph.set(a, new Map());
+    const edges = graph.get(a)!;
+    edges.set(b, Math.max(edges.get(b) ?? 0, sim));
+  }
+  for (const [a, b, sim] of variantPairs) {
+    if (a === b || !Number.isFinite(sim) || sim < minSim || !visibleByMd5.has(a) || !visibleByMd5.has(b) ||
+      groupedMd5s.has(a) || groupedMd5s.has(b) || dismissedSet.has(pairKey(a, b))) continue;
+    connect(a, b, sim);
+    connect(b, a, sim);
+  }
+  const seen = new Set<string>();
+  const clusters = [];
+  for (const root of graph.keys()) {
+    if (seen.has(root)) continue;
+    const nodes = [root];
+    seen.add(root);
+    for (const node of nodes) {
+      for (const other of graph.get(node)!.keys()) {
+        if (seen.has(other)) continue;
+        seen.add(other);
+        nodes.push(other);
+      }
+    }
+    for (const ids of partitionVariants(nodes, graph, dismissedSet)) {
+      let min_sim = Infinity, max_sim = -Infinity, sum = 0, count = 0;
+      for (let i = 0; i < ids.length; i++) {
+        const edges = graph.get(ids[i])!;
+        for (let j = 0; j < i; j++) {
+          const sim = edges.get(ids[j]);
+          if (sim === undefined) continue;
+          min_sim = Math.min(min_sim, sim);
+          max_sim = Math.max(max_sim, sim);
+          sum += sim;
+          count++;
+        }
+      }
+      const members = ids.map(md5 => visibleByMd5.get(md5)!).sort(byRating);
+      const played = members.findIndex(item => item.matches > 0);
+      if (played > 0) members.unshift(...members.splice(played, 1));
+      clusters.push({
+        members, suggested_primary_md5: members[0].md5, min_sim, avg_sim: sum / count, max_sim,
+        ...variantMetrics(members),
+      });
+    }
+  }
+  return clusters;
+}
+
+function variantHashes(value: unknown) {
+  if (!Array.isArray(value)) throw new HttpError(400, "Укажите список MD5.");
+  return value.map(checksum);
+}
+
+function variantGroupId(value: unknown) {
+  if (typeof value !== "string" || !value.trim()) throw new HttpError(400, "Проверьте идентификатор группы.");
+  return value;
 }
 
 function filters(params: URLSearchParams, sfw: boolean): ArenaFilters {
@@ -1431,12 +1603,15 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
       withValidation: mode === "challenger" || includeValidation === "0",
     });
     const variantPairs = store.readVariants();
+    const { groups: variantGroups, dismissed: dismissedPairs } = store.readVariantGroups();
     const pool = safeExtraItems.length ? [...items, ...safeExtraItems] : items;
     const pairs = selectPairs(pool, matches, {
       ...effectiveFilter,
       allowedMd5s: queryOneSide && allowedMd5s ? undefined : allowedMd5s,
       anchorMd5s: queryOneSide && allowedMd5s ? allowedMd5s : undefined,
       variantPairs,
+      variantGroups,
+      dismissedPairs,
       modelScores,
       rng: deps.rng,
       validationMd5s,
@@ -1537,10 +1712,13 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
       params.get("monbooru_query") ?? "", filter.gallery, false, request.signal,
     );
     const playedOnly = params.get("played_only") === "1" || params.get("played_only") === "true";
+    const collapseVariants = params.get("collapse_variants") === "1" || params.get("collapse_variants") === "true";
+    const effectiveFilter = sfw() ? { ...filter, rating: "general" as const } : filter;
     const board = store.leaderboard({
-      ...filter,
+      ...effectiveFilter,
       allowedMd5s,
       played_only: playedOnly,
+      collapse_variants: collapseVariants,
       sort: sort === "conflict_desc"
         ? undefined
         : choice(sort.replace(/_(asc|desc)$/, ""), SORT_FIELDS, "sort"),
@@ -1559,6 +1737,94 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
         rank: board.offset + i + 1,
       })),
     });
+  });
+  router.get("/api/arena/variants", async ({ url }) => {
+    const params = url.searchParams;
+    const view = choice(params.get("view") ?? "candidates", ["candidates", "groups"], "view");
+    const sort = choice(params.get("sort") ?? "sim_desc", ["sim_desc", "drift_desc", "size_desc"], "sort");
+    const minSim = Number(params.get("min_sim") ?? VARIANT_HARD_SIMILARITY);
+    if (!Number.isFinite(minSim) || minSim < VARIANT_MIN_SIMILARITY || minSim > 0.99) {
+      throw new HttpError(400, "Проверьте поле min_sim.");
+    }
+    const limit = integer(params.get("limit"), 12), offset = integer(params.get("offset"), 0);
+    if (limit < 1 || limit > 50 || offset < 0) throw new HttpError(400, "Проверьте limit и offset.");
+    const q = (params.get("q") ?? "").trim().toLowerCase();
+    const filter = filters(params, sfw());
+    const modelScores = await getModelScores();
+    const items = store.readItems();
+    const variantPairs = store.readVariants();
+    const { groups, dismissed } = store.readVariantGroups();
+    const effectiveFilter = sfw() ? { ...filter, rating: "general" as const } : filter;
+    const visibleByMd5 = new Map(filterItems(items, effectiveFilter).map(item => [item.md5, item]));
+    const dismissedSet = new Set(dismissed.map(([a, b]) => pairKey(a, b)));
+    const groupedMd5s = new Set(groups.flatMap(group => group.members));
+    const allCandidates = buildVariantCandidateClusters(visibleByMd5, variantPairs, minSim, dismissedSet, groupedMd5s);
+    const visibleGroups = groups.flatMap(({ id, primary_md5, updated_at, members: ids }) => {
+      const members = ids.flatMap(md5 => visibleByMd5.get(md5) ?? []);
+      if (!members.length) return [];
+      return [{
+        id, updated_at, members, ...variantMetrics(members),
+        primary_md5: visibleByMd5.has(primary_md5) ? primary_md5 : null,
+      }];
+    });
+    const visibleDismissed = dismissed.filter(([a, b]) => visibleByMd5.has(a) && visibleByMd5.has(b)).length;
+    const summary = {
+      groups_count: visibleGroups.length,
+      grouped_items: visibleGroups.reduce((sum, group) => sum + group.members.length, 0),
+      dismissed_pairs: visibleDismissed,
+      candidate_clusters: allCandidates.length,
+    };
+    const source = deps.getMonbooru();
+    const matches = (item: ArenaItem) => String(item.image_id).includes(q) || item.md5.includes(q);
+    const scored = (item: ArenaItem) => scoredCard(item, source, modelScores);
+    if (view === "groups") {
+      const rows = visibleGroups.filter(group => !q || group.id.toLowerCase().includes(q) || group.members.some(matches));
+      rows.sort((a, b) => {
+        if (sort === "size_desc") return b.members.length - a.members.length;
+        if (sort === "drift_desc") return b.span_elo - a.span_elo;
+        return b.updated_at.localeCompare(a.updated_at) || b.max_elo - a.max_elo;
+      });
+      return json({
+        view, summary, total: rows.length, limit, offset,
+        groups: rows.slice(offset, offset + limit).map(row => ({ ...row, members: row.members.map(scored) })),
+      });
+    }
+    const rows = allCandidates.filter(cluster => !q || cluster.members.some(matches));
+    rows.sort((a, b) => {
+      const sim = b.avg_sim - a.avg_sim, drift = b.span_elo - a.span_elo, size = b.members.length - a.members.length;
+      if (sort === "size_desc") return size || sim || drift;
+      if (sort === "drift_desc") return drift || sim || size;
+      return sim || drift || size;
+    });
+    return json({
+      view, summary, total: rows.length, limit, offset,
+      candidates: rows.slice(offset, offset + limit).map(row => ({ ...row, members: row.members.map(scored) })),
+    });
+  });
+  router.post("/api/arena/variants/confirm", async ({ request }) => {
+    const body = await readJson(request);
+    return json(store.confirmVariantGroup({
+      members: variantHashes(body.members),
+      primaryMd5: body.primary_md5 === undefined ? undefined : checksum(body.primary_md5),
+      excludedMd5s: body.excluded_md5s === undefined ? undefined : variantHashes(body.excluded_md5s),
+      sfw: sfw(),
+    }));
+  });
+  router.post("/api/arena/variants/dismiss", async ({ request }) => {
+    const body = await readJson(request);
+    return json(store.dismissVariantPairs(variantHashes(body.md5s), sfw()));
+  });
+  router.post("/api/arena/variants/ungroup", async ({ request }) => {
+    const body = await readJson(request);
+    return json(store.ungroupVariants({
+      groupId: body.group_id === undefined ? undefined : variantGroupId(body.group_id),
+      md5: body.md5 === undefined ? undefined : checksum(body.md5),
+      sfw: sfw(),
+    }));
+  });
+  router.post("/api/arena/variants/primary", async ({ request }) => {
+    const body = await readJson(request);
+    return json(store.setVariantPrimary(variantGroupId(body.group_id), checksum(body.primary_md5), sfw()));
   });
   router.get("/api/arena/chains", async ({ url, request }) => {
     const params = url.searchParams;

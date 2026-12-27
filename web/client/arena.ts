@@ -88,11 +88,33 @@ interface VoteResult {
   train_import_tagged?: string[];
   train_import_warning?: string;
 }
-type RankedItem = Item & { rank: number };
+type RankedItem = Item & { rank: number; variant_count?: number; variant_group_id?: string | null };
 interface Leaderboard {
   items: RankedItem[];
   total: number;
 }
+interface VariantMetrics {
+  members: Item[];
+  min_elo: number;
+  max_elo: number;
+  span_elo: number;
+  total_matches: number;
+}
+interface CandidateCluster extends VariantMetrics {
+  suggested_primary_md5: string;
+  min_sim: number;
+  avg_sim: number;
+  max_sim: number;
+}
+interface ConfirmedGroup extends VariantMetrics {
+  id: string;
+  primary_md5: string | null;
+  updated_at: string;
+}
+type VariantsResponse = {
+  total: number;
+  summary: { groups_count: number; grouped_items: number; candidate_clusters: number; dismissed_pairs: number };
+} & ({ view: "candidates"; candidates: CandidateCluster[] } | { view: "groups"; groups: ConfirmedGroup[] });
 interface ChainsSummary {
   total_chains: number;
   total_nodes: number;
@@ -157,6 +179,7 @@ const select = (name: string) => find<HTMLSelectElement>(`[data-${name}]`);
 const stage = get("arena-stage");
 const board = get("arena-leaderboard");
 const chainsSection = get("arena-chains");
+const variantsSection = get("arena-variants");
 const status = find("[data-arena-status]");
 const reload = button("reload-state");
 const filters = {
@@ -215,11 +238,11 @@ let pendingPairs: AbortController | undefined;
 let pendingSummary: AbortController | undefined;
 let pollTimer: number | undefined;
 
-function parameters() {
+function parameters(withQuery = true) {
   const params = new URLSearchParams();
   for (const [name, field] of Object.entries(filters)) params.set(name, field.value);
   const monbooruQuery = filterQuery.value.trim();
-  if (monbooruQuery) {
+  if (withQuery && monbooruQuery) {
     params.set("monbooru_query", monbooruQuery);
     if (ingestDefault.checked) params.set("ingest_default", "1");
     if (queryOneSide.checked) params.set("query_one_side", "1");
@@ -290,9 +313,15 @@ function controls() {
   }
   filters.rating.disabled = busy || !!pending || isSfw() || savedRatingFilter !== null;
   for (const tab of root.querySelectorAll<HTMLButtonElement>("[data-arena-tab]")) tab.disabled = busy;
+  variantsSection.inert = busy || running;
 }
 
 function syncSfwFilter(sfw: boolean) {
+  variantsRequest?.abort();
+  variantsList.replaceChildren();
+  variantsSummary.replaceChildren();
+  find("[data-variants-pagination]").hidden = true;
+  variantsStatus.textContent = "";
   if (sfw) {
     savedRatingFilter ??= filters.rating.value;
     filters.rating.value = "general";
@@ -300,9 +329,15 @@ function syncSfwFilter(sfw: boolean) {
     filters.rating.title = "Зафиксировано глобальным режимом SFW";
     undoHistory.length = 0;
     result.hidden = true;
+    for (const img of root.querySelectorAll<HTMLImageElement>("[data-pair] img")) {
+      img.removeAttribute("src");
+      img.hidden = true;
+    }
     entries.replaceChildren();
     chainsList.replaceChildren();
     chainsSummaryEl.replaceChildren();
+    variantsList.replaceChildren();
+    variantsSummary.replaceChildren();
   } else {
     if (savedRatingFilter !== null) {
       filters.rating.value = savedRatingFilter;
@@ -321,6 +356,7 @@ function changeSfw(sfw: boolean) {
   resetPairs();
   if (!board.hidden) void loadBoard(0);
   if (!chainsSection.hidden) void loadChains(0);
+  if (!variantsSection.hidden) void loadVariants(0);
 }
 
 function enforceArenaSfw(sfw?: boolean) {
@@ -527,15 +563,6 @@ function renderScores() {
 
 function renderPairBadge() {
   find("[data-smart-pair]").hidden = stage.hidden || current?.mode !== "smart";
-  const badge = find("[data-variant-pair]");
-  badge.hidden = stage.hidden || current?.mode !== "variants";
-  if (badge.hidden || !current) return;
-  const { similarity, phash_bits } = current;
-  if (typeof similarity === "number" && Number.isFinite(similarity)) {
-    badge.textContent = `Варианты · ${Math.round(similarity * 100)}%`;
-  } else if (typeof phash_bits === "number" && Number.isFinite(phash_bits)) {
-    badge.textContent = `Варианты · pHash ${phash_bits}b`;
-  } else badge.textContent = "Варианты";
 }
 
 function display(pair?: Prepared) {
@@ -673,6 +700,7 @@ async function loadState() {
     resetPairs();
     if (!board.hidden) void loadBoard();
     if (!chainsSection.hidden) void loadChains();
+    if (!variantsSection.hidden) void loadVariants();
   } catch (error) {
     reload.hidden = false;
     if (!stats) find("[data-pair-status]").textContent = "Арена недоступна.";
@@ -868,6 +896,7 @@ const pageSize = 40;
 const sort = select("sort");
 const query = get("arena-query", "input");
 const playedOnly = find<HTMLInputElement>("[data-played-only]");
+const collapseVariants = find<HTMLInputElement>("[data-collapse-variants]");
 const entries = find("[data-board-items]");
 const template = get("arena-entry", "template");
 const previous = button("prev");
@@ -898,6 +927,17 @@ function entry(item: RankedItem) {
   find("[data-score]", card).textContent = signed(item.score);
   find("[data-elo]", card).textContent = `${Math.round(item.init_elo)} → ${Math.round(item.elo)} Elo`;
   appendModelScore(find(".arena-metrics", card), item);
+  if (item.variant_count && item.variant_count > 1) {
+    const pill = find<HTMLButtonElement>("[data-variant-count]", card);
+    pill.hidden = false;
+    pill.textContent = `×${item.variant_count}`;
+    pill.title = "Открыть группу вариантов";
+    pill.addEventListener("click", () => {
+      variantsQuery.value = item.md5;
+      setVariantsView("groups");
+      find<HTMLButtonElement>('[data-arena-tab="variants"]').click();
+    });
+  }
   find("[data-matches]", card).textContent = `Боёв · ${item.matches} (В ${item.wins} / П ${item.losses} / Н ${item.draws})`;
   const label = item.label === 1 ? "meta:import" : item.label === 0 ? "meta:no_import" : "Без метки";
   find("[data-origin]", card).textContent = `${label} · ${sources[item.source]}`;
@@ -914,6 +954,7 @@ async function loadBoard(start = 0) {
   params.set("sort", sort.value);
   params.set("q", query.value.trim());
   if (playedOnly.checked) params.set("played_only", "1");
+  if (collapseVariants.checked) params.set("collapse_variants", "1");
   params.set("limit", String(pageSize));
   params.set("offset", String(start));
   const output = find("[data-board-status]");
@@ -1393,6 +1434,253 @@ async function loadChains(start = 0) {
   }
 }
 
+const variantsPageSize = 12;
+const variantsSummary = find("[data-variants-summary]");
+const variantsList = find("[data-variants-list]");
+const variantsStatus = find("[data-variants-status]");
+const variantsMinSim = select("variants-min-sim");
+const variantsSort = select("variants-sort");
+const variantsQuery = get("arena-variants-query", "input");
+const variantsPrev = button("variants-prev");
+const variantsNext = button("variants-next");
+const variantsViews = variantsSection.querySelectorAll<HTMLButtonElement>("[data-variants-view]");
+let variantsView: VariantsResponse["view"] = "candidates";
+let variantsOffset = 0;
+let variantsRequest: AbortController | undefined;
+let variantsSearchTimer: number | undefined;
+
+function setVariantsView(view: VariantsResponse["view"]) {
+  variantsView = view;
+  for (const tab of variantsViews) {
+    const selected = tab.dataset.variantsView === view;
+    tab.setAttribute("aria-pressed", String(selected));
+    tab.classList.toggle("g-button_selected", selected);
+  }
+  variantsMinSim.closest<HTMLElement>(".select-field")!.hidden = view === "groups";
+  variantsSort.options[0].textContent = view === "groups" ? "Сначала новые" : "Сначала похожие";
+}
+
+function saveVariants(action: "confirm" | "dismiss" | "primary" | "ungroup", body: object) {
+  return perform(async () => {
+    if (pendingVote()) {
+      message("Сначала повторите отправку голоса в разделе «Бой».", true);
+      return;
+    }
+    const revision = sfwRevision;
+    const data = await json<{ state?: Stats & { sfw: boolean } }>(`${endpoint}/variants/${action}`, body);
+    if (revision !== sfwRevision) return;
+    if (data.state) {
+      renderStats(data.state);
+      enforceArenaSfw(data.state.sfw);
+      if (revision !== sfwRevision) return;
+    } else void refreshChallenger();
+    undoHistory.length = 0;
+    result.hidden = true;
+    resetPairs();
+    await loadVariants(variantsOffset);
+  });
+}
+
+function variantButton(label: string, click: () => void) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = label;
+  button.addEventListener("click", click);
+  return button;
+}
+
+function variantBadge(label: string) {
+  const badge = document.createElement("span");
+  badge.className = "arena-badge";
+  badge.textContent = label;
+  return badge;
+}
+
+function variantCard(cluster: CandidateCluster | ConfirmedGroup) {
+  const card = document.createElement("article");
+  card.className = "arena-variant-card";
+  const head = document.createElement("div");
+  head.className = "arena-variant-head";
+  const grid = document.createElement("div");
+  grid.className = "arena-variant-grid";
+  const footer = document.createElement("div");
+  footer.className = "arena-variant-footer";
+  card.append(head, grid, footer);
+
+  const { members, min_elo, max_elo, span_elo, total_matches } = cluster;
+  const group = "id" in cluster ? cluster : undefined;
+  if ("avg_sim" in cluster) {
+    const similarity = variantBadge(`Сходство · ${winRate.format(cluster.avg_sim)}`);
+    similarity.title = `От ${winRate.format(cluster.min_sim)} до ${winRate.format(cluster.max_sim)}`;
+    head.append(similarity);
+  } else {
+    head.append(variantBadge("Подтверждена"));
+    const updated = Date.parse(cluster.updated_at);
+    if (Number.isFinite(updated)) head.append(new Date(updated).toLocaleDateString("ru"));
+  }
+  head.append(
+    variantBadge(`Картинок · ${members.length}`), variantBadge(`Боёв · ${numbers.format(total_matches)}`),
+    `${Math.round(min_elo)}–${Math.round(max_elo)} Elo (Δ ${Math.round(span_elo)})`,
+  );
+
+  const ids = members.map(item => item.md5);
+  const included = new Set(ids);
+  let primaryMd5 = "id" in cluster ? cluster.primary_md5 : cluster.suggested_primary_md5;
+  const tiles = members.map(item => {
+    const { md5 } = item;
+    const tile = document.createElement("div");
+    tile.className = "arena-variant-tile";
+    const link = document.createElement("a");
+    link.href = item.page;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.title = `${nameOf(item)} · ${md5}`;
+    const image = document.createElement("img");
+    image.loading = "lazy";
+    image.alt = "";
+    image.src = item.preview_url;
+    image.onerror = () => { image.alt = "Миниатюра недоступна"; };
+    link.append(image, `#${item.image_id}`);
+    const actions = document.createElement("div");
+    actions.className = "arena-variant-tile-actions";
+    const star = variantButton("★ Главный", () => {
+      if (group) {
+        if (primaryMd5 !== md5) void saveVariants("primary", { group_id: group.id, primary_md5: md5 });
+      } else {
+        included.add(md5);
+        primaryMd5 = md5;
+        update();
+      }
+    });
+    star.title = "Сделать главным";
+    star.setAttribute("aria-label", `Сделать #${item.image_id} главным`);
+    const check = group ? null : document.createElement("input");
+    if (check) {
+      check.type = "checkbox";
+      check.setAttribute("aria-label", `Включить #${item.image_id} в группу`);
+      check.addEventListener("change", () => {
+        if (check.checked) included.add(md5);
+        else included.delete(md5);
+        if (!primaryMd5 || !included.has(primaryMd5)) {
+          primaryMd5 = members.find(m => m.matches && included.has(m.md5))?.md5 ??
+            ids.find(id => included.has(id)) ?? null;
+        }
+        update();
+      });
+      actions.append(check, star);
+    } else if (group) {
+      const remove = variantButton("×", () => saveVariants("ungroup", { group_id: group.id, md5 }));
+      remove.title = "Убрать из группы";
+      remove.setAttribute("aria-label", `Убрать #${item.image_id} из группы`);
+      actions.append(star, remove);
+    }
+    tile.append(link, `${Math.round(item.elo)} Elo · боёв ${item.matches}`, actions);
+    grid.append(tile);
+    return { md5, tile, star, check };
+  });
+
+  let confirm: HTMLButtonElement | undefined;
+  if (group) {
+    footer.append(variantButton("Распустить группу", () => saveVariants("ungroup", { group_id: group.id })));
+  } else {
+    confirm = variantButton("", () => saveVariants("confirm", {
+      members: [...included], primary_md5: primaryMd5, excluded_md5s: ids.filter(id => !included.has(id)),
+    }));
+    confirm.className = "primary";
+    footer.append(confirm, variantButton("Разные арты", () => saveVariants("dismiss", { md5s: ids })));
+  }
+
+  function update() {
+    for (const { md5, tile, star, check } of tiles) {
+      if (check) check.checked = included.has(md5);
+      tile.classList.toggle("is-excluded", !included.has(md5));
+      tile.classList.toggle("is-primary", primaryMd5 === md5);
+      star.setAttribute("aria-pressed", String(primaryMd5 === md5));
+    }
+    if (confirm) {
+      confirm.textContent = `Склеить группу (${included.size})`;
+      confirm.disabled = included.size < 2;
+    }
+  }
+  update();
+  return card;
+}
+
+async function loadVariants(start = 0): Promise<void> {
+  clearTimeout(variantsSearchTimer);
+  variantsRequest?.abort();
+  if (variantsSection.hidden) return;
+  const controller = variantsRequest = new AbortController();
+  variantsOffset = start;
+  const params = parameters(false);
+  params.set("view", variantsView);
+  params.set("min_sim", variantsMinSim.value);
+  params.set("sort", variantsSort.value);
+  params.set("q", variantsQuery.value.trim());
+  params.set("limit", String(variantsPageSize));
+  params.set("offset", String(start));
+  variantsStatus.textContent = "Загружаю варианты…";
+  variantsStatus.dataset.error = "false";
+  variantsList.inert = true;
+  variantsList.setAttribute("aria-busy", "true");
+  variantsPrev.disabled = variantsNext.disabled = true;
+  button("retry-variants").hidden = true;
+  try {
+    const response = await request(`${endpoint}/variants?${params}`, { signal: controller.signal });
+    const data: VariantsResponse = await response.json();
+    if (controller.signal.aborted) return;
+    const { summary, total } = data;
+    if (start && start >= total) {
+      return loadVariants(Math.max(0, Math.ceil(total / variantsPageSize) - 1) * variantsPageSize);
+    }
+    variantsSummary.replaceChildren(
+      variantBadge(`Групп · ${numbers.format(summary.groups_count)}`),
+      variantBadge(`В группах · ${numbers.format(summary.grouped_items)}`),
+      variantBadge(`Кандидатов · ${numbers.format(summary.candidate_clusters)}`),
+      variantBadge(`Отклонено пар · ${numbers.format(summary.dismissed_pairs)}`),
+    );
+    const rows = data.view === "groups" ? data.groups : data.candidates;
+    variantsList.replaceChildren(...rows.map(variantCard));
+    variantsStatus.textContent = total ? "" : "Для этих фильтров ничего не найдено.";
+    find("[data-variants-pagination]").hidden = total <= variantsPageSize;
+    find("[data-variants-page]").textContent = `${start + 1}–${start + rows.length} из ${numbers.format(total)}`;
+    variantsPrev.disabled = !start;
+    variantsNext.disabled = start + rows.length >= total;
+  } catch (error) {
+    if (controller.signal.aborted) return;
+    variantsList.replaceChildren();
+    variantsSummary.replaceChildren();
+    find("[data-variants-pagination]").hidden = true;
+    variantsStatus.textContent = errorMessage(error);
+    variantsStatus.dataset.error = "true";
+    button("retry-variants").hidden = false;
+  } finally {
+    if (variantsRequest === controller) {
+      variantsList.inert = false;
+      variantsList.setAttribute("aria-busy", "false");
+    }
+  }
+}
+
+for (const tab of variantsViews) {
+  tab.addEventListener("click", () => {
+    if (variantsView === tab.dataset.variantsView) return;
+    setVariantsView(tab.dataset.variantsView === "groups" ? "groups" : "candidates");
+    void loadVariants();
+  });
+}
+variantsMinSim.addEventListener("change", () => loadVariants());
+variantsSort.addEventListener("change", () => loadVariants());
+variantsQuery.addEventListener("input", () => {
+  variantsRequest?.abort();
+  clearTimeout(variantsSearchTimer);
+  variantsPrev.disabled = variantsNext.disabled = true;
+  variantsSearchTimer = window.setTimeout(() => loadVariants(), 250);
+});
+variantsPrev.addEventListener("click", () => loadVariants(Math.max(0, variantsOffset - variantsPageSize)));
+variantsNext.addEventListener("click", () => loadVariants(variantsOffset + variantsPageSize));
+button("retry-variants").addEventListener("click", () => loadVariants(variantsOffset));
+
 const tabs = root.querySelectorAll<HTMLButtonElement>("[data-arena-tab]");
 for (const tab of tabs) {
   tab.addEventListener("click", () => {
@@ -1405,12 +1693,16 @@ for (const tab of tabs) {
     stage.hidden = find("[data-battle-controls]").hidden = mode !== "battle";
     board.hidden = mode !== "leaderboard";
     chainsSection.hidden = mode !== "chains";
+    variantsSection.hidden = mode !== "variants";
+    find(".arena-query-bar").hidden = !variantsSection.hidden;
     renderPairBadge();
     if (board.hidden) boardRequest?.abort();
     if (chainsSection.hidden) chainsRequest?.abort();
+    if (variantsSection.hidden) variantsRequest?.abort();
     if (mode === "battle") void fillQueue();
     else if (mode === "leaderboard") void loadBoard();
     else if (mode === "chains") void loadChains();
+    else if (mode === "variants") void loadVariants();
   });
 }
 
@@ -1428,6 +1720,7 @@ function applyQueryFilter() {
   resetPairs();
   if (!board.hidden) void loadBoard(0);
   if (!chainsSection.hidden) void loadChains(0);
+  if (!variantsSection.hidden) void loadVariants(0);
 }
 
 for (const filter of Object.values(filters)) {
@@ -1461,6 +1754,7 @@ showScores.addEventListener("change", () => {
 });
 sort.addEventListener("change", () => loadBoard());
 playedOnly.addEventListener("change", () => loadBoard());
+collapseVariants.addEventListener("change", () => loadBoard());
 query.addEventListener("input", () => {
   boardRequest?.abort();
   clearTimeout(searchTimer);

@@ -12,6 +12,7 @@ function ArenaControls() {
           <Action type="button" data-arena-tab="battle" selected aria-controls="arena-stage">Бой</Action>
           <Action type="button" data-arena-tab="leaderboard" selected={false} aria-controls="arena-leaderboard">Рейтинг</Action>
           <Action type="button" data-arena-tab="chains" selected={false} aria-controls="arena-chains">Цепи</Action>
+          <Action type="button" data-arena-tab="variants" selected={false} aria-controls="arena-variants">Варианты</Action>
         </div>
         <SelectField aria-label="Источник" data-filter-source="">
           <option value="all">Весь пул</option>
@@ -59,7 +60,6 @@ function ArenaControls() {
           <option value="smart">Умный (мосты, порог и сомнения модели)</option>
           <option value="bridge">Сшивание цепей (связать оторванные)</option>
           <option value="top">Топы / Грандмастера (верхний эшелон)</option>
-          <option value="variants">Разбор вариантов (близкие и дубли)</option>
           <option value="balanced">Близкий Elo</option>
           <option value="random">Случайный</option>
           <option value="challenger">Турнир моделей (Active vs .trained/)</option>
@@ -151,6 +151,9 @@ function Leaderboard() {
         <label className="inline-checkbox">
           <input type="checkbox" data-played-only="" autoComplete="off" /> Только с боями
         </label>
+        <label className="inline-checkbox">
+          <input type="checkbox" data-collapse-variants="" defaultChecked autoComplete="off" /> Схлопывать варианты
+        </label>
         <p className="status" role="status" data-board-status=""></p>
         <Action type="button" data-retry-board="" hidden>Повторить загрузку</Action>
       </div>
@@ -165,6 +168,7 @@ function Leaderboard() {
           <div className="arena-metrics">
             <strong className="arena-badge arena-score" data-score=""></strong>
             <span className="arena-badge" data-elo=""></span>
+            <button type="button" className="arena-badge arena-variant-pill" data-variant-count="" hidden></button>
           </div>
           <span data-matches=""></span>
           <span data-origin=""></span>
@@ -211,6 +215,41 @@ function ChainsView() {
   );
 }
 
+function VariantsView() {
+  return (
+    <section id="arena-variants" className="arena-variants" data-arena-variants="" aria-label="Группы вариантов" hidden>
+      <div className="arena-variants-summary" data-variants-summary="" aria-live="polite"></div>
+      <div className="actions arena-board-controls">
+        <div className="arena-tabs" role="group" aria-label="Просмотр вариантов">
+          <Action type="button" data-variants-view="candidates" selected>На разбор</Action>
+          <Action type="button" data-variants-view="groups" selected={false}>Подтверждённые</Action>
+        </div>
+        <SelectField data-variants-min-sim="" aria-label="Минимальное сходство" defaultValue="0.96">
+          <option value="0.98">От 98% (почти копии)</option>
+          <option value="0.96">От 96% (рекомендуется)</option>
+          <option value="0.95">От 95%</option>
+          <option value="0.94">От 94%</option>
+          <option value="0.93">От 93% (широко)</option>
+        </SelectField>
+        <SelectField data-variants-sort="" aria-label="Сортировка вариантов">
+          <option value="sim_desc">Сначала похожие</option>
+          <option value="drift_desc">Сначала разъезд Elo</option>
+          <option value="size_desc">Сначала крупные</option>
+        </SelectField>
+        <Field id="arena-variants-query" data-variants-query="" type="search" aria-label="Поиск вариантов по ID или MD5" placeholder="ID или MD5" autoComplete="off" />
+        <p className="status" role="status" data-variants-status=""></p>
+        <Action type="button" data-retry-variants="" hidden>Повторить загрузку</Action>
+      </div>
+      <div className="arena-variants-list" data-variants-list=""></div>
+      <div className="actions arena-pages" data-variants-pagination="" hidden>
+        <Action type="button" data-variants-prev="" disabled>Назад</Action>
+        <span data-variants-page="" aria-live="polite"></span>
+        <Action type="button" data-variants-next="" disabled>Вперёд</Action>
+      </div>
+    </section>
+  );
+}
+
 export default function Page() {
   return (
     <main className="shell arena-shell">
@@ -219,7 +258,6 @@ export default function Page() {
           <span data-counts="">Загружаю статистику…</span>
           <span className="arena-badge" data-mode-badge="" hidden></span>
           <span className="arena-badge" data-smart-pair="" hidden>Умная пара</span>
-          <span className="arena-badge" data-variant-pair="" hidden>Варианты</span>
           <span className="arena-badge arena-daily" data-daily="" hidden></span>
         </p>
       }>
@@ -243,6 +281,7 @@ export default function Page() {
       <BattleStage />
       <Leaderboard />
       <ChainsView />
+      <VariantsView />
     </main>
   );
 }

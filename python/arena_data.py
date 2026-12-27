@@ -30,6 +30,7 @@ VARIANT_MIN_SIMILARITY = 0.93
 VARIANT_HARD_SIMILARITY = 0.96
 VARIANT_PRIOR_STD_MIN = 60.0
 VARIANT_PRIOR_STD_MAX = 110.0
+VARIANT_GROUP_PRIOR_STD = 20.0
 PHASH_GROUP_MAX_BITS = TRAINING_PHASH_MAX_BITS
 _PHASH = re.compile(r"[0-9a-fA-F]{16}")
 BT_MAX_ITER = 1000
@@ -41,6 +42,7 @@ ARENA_MATCHES_FILENAME = "arena-matches.csv"
 ARENA_META_FILENAME = "arena-meta.json"
 ARENA_VALIDATION_FILENAME = "arena-validation.json"
 ARENA_VARIANTS_FILENAME = "arena-variants.json"
+ARENA_VARIANT_GROUPS_FILENAME = "arena-variant-groups.json"
 ARENA_BOOTSTRAP_FILENAME = "arena-bootstrap.pt"
 GALLERIES = ("default", "streaming")
 MATCH_MODES = ("mixed", "balanced", "random", "explore", "inbox", "smart", "bridge", "top", "variants", "challenger")
@@ -53,6 +55,14 @@ MATCH_FIELDS = (
     "left_gallery", "right_gallery", "outcome", "left_elo_before", "right_elo_before",
     "left_elo_after", "right_elo_after", "k_factor", "mode", "undone",
 )
+
+
+@dataclass(frozen=True)
+class VariantGroup:
+    id: str
+    primary_md5: str
+    members: tuple[str, ...]
+    updated_at: str = ""
 
 
 @dataclass(frozen=True)
@@ -342,6 +352,63 @@ def read_arena_variants(path: Path) -> list[tuple[str, str, float]]:
         raise ValueError(f"Некорректный файл вариантов Арены {path}.") from error
 
 
+def read_arena_variant_groups(path: Path) -> tuple[list[VariantGroup], list[tuple[str, str]]]:
+    if not path.is_file():
+        return [], []
+
+    def md5(value):
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{32}", value.lower()):
+            raise ValueError
+        return value.lower()
+
+    def reject_constant(value):
+        raise ValueError(value)
+
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"), parse_constant=reject_constant)
+        if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1:
+            raise ValueError
+        raw_groups, raw_dismissed = data.get("groups"), data.get("dismissed")
+        if not isinstance(raw_groups, list) or not isinstance(raw_dismissed, list):
+            raise ValueError
+        groups = []
+        seen_ids, seen_members = set(), set()
+        for entry in raw_groups:
+            if not isinstance(entry, dict) or not isinstance(entry.get("members"), list):
+                raise ValueError
+            group_id = entry.get("id")
+            updated_at = entry.get("updated_at", "")
+            if (not isinstance(group_id, str) or not group_id or group_id in seen_ids
+                    or not isinstance(updated_at, str)):
+                raise ValueError
+            primary = md5(entry.get("primary_md5"))
+            members = tuple(sorted({md5(value) for value in entry["members"]}))
+            if len(members) < 2 or primary not in members or not seen_members.isdisjoint(members):
+                raise ValueError
+            seen_ids.add(group_id)
+            seen_members.update(members)
+            groups.append(VariantGroup(group_id, primary, members, updated_at))
+
+        dismissed = set()
+        for pair in raw_dismissed:
+            if not isinstance(pair, list) or len(pair) != 2:
+                raise ValueError
+            a, b = map(md5, pair)
+            if a != b:
+                dismissed.add((min(a, b), max(a, b)))
+        return groups, sorted(dismissed)
+    except (OSError, ValueError, RecursionError) as error:
+        raise ValueError(f"Некорректный файл групп вариантов Арены {path}.") from error
+
+
+def read_arena_variant_inputs(directory: Path, mode, group_prior_std):
+    if mode != "bt-map" or not group_prior_std:
+        return {}
+    pairs = read_arena_variants(directory / ARENA_VARIANTS_FILENAME)
+    groups, dismissed = read_arena_variant_groups(directory / ARENA_VARIANT_GROUPS_FILENAME)
+    return dict(variant_pairs=pairs, variant_groups=groups, dismissed_pairs=dismissed)
+
+
 def read_arena_items(path) -> list[ArenaItem]:
     with arena_lock(path.parent / "arena", shared=True), arena_lock(path, shared=True):
         return _read_csv(path, ITEM_FIELDS, _item_from_row)
@@ -398,16 +465,13 @@ def read_arena_snapshot(items_path, matches_path) -> tuple[list[ArenaItem], list
             return items, matches
         rating_mode = settings.get("rating_mode", "bt-map")
         group_prior_std = settings.get("group_prior_std", BT_GROUP_PRIOR_STD)
-        variant_pairs = (
-            read_arena_variants(items_path.parent / ARENA_VARIANTS_FILENAME)
-            if rating_mode == "bt-map" and group_prior_std else []
-        )
+        variants = read_arena_variant_inputs(items_path.parent, rating_mode, group_prior_std)
     # Match ArenaStore's restart point even if the CSV contains provisional Elo updates.
     if rating_mode == "bt-map":
         items = [replace(item, elo=item.init_elo) if item.elo != item.init_elo else item for item in items]
     items, _ = recompute_arena_ratings(
         items, matches, mode=rating_mode, prior_std=settings.get("prior_std", BT_PRIOR_STD),
-        group_prior_std=group_prior_std, variant_pairs=variant_pairs,
+        group_prior_std=group_prior_std, **variants,
     )
     return items, matches
 
@@ -580,19 +644,43 @@ def active_phash_groups(items, matched_indices, max_bits=PHASH_GROUP_MAX_BITS):
     return _phash_components(tuple(item.phash for item in items), max_bits)(matched_indices)
 
 
-def _active_variant_edges(items, matched_set, groups, variant_pairs):
-    global_index = {item.md5: i for i, item in enumerate(items)}
+def _split_phash_group(items, group, matched_set, dismissed):
+    # Revisit only affected components. A dismissed edge may still have an alternate path.
+    hashes = {i: int(items[i].phash, 16) for i in group}
+    remaining = set(group)
+    for seed in group:
+        if seed not in matched_set or seed not in remaining:
+            continue
+        remaining.remove(seed)
+        component = [seed]
+        for i in component:
+            if not remaining:
+                break
+            neighbours = [j for j in remaining
+                          if (hashes[i] ^ hashes[j]).bit_count() <= PHASH_GROUP_MAX_BITS
+                          and (min(i, j), max(i, j)) not in dismissed]
+            remaining.difference_update(neighbours)
+            component.extend(neighbours)
+        if len(component) >= 2:
+            yield component
+
+
+def _active_variant_edges(global_index, matched_set, groups, confirmed_group_of, dismissed, variant_pairs):
+    phash_group_of = {i: g for g, group in enumerate(groups) for i in group}
+    active = matched_set.union(phash_group_of, confirmed_group_of)
     best: dict[tuple[int, int], float] = {}
     for a, b, sim in variant_pairs:
         ia, ib = global_index.get(a), global_index.get(b)
         if (ia is None or ib is None or ia == ib or not math.isfinite(sim)
-                or sim < VARIANT_MIN_SIMILARITY):
+                or sim < VARIANT_HARD_SIMILARITY):
             continue
         edge = (ia, ib) if ia < ib else (ib, ia)
+        if (edge in dismissed
+                or (ia in confirmed_group_of and confirmed_group_of[ia] == confirmed_group_of.get(ib))
+                or (ia in phash_group_of and phash_group_of[ia] == phash_group_of.get(ib))):
+            continue
         best[edge] = max(best.get(edge, 0.0), min(1.0, float(sim)))
 
-    phash_group_of = {i: g for g, group in enumerate(groups) for i in group}
-    active = matched_set.union(phash_group_of)
     # Only played nodes recruit neighbours. Keep all edges inside the resulting subgraph.
     for ia, ib in best:
         if ia in matched_set:
@@ -602,7 +690,6 @@ def _active_variant_edges(items, matched_set, groups, variant_pairs):
     edges = [
         (ia, ib, sim) for (ia, ib), sim in best.items()
         if ia in active and ib in active
-        and not (ia in phash_group_of and phash_group_of[ia] == phash_group_of.get(ib))
     ]
     return active, edges
 
@@ -666,32 +753,68 @@ def _bt_group_precision(group_prior_std):
 
 def _bt_map(items, active_matches, *, prior_std=BT_PRIOR_STD, group_prior_std=BT_GROUP_PRIOR_STD,
             variant_pairs: Sequence[tuple[str, str, float]] | None = None,
+            variant_groups: Sequence[VariantGroup | Sequence[str]] | None = None,
+            dismissed_pairs: Sequence[tuple[str, str]] | None = None,
             max_iter=BT_MAX_ITER, tol=BT_TOL):
     precision = _bt_precision(prior_std)
     group_precision = _bt_group_precision(group_prior_std)
     if not active_matches:
         return {}
-    matched = {md5 for m in active_matches for md5 in (m.left_md5, m.right_md5)}
-    nodes = [i for i, item in enumerate(items) if item.md5 in matched]
-    groups = active_phash_groups(items, nodes) if group_prior_std else []
+    global_index = {item.md5: i for i, item in enumerate(items)}
+    matched_set = {global_index[md5] for m in active_matches for md5 in (m.left_md5, m.right_md5)}
+    nodes = sorted(matched_set)
+    dismissed_index_pairs = set()
+    if group_prior_std and dismissed_pairs:
+        for a, b in dismissed_pairs:
+            ia, ib = global_index.get(a), global_index.get(b)
+            if ia is not None and ib is not None and ia != ib:
+                dismissed_index_pairs.add((min(ia, ib), max(ia, ib)))
+    dismissed_nodes = {i for pair in dismissed_index_pairs for i in pair}
+
+    confirmed_groups = []
+    if group_prior_std and variant_groups:
+        for group in variant_groups:
+            members = group.members if isinstance(group, VariantGroup) else group
+            indices = sorted({global_index[md5] for md5 in members if md5 in global_index})
+            if len(indices) >= 2 and not matched_set.isdisjoint(indices):
+                confirmed_groups.append(indices)
+    confirmed_group_of = {i: c for c, group in enumerate(confirmed_groups) for i in group}
+    confirmed_precision = (ELO_LOGIT_SCALE / VARIANT_GROUP_PRIOR_STD) ** 2
+
+    raw_groups = active_phash_groups(items, nodes) if group_prior_std else []
+    groups = []
+    for group in raw_groups:
+        if not dismissed_nodes.isdisjoint(group):
+            groups.extend(_split_phash_group(items, group, matched_set, dismissed_index_pairs))
+        else:
+            groups.append(group)
+    if confirmed_groups:
+        groups = [g for g in groups if g[0] not in confirmed_group_of
+                  or any(confirmed_group_of.get(i) != confirmed_group_of[g[0]] for i in g)]
     variant_edges = []
     if group_prior_std and variant_pairs:
-        active_node_set, variant_edges = _active_variant_edges(items, set(nodes), groups, variant_pairs)
-    elif groups:
-        active_node_set = set(nodes).union(*groups)
-    if groups or variant_edges:
+        active_node_set, variant_edges = _active_variant_edges(
+            global_index, matched_set, groups, confirmed_group_of, dismissed_index_pairs, variant_pairs,
+        )
+    elif groups or confirmed_groups:
+        active_node_set = matched_set.union(confirmed_group_of, *groups)
+    if groups or confirmed_groups or variant_edges:
         # Fix reduction order so item and journal permutations give identical ratings.
         nodes = sorted(active_node_set, key=lambda i: items[i].md5)
         local = {i: j for j, i in enumerate(nodes)}
         groups = sorted(sorted(local[i] for i in group) for group in groups)
+        confirmed_groups = sorted(sorted(local[i] for i in group) for group in confirmed_groups)
         active_matches = sorted(active_matches, key=lambda m: (m.left_md5, m.right_md5, m.outcome))
         variant_edges = sorted(
             (min(local[i], local[j]), max(local[i], local[j]), sim) for i, j, sim in variant_edges
         )
-    if groups:
-        members = np.concatenate(groups)
-        counts = np.array([len(group) for group in groups])
-        group_ids = np.repeat(np.arange(len(groups)), counts)
+
+    def group_arrays(components, prec):
+        counts = np.array([len(group) for group in components])
+        return np.concatenate(components), counts, np.repeat(np.arange(len(components)), counts), prec
+
+    phash = group_arrays(groups, group_precision) if groups else None
+    confirmed = group_arrays(confirmed_groups, confirmed_precision) if confirmed_groups else None
 
     active = [items[i] for i in nodes]
     index = {item.md5: i for i, item in enumerate(active)}
@@ -707,7 +830,7 @@ def _bt_map(items, active_matches, *, prior_std=BT_PRIOR_STD, group_prior_std=BT
         var_weight = np.fromiter(
             (variant_spring_weight(sim, degree[i], degree[j]) for i, j, sim in variant_edges), dtype=np.float64,
         )
-    component = _match_components(len(u), left, right, groups, zip(var_left, var_right, strict=True))
+    component = _match_components(len(u), left, right, groups + confirmed_groups, zip(var_left, var_right, strict=True))
     sizes = np.bincount(component)[component]
 
     def recenter(values):
@@ -733,31 +856,43 @@ def _bt_map(items, active_matches, *, prior_std=BT_PRIOR_STD, group_prior_std=BT
             curvature += np.bincount(var_left, vcurv, len(u)) + np.bincount(var_right, vcurv, len(u))
         return gradient, curvature
 
+    def add_group_derivatives(values, gradient, curvature, members, counts, group_ids, prec):
+        grouped = values[members]
+        means = np.bincount(group_ids, weights=grouped) / counts
+        gradient[members] += prec * (grouped - means[group_ids])
+        # The mean-subtraction projection has largest eigenvalue one.
+        curvature[members] += prec
+
+    def shift_groups(values, current, other):
+        # Translating a group preserves its own spring energy, but can change the other prior.
+        members, _, group_ids, _ = current
+        gradient, curvature = base_derivatives(values)
+        if other:
+            add_group_derivatives(values, gradient, curvature, *other)
+        g_sum = np.bincount(group_ids, weights=gradient[members])
+        h_sum = np.bincount(group_ids, weights=curvature[members])
+        shift = np.clip(g_sum / h_sum, -2.0, 2.0)
+        values[members] -= shift[group_ids]
+        recenter(values)
+        return np.abs(shift).max()
+
     recenter(u)
     for _ in range(max_iter):
         gradient, curvature = base_derivatives(u)
-        if groups:
-            grouped = u[members]
-            means = np.bincount(group_ids, weights=grouped) / counts
-            gradient[members] += group_precision * (grouped - means[group_ids])
-            # The mean-subtraction projection has largest eigenvalue one.
-            curvature[members] += group_precision
+        if phash:
+            add_group_derivatives(u, gradient, curvature, *phash)
+        if confirmed:
+            add_group_derivatives(u, gradient, curvature, *confirmed)
         max_grad = np.abs(gradient).max()
         step = gradient / curvature
         np.clip(step, -2.0, 2.0, out=step)
         u -= step
         change = np.abs(step).max()
         recenter(u)
-        if groups:
-            # Translating a whole group leaves its spring energy unchanged.
-            gradient, curvature = base_derivatives(u)
-            g_sum = np.bincount(group_ids, weights=gradient[members])
-            h_sum = np.bincount(group_ids, weights=curvature[members])
-            shift = g_sum / h_sum
-            np.clip(shift, -2.0, 2.0, out=shift)
-            u[members] -= shift[group_ids]
-            change = max(change, np.abs(shift).max())
-            recenter(u)
+        if phash:
+            change = max(change, shift_groups(u, phash, confirmed))
+        if confirmed:
+            change = max(change, shift_groups(u, confirmed, phash))
         if change < tol and max_grad < tol * 100:
             break
     # Count both endpoints in the solver's local order, including zero-vote neighbours.
@@ -778,6 +913,8 @@ def recompute_arena_ratings(
     items: list[ArenaItem], matches: list[ArenaMatch], *, mode: str = "bt-map", prior_std: float = BT_PRIOR_STD,
     group_prior_std: float | None = BT_GROUP_PRIOR_STD, max_iter: int = BT_MAX_ITER, tol: float = BT_TOL,
     variant_pairs: Sequence[tuple[str, str, float]] | None = None,
+    variant_groups: Sequence[VariantGroup | Sequence[str]] | None = None,
+    dismissed_pairs: Sequence[tuple[str, str]] | None = None,
     anchor_scale: dict[str, float] | None = None,
 ) -> tuple[list[ArenaItem], dict[str, float]]:
     if mode not in ("bt-map", "elo-replay"):
@@ -790,7 +927,8 @@ def recompute_arena_ratings(
     if mode == "bt-map":
         items = list(by_md5.values())
         ratings = _bt_map(items, active, prior_std=prior_std, group_prior_std=group_prior_std,
-                          variant_pairs=variant_pairs, max_iter=max_iter, tol=tol)
+                          variant_pairs=variant_pairs, variant_groups=variant_groups, dismissed_pairs=dismissed_pairs,
+                          max_iter=max_iter, tol=tol)
         stats = [ratings.get(item.md5, (item.init_elo, 0, 0, 0)) for item in items]
         scores, scale = _normalized_elo_scores([row[0] for row in stats], NORM_SIGMA_SPAN, anchor_scale)
         return [
@@ -821,13 +959,16 @@ def recompute_arena_ratings(
 
 def merge_bootstrap_items(existing_items, new_items, matches, *, mode="bt-map", prior_std=BT_PRIOR_STD,
                           group_prior_std=BT_GROUP_PRIOR_STD,
-                          variant_pairs: Sequence[tuple[str, str, float]] | None = None):
+                          variant_pairs: Sequence[tuple[str, str, float]] | None = None,
+                          variant_groups: Sequence[VariantGroup | Sequence[str]] | None = None,
+                          dismissed_pairs: Sequence[tuple[str, str]] | None = None):
     merged = {item.md5: item for item in existing_items}
     for item in new_items:
         previous = merged.get(item.md5)
         merged[item.md5] = replace(item, elo=previous.elo) if previous is not None else item
     return recompute_arena_ratings(list(merged.values()), matches, mode=mode, prior_std=prior_std,
-                                   group_prior_std=group_prior_std, variant_pairs=variant_pairs)
+                                   group_prior_std=group_prior_std, variant_pairs=variant_pairs,
+                                   variant_groups=variant_groups, dismissed_pairs=dismissed_pairs)
 
 
 @contextmanager
@@ -841,12 +982,9 @@ def bootstrap_publication(items_path, matches_path, new_items, *, mode=None, pri
         if prior_std is None:
             prior_std = meta.get("prior_std", BT_PRIOR_STD)
         group_prior_std = meta.get("group_prior_std", BT_GROUP_PRIOR_STD)
-        variant_pairs = (
-            read_arena_variants(items_path.parent / ARENA_VARIANTS_FILENAME)
-            if mode == "bt-map" and group_prior_std else []
-        )
+        variants = read_arena_variant_inputs(items_path.parent, mode, group_prior_std)
         items, scale = merge_bootstrap_items(existing, new_items, matches, mode=mode, prior_std=prior_std,
-                                             group_prior_std=group_prior_std, variant_pairs=variant_pairs)
+                                             group_prior_std=group_prior_std, **variants)
         _write_checkpoint_locked(items_path, items, matches, mode, prior_std, group_prior_std)
         yield items, scale
 

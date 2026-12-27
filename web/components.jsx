@@ -38,7 +38,13 @@ export function AppLayout({page, children}) {
       compact={false}
       menuDensity="compact"
       menuOverflow="scroll"
-      hideCollapseButton
+      collapseTitle="Свернуть меню"
+      expandTitle="Развернуть меню"
+      collapseButtonWrapper={(button) => (
+        <span className="sidebar-collapse-wrap" data-sidebar-collapse-wrap="">
+          {button}
+        </span>
+      )}
       menuItems={[
         ...annotationSections.map(menuItem),
         {id: 'review-divider', type: 'divider', title: ''},

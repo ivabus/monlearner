@@ -32,6 +32,7 @@ export function renderPages() {
           <link rel="stylesheet" href="/static/gravity/components.css" />
           <link rel="stylesheet" href="/static/gravity/styles.css" />
           {name === 'arena' && <link rel="stylesheet" href="/static/arena.css" />}
+          <script dangerouslySetInnerHTML={{__html: "try{if(localStorage.getItem('monlearner-sidebar-compact')==='1')document.documentElement.dataset.sidebarCompact='true';}catch{}"}} />
           <script type="module" src="/static/ui.js"></script>
           <script type="module" src={`/static/${script}.js`}></script>
         </head>

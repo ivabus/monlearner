@@ -5,6 +5,7 @@ import {
   adaptiveKFactor,
   ARENA_ITEMS_COLUMNS,
   ARENA_MATCHES_COLUMNS,
+  ARENA_VARIANT_GROUPS_FILENAME,
   ARENA_VARIANTS_FILENAME,
   type ArenaItem,
   type ArenaMatch,
@@ -22,9 +23,18 @@ import {
   outcomeValue,
   PHASH_GROUP_MAX_BITS,
   recomputeArenaRatings,
+  VARIANT_GROUP_PRIOR_STD,
+  type VariantGroup,
   type VariantPair,
 } from "./arena-storage.ts";
-import { type ArenaDeps, type ChallengerScores, phashDistance, registerArena, selectPairs } from "./arena.ts";
+import {
+  type ArenaDeps,
+  buildVariantCandidateClusters,
+  type ChallengerScores,
+  phashDistance,
+  registerArena,
+  selectPairs,
+} from "./arena.ts";
 import { HttpError, Router } from "./http.ts";
 import { Inference } from "./inference.ts";
 import { challengerScorer } from "./main.ts";
@@ -252,6 +262,10 @@ function clone(id: number, init = ELO_CENTER) {
   return { ...item(id, init), phash: chain[id - 1] };
 }
 
+function variantGroup(primary: string, ...others: string[]): VariantGroup {
+  return { id: "group1", primary_md5: primary, members: [primary, ...others], updated_at: "2026-01-01T00:00:00Z" };
+}
+
 // Reference results from python/arena_data.py, including the solver stopping tolerance.
 function assertRatings(items: ArenaItem[], expected: readonly number[]) {
   assert.equal(items.length, expected.length);
@@ -281,7 +295,7 @@ Deno.test("BT-MAP separates played pHash siblings with opposite results", () => 
 Deno.test("BT-MAP transfers evidence to one-hop embedding variants only, unless group priors are disabled", () => {
   const items = [item(1), item(2), item(3), item(4)];
   const [a, b, c] = items.map((row) => row.md5);
-  const variants: VariantPair[] = [[a, b, 0.95], [b, c, 0.99]];
+  const variants: VariantPair[] = [[a, b, 0.96], [b, c, 0.99]];
   const matches = [match(1, 4)];
   const result = recomputeArenaRatings(items, matches, "bt-map", BT_PRIOR_STD, BT_GROUP_PRIOR_STD, variants);
   assert.equal(result.activeItems, 2);
@@ -301,6 +315,44 @@ Deno.test("BT-MAP reduces the Elo gap between played embedding variants with opp
   };
   const linked = gap([[item(1).md5, item(2).md5, 0.96]]);
   assert(linked > 0 && linked < gap([]));
+  for (const sim of [0.93, 0.95, 0.9599]) assert.equal(gap([[item(1).md5, item(2).md5, sim]]), gap([]));
+});
+
+Deno.test("BT-MAP pools confirmed variants at std 20 exactly once, with or without pHash and embeddings", () => {
+  assert.equal(VARIANT_GROUP_PRIOR_STD, 20);
+  const items = [item(1), item(2), item(3), item(4)];
+  const [a, b, c] = items.map(row => row.md5);
+  const groups = [variantGroup(c, a, b)];
+  const matches = [match(1, 4), match(2, 4), match(1, 4)];
+  const result = recomputeArenaRatings(items, matches, "bt-map", BT_PRIOR_STD, BT_GROUP_PRIOR_STD, [], groups);
+  assert.equal(result.springLinkedItems, 1);
+  assert.deepEqual(items.map(row => row.matches), [2, 1, 0, 3]);
+  assert(items[2].elo > ELO_CENTER && items[0].elo - items[2].elo < 5);
+  const expected = items.map(row => row.elo);
+  const reference = [clone(1), clone(2), clone(3), item(4)];
+  recomputeArenaRatings(reference, matches, "bt-map", BT_PRIOR_STD, 20);
+  assertRatings(reference, expected);
+  const overlapping = [clone(1), clone(2), clone(3), item(4)];
+  recomputeArenaRatings(overlapping, matches, "bt-map", BT_PRIOR_STD, BT_GROUP_PRIOR_STD, [[a, c, 0.99]], groups);
+  assertRatings(overlapping, expected);
+});
+
+Deno.test("BT-MAP dismissal suppresses independent and overlapping pHash and embedding springs", () => {
+  const matches = [match(1, 3)];
+  const plain = [item(1), item(2), item(3)];
+  recomputeArenaRatings(plain, matches);
+  const [a, b] = plain.map(row => row.md5);
+  for (const phash of [false, true]) {
+    for (const embedding of [false, true]) {
+      if (!phash && !embedding) continue;
+      const rows = phash ? [clone(1), clone(2), item(3)] : [item(1), item(2), item(3)];
+      const result = recomputeArenaRatings(
+        rows, matches, "bt-map", BT_PRIOR_STD, BT_GROUP_PRIOR_STD, embedding ? [[a, b, 0.99]] : [], [], [[b, a]],
+      );
+      assert.equal(result.springLinkedItems, 0);
+      assertRatings(rows, plain.map(row => row.elo));
+    }
+  }
 });
 
 Deno.test("BT-MAP leaves entirely unplayed groups and invalid hashes at their exact priors", () => {
@@ -593,6 +645,72 @@ Deno.test("Arena excludes embedding pairs at or above 0.96 from normal matches a
       assert(!("similarity" in pairs[0]) && !("phash_bits" in pairs[0]));
     }
   }
+});
+
+Deno.test("Battle chooses one visible group representative, respecting primary, anchors and exclusions", () => {
+  const pool = [item(1, 1500), item(2, 1580), item(3, 1540), item(4)];
+  const [a, b, c, d] = pool.map(row => row.md5);
+  const variantGroups = [variantGroup(a, b, c)];
+  const challengerScores = comparison([1, 4], [2, 3], [3, 2], [4, 1]);
+  for (const mode of MATCH_MODES) {
+    if (mode === "variants") continue;
+    const options = { mode, variantGroups, challengerScores, rng: () => 0.5 };
+    const ids = (extra: { anchorMd5s?: Set<string>; exclude_md5?: string; validationMd5s?: Set<string> }) =>
+      selectPairs(pool, [], { ...options, ...extra }).map(pair => pair.pair_id);
+    assert.deepEqual(ids({}), [`${a}:${d}`], mode);
+    assert.deepEqual(ids({ exclude_md5: a }), [`${b}:${d}`], mode);
+    assert.deepEqual(ids({ anchorMd5s: new Set([a, b]) }), [`${a}:${d}`], mode);
+    assert.deepEqual(ids({ anchorMd5s: new Set([b, c]) }), [`${b}:${d}`], mode);
+    assert.deepEqual(ids({ anchorMd5s: new Set([c]), validationMd5s: new Set([b]) }), [`${c}:${d}`], mode);
+  }
+  assert.equal(selectPairs(pool, [], { mode: "variants", variantGroups, variantPairs: [[a, b, 0.99]] }).length, 1);
+});
+
+Deno.test("Dismissed pairs can fight even inside an identical pHash pool, except when explicitly blocked", () => {
+  const [a, b] = [item(1).md5, item(2).md5];
+  for (const pool of [[item(1), item(2)], [clone(1), clone(2)], [clone(1), { ...clone(2), phash: chain[0] }]]) {
+    for (const mode of MATCH_MODES) {
+      if (mode === "variants") continue;
+      const options = {
+        mode, variantPairs: [[a, b, 0.96]] as VariantPair[], dismissedPairs: [[b, a]] as [string, string][],
+        challengerScores: comparison([0, 1], [1, 0]), rng: () => 0.5,
+      };
+      assert.equal(selectPairs(pool, [], options).length, 1, mode);
+      assert.deepEqual(selectPairs(pool, [], { ...options, exclude: [[a, b]] }), [], mode);
+      if (mode !== "challenger") assert.equal(selectPairs(pool, [match(1, 2)], options).length, 1, mode);
+    }
+  }
+});
+
+Deno.test("Variant clusters use internal edges and prefer played members with deterministic tie breaks", () => {
+  const rows = [item(1, 1700), item(2, 1510), item(3, 1510), item(4), item(5), item(6)];
+  rows[1].matches = 1;
+  rows[2].matches = 2;
+  const [a, b, c, d, e, f] = rows.map(row => row.md5);
+  const visible = new Map(rows.map(row => [row.md5, row]));
+  const clusters = buildVariantCandidateClusters(visible, [
+    [c, a, 0.98], [b, c, 0.96], [b, a, 0.95], [d, a, 0.99], [b, e, 0.99], [f, item(7).md5, 1],
+  ], 0.96, new Set([`${a}:${d}`]), new Set([e]));
+  assert.equal(clusters.length, 1);
+  assert.deepEqual(clusters[0], {
+    members: [rows[1], rows[0], rows[2]], suggested_primary_md5: b,
+    min_sim: 0.96, avg_sim: 0.97, max_sim: 0.98, min_elo: 1510, max_elo: 1700, span_elo: 190, total_matches: 3,
+  });
+  const unplayed = buildVariantCandidateClusters(visible, [[f, d, 0.98]]);
+  assert.equal(unplayed[0].suggested_primary_md5, d);
+});
+
+Deno.test("Oversized clusters break equal-weight ties by MD5 and omit isolated leftovers", () => {
+  const rows = Array.from({ length: 18 }, (_, i) => item(i + 1));
+  const visible = new Map(rows.map(row => [row.md5, row]));
+  const [a, b] = rows.map(row => row.md5);
+  const pairs: VariantPair[] = [[b, a, 0.97], [a, rows[2].md5, 0.97], [b, rows[3].md5, 0.97]];
+  for (const row of rows.slice(4).reverse()) {
+    pairs.push([b, row.md5, 0.97], [a, row.md5, 0.97]);
+  }
+  const cards = buildVariantCandidateClusters(visible, pairs);
+  assert.equal(cards.length, 1);
+  assert.deepEqual(cards[0].members, [...rows.slice(0, 3), ...rows.slice(4, 17)]);
 });
 
 Deno.test("Arena variants merge duplicate sources even inside a four-bit pHash ball", () => {
@@ -1104,6 +1222,213 @@ Deno.test("Arena HTTP loads arena-variants.json for both modes and isolates SFW 
   assert.equal(pairs[0].left.rating, "general");
   assert.equal(pairs[0].right.rating, "general");
   assert.deepEqual((await client.request("pairs?mode=random")).pairs, []);
+});
+
+function writeVariants(dir: string, pairs: VariantPair[]) {
+  Deno.writeTextFileSync(join(dir, ARENA_VARIANTS_FILENAME), JSON.stringify({ version: 1, pairs }));
+}
+
+Deno.test("Variants HTTP splits large components by strongest neighbors, sorts, filters and pages scored cards", async () => {
+  using temp = temporaryStore();
+  const rows = Array.from({ length: 23 }, (_, i) => item(i + 1, i === 22 ? 1700 : 1500));
+  for (const row of rows.slice(19, 21)) {
+    row.gallery = "streaming";
+    row.source = "inbox";
+    row.label = 1;
+  }
+  temp.store.upsertItems(rows);
+  const md5 = (id: number) => rows[id - 1].md5;
+  writeVariants(temp.dir, [
+    ...rows.slice(1, 16).map((row): VariantPair => [md5(1), row.md5, 0.98]),
+    [md5(1), md5(17), 0.93], [md5(17), md5(18), 0.95], [md5(17), md5(19), 0.95],
+    [md5(20), md5(21), 0.99], [md5(22), md5(23), 0.96],
+  ]);
+  await using client = api(temp, { getModelScores: () => Promise.resolve(new Map([[md5(20), 0.75]])) });
+  const result = await client.request("variants");
+  assert.equal(result.view, "candidates");
+  assert.equal(result.total, 3);
+  assert.equal(result.limit, 12);
+  assert.equal(result.candidates[0].members[0].model_score, 0.75);
+  assert.match(result.candidates[0].members[0].preview_url, /kind=thumb/);
+  const wide = await client.request("variants?view=candidates&min_sim=0.93&sort=size_desc");
+  assert.deepEqual(wide.summary, { groups_count: 0, grouped_items: 0, dismissed_pairs: 0, candidate_clusters: 4 });
+  assert.deepEqual(wide.candidates.map((row: { members: ArenaItem[] }) => row.members.length), [16, 3, 2, 2]);
+  assert.deepEqual(wide.candidates[0].members.map((m: ArenaItem) => m.md5), rows.slice(0, 16).map(m => m.md5));
+  assert.equal(wide.candidates[0].min_sim, 0.98);
+  assert.equal(wide.candidates[1].max_sim, 0.95);
+  const drift = await client.request("variants?sort=drift_desc&limit=1");
+  assert.equal(drift.candidates[0].span_elo, 200);
+  assert.equal(drift.total, 3);
+  const second = await client.request("variants?sort=sim_desc&offset=1&limit=1");
+  assert.equal(second.candidates[0].members.length, 16);
+  assert.equal(second.candidates.length, 1);
+  assert.equal((await client.request("variants?min_sim=0.99")).total, 1);
+  assert.equal((await client.request("variants?source=inbox&gallery=streaming&label=1")).total, 1);
+  assert.equal((await client.request("variants?label=0")).total, 0);
+  assert.equal((await client.request("variants?q=23")).total, 1);
+  const found = await client.request("variants?q=" + md5(10).toUpperCase());
+  assert.equal(found.total, 1);
+  assert.equal(found.summary.candidate_clusters, 3);
+  assert.equal(found.candidates[0].members.length, 16);
+  for (const invalid of [
+    "view=other", "sort=elo", "min_sim=NaN", "min_sim=Infinity", "min_sim=0.929", "min_sim=1",
+    "limit=0", "limit=51", "limit=1.5", "offset=-1", "offset=0.5", "gallery=invalid",
+  ]) await assert.rejects(client.request("variants?" + invalid), { status: 400 });
+});
+
+Deno.test("Variants HTTP persists decisions, recomputes ratings and supports changing or dissolving a group", async () => {
+  using temp = temporaryStore();
+  const rows = [item(1), item(2), item(3), item(4), item(5)];
+  const [a, b, c, d, e] = rows.map(row => row.md5);
+  temp.store.upsertItems(rows);
+  writeVariants(temp.dir, [[a, b, 0.95], [a, d, 0.99], [b, c, 0.95]]);
+  await using client = api(temp, { getModelScores: () => Promise.resolve(new Map([[c, 1.25]])) });
+  await client.request("vote", { left_md5: a, right_md5: e, outcome: "left" });
+  await client.request("recompute", { mode: "bt-map" });
+  const rating = (md5: string) => temp.store.itemByMd5(md5)!.elo;
+  assert(rating(d) > ELO_CENTER);
+  const dismissed = await client.request("variants/dismiss", { md5s: [d, a] });
+  assert.equal(dismissed.dismissed_added, 1);
+  assert.equal(dismissed.state.active_matches, 1);
+  assert.equal(rating(d), ELO_CENTER);
+  assert.equal((await client.request("variants/dismiss", { md5s: [a, d] })).dismissed_added, 0);
+  assert.equal((await client.request("variants")).total, 0);
+  assert.equal((await client.request("variants?min_sim=0.93")).total, 1);
+  const { group, state } = await client.request("variants/confirm", {
+    members: [a, b, c], primary_md5: b, excluded_md5s: [d],
+  });
+  assert.equal(group.primary_md5, b);
+  assert.equal(state.spring_linked_items, 2);
+  assert(rating(c) > ELO_CENTER && Math.abs(rating(c) - rating(a)) < 5);
+  assert.equal((await client.request("variants?min_sim=0.93")).total, 0);
+  const stored = JSON.parse(Deno.readTextFileSync(join(temp.dir, ARENA_VARIANT_GROUPS_FILENAME)));
+  assert.deepEqual(stored.groups, [group]);
+  assert.deepEqual(stored.dismissed, [[a, d], [b, d], [c, d]]);
+  const group_id = group.id;
+  const changed = await client.request("variants/primary", { group_id, primary_md5: c });
+  assert.equal(changed.group.primary_md5, c);
+  assert.equal(new ArenaStore(temp.dir).readVariantGroups().groups[0].primary_md5, c);
+  const listing = await client.request("variants?view=groups&q=" + group_id);
+  assert.equal(listing.total, 1);
+  assert.equal(listing.groups[0].total_matches, 1);
+  assert.equal(listing.groups[0].members.find((row: ArenaItem) => row.md5 === c).model_score, 1.25);
+  assert.equal(listing.groups[0].primary_md5, c);
+  assert.deepEqual(listing.summary, { groups_count: 1, grouped_items: 3, dismissed_pairs: 3, candidate_clusters: 0 });
+  assert.equal((await client.request("variants?view=groups&q=" + d)).total, 0);
+  assert.equal((await client.request("variants?view=groups&q=" + a)).total, 1);
+  assert.equal((await client.request("variants/ungroup", { group_id, md5: b })).removed, true);
+  assert.equal(rating(b), ELO_CENTER);
+  assert.deepEqual(temp.store.readVariantGroups().groups[0].members, [a, c]);
+  const dissolved = await client.request("variants/ungroup", { group_id });
+  assert.equal(dissolved.removed, true);
+  assert.equal(dissolved.state.spring_linked_items, 0);
+  assert.equal(rating(c), ELO_CENTER);
+  assert.deepEqual(new ArenaStore(temp.dir).readVariantGroups().groups, []);
+  assert.equal((await client.request("variants?min_sim=0.93")).total, 1);
+  for (const [action, body] of [
+    ["confirm", { members: a }], ["confirm", { members: [a, 2] }], ["confirm", { members: [a, b], excluded_md5s: c }],
+    ["confirm", { members: [a, b], primary_md5: c }], ["dismiss", { md5s: [a, null] }], ["dismiss", { md5s: {} }],
+    ["ungroup", {}], ["primary", { primary_md5: b }],
+  ] as const) await assert.rejects(client.request("variants/" + action, body), { status: 400 });
+});
+
+Deno.test("Variants HTTP checks SFW after scoring and excludes hidden items from search, metrics and edits", async () => {
+  using temp = temporaryStore();
+  const rows = Array.from({ length: 8 }, (_, i) => item(i + 1, i < 3 ? 1500 : 1750));
+  for (const row of rows.slice(3)) row.rating = "explicit";
+  const [a, b, c, d, e, f, g, h] = rows.map(row => row.md5);
+  temp.store.upsertItems(rows);
+  writeVariants(temp.dir, [[a, b, 0.97], [a, d, 0.99], [d, e, 0.99]]);
+  let sfw = false;
+  await using client = api(temp, {
+    isSfw: () => sfw,
+    getModelScores: () => {
+      sfw = true;
+      return Promise.resolve(new Map([[d, 5]]));
+    },
+  });
+  const { group } = await client.request("variants/confirm", { members: [c, f], primary_md5: f });
+  await client.request("variants/confirm", { members: [g, h] });
+  const candidates = await client.request("variants?rating=explicit");
+  assert.deepEqual(candidates.summary, { groups_count: 1, grouped_items: 1, dismissed_pairs: 0, candidate_clusters: 1 });
+  assert.deepEqual(candidates.candidates[0].members.map((m: ArenaItem) => m.md5), [a, b]);
+  assert.equal(candidates.candidates[0].max_sim, 0.97);
+  const groups = await client.request("variants?view=groups&rating=explicit");
+  assert.equal(groups.total, 1);
+  assert.equal(groups.groups[0].primary_md5, null);
+  assert.equal(groups.groups[0].max_elo, 1500);
+  assert.deepEqual(groups.groups[0].members.map((m: ArenaItem) => m.md5), [c]);
+  for (const md5 of [d, e, f, g, h]) assert(!JSON.stringify([groups, candidates]).includes(md5));
+  assert.equal((await client.request("variants?view=groups&q=" + f)).total, 0);
+  assert.equal((await client.request("variants?q=" + d)).total, 0);
+  const group_id = group.id;
+  await assert.rejects(client.request("variants/confirm", { members: [a, d] }), { status: 403 });
+  await assert.rejects(client.request("variants/confirm", { members: [a, b], excluded_md5s: [e] }), { status: 403 });
+  await assert.rejects(client.request("variants/dismiss", { md5s: [b, e] }), { status: 403 });
+  await assert.rejects(client.request("variants/primary", { group_id, primary_md5: f }), { status: 403 });
+  await assert.rejects(client.request("variants/ungroup", { group_id, md5: f }), { status: 403 });
+  await assert.rejects(client.request("variants/ungroup", { group_id }), { status: 403 });
+  assert.equal(temp.store.readVariantGroups().groups.length, 2);
+});
+
+Deno.test("Collapsed leaderboard keeps the best rank, displays the primary and counts only visible members", async () => {
+  using temp = temporaryStore();
+  const rows = [item(1, 1800), item(2, 1700), item(3, 1400), item(4, 1600), item(5), item(6, 1550)];
+  rows[2].rating = "explicit";
+  const [a, b, c, d, e, f] = rows.map(row => row.md5);
+  temp.store.upsertItems(rows);
+  let sfw = false;
+  await using client = api(temp, { isSfw: () => sfw });
+  const first = await client.request("variants/confirm", { members: [a, c], primary_md5: c });
+  const second = await client.request("variants/confirm", { members: [d, e, f], primary_md5: e });
+  const large = await client.request("variants?view=groups&sort=size_desc&limit=1");
+  assert.equal(large.total, 2);
+  assert.equal(large.groups[0].id, second.group.id);
+  const drift = await client.request("variants?view=groups&sort=drift_desc");
+  assert.equal(drift.groups[0].id, first.group.id);
+  assert.equal(drift.groups[0].span_elo, 400);
+  const board = await client.request("leaderboard?sort=elo_desc&collapse_variants=1&limit=2");
+  assert.equal(board.total, 3);
+  assert.equal(board.items[0].rank, 1);
+  assert.equal(board.items[0].md5, c);
+  assert.equal(board.items[0].variant_count, 2);
+  assert.equal(board.items[0].variant_group_id, first.group.id);
+  assert.equal(board.items[1].md5, b);
+  const tail = await client.request("leaderboard?collapse_variants=true&offset=2");
+  assert.equal(tail.items[0].rank, 3);
+  assert.equal(tail.items[0].md5, e);
+  assert.equal(tail.items[0].variant_count, 3);
+  assert.equal((await client.request("leaderboard?collapse_variants=0")).total, 6);
+  sfw = true;
+  const safe = await client.request("leaderboard?collapse_variants=1");
+  assert.equal(safe.items[0].md5, a);
+  assert.equal(safe.items[0].variant_count, 1);
+  assert(!JSON.stringify(safe).includes(c));
+});
+
+Deno.test("Challenger summary and matchmaking agree on representatives and dismissed duplicate checks", async () => {
+  using temp = temporaryStore();
+  const rows = [clone(1), clone(2), clone(3), item(4), item(5)];
+  rows[1].phash = rows[2].phash = rows[0].phash;
+  const [a, b, c, d, e] = rows.map(row => row.md5);
+  temp.store.upsertItems(rows);
+  writeVariants(temp.dir, [[a, b, 0.99], [b, d, 0.96], [c, d, 0.99]]);
+  const scores = comparison([1, 5], [2, 4], [3, 3], [4, 2], [5, 1]);
+  await using client = api(temp, { getChallengerScores: () => Promise.resolve(scores) });
+  await client.request("variants/confirm", { members: [d, e], primary_md5: d });
+  async function check(expected: string[]) {
+    const { pairs } = await client.request("pairs?mode=challenger");
+    assert.deepEqual(pairs.map((pair: { pair_id: string }) => pair.pair_id).sort(), expected.sort());
+    assert.equal((await client.request("challenger-summary")).reversals, expected.length);
+  }
+  await check([`${a}:${d}`]);
+  await client.request("variants/dismiss", { md5s: [b, a] });
+  await client.request("variants/dismiss", { md5s: [b, d] });
+  await check([`${a}:${b}`, `${a}:${d}`, `${b}:${d}`]);
+  const normal = await client.request("pairs?mode=random&count=12");
+  assert.deepEqual(normal.pairs.map((pair: { pair_id: string }) => pair.pair_id).sort(), [
+    `${a}:${b}`, `${a}:${d}`, `${b}:${d}`,
+  ]);
 });
 
 Deno.test("Arena serves both orientations and keeps a retried vote tied to its displayed sides", async () => {
