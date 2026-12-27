@@ -27,6 +27,7 @@ class MonctlTest(unittest.TestCase):
         self.imp = self.root / '.monlearner/import-model.pt'
         self.imp.parent.mkdir()
         self.enterContext(patch.multiple(release, ROOT=self.root, DEFAULT_IMPORT_CHECKPOINT=self.imp))
+        self.enterContext(patch.object(monctl, 'DEFAULT_REMOTE_DELEGATE', False))
         self.ssh = self.enterContext(patch.object(release, 'deploy'))
         self.rating = {'encoder': 'fusion', 'head': {'x': torch.tensor([1.]), 'y': torch.tensor([-1.])}}
         self.saved = {'kind': 'streaming-import-v1', 'import_architecture': 'xy-style-import-regressor-v1',
@@ -396,3 +397,75 @@ class StreamingTest(unittest.IsolatedAsyncioTestCase):
               self.assertRaisesRegex(stream.SkipPost, 'decode error')):
             await stream.video_frame(job, 'ffmpeg')
         self.assertFalse(output.exists())
+
+
+class RemoteDelegationAndLocalHostTest(unittest.TestCase):
+    def test_is_local_host_and_deploy_dispatch(self):
+        with patch.dict('os.environ', {}, clear=False), \
+                patch.object(release.socket, 'gethostname', return_value='effundam-x.local'), \
+                patch.object(release.subprocess, 'run', return_value=SimpleNamespace(stdout='ok')) as run:
+            release.os.environ.pop('MONLEARNER_FORCE_SSH', None)
+            release.os.environ.pop('MONLEARNER_LOCAL_HOST', None)
+            self.assertTrue(release.is_local_host())
+            self.assertEqual(release.deploy('print(1)', ('status',), subprocess.DEVNULL, capture=True), 'ok')
+            self.assertEqual(run.call_args.args[0], [release.sys.executable, '-c', 'print(1)', 'status'])
+
+        with patch.dict('os.environ', {}, clear=False), \
+                patch.object(release.socket, 'gethostname', return_value='macbook.local'), \
+                patch.object(release.os, 'uname', return_value=SimpleNamespace(nodename='macbook')), \
+                patch.object(release.subprocess, 'run', return_value=SimpleNamespace(stdout='ok')) as run:
+            release.os.environ.pop('MONLEARNER_FORCE_SSH', None)
+            release.os.environ.pop('MONLEARNER_LOCAL_HOST', None)
+            self.assertFalse(release.is_local_host())
+            release.deploy('print(1)', ('status',), subprocess.DEVNULL, capture=True)
+            self.assertEqual(run.call_args.args[0][:-1], release.ssh_args())
+
+    def test_remote_delegation_defaults_and_opt_outs(self):
+        with patch.object(release, 'is_local_host', return_value=False), \
+                patch.object(monctl, 'run_on_server', return_value=0) as remote:
+            for argv in (
+                ['check'],
+                ['deploy'],
+                ['deploy-head'],
+                ['doctor'],
+                ['doctor', '--remote', '--json'],
+                ['shadow-eval', '--candidate', '.monlearner/.trained/does-not-exist.pt'],
+            ):
+                with self.subTest(argv=argv):
+                    remote.reset_mock()
+                    self.assertEqual(monctl.main(argv), 0)
+                    remote.assert_called_once_with(argv, release.REMOTE_ROOT)
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            xy = root / 'head.pt'
+            imp = root / '.monlearner/import-model.pt'
+            imp.parent.mkdir()
+            rating = {'encoder': 'fusion', 'head': {'x': torch.tensor([1.]), 'y': torch.tensor([-1.])}}
+            torch.save(rating, xy)
+            torch.save({'kind': 'streaming-import-v1', 'import_architecture': 'xy-style-import-regressor-v1',
+                        'score_mode': 'regression', 'score_model': rating}, imp)
+            with patch.multiple(release, ROOT=root, DEFAULT_IMPORT_CHECKPOINT=imp), \
+                    patch.object(release, 'is_local_host', return_value=False), \
+                    patch.object(monctl, 'run_on_server') as remote, \
+                    redirect_stdout(io.StringIO()):
+                self.assertEqual(monctl.main(['doctor', '--local', '--json']), 0)
+                remote.assert_not_called()
+                with patch.object(release, 'is_local_host', return_value=True):
+                    self.assertEqual(monctl.main(['doctor', '--json']), 0)
+                    remote.assert_not_called()
+
+    def test_run_on_server_strips_remote_root_and_sets_local_host_flag(self):
+        with patch.object(subprocess, 'run', return_value=SimpleNamespace(returncode=0)) as run:
+            code = monctl.run_on_server(
+                ['shadow-eval', '--remote', '--remote-root', '/srv/mon', '--candidate', 'c.pt'],
+                '/srv/mon',
+            )
+        self.assertEqual(code, 0)
+        cmd = run.call_args.args[0]
+        self.assertEqual(cmd[:-1], release.ssh_args())
+        self.assertIn('/srv/mon', cmd[-1])
+        self.assertIn('MONLEARNER_LOCAL_HOST', cmd[-1])
+        self.assertNotIn('--remote-root', cmd[-1])
+        self.assertNotIn('--remote', cmd[-1])
+        self.assertIn('c.pt', cmd[-1])

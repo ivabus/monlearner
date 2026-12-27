@@ -1,11 +1,18 @@
 import csv
+import io
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
+import tarfile
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
+import deploy_model as release
+import monctl
 from monctl import export_csv
 
 
@@ -44,3 +51,87 @@ class ExportTest(unittest.TestCase):
             with (out / 'import.csv').open(newline='') as f:
                 self.assertEqual(list(csv.DictReader(f)), [first, dict(first, gallery='streaming')])
             self.assertEqual((out / 'ratings.csv').read_bytes(), ratings.read_bytes())
+
+    def test_local_export_includes_arena_files_when_present(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for gallery in ('default', 'streaming'):
+                (root / gallery).mkdir()
+                db = sqlite3.connect(root / gallery / 'monbooru.db')
+                db.executescript('''
+                    CREATE TABLE images(id, md5, sha256, ingested_at, file_type, origin, source, url, is_missing);
+                    CREATE TABLE tag_categories(id,name);
+                    CREATE TABLE tags(id,category_id,name);
+                    CREATE TABLE image_tags(image_id,tag_id);
+                    CREATE TABLE image_sources(image_id,site,post_id,url);
+                ''')
+                db.close()
+            state = root / '.monlearner'
+            state.mkdir()
+            (state / 'ratings.csv').write_text('image_id,md5,x,y\n1,m1,1,2\n')
+            (state / 'arena-items.csv').write_text('md5,score\nm1,5.0\n')
+            (state / 'arena-matches.csv').write_text('left_md5,right_md5,winner\nm1,m2,left\n')
+            (state / 'arena-variant-groups.json').write_text('{"groups":[]}\n')
+            out = root / 'export'
+            export_csv(SimpleNamespace(output_dir=out, data=root, ratings=state / 'ratings.csv'))
+            self.assertEqual((out / 'arena-items.csv').read_text(), 'md5,score\nm1,5.0\n')
+            self.assertEqual((out / 'arena-matches.csv').read_text(), 'left_md5,right_md5,winner\nm1,m2,left\n')
+            self.assertEqual((out / 'arena-variant-groups.json').read_text(), '{"groups":[]}\n')
+            self.assertFalse((out / 'arena-meta.json').exists())
+
+    def test_remote_state_export_streams_ratings_and_arena_snapshot(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote_state = root / 'remote_state'
+            remote_state.mkdir()
+            (remote_state / 'ratings.csv').write_text('image_id,md5,x,y\n1,m1,4,5\n')
+            (remote_state / 'ratings.csv.lock').touch()
+            (remote_state / 'arena.lock').touch()
+            (remote_state / 'arena-items.csv').write_text('md5,score\nm1,7.5\n')
+            (remote_state / 'arena-matches.csv').write_text('left_md5,right_md5,winner\nm1,m2,left\n')
+            (remote_state / 'arena-meta.json').write_text('{"matches":1}\n')
+            (remote_state / 'ignored-secret.txt').write_text('secret')
+
+            real_run = subprocess.run
+
+            def fake_ssh(command, **kwargs):
+                self.assertEqual(command[:-1], release.ssh_args())
+                if command[-1] == 'python3 -':
+                    kwargs['stdout'].write(','.join(monctl.export_gallery.FIELDS) + '\n')
+                    return subprocess.CompletedProcess(command, 0)
+                # Execute the real STATE_EXPORT_WORKER locally against remote_state.
+                return real_run(
+                    [sys.executable, '-c', monctl.STATE_EXPORT_WORKER, str(remote_state), *monctl.ARENA_EXPORT_FILES],
+                    stdout=kwargs['stdout'],
+                    check=True,
+                )
+
+            out = root / 'export'
+            with patch.object(release, 'is_local_host', return_value=False), \
+                    patch.object(subprocess, 'run', side_effect=fake_ssh) as run:
+                export_csv(SimpleNamespace(
+                    output_dir=out, data=None, ratings=None, arena_dir=None, local=False, remote_dir=str(remote_state),
+                ))
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual((out / 'ratings.csv').read_text(), 'image_id,md5,x,y\n1,m1,4,5\n')
+            self.assertEqual((out / 'arena-items.csv').read_text(), 'md5,score\nm1,7.5\n')
+            self.assertEqual((out / 'arena-matches.csv').read_text(), 'left_md5,right_md5,winner\nm1,m2,left\n')
+            self.assertEqual((out / 'arena-meta.json').read_text(), '{"matches":1}\n')
+            self.assertFalse((out / 'ignored-secret.txt').exists())
+
+    def test_remote_state_export_rejects_unexpected_tar_member(self):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode='w') as archive:
+            payload = b'bad'
+            info = tarfile.TarInfo('../evil.csv')
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+        bad_tar = buf.getvalue()
+
+        def fake_ssh(command, **kwargs):
+            kwargs['stdout'].write(bad_tar)
+            return subprocess.CompletedProcess(command, 0)
+
+        with TemporaryDirectory() as tmp, patch.object(subprocess, 'run', side_effect=fake_ssh):
+            with self.assertRaisesRegex(ValueError, 'Неожиданный файл'):
+                monctl.extract_remote_state(Path(tmp), '~/mon/monlearner/.monlearner')

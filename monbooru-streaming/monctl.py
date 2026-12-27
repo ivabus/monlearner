@@ -10,16 +10,54 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+import tarfile
+from tempfile import TemporaryDirectory, TemporaryFile
 
 import deploy_model as release
 import export_gallery
 
 sys.path.insert(0, str(release.ROOT / 'python'))
+
+DEFAULT_REMOTE_DELEGATE = True
+ARENA_EXPORT_FILES = (
+    'arena-items.csv',
+    'arena-matches.csv',
+    'arena-meta.json',
+    'arena-variant-groups.json',
+    'arena-variants.json',
+    'arena-validation.json',
+)
+STATE_EXPORT_FILES = ('ratings.csv', *ARENA_EXPORT_FILES)
+
+STATE_EXPORT_WORKER = r"""
+from contextlib import ExitStack
+import fcntl, os, sys, tarfile
+from pathlib import Path
+
+state = Path(sys.argv[1]).expanduser()
+ratings = state / 'ratings.csv'
+if not ratings.is_file():
+    raise SystemExit(f'Не найден ratings.csv в {state}')
+files = ['ratings.csv', *(name for name in sys.argv[2:] if (state / name).is_file())]
+
+with ExitStack() as stack:
+    for lock_name in ('ratings.csv.lock', 'arena.lock'):
+        lock_path = state / lock_name
+        if lock_path.is_file():
+            lock_file = stack.enter_context(lock_path.open('rb'))
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_SH)
+    with tarfile.open(fileobj=sys.stdout.buffer, mode='w|') as archive:
+        for name in files:
+            path = state / name
+            with path.open('rb') as source:
+                info = archive.gettarinfo(fileobj=source, arcname=name)
+                archive.addfile(info, source)
+"""
 
 
 # The release installer's status mode opens a lock file, even for a shared lock.
@@ -338,17 +376,65 @@ def render(console, data):
         console.row('Внимание', issue, ok=False)
 
 
+def extract_remote_state(stage, remote_dir):
+    allowed = set(STATE_EXPORT_FILES)
+    extracted = []
+    with TemporaryFile() as archive_file:
+        subprocess.run(
+            [*release.ssh_args(), shlex.join(('python3', '-c', STATE_EXPORT_WORKER, remote_dir, *ARENA_EXPORT_FILES))],
+            stdin=subprocess.DEVNULL,
+            stdout=archive_file,
+            check=True,
+            timeout=600,
+        )
+        archive_file.seek(0)
+        with tarfile.open(fileobj=archive_file, mode='r|') as archive:
+            seen = set()
+            for member in archive:
+                if member.name not in allowed or not member.isfile() or member.name in seen:
+                    raise ValueError(f'Неожиданный файл в экспорте состояния: {member.name}')
+                source = archive.extractfile(member)
+                if source is None:
+                    raise ValueError(f'Не удалось прочитать {member.name} из экспорта состояния')
+                with source, (stage / member.name).open('wb') as target:
+                    shutil.copyfileobj(source, target)
+                seen.add(member.name)
+                extracted.append(member.name)
+    if 'ratings.csv' not in extracted:
+        raise ValueError('В экспорте состояния отсутствует ratings.csv')
+    return extracted
+
+
 def export_csv(args):
-    scorer = release.ROOT.parent / 'monscorer'
-    ratings = args.ratings or (scorer if scorer.is_dir() else release.ROOT / '.monlearner') / 'ratings.csv'
+    local_only = bool(getattr(args, 'local', False))
+    arena_arg = getattr(args, 'arena_dir', None)
+    remote_dir = getattr(args, 'remote_dir', None) or f'{release.REMOTE_ROOT}/.monlearner'
+    use_local_state = bool(local_only or args.data or args.ratings or arena_arg or release.is_local_host())
     out = args.output_dir
     out.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix='.monctl-', dir=out) as tmp:
         stage = Path(tmp)
-        shutil.copyfile(ratings, stage / 'ratings.csv')
+        copied_sources = {}
+        if use_local_state:
+            scorer = release.ROOT.parent / 'monscorer'
+            ratings = args.ratings or (scorer if scorer.is_dir() else release.ROOT / '.monlearner') / 'ratings.csv'
+            shutil.copyfile(ratings, stage / 'ratings.csv')
+            copied_sources['ratings.csv'] = ratings
+            state_files = ['ratings.csv']
+            arena_dir = arena_arg or (args.ratings.parent if args.ratings else release.ROOT / '.monlearner')
+            for name in ARENA_EXPORT_FILES:
+                candidate = arena_dir / name
+                if candidate.is_file():
+                    shutil.copyfile(candidate, stage / name)
+                    copied_sources[name] = candidate
+                    state_files.append(name)
+        else:
+            state_files = extract_remote_state(stage, remote_dir)
         with (stage / 'rows').open('w+', encoding='utf-8', newline='') as rows:
             if args.data:
                 export_gallery.write_rows(args.data, rows)
+            elif release.is_local_host():
+                export_gallery.write_rows(Path.home() / 'mon/data', rows)
             else:
                 with Path(export_gallery.__file__).open('rb') as worker:
                     subprocess.run([*release.ssh_args(), 'python3 -'],
@@ -368,51 +454,151 @@ def export_csv(args):
                         writers[0].writerow(row)
                     if row['tags']:
                         writers[1].writerow(row)
-        for name in ('default.csv', 'import.csv', 'ratings.csv'):
-            if name != 'ratings.csv' or (out / name).resolve() != ratings.resolve():
+        for name in ('default.csv', 'import.csv', *state_files):
+            source = copied_sources.get(name)
+            if source is None or (out / name).resolve() != source.resolve():
                 (stage / name).replace(out / name)
             print(out / name)
 
 
 def model_args(parser, *, binary=True):
-    parser.add_argument('--checkpoint', type=Path, default=release.ROOT / 'head.pt', help='чекпойнт X/Y')
-    parser.add_argument('--import-checkpoint', type=Path, default=release.DEFAULT_IMPORT_CHECKPOINT,
-                        help='чекпойнт модели импорта')
+    parser.add_argument('--checkpoint', type=Path, default=None, help='чекпойнт X/Y (по умолчанию head.pt)')
+    parser.add_argument('--import-checkpoint', type=Path, default=None,
+                        help='чекпойнт модели импорта (по умолчанию .monlearner/import-model.pt)')
     if binary:
         parser.add_argument('--scorer-binary', type=Path,
                             help='бинарник для версии головы, например rust-infer/dist/monlearner-v0.6-metal')
 
 
+def remote_repo_args(parser, *, add_local=True):
+    if add_local:
+        parser.add_argument('--local', action='store_true',
+                            help='работать с локальными файлами вместо удалённого сервера')
+    parser.add_argument('--remote-root', default=release.REMOTE_ROOT,
+                        help=f'каталог репозитория на сервере (по умолчанию {release.REMOTE_ROOT})')
+
+
+def should_delegate_remote(args):
+    if (
+        not DEFAULT_REMOTE_DELEGATE
+        or os.environ.get('MONLEARNER_LOCAL_MONCTL') == '1'
+        or release.is_local_host()
+        or getattr(args, 'local', False)
+    ):
+        return False
+    mode = args.mode
+    if mode in {'check', 'deploy', 'deploy-head'}:
+        if mode == 'deploy-head' and getattr(args, 'dry_run', False):
+            return False
+        return not any(
+            getattr(args, field, None) is not None
+            for field in ('checkpoint', 'import_checkpoint', 'scorer_binary')
+        )
+    if mode == 'doctor':
+        return True
+    if mode == 'shadow-eval':
+        return bool(getattr(args, 'remote', False) or not args.candidate.exists())
+    return False
+
+
+def strip_option(argv, name, *, takes_value=True):
+    cleaned = []
+    skip_next = False
+    for item in argv:
+        if skip_next:
+            skip_next = False
+            continue
+        if item == name:
+            skip_next = takes_value
+            continue
+        if takes_value and item.startswith(name + '='):
+            continue
+        cleaned.append(item)
+    return cleaned
+
+
+def run_on_server(argv, remote_root=None):
+    root = remote_root or release.REMOTE_ROOT
+    forwarded = strip_option(list(argv), '--remote-root', takes_value=True)
+    if forwarded and forwarded[0] == 'shadow-eval':
+        forwarded = strip_option(forwarded, '--remote', takes_value=False)
+    script = (
+        'import os, subprocess, sys; '
+        'root = os.path.expanduser(sys.argv[1]); '
+        'os.chdir(root); '
+        'venv = os.path.join(root, ".venv/bin/python"); '
+        'py = venv if os.path.isfile(venv) else sys.executable; '
+        'env = {**os.environ, "MONLEARNER_LOCAL_HOST": "1"}; '
+        'raise SystemExit(subprocess.call([py, "monbooru-streaming/monctl.py", *sys.argv[2:]], env=env))'
+    )
+    completed = subprocess.run(
+        [*release.ssh_args(), shlex.join(('python3', '-c', script, root, *forwarded))],
+        timeout=600,
+    )
+    return completed.returncode
+
+
 def main(argv=None):
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(description='MonLearner · управление общим Metal-скорером')
     modes = parser.add_subparsers(dest='mode', required=True)
-    export = modes.add_parser('export', help='выгрузить default.csv, import.csv и ratings.csv')
+    export = modes.add_parser('export', help='выгрузить default.csv, import.csv, ratings.csv и файлы Арены')
     export.add_argument('--output-dir', type=Path, default=Path('export'), help='каталог результата (export)')
     export.add_argument('--data', type=Path, help='читать локальные базы default/ и streaming/ вместо SSH')
-    export.add_argument('--ratings', type=Path, help='путь к исходному ratings.csv')
+    export.add_argument('--ratings', type=Path, help='путь к локальному ratings.csv')
+    export.add_argument('--arena-dir', type=Path, help='локальный каталог с arena-*.csv / arena-*.json')
+    export.add_argument('--local', action='store_true',
+                        help='читать ratings.csv и файлы Арены локально вместо сервера')
+    export.add_argument('--remote-dir', help=f'каталог .monlearner на сервере (по умолчанию {release.REMOTE_ROOT}/.monlearner)')
     status = modes.add_parser('status', help='релиз на хосте, ревизии и готовность сервисов')
-    check = modes.add_parser('check', help='сверить локальные артефакты и показать план без выкладки')
+    check = modes.add_parser('check', help='сверить чекпойнты и показать план без выкладки')
     diagnose = modes.add_parser('doctor', help='проверить активные чекпойнты и состояние сервисов без изменений')
     diagnose.add_argument('--remote', action='store_true', help='также проверить сервисы на хосте')
+    remote_repo_args(diagnose)
     shadow = modes.add_parser('shadow-eval', help='сравнить регрессоры на общей валидационной выборке')
     shadow.add_argument('--candidate', type=Path, required=True)
-    shadow.add_argument('--baseline', type=Path, default=release.DEFAULT_IMPORT_CHECKPOINT)
+    shadow.add_argument('--baseline', type=Path, default=None)
+    shadow.add_argument('--remote', action='store_true', help='выполнить сравнение на удалённом сервере')
+    remote_repo_args(shadow)
     for choice in (status, check, diagnose, shadow):
         choice.add_argument('--json', action='store_true', help='машиночитаемый отчёт')
     model_args(check)
-    check.add_argument('--local', action='store_true', help='не подключаться к хосту')
+    check.add_argument('--local', action='store_true', help='проверить локальные чекпойнты без SSH')
+    remote_repo_args(check, add_local=False)
     publish = modes.add_parser('deploy', help='проверить, выложить, перезапустить затронутые сервисы')
     model_args(publish)
+    remote_repo_args(publish)
     head = modes.add_parser('deploy-head', help='проверить и выложить только голову')
     model_args(head, binary=False)
     head.add_argument('--dry-run', action='store_true', help='экспортировать и проверить локально без SSH')
+    remote_repo_args(head)
     binary = modes.add_parser('deploy-binary', help='обновить только бинарник скорера, сохранив активную голову')
     binary.add_argument('artifact', type=Path)
     encoders = modes.add_parser('deploy-encoders', help='выложить раздельные веса энкодеров (DINOv3 + SigLIP 2) в encoders/')
     encoders.add_argument('--weights-dir', type=Path, help='локальный каталог с dinov3.safetensors и siglip2-large-384.safetensors')
     modes.add_parser('restart', help='перезапустить скорер, Monbooru и monstream без смены релиза')
     modes.add_parser('rollback', help='восстановить предыдущий релиз и проверить сервисы')
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
+    if should_delegate_remote(args):
+        try:
+            return run_on_server(raw_argv, getattr(args, 'remote_root', None))
+        except (OSError, subprocess.SubprocessError) as error:
+            detail = error.stderr if isinstance(error, subprocess.CalledProcessError) else None
+            detail = (detail.strip().splitlines()[-1] if detail and detail.strip() else str(error))
+            if getattr(args, 'json', False):
+                print(json.dumps({'host': release.HOST, 'error': detail}, ensure_ascii=False))
+            else:
+                print(f'Ошибка: {detail}', file=sys.stderr)
+            return 1
+        except KeyboardInterrupt:
+            print('\nПрервано. Если выкладка уже шла, проверьте status перед повтором.', file=sys.stderr)
+            return 130
+    if hasattr(args, 'checkpoint') and args.checkpoint is None:
+        args.checkpoint = release.ROOT / 'head.pt'
+    if hasattr(args, 'import_checkpoint') and args.import_checkpoint is None:
+        args.import_checkpoint = release.DEFAULT_IMPORT_CHECKPOINT
+    if hasattr(args, 'baseline') and args.baseline is None:
+        args.baseline = release.DEFAULT_IMPORT_CHECKPOINT
     as_json = getattr(args, 'json', False)
     console = Console(plain=as_json)
     if not as_json:

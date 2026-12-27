@@ -5,10 +5,12 @@ import hashlib
 import inspect
 import json
 import math
+import os
 from http.client import HTTPException
 from pathlib import Path
 import shlex
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -19,6 +21,7 @@ import zlib
 
 ROOT = Path(__file__).resolve().parent.parent
 HOST = "effundam-x.local"
+REMOTE_ROOT = "~/mon/monlearner"
 HTTP = build_opener(ProxyHandler({}))
 ARCHITECTURE = "0.3"
 DIST = ROOT / "rust-infer/dist"
@@ -664,6 +667,18 @@ with tempfile.TemporaryDirectory(dir=dist) as temp:
 """
 
 
+def is_local_host():
+    if os.environ.get("MONLEARNER_FORCE_SSH") == "1":
+        return False
+    if os.environ.get("MONLEARNER_LOCAL_HOST") == "1":
+        return True
+    target = HOST.removesuffix(".local").lower()
+    names = {socket.gethostname().split(".")[0].lower()}
+    if hasattr(os, "uname"):
+        names.add(os.uname().nodename.split(".")[0].lower())
+    return target in names
+
+
 def ssh_args():
     return [
         "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=10",
@@ -673,9 +688,11 @@ def ssh_args():
 
 
 def deploy(script, arguments, source, *, capture=False):
-    completed = subprocess.run([
-        *ssh_args(), shlex.join(("python3", "-c", script, *arguments)),
-    ], stdin=source, check=True, capture_output=capture, text=capture, timeout=600)
+    if is_local_host():
+        command = [sys.executable, "-c", script, *arguments]
+    else:
+        command = [*ssh_args(), shlex.join(("python3", "-c", script, *arguments))]
+    completed = subprocess.run(command, stdin=source, check=True, capture_output=capture, text=capture, timeout=600)
     return completed.stdout
 
 
