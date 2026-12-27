@@ -594,8 +594,10 @@ Deno.test("Arena smart counts active edges and provisionally updates precision w
   const original = Math.random;
   Math.random = () => 0.5;
   try {
-    const pool = [item(1), item(2), item(3), item(4), { ...item(5), rating: "explicit" as const }];
-    const history = [match(1, 5), match(5, 2), match(3, 5, "draw", true)];
+    // Separate hidden opponents keep all four visible items in distinct components.
+    const hidden = [item(5), item(6)].map((row) => ({ ...row, rating: "explicit" as const }));
+    const pool = [item(1), item(2), item(3), item(4), ...hidden];
+    const history = [match(1, 5), match(6, 2), match(3, 5, "draw", true)];
     const pairs = selectPairs(pool, history, { mode: "smart", count: 2, rating: "general" });
     assert.deepEqual(pairs.map(pair => pair.pair_id), [
       `${pool[2].md5}:${pool[3].md5}`,
@@ -626,9 +628,157 @@ Deno.test("Arena smart favors first matches, threshold proximity, uncertainty an
   }
   const baseline = counts.slice(4).reduce((sum, n) => sum + n, 0) / 12;
   assert(counts[0] > 2 * baseline);
-  assert(counts[1] > 0 && counts[1] < baseline / 2);
+  assert.equal(counts[1], 0); // Pure smart never takes a random detour to the distant outlier.
   assert(counts[2] > 2 * baseline);
   assert(counts[3] > 2 * baseline);
+});
+
+Deno.test("Arena smart reserves established anchors even when newcomers fill the shortlist", () => {
+  const fresh = Array.from({ length: 130 }, (_, i) => item(i + 1));
+  const anchors = Array.from({ length: 24 }, (_, i) => ({ ...item(i + 131, 1550 + i), matches: 3 }));
+  const history = anchors.flatMap((_, i) => [1, 2, 3].map(() => match(i + 131, 155, "draw")));
+  const pool = [...fresh, ...anchors, { ...item(155), rating: "explicit" as const }];
+  const [pair] = selectPairs(pool, history, {
+    mode: "smart", count: 1, rating: "general", rng: () => 0.5,
+    disagreementByMd5: new Map([[anchors[23].md5, 1]]),
+  });
+  assert.equal(pair.mode, "smart");
+  assert.deepEqual([pair.left.matches, pair.right.matches].sort(), [0, 3]);
+  assert([pair.left, pair.right].includes(anchors[23]));
+});
+
+Deno.test("Arena smart gives anchor and cross-rating bridges more than a tie-break", () => {
+  const fresh = item(1), other = item(2), anchor = { ...item(3, 1750), matches: 3 };
+  const select = (draw: number) => selectPairs([fresh, other, anchor], [], {
+    mode: "smart", count: 1, rng: () => draw,
+  })[0];
+  // Even without the occasional extra preference, avoid a new two-item island.
+  const first = select(0.5);
+  assert([first.left, first.right].includes(anchor));
+  other.matches = 1;
+  assert.equal(select(0.5).pair_id, `${fresh.md5}:${other.md5}`);
+  assert.equal(select(0.2).pair_id, `${fresh.md5}:${anchor.md5}`);
+
+  const sensitive = { ...item(4, 1580), rating: "sensitive" as const };
+  const [bridge] = selectPairs([fresh, other, sensitive], [], { mode: "smart", count: 1, rng: () => 0.5 });
+  assert.notEqual(bridge.left.rating, bridge.right.rating);
+});
+
+Deno.test("Arena smart joins three islands with two bridges, including after a mixed random pick", () => {
+  const pool = Array.from({ length: 6 }, (_, i) => ({ ...item(i + 1, i < 4 ? 1500 : 1620), matches: 1 }));
+  const history = [match(1, 2), match(3, 4), match(5, 6), match(2, 4, "draw", true)];
+  for (const mode of ["smart", "mixed"] as const) {
+    // After the six shortlist ties, force random to connect 1 and 3, then draw smart.
+    const draws = mode === "mixed" ? [...pool.map(() => 0.5), 0.7, 0, 0.4, 0.5, 0.2] : [];
+    const [first, second] = selectPairs(pool, history, { mode, count: 2, rng: () => draws.shift() ?? 0.5 });
+    assert.equal(first.mode, mode === "mixed" ? "random" : "smart");
+    assert.equal(first.pair_id, `${pool[0].md5}:${pool[2].md5}`);
+    assert.equal(second.mode, "smart");
+    // The unused endpoints 2 and 4 are closer in Elo, but now in the same component.
+    assert.deepEqual([second.left.elo, second.right.elo].sort(), [1500, 1620]);
+  }
+});
+
+Deno.test("Arena falls back to balanced and random when the smart shortlist contains only near duplicates", () => {
+  const pool = Array.from({ length: 128 }, (_, i) => ({ ...item(i + 1), phash: "0000000000000000" }));
+  const close = { ...item(129, 1580), phash: "ffffffffffffffff" };
+  for (const mode of ["smart", "mixed"] as const) {
+    const [pair] = selectPairs([...pool, close], [], { mode, count: 1, rng: () => 0.2 });
+    assert.equal(pair.mode, "balanced");
+    assert([pair.left, pair.right].includes(close));
+  }
+  const far = { ...item(130, 1800), phash: "ffffffffffffffff" };
+  for (const mode of ["smart", "mixed"] as const) {
+    const [pair] = selectPairs([...pool, far], [], { mode, count: 1, rng: () => 0.2 });
+    assert.equal(pair.mode, "random");
+    assert([pair.left, pair.right].includes(far));
+  }
+});
+
+Deno.test("Arena smart uses both model signals to shortlist and score pairs through HTTP", async () => {
+  using temp = temporaryStore();
+  const pool = Array.from({ length: 128 }, (_, i) => item(i + 1, 1560));
+  const uncertain = item(129, 1640), disputed = item(130, 1640);
+  temp.store.upsertItems([...pool, uncertain, disputed]);
+  let signalCalls = 0;
+  await using client = api(temp, {
+    thresholdElo: ELO_CENTER, rng: () => 0.5,
+    getArenaSignals: () => {
+      signalCalls++;
+      return Promise.resolve({
+        uncertaintyByMd5: new Map([[uncertain.md5, 4]]),
+        disagreementByMd5: new Map([[disputed.md5, 4]]),
+      });
+    },
+  });
+  await client.request("pairs?mode=random&count=1");
+  await client.request("pairs?mode=balanced&count=1");
+  await client.request("pairs?mode=explore&count=1");
+  assert.equal(signalCalls, 0);
+  const { pairs } = await client.request("pairs?mode=smart&count=1");
+  assert.equal(signalCalls, 1);
+  assert.equal(pairs[0].pair_id, `${uncertain.md5}:${disputed.md5}`);
+
+  // Inside a small shortlist, disagreement can outweigh a slightly better Elo match.
+  disputed.elo = 1650;
+  const [pair] = selectPairs([pool[0], pool[1], disputed], [], {
+    mode: "smart", count: 1, rng: () => 0.5, disagreementByMd5: new Map([[disputed.md5, 4]]),
+  });
+  assert([pair.left, pair.right].includes(disputed));
+});
+
+Deno.test("Arena default mix respects the four draw ranges, SFW, near duplicates and cooldown", async () => {
+  using temp = temporaryStore();
+  const pool = [clone(1), clone(2), item(3), item(4), item(5), item(6), item(7), item(8)];
+  temp.store.upsertItems([...pool, { ...item(9), rating: "explicit" }]);
+  let draw = 0;
+  await using client = api(temp, { isSfw: () => true, rng: () => draw });
+  await client.request("vote", { left_md5: pool[2].md5, right_md5: pool[3].md5, outcome: "draw" });
+  const cases = [[0.349, "smart"], [0.35, "balanced"], [0.65, "random"], [0.85, "explore"]] as const;
+  for (const [value, expected] of cases) {
+    draw = value;
+    const { pairs } = await client.request("pairs?count=6&rating=explicit");
+    assert.equal(pairs.length, 6);
+    for (const { mode, pair_id, left, right } of pairs) {
+      assert.equal(mode, expected);
+      assert.equal(left.rating, "general");
+      assert.equal(right.rating, "general");
+      assert.notEqual(pair_id, `${pool[0].md5}:${pool[1].md5}`);
+      assert.notEqual(pair_id, `${pool[2].md5}:${pool[3].md5}`);
+    }
+  }
+});
+
+Deno.test("Arena smart connects a cold start early and learns the threshold in 120 votes", () => {
+  function simulate(mode: "smart" | "balanced") {
+    using _random = seededRandom();
+    const pool = Array.from({ length: 60 }, (_, i) => item(i + 1));
+    const history: ArenaMatch[] = [];
+    // Permute the true ranks independently of input order, with 30 items on each side.
+    const rank = (row: ArenaItem) => Number(row.image_id) * 17 % pool.length;
+    const components = pool.map((_, i) => i);
+    let halfway = 0;
+    for (let batch = 0; batch < 20; batch++) {
+      const pairs = selectPairs(pool, history, { mode, count: 6 });
+      assert.equal(pairs.length, 6);
+      for (const { left, right } of pairs) {
+        const a = pool.indexOf(left), b = pool.indexOf(right);
+        history.push(match(a + 1, b + 1, rank(left) > rank(right) ? "left" : "right"));
+        const old = components[b];
+        for (let i = 0; i < components.length; i++) {
+          if (components[i] === old) components[i] = components[a];
+        }
+      }
+      recomputeArenaRatings(pool, history);
+      if (history.length === 60) halfway = new Set(components).size;
+    }
+    const correct = pool.filter((row) => (row.elo >= ELO_CENTER) === (rank(row) >= 30));
+    return { halfway, components: new Set(components).size, balancedAccuracy: correct.length / pool.length };
+  }
+  const smart = simulate("smart"), balanced = simulate("balanced");
+  assert(smart.halfway < balanced.halfway);
+  assert.equal(smart.components, 1);
+  assert(smart.balancedAccuracy >= 0.85, `Balanced accuracy was ${smart.balancedAccuracy}`);
 });
 
 for (const mode of ["mixed", "balanced", "random", "smart"] as const) {

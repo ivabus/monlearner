@@ -56,7 +56,12 @@ export interface ArenaDeps {
   rng?: () => number;
   isSfw?: () => boolean;
   getChallengerScores?: (signal?: AbortSignal) => Promise<ChallengerScores>;
+  getArenaSignals?: () => Promise<{
+    uncertaintyByMd5?: ReadonlyMap<string, number>;
+    disagreementByMd5?: ReadonlyMap<string, number>;
+  }>;
   uncertaintyByMd5?: ReadonlyMap<string, number>;
+  disagreementByMd5?: ReadonlyMap<string, number>;
   thresholdElo?: number;
   store: ArenaStore;
   arenaDir: string;
@@ -83,7 +88,12 @@ interface PairOptions extends ArenaFilters {
   count?: number;
   priorStd?: number;
   validationMd5s?: ReadonlySet<string>;
+  getArenaSignals?: () => Promise<{
+    uncertaintyByMd5?: ReadonlyMap<string, number>;
+    disagreementByMd5?: ReadonlyMap<string, number>;
+  }>;
   uncertaintyByMd5?: ReadonlyMap<string, number>;
+  disagreementByMd5?: ReadonlyMap<string, number>;
   thresholdElo?: number;
   exclude_md5?: Iterable<string> | string;
   exclude?: Iterable<string | readonly [string, string]> | string;
@@ -143,8 +153,19 @@ function smartBatch(
   const priorStd = opts.priorStd ?? BT_PRIOR_STD;
   validatePrior(priorStd);
   const precision = new Float64Array(items.length).fill((ELO_LOGIT_SCALE / priorStd) ** 2);
+  const parent = new Uint32Array(items.length), compSize = new Uint32Array(items.length).fill(1);
   const index = new Map<string, number>();
-  for (let i = 0; i < items.length; i++) index.set(items[i].md5, i);
+  for (let i = 0; i < items.length; i++) {
+    index.set(items[i].md5, i);
+    parent[i] = i;
+  }
+  function find(node: number) {
+    while (parent[node] !== node) {
+      parent[node] = parent[parent[node]];
+      node = parent[node];
+    }
+    return node;
+  }
   // Past opponents still contribute information even outside the current filters.
   function observe(left: string, right: string) {
     const a = index.get(left), b = index.get(right);
@@ -152,46 +173,91 @@ function smartBatch(
     const w = fisherWeight(items[a], items[b]);
     precision[a] += w;
     precision[b] += w;
+    let rootA = find(a), rootB = find(b);
+    if (rootA === rootB) return;
+    if (compSize[rootA] < compSize[rootB]) [rootA, rootB] = [rootB, rootA];
+    parent[rootB] = rootA;
+    compSize[rootA] += compSize[rootB];
   }
   for (const match of matches) {
     if (!match.undone) observe(match.left_md5, match.right_md5);
   }
 
-  const threshold = opts.thresholdElo ?? ELO_CENTER, limit = 128;
-  const shortlist: { i: number; node: number; distance: number; tie: number }[] = [];
+  const threshold = opts.thresholdElo ?? ELO_CENTER, limit = 128, anchorLimit = 24;
+  const disByMd5 = opts.disagreementByMd5;
+  const anchors: number[] = [];
+  const ranked: { i: number; distance: number; tie: number }[] = [];
   for (const i of indices) {
     const { md5, elo, matches } = pool[i], node = index.get(md5)!;
+    const gap = Math.abs(elo - threshold);
+    // Keep the closest established opponents even if newcomers fill the shortlist.
+    if (matches >= 3 && indices.length > limit) {
+      let pos = anchors.length;
+      while (pos && gap < Math.abs(pool[anchors[pos - 1]].elo - threshold)) pos--;
+      if (pos < anchorLimit) {
+        anchors.splice(pos, 0, i);
+        if (anchors.length > anchorLimit) anchors.pop();
+      }
+    }
     const std = opts.uncertaintyByMd5?.get(md5) ?? 0;
-    const boost = (matches ? 1 : 5.39) * (Number.isFinite(std) && std > 0 ? 1 + Math.min(std, 4) : 1);
-    const distance = Math.abs(elo - threshold) * Math.sqrt(precision[node]) / ELO_LOGIT_SCALE / boost;
-    if (shortlist.length === limit && distance > shortlist[limit - 1].distance) continue;
+    const dis = disByMd5?.get(md5) ?? 0;
+    const disBoost = Number.isFinite(dis) && dis > 0 ? 1 + Math.min(dis, 4) * 0.45 : 1;
+    const stdBoost = Number.isFinite(std) && std > 0 ? 1 + Math.min(std, 4) : 1;
+    const boost = (matches ? 1 : 5.39) * stdBoost * disBoost;
+    const distance = gap * Math.sqrt(precision[node]) / ELO_LOGIT_SCALE / boost;
+    if (ranked.length === limit && distance > ranked[limit - 1].distance) continue;
     // Weighted random tie-breaking also covers galleries initialized at a single Elo.
     const tie = -Math.log1p(-rng()) / boost;
-    let lo = 0, hi = shortlist.length;
+    let lo = 0, hi = ranked.length;
     while (lo < hi) {
-      const mid = (lo + hi) >>> 1, other = shortlist[mid];
+      const mid = (lo + hi) >>> 1, other = ranked[mid];
       if (distance < other.distance || (distance === other.distance && tie < other.tie)) hi = mid;
       else lo = mid + 1;
     }
     if (lo === limit) continue;
-    shortlist.splice(lo, 0, { i, node, distance, tie });
-    if (shortlist.length > limit) shortlist.pop();
+    ranked.splice(lo, 0, { i, distance, tie });
+    if (ranked.length > limit) ranked.pop();
   }
+  // Resolve the maps once per shortlisted item, outside the pair scoring loop.
+  function candidate(i: number) {
+    const md5 = pool[i].md5;
+    return { i, node: index.get(md5)!, dis: disByMd5?.get(md5) ?? 0 };
+  }
+  const shortlist = ranked.map(({ i }) => candidate(i));
+  if (anchors.length) {
+    const reserved = new Set(anchors);
+    const included = new Set(shortlist.map(({ i }) => i));
+    for (const i of anchors) {
+      if (included.has(i)) continue;
+      const pos = shortlist.findLastIndex((row) => !reserved.has(row.i));
+      shortlist[pos] = candidate(i);
+    }
+  }
+  const hasAnyAnchorInShortlist = shortlist.some(({ i }) => pool[i].matches >= 3);
 
   function choose(eligible: (a: number, b: number) => boolean) {
     const preferAnchor = rng() < 0.25;
-    let best, bestGain = -1, anchored = false;
+    let best, bestGain = -1;
     for (let i = 0; i < shortlist.length; i++) {
       const a = shortlist[i], left = pool[a.i], variance = 1 / precision[a.node];
+      const rootA = find(a.node);
       for (let j = i + 1; j < shortlist.length; j++) {
         const b = shortlist[j], right = pool[b.i];
         if (!eligible(a.i, b.i)) continue;
-        const gain = 0.5 * Math.log1p(fisherWeight(left, right) * (variance + 1 / precision[b.node]));
-        const anchor = preferAnchor && (left.matches >= 3 || right.matches >= 3);
-        if (gain > bestGain || (gain === bestGain && anchor && !anchored)) {
+        let gain = 0.5 * Math.log1p(fisherWeight(left, right) * (variance + 1 / precision[b.node]));
+        const rootB = find(b.node), differentComp = rootA !== rootB;
+        const hasAnchor = left.matches >= 3 || right.matches >= 3;
+        const bothUnplayed = left.matches === 0 && right.matches === 0;
+        if (differentComp && hasAnchor) gain *= 1.35;
+        else if (differentComp && compSize[rootA] > 1 && compSize[rootB] > 1) gain *= 1.25;
+        if (bothUnplayed && hasAnyAnchorInShortlist) gain *= 0.72;
+        if (preferAnchor && hasAnchor && (left.matches === 0 || right.matches === 0)) gain *= 1.15;
+        if ((left.rating === "general") !== (right.rating === "general")) gain *= 1.12;
+        const pairDis = a.dis + b.dis;
+        if (Number.isFinite(pairDis) && pairDis > 0) gain *= 1 + Math.min(pairDis, 4) * 0.12;
+        if (gain > bestGain) {
           best = { left, right };
           bestGain = gain;
-          anchored = anchor;
         }
       }
     }
@@ -380,7 +446,10 @@ export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: Pai
   const opponents: number[] = [];
   let byElo: number[] | undefined;
   const weight = (i: number) => 1 / Math.sqrt(1 + pool[i].matches);
-  const smart = opts.mode === "smart" ? smartBatch(items, matches, pool, indices, opts) : undefined;
+  const requestedMode = opts.mode ?? "mixed";
+  const smart = requestedMode === "smart" || requestedMode === "mixed"
+    ? smartBatch(items, matches, pool, indices, opts)
+    : undefined;
   function distinct(a: number, b: number) {
     const left = phashBits[a], right = phashBits[b];
     return left === null || right === null || bitCount(left ^ right) > PHASH_GROUP_MAX_BITS;
@@ -464,12 +533,16 @@ export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: Pai
   }
   let freshCache: number[] | undefined;
   for (let i = 0; i < count; i++) {
-    let mode = opts.mode ?? "mixed";
+    let mode = requestedMode;
     if (mode === "mixed") {
       const draw = rng();
-      mode = draw < 0.5 ? "balanced" : draw < 0.85 ? "random" : "explore";
+      mode = draw < 0.35 ? "smart" : draw < 0.65 ? "balanced" : draw < 0.85 ? "random" : "explore";
     }
     let selected;
+    if (mode === "smart") {
+      selected = smart!.choose(eligible);
+      if (!selected) mode = "balanced";
+    }
     if (mode === "explore" || mode === "inbox") {
       const fresh = freshCache ??= indices.filter((j) =>
         pool[j].source === "inbox" || (mode === "explore" && !pool[j].matches)
@@ -480,13 +553,9 @@ export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: Pai
     }
     if (mode === "balanced") {
       selected = choose(indices, mode);
-      if (!selected && opts.mode !== "balanced") mode = "random";
+      if (!selected && requestedMode !== "balanced") mode = "random";
     }
     if (mode === "random") selected = choose(indices, mode);
-    if (mode === "smart") {
-      if (rng() >= 0.15) selected = smart!.choose(eligible);
-      selected ??= choose(indices, "random");
-    }
     selected ??= rematch(mode);
     if (!selected) break;
     const { left, right } = selected;
@@ -841,6 +910,8 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
       "include_validation",
     );
     const scores = mode === "challenger" ? await challengerScores(request.signal) : undefined;
+    const needsSignals = mode === "smart" || mode === "mixed";
+    const signals = needsSignals ? await deps.getArenaSignals?.() : undefined;
     const { items, matches, validationMd5s, centerElo, priorStd } = store.readSnapshot({
       withValidation: mode === "challenger" || includeValidation === "0",
     });
@@ -850,7 +921,8 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
       validationMd5s,
       priorStd,
       thresholdElo: deps.thresholdElo ?? centerElo,
-      uncertaintyByMd5: deps.uncertaintyByMd5,
+      uncertaintyByMd5: signals?.uncertaintyByMd5 ?? (needsSignals ? deps.uncertaintyByMd5 : undefined),
+      disagreementByMd5: signals?.disagreementByMd5 ?? (needsSignals ? deps.disagreementByMd5 : undefined),
       mode,
       challengerScores: scores,
       count: integer(params.get("count"), 6),

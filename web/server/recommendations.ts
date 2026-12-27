@@ -1,4 +1,5 @@
 import { statSync } from "node:fs";
+import { stat } from "node:fs/promises";
 import { basename, dirname, extname, join } from "node:path";
 import type { ExplainNeighbor, ExplainResult } from "../client/contracts.d.ts";
 import { NORM_SIGMA_SPAN } from "./arena-storage.ts";
@@ -240,6 +241,49 @@ function reportThresholds(
   return { threshold, uncertainty };
 }
 
+interface ArenaSignals {
+  uncertaintyByMd5?: ReadonlyMap<string, number>;
+  disagreementByMd5?: ReadonlyMap<string, number>;
+}
+
+function parseArenaSignals(contents: string): ArenaSignals {
+  let rows: string[][];
+  try {
+    rows = csv(contents);
+  } catch {
+    // Cache an invalid CSV as empty until the report changes.
+    return {};
+  }
+  const header = rows.shift();
+  if (!header || new Set(header).size !== header.length) return {};
+  const hash = header.indexOf("md5"), validation = header.indexOf("meta_validation");
+  const std = header.indexOf("import_std"), mode = header.indexOf("score_mode");
+  const score = header.indexOf("import_score"), target = header.indexOf("target_score");
+  // Without a validation flag we cannot distinguish training examples from held-out rows.
+  if (hash < 0 || validation < 0) return {};
+  const uncertaintyByMd5 = new Map<string, number>(), disagreementByMd5 = new Map<string, number>();
+  const excluded = new Set<string>();
+  const numeric = (cell?: string) => cell?.trim() ? Number(cell) : NaN;
+  for (const row of rows) {
+    if (row.length !== header.length) continue;
+    const md5 = row[hash].trim().toLowerCase();
+    if (!/^[a-f0-9]{32}$/.test(md5)) continue;
+    if (!/^(?:0|false)$/i.test(row[validation].trim())) {
+      excluded.add(md5);
+      uncertaintyByMd5.delete(md5);
+      disagreementByMd5.delete(md5);
+      continue;
+    }
+    if (excluded.has(md5)) continue;
+    if (mode >= 0 && row[mode] !== "regression") continue;
+    const uncertainty = numeric(row[std]);
+    if (Number.isFinite(uncertainty) && uncertainty > 0) uncertaintyByMd5.set(md5, uncertainty);
+    const disagreement = Math.abs(numeric(row[score]) - numeric(row[target]));
+    if (Number.isFinite(disagreement) && disagreement > 0) disagreementByMd5.set(md5, disagreement);
+  }
+  return uncertaintyByMd5.size || disagreementByMd5.size ? { uncertaintyByMd5, disagreementByMd5 } : {};
+}
+
 async function readReport(path: string, sha256: string | null, model: ModelInfo | null, override: boolean, sfw: boolean) {
   const contents = await Deno.readTextFile(path);
   if (sha256 && digest(contents, "sha256") !== sha256) throw new Error("Повреждён отчёт.");
@@ -348,6 +392,7 @@ export class Recommendations {
   private previews = new WeakMap<Awaited<ReturnType<Monbooru["original"]>>, Uint8Array<ArrayBuffer>>();
   private edits: Promise<unknown> = Promise.resolve();
   private parsedReport?: { key: string; data: ReturnType<typeof readReport> };
+  private arenaReport?: { key: string; data: Promise<ArenaSignals> };
   private reportOverrides = new Map<string, Map<string, number>>();
   private labels?: { at: number; config: object; sfw: boolean; rows: Promise<Labelled[]> };
 
@@ -371,6 +416,38 @@ export class Recommendations {
       !Number.isFinite(sigma_span) || sigma_span <= 0 || !validImportScore(threshold, "regression")) return undefined;
     const elo = center + threshold * std * sigma_span / 10;
     return Number.isFinite(elo) ? elo : undefined;
+  }
+
+  async getArenaSignals(): Promise<ArenaSignals> {
+    const model = this.models.worker.cachedInfo()?.import;
+    if (model?.import_mode !== "regression") return {};
+    try {
+      const { path, sha256 } = this.resolveReport(model);
+      const info = await stat(path, { bigint: true });
+      if (!info.isFile() || !info.size) {
+        this.arenaReport = undefined;
+        return {};
+      }
+      const key = JSON.stringify([
+        path,
+        `${info.dev}:${info.ino}:${info.mtimeNs}:${info.ctimeNs}:${info.size}`,
+        sha256,
+        model.revision,
+      ]);
+      if (this.arenaReport?.key !== key) {
+        const data = Deno.readTextFile(path).then((contents) =>
+          sha256 && digest(contents, "sha256") !== sha256 ? {} : parseArenaSignals(contents)
+        );
+        this.arenaReport = { key, data };
+        void data.catch(() => {
+          if (this.arenaReport?.data === data) this.arenaReport = undefined;
+        });
+      }
+      return await this.arenaReport.data;
+    } catch {
+      this.arenaReport = undefined;
+      return {};
+    }
   }
 
   async trainingImages(query = "", refresh = false, reuseSnapshot = false, sfw = this.isSfw()) {
@@ -461,11 +538,16 @@ export class Recommendations {
     return (await this.models.worker.info().catch(() => null))?.import ?? null;
   }
 
+  private resolveReport(model: ModelInfo | null) {
+    const checksum = model?.validation_report_sha256;
+    const sha256 = !this.reportOverride && checksum && /^[a-f0-9]{64}$/.test(checksum) ? checksum : null;
+    const path = sha256 ? join(dirname(this.importCheckpoint), ".import-reports", `${sha256}.csv`) : this.reportPath;
+    return { path, sha256 };
+  }
+
   private scope(model: ModelInfo | null) {
     try {
-      const checksum = model?.validation_report_sha256;
-      const sha256 = !this.reportOverride && checksum && /^[a-f0-9]{64}$/.test(checksum) ? checksum : null;
-      const path = sha256 ? join(dirname(this.importCheckpoint), ".import-reports", `${sha256}.csv`) : this.reportPath;
+      const { path, sha256 } = this.resolveReport(model);
       const stat = statSync(path, { bigint: true });
       return {
         id: sha256

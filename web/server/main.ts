@@ -221,6 +221,7 @@ export function createApp(settings: Options) {
     get thresholdElo() {
       return recommendations.getThresholdElo();
     },
+    getArenaSignals: () => recommendations.getArenaSignals(),
     scoreBootstrap: async (items, signal) =>
       (await worker.predictArenaInit(items, settings.arenaBootstrap, { signal })).values,
     bootstrapCheckpointPath: settings.arenaBootstrap,

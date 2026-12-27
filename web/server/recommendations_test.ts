@@ -42,6 +42,91 @@ Deno.test("Arena's Elo threshold follows active import model reloads and rejects
   } finally { reviews.close(); await Deno.remove(dir, { recursive: true }); }
 });
 
+Deno.test("Arena signals use only the cached regressor and its local report", async (t) => {
+  const dir = await Deno.makeTempDir();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  try {
+    const source = () => new Monbooru(DEFAULT_SOURCE, ["default"]);
+    const worker = new Inference(dir, []);
+    const predictions = new Predictions(worker, source, source);
+    const path = join(dir, "report.csv"), checkpoint = join(dir, "import.pt");
+    const recommendations = new Recommendations(source, predictions, reviews, path, checkpoint, false);
+    const regression: ModelInfo = {
+      revision: "reg", encoder_name: "test", image_size: 384, fusion: true, backbone: "test",
+      axes: { x: "X", y: "Y" }, oof_available: false, threshold: null, uncertainty: null, import_mode: "regression",
+    };
+    const header = "md5,meta_validation,import_std,import_score,target_score\n";
+    const a = "a".repeat(32), b = "b".repeat(32), c = "c".repeat(32);
+    const report = header + `${a},0,0.5,-2,1\n`;
+    assert.deepEqual(await recommendations.getArenaSignals(), {});
+    let active = regression;
+    worker.cachedInfo = () => ({ xy: null, import: active });
+
+    await t.step("missing, empty and malformed reports supply no signals", async () => {
+      assert.deepEqual(await recommendations.getArenaSignals(), {});
+      for (const data of ["", "md5,import_std\n" + a + ",1\n", report + '"unclosed']) {
+        await Deno.writeTextFile(path, data);
+        assert.deepEqual(await recommendations.getArenaSignals(), {});
+      }
+    });
+
+    await t.step("excludes validation, blank-flag and duplicate-conflict rows", async () => {
+      const blank = "3".repeat(32), dupBefore = "4".repeat(32), dupAfter = "5".repeat(32);
+      await Deno.writeTextFile(path, header + [
+        `"${a.toUpperCase()}",0,0.5,-2,1`, `${b},false,0,2,0`, `${c},0,1.5,,-4`,
+        `${"d".repeat(32)},1,2,1,3`, `${"e".repeat(32)},true,2,1,3`, `${"f".repeat(32)},True,2,1,3`,
+        `${blank}, ,2,1,3`,
+        `${dupBefore},0,2,1,3`, `${dupBefore},1,2,1,3`,
+        `${dupAfter},1,2,1,3`, `${dupAfter},0,2,1,3`,
+        `${"1".repeat(32)},0,-1,1,1`, `${"2".repeat(32)},0,Infinity,NaN,1`, "bad,0,1,2,3", ",0,2,1,3",
+      ].join("\n"));
+      const signals = await recommendations.getArenaSignals();
+      assert.deepEqual(signals.uncertaintyByMd5, new Map([[a, 0.5], [c, 1.5]]));
+      assert.deepEqual(signals.disagreementByMd5, new Map([[a, 3], [b, 2]]));
+      assert.equal((await recommendations.getArenaSignals()).uncertaintyByMd5, signals.uncertaintyByMd5);
+      active = { ...regression, import_mode: "classification" };
+      assert.deepEqual(await recommendations.getArenaSignals(), {});
+      active = regression;
+    });
+
+    await t.step("refreshes on mtime, size, inode or revision changes and drops missing reports", async () => {
+      const write = async (data: string, seconds: number) => {
+        await Deno.writeTextFile(path, data);
+        await Deno.utime(path, seconds, seconds);
+      };
+      await write(report, 1000);
+      assert.equal((await recommendations.getArenaSignals()).uncertaintyByMd5?.get(a), 0.5);
+      await write(report.replace("0.5", "0.8"), 1001);
+      assert.equal((await recommendations.getArenaSignals()).uncertaintyByMd5?.get(a), 0.8);
+      // Equal-size atomic replacement with identical mtime still changes inode/ctime.
+      const swap = join(dir, "report.swap.csv");
+      await Deno.writeTextFile(swap, report.replace("0.5", "0.9"));
+      await Deno.utime(swap, 1001, 1001);
+      await Deno.rename(swap, path);
+      assert.equal((await recommendations.getArenaSignals()).uncertaintyByMd5?.get(a), 0.9);
+      await write(report + `${b},0,1,0,-4\n`, 1001);
+      assert.equal((await recommendations.getArenaSignals()).disagreementByMd5?.get(b), 4);
+      await Deno.remove(path);
+      assert.deepEqual(await recommendations.getArenaSignals(), {});
+    });
+
+    await t.step("uses the checkpoint report unless explicitly overridden", async () => {
+      const sha256 = digest(report, "sha256");
+      active = { ...regression, validation_report_sha256: sha256 };
+      await Deno.writeTextFile(path, report.replace(a, b));
+      assert.deepEqual(await recommendations.getArenaSignals(), {});
+      await Deno.mkdir(join(dir, ".import-reports"));
+      const pinned = join(dir, ".import-reports", `${sha256}.csv`);
+      await Deno.writeTextFile(pinned, report);
+      assert.equal((await recommendations.getArenaSignals()).disagreementByMd5?.get(a), 3);
+      const override = new Recommendations(source, predictions, reviews, path, checkpoint, true);
+      assert.equal((await override.getArenaSignals()).disagreementByMd5?.get(b), 3);
+      await Deno.writeTextFile(pinned, report + `${b},0,1,0,-4\n`);
+      assert.deepEqual(await recommendations.getArenaSignals(), {});
+    });
+  } finally { reviews.close(); await Deno.remove(dir, { recursive: true }); }
+});
+
 Deno.test("review feed keeps tagged examples separate and paginates both tagged galleries independently", async () => {
   const dir = await Deno.makeTempDir();
   const reviews = new ImportReviews(join(dir, "reviews.sqlite"));

@@ -38,8 +38,8 @@ function ArenaControls() {
       </div>
       <div className="actions arena-modes" data-battle-controls="">
         <SelectField aria-label="Подбор пары" data-match-mode="">
-          <option value="mixed">Смешанный</option>
-          <option value="smart">Умный (граница и неуверенность)</option>
+          <option value="mixed">Смешанный (умные, равные и случайные пары)</option>
+          <option value="smart">Умный (мосты, порог и сомнения модели)</option>
           <option value="balanced">Близкий Elo</option>
           <option value="random">Случайный</option>
           <option value="challenger">Турнир моделей (Active vs .trained/)</option>
@@ -162,6 +162,7 @@ export default function Page() {
         <p className="arena-summary" data-arena-summary="" aria-live="polite">
           <span data-counts="">Загружаю статистику…</span>
           <span className="arena-badge" data-mode-badge="" hidden></span>
+          <span className="arena-badge" data-smart-pair="" hidden>Умная пара</span>
           <span className="arena-badge arena-daily" data-daily="" hidden></span>
         </p>
       }>

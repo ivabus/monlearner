@@ -449,12 +449,17 @@ function renderScores() {
   }
 }
 
+function renderPairBadge() {
+  find("[data-smart-pair]").hidden = stage.hidden || current?.mode !== "smart";
+}
+
 function display(pair?: Prepared) {
   if (zoomed) setZoom(false);
   if (current) {
     for (const side of sides) current.images[side].onUpdate = undefined;
   }
   current = pair;
+  renderPairBadge();
   find("[data-pair]").hidden = !pair;
   find("[data-pair-placeholder]").hidden = !!pair;
   find("[data-pair-status]").textContent = "Подбираю пару…";
@@ -825,6 +830,7 @@ for (const tab of tabs) {
     }
     stage.hidden = find("[data-battle-controls]").hidden = tab.dataset.arenaTab === "leaderboard";
     board.hidden = !stage.hidden;
+    renderPairBadge();
     if (board.hidden) {
       boardRequest?.abort();
       void fillQueue();
