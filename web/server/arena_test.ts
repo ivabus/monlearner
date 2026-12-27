@@ -2082,27 +2082,33 @@ Deno.test("global SFW overrides Arena filters, restricts inbox and checks stored
   }
 });
 
-Deno.test("Arena Monbooru query filters pairs and leaderboard and auto-ingests external default images", async () => {
+Deno.test("Arena Monbooru query filters pairs, promotes external default items on vote and tags meta:train_import", async () => {
   using temp = temporaryStore();
   temp.store.upsertItems([item(1), item(2), item(3)]);
   const source = new Monbooru({ ...DEFAULT_SOURCE, token: "test" }, ["default", "streaming"]);
   let scans = 0;
+  const rowsById = new Map([
+    ["1", { id: "1", gallery: "default", md5: item(1).md5, sha256: item(1).sha256, tags: [{ category: "rating", name: "general" }, { category: "meta", name: "import" }] }],
+    ["10", { id: "10", gallery: "default", md5: item(10).md5, sha256: item(10).sha256, tags: [{ category: "rating", name: "general" }] }],
+    ["11", { id: "11", gallery: "default", md5: item(11).md5, sha256: item(11).sha256, tags: [{ category: "rating", name: "explicit" }, { category: "meta", name: "import" }] }],
+    ["12", { id: "12", gallery: "default", md5: item(12).md5, sha256: item(12).sha256, tags: [{ category: "rating", name: "general" }, { category: "meta", name: "validation" }] }],
+  ]);
+  const tagPosts: { path: string; gallery: string; tags: string[] }[] = [];
   source.scan = async function* (gallery, query) {
     scans++;
     if (query.includes("artist:empty")) return;
     if (gallery === "default") {
-      // Existing item 1, plus three external default images (no meta:streaming): untagged, meta:import, meta:validation.
-      yield { id: "1", gallery, md5: item(1).md5, sha256: item(1).sha256, tags: [{ category: "rating", name: "general" }] };
-      yield { id: "10", gallery, md5: item(10).md5, sha256: item(10).sha256, tags: [{ category: "rating", name: "general" }] };
-      yield {
-        id: "11", gallery, md5: item(11).md5, sha256: item(11).sha256,
-        tags: [{ category: "rating", name: "explicit" }, { category: "meta", name: "import" }],
-      };
-      yield {
-        id: "12", gallery, md5: item(12).md5, sha256: item(12).sha256,
-        tags: [{ category: "rating", name: "general" }, { category: "meta", name: "validation" }],
-      };
+      for (const row of rowsById.values()) yield row;
     }
+  };
+  source.open = (path, gallery, _params, options) => {
+    if (options?.method === "POST" && path.endsWith("/tags")) {
+      const body = JSON.parse(String(options.body));
+      tagPosts.push({ path, gallery, tags: body.tags });
+      return Promise.resolve(Response.json({ tags: body.tags.map((t: string) => ({ category: "meta", name: t.split(":")[1] })) }));
+    }
+    const id = path.split("/")[1];
+    return Promise.resolve(Response.json(rowsById.get(id) ?? {}));
   };
   let sfw = false;
   await using client = api(temp, {
@@ -2119,21 +2125,38 @@ Deno.test("Arena Monbooru query filters pairs and leaderboard and auto-ingests e
   assert.equal(before.pairs.length, 0);
   assert.equal(temp.store.readItems().length, 3);
   const scansAfterFirst = scans;
-  // Second identical query reuses the short TTL cache.
   assert.equal((await client.request("pairs?query=artist:foo")).pairs.length, 0);
   assert.equal(scans, scansAfterFirst);
 
-  // Enabling ingest_default pulls external default images #10 (label=null) and #11 (label=1), skips #12 (meta:validation).
+  // Enabling ingest_default yields pairs with external #10 and #11 (skipping #12 validation), WITHOUT bloating arena-items yet.
   const pulled = await client.request("pairs?query=artist:foo&ingest_default=1&count=2");
-  assert.equal(pulled.ingested, 2);
   assert.equal(pulled.pairs.length, 2);
+  assert.equal(temp.store.readItems().length, 3);
+  assert.equal(tagPosts.length, 0);
+
+  // Voting on a pair with external untagged #10 and labelled #11 promotes BOTH into the Arena pool
+  // and adds meta:train_import ONLY to untagged #10 (not already-labelled #11).
+  const voted = await client.request("vote", {
+    left_md5: item(10).md5,
+    right_md5: item(11).md5,
+    outcome: "left",
+    mode: "mixed",
+  });
+  assert.equal(voted.pool_added, 2);
+  assert.equal(voted.state.items_count, 5);
+  assert.deepEqual(voted.train_import_tagged, [item(10).md5]);
+  assert.deepEqual(tagPosts, [{ path: "images/10/tags", gallery: "default", tags: ["meta:train_import"] }]);
   const stored = new Map(temp.store.readItems().map((row) => [row.image_id, row]));
   assert.equal(stored.get("10")?.source, "manual");
   assert.equal(stored.get("10")?.label, null);
   assert.equal(stored.get("11")?.label, 1);
   assert.equal(stored.has("12"), false);
 
-  // Leaderboard respects monbooru_query alongside local q filter.
+  // A second vote involving #10 does NOT re-POST meta:train_import.
+  await client.request("vote", { left_md5: item(10).md5, right_md5: item(1).md5, outcome: "right", mode: "mixed" });
+  assert.equal(tagPosts.length, 1);
+
+  // Leaderboard shows only items actually in the Arena pool matching monbooru_query (plus local q filter).
   const board = await client.request("leaderboard?monbooru_query=artist:foo");
   assert.deepEqual(board.items.map((row: ArenaItem) => row.image_id).sort(), ["1", "10", "11"]);
   const narrowed = await client.request("leaderboard?monbooru_query=artist:foo&q=11");

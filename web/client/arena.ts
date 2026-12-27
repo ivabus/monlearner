@@ -81,6 +81,9 @@ interface VoteResult {
   left: Change;
   right: Change;
   state: Stats & { sfw: boolean };
+  pool_added?: number;
+  train_import_tagged?: string[];
+  train_import_warning?: string;
 }
 type RankedItem = Item & { rank: number };
 interface Leaderboard {
@@ -524,12 +527,8 @@ async function fillQueue() {
   if (failedMd5s.size) params.set("exclude_md5", [...failedMd5s].join(","));
   try {
     const response = await request(`${endpoint}/pairs?${params}`, { signal: controller.signal });
-    const { pairs, ingested = 0 }: { pairs: Pair[]; ingested?: number } = await response.json();
+    const { pairs }: { pairs: Pair[] } = await response.json();
     if (controller.signal.aborted) return;
-    if (ingested > 0) {
-      message(`Подтянуто из default · ${numbers.format(ingested)}`);
-      void loadState();
-    }
     for (const pair of pairs) {
       if (queue.length >= MAX_QUEUE_SIZE) break;
       queue.push(prepare(pair));
@@ -691,6 +690,14 @@ function vote(outcome: Outcome, retry = false) {
       message("Этот бой уже отменён.", true);
       return;
     }
+    if (data.train_import_warning) {
+      message(data.train_import_warning, true);
+    } else if (data.pool_added || data.train_import_tagged?.length) {
+      const notes: string[] = [];
+      if (data.pool_added) notes.push(`в пул Арены +${numbers.format(data.pool_added)}`);
+      if (data.train_import_tagged?.length) notes.push(`meta:train_import · +${numbers.format(data.train_import_tagged.length)}`);
+      message(notes.join(" · "));
+    }
     lastVote = pair;
     lastMatchId = data.match?.match_id ?? payload.match_id;
     const deltas = (key: "delta_elo" | "delta_score", digits: number) =>
@@ -816,12 +823,8 @@ async function loadBoard(start = 0) {
   button("retry-board").hidden = true;
   try {
     const response = await request(`${endpoint}/leaderboard?${params}`, { signal: controller.signal });
-    const { items, total, ingested = 0 }: Leaderboard & { ingested?: number } = await response.json();
+    const { items, total }: Leaderboard = await response.json();
     if (controller.signal.aborted) return;
-    if (ingested > 0) {
-      message(`Подтянуто из default · ${numbers.format(ingested)}`);
-      void loadState();
-    }
     entries.replaceChildren(...items.map(entry));
     output.textContent = total ? `Изображений · ${numbers.format(total)}` : "Ничего не найдено.";
     find("[data-pagination]").hidden = total <= pageSize;

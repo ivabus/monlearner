@@ -1045,6 +1045,12 @@ export class ArenaStore {
     return this.byMd5.get(md5.toLowerCase())?.rating;
   }
 
+  itemByMd5(md5: string): ArenaItem | undefined {
+    using _lock = this.lock();
+    const row = this.byMd5.get(md5.toLowerCase());
+    return row ? { ...row } : undefined;
+  }
+
   readItems() {
     using _lock = this.lock();
     return this.itemsCache.map((item) => ({ ...item }));

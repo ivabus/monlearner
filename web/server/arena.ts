@@ -783,6 +783,34 @@ async function initialRatings(deps: ArenaDeps, items: Metadata[], signal: AbortS
   }));
 }
 
+async function tagTrainImport(
+  deps: ArenaDeps,
+  item: ArenaItem,
+  sfwEnabled: boolean,
+  signal: AbortSignal,
+): Promise<"tagged" | "skipped"> {
+  const source = deps.getMonbooru();
+  if (!source.config.token) return "skipped";
+  const meta = await source.open(`images/${item.image_id}`, item.gallery, {}, { signal });
+  const row: ImageRow = await meta.json();
+  if (
+    row.is_missing || !row.md5 || checksum(row.md5) !== item.md5 ||
+    (sfwEnabled && !isGeneralRating(row)) ||
+    hasMetaTag(row, "train_import") || hasMetaTag(row, "import") ||
+    hasMetaTag(row, "no_import") || hasMetaTag(row, "validation")
+  ) {
+    return "skipped";
+  }
+  const res = await source.open(`images/${item.image_id}/tags`, item.gallery, {}, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ tags: ["meta:train_import"], via: "monlearner" }),
+    signal,
+  });
+  await res.body?.cancel();
+  return "tagged";
+}
+
 interface JobState {
   status: "idle" | "running" | "failed" | "succeeded";
   message: string;
@@ -924,7 +952,9 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
   const sfw = () => deps.isSfw?.() ?? routerSfw.get(router)?.enabled() ?? false;
   const sfwVersion = () => routerSfw.get(router)?.version();
   const job = new BootstrapJob(() => store.flush());
-  const queryCache = new Map<string, { at: number; md5s: ReadonlySet<string>; ingestedDefault: boolean }>();
+  const queryCache = new Map<string, { at: number; md5s: ReadonlySet<string>; scannedDefault: boolean }>();
+  const pendingDefaultItems = new Map<string, ArenaItem>();
+  const taggedTrainImport = new Set<string>();
 
   async function resolveQueryFilter(
     rawQuery: string,
@@ -932,23 +962,34 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
     ingestDefault: boolean,
     signal: AbortSignal,
     ingestLimit = 50,
-  ): Promise<{ allowedMd5s?: ReadonlySet<string>; ingested: number }> {
+  ): Promise<{ allowedMd5s?: ReadonlySet<string>; extraItems: ArenaItem[] }> {
     const trimmed = boundedText(rawQuery, 1024, "Запрос monbooru").trim();
-    if (!trimmed) return { allowedMd5s: undefined, ingested: 0 };
+    if (!trimmed) return { allowedMd5s: undefined, extraItems: [] };
     const source = deps.getMonbooru();
     if (!source.config.token) throw new HttpError(409, "Подключите Monbooru для фильтрации по запросу.");
     const enabled = sfw(), version = sfwVersion();
     const galleries = gallery && gallery !== "all" ? [gallery] : [...GALLERIES];
-    const shouldIngest = ingestDefault && galleries.includes("default");
+    const shouldScanDefault = ingestDefault && galleries.includes("default");
     const cacheKey = JSON.stringify([
       source.config.url, source.config.token, version ?? "", enabled, galleries.join(","), trimmed,
     ]);
     const cached = queryCache.get(cacheKey);
-    if (cached && Date.now() - cached.at <= 30_000 && (!shouldIngest || cached.ingestedDefault)) {
-      return { allowedMd5s: cached.md5s, ingested: 0 };
+    const collectPending = (md5s: ReadonlySet<string>) => {
+      if (!shouldScanDefault) return [];
+      const extra: ArenaItem[] = [];
+      for (const md5 of md5s) {
+        const candidate = pendingDefaultItems.get(md5);
+        if (!candidate || store.itemByMd5(md5)) continue;
+        if (enabled && candidate.rating !== "general") continue;
+        extra.push(candidate);
+      }
+      return extra;
+    };
+    if (cached && Date.now() - cached.at <= 30_000 && (!shouldScanDefault || cached.scannedDefault)) {
+      return { allowedMd5s: cached.md5s, extraItems: collectPending(cached.md5s) };
     }
-    const snapshot = shouldIngest ? store.readSnapshot({ withValidation: true }) : undefined;
-    const seen = shouldIngest ? new Set(snapshot!.items.map((item) => item.md5)) : undefined;
+    const snapshot = shouldScanDefault ? store.readSnapshot({ withValidation: true }) : undefined;
+    const seen = shouldScanDefault ? new Set(snapshot!.items.map((item) => item.md5)) : undefined;
     const validationMd5s = snapshot?.validationMd5s;
     const allowedMd5s = new Set<string>();
     const incoming: Metadata[] = [];
@@ -967,27 +1008,40 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
         }
         allowedMd5s.add(md5);
         if (
-          shouldIngest && target === "default" && incoming.length < ingestLimit &&
-          !seen!.has(md5) && !validationMd5s?.has(md5) && !hasMetaTag(row, "validation")
+          shouldScanDefault && target === "default" && incoming.length < ingestLimit &&
+          !seen!.has(md5) && !pendingDefaultItems.has(md5) &&
+          !validationMd5s?.has(md5) && !hasMetaTag(row, "validation")
         ) {
           try {
             incoming.push(metadata({ ...row, gallery: "default", source: "manual", label: tagLabel(row) }));
             seen!.add(md5);
-          } catch { /* Skip malformed candidate metadata during query auto-ingest. */ }
+          } catch { /* Skip malformed candidate metadata during query lookup. */ }
         }
       }
     }
-    let ingested = 0;
     if (incoming.length) {
       const scored = await initialRatings(deps, incoming, signal);
       if (sfw() !== enabled || sfwVersion() !== version) {
         throw new HttpError(403, "Режим SFW изменился во время запроса — повторите запрос");
       }
-      ingested = store.upsertItems(scored, undefined, { insertOnly: true }).added;
+      const now = new Date().toISOString();
+      for (const row of scored) {
+        if (pendingDefaultItems.size >= 500) pendingDefaultItems.delete(pendingDefaultItems.keys().next().value!);
+        pendingDefaultItems.set(row.md5, {
+          ...row,
+          elo: row.init_elo,
+          score: 0,
+          matches: 0,
+          wins: 0,
+          losses: 0,
+          draws: 0,
+          updated_at: now,
+        });
+      }
     }
     if (queryCache.size >= 8) queryCache.delete(queryCache.keys().next().value!);
-    queryCache.set(cacheKey, { at: Date.now(), md5s: allowedMd5s, ingestedDefault: shouldIngest });
-    return { allowedMd5s, ingested };
+    queryCache.set(cacheKey, { at: Date.now(), md5s: allowedMd5s, scannedDefault: shouldScanDefault });
+    return { allowedMd5s, extraItems: collectPending(allowedMd5s) };
   }
 
   async function challengerScores(signal: AbortSignal): Promise<ChallengerScores> {
@@ -1022,7 +1076,7 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
     ) === "1";
     const filter = filters(params, sfw());
     const rawQuery = params.get("query") ?? params.get("monbooru_query") ?? "";
-    const { allowedMd5s, ingested } = await resolveQueryFilter(
+    const { allowedMd5s, extraItems } = await resolveQueryFilter(
       rawQuery, filter.gallery, ingestDefault, request.signal,
     );
     const scores = mode === "challenger" ? await challengerScores(request.signal) : undefined;
@@ -1031,7 +1085,8 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
     const { items, matches, validationMd5s, centerElo, priorStd } = store.readSnapshot({
       withValidation: mode === "challenger" || includeValidation === "0",
     });
-    const pairs = selectPairs(items, matches, {
+    const pool = extraItems.length ? [...items, ...extraItems] : items;
+    const pairs = selectPairs(pool, matches, {
       ...filter,
       allowedMd5s,
       rng: deps.rng,
@@ -1053,7 +1108,6 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
         left: card(pair.left, source),
         right: card(pair.right, source),
       })),
-      ...(ingested ? { ingested } : {}),
     });
   });
   router.get(
@@ -1064,16 +1118,56 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
     const body = await readJson(request);
     const options = ratingOptions(body, true);
     const mode = choice(body.mode ?? "mixed", MATCH_MODES, "mode");
+    const leftMd5 = checksum(body.left_md5);
+    const rightMd5 = checksum(body.right_md5);
+    const sfwEnabled = sfw();
+    const toInsert: ArenaItem[] = [];
+    for (const md5 of [leftMd5, rightMd5]) {
+      const pending = pendingDefaultItems.get(md5);
+      if (!pending || store.itemByMd5(md5)) continue;
+      if (sfwEnabled && pending.rating !== "general") {
+        throw new HttpError(403, "Изображение скрыто глобальным режимом SFW.");
+      }
+      toInsert.push(pending);
+    }
+    let poolAdded = 0;
+    if (toInsert.length) {
+      poolAdded = store.upsertItems(toInsert, options.ratingMode, {
+        insertOnly: true,
+        priorStd: options.priorStd,
+        groupPriorStd: options.groupPriorStd,
+      }).added;
+      for (const row of toInsert) pendingDefaultItems.delete(row.md5);
+    }
     const result = store.recordVote({
       matchId: optionalId(body.match_id),
-      leftMd5: checksum(body.left_md5),
-      rightMd5: checksum(body.right_md5),
-      sfw: sfw(),
+      leftMd5,
+      rightMd5,
+      sfw: sfwEnabled,
       outcome: choice(body.outcome, OUTCOMES, "outcome"),
       mode,
       ...options,
     });
-    return json(result);
+    const trainImportTagged: string[] = [];
+    let trainImportWarning: string | undefined;
+    for (const md5 of [leftMd5, rightMd5]) {
+      if (taggedTrainImport.has(md5)) continue;
+      const item = store.itemByMd5(md5);
+      if (!item || item.label !== null) continue;
+      try {
+        const outcome = await tagTrainImport(deps, item, sfw(), request.signal);
+        taggedTrainImport.add(md5);
+        if (outcome === "tagged") trainImportTagged.push(md5);
+      } catch {
+        trainImportWarning = "Голос сохранён, но не удалось добавить meta:train_import в Monbooru.";
+      }
+    }
+    return json({
+      ...result,
+      ...(poolAdded ? { pool_added: poolAdded } : {}),
+      ...(trainImportTagged.length ? { train_import_tagged: trainImportTagged } : {}),
+      ...(trainImportWarning ? { train_import_warning: trainImportWarning } : {}),
+    });
   });
   router.post("/api/arena/undo", async ({ request }) => {
     const body = await readJson(request);
@@ -1089,13 +1183,8 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
     const sort = params.get("sort") ?? "elo";
     const suffix = /_(asc|desc)$/.exec(sort);
     const filter = filters(params, sfw());
-    const ingestDefault = choice(
-      params.get("ingest_default") ?? "0",
-      ["0", "1"],
-      "ingest_default",
-    ) === "1";
-    const { allowedMd5s, ingested } = await resolveQueryFilter(
-      params.get("monbooru_query") ?? "", filter.gallery, ingestDefault, request.signal,
+    const { allowedMd5s } = await resolveQueryFilter(
+      params.get("monbooru_query") ?? "", filter.gallery, false, request.signal,
     );
     const board = store.leaderboard({
       ...filter,
@@ -1111,7 +1200,6 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
     return json({
       ...board,
       items: board.items.map((item, i) => ({ ...card(item, source), rank: board.offset + i + 1 })),
-      ...(ingested ? { ingested } : {}),
     });
   });
   router.post("/api/arena/ingest", async ({ request }) => {
