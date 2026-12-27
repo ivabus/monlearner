@@ -147,7 +147,8 @@ let current: Prepared | undefined;
 const pendingVotes = new Map<string, PendingVote>();
 const pendingVote = () => current && pendingVotes.get(current.pair_id);
 let savingVote: Outcome | undefined;
-let lastVote: Prepared | undefined;
+const MAX_UNDO_HISTORY = 5;
+const undoHistory: Array<{ matchId: string; pair: Prepared }> = [];
 let lastMatchId: string | undefined;
 let savedRatingFilter: string | null = null;
 let sfwRevision = 0;
@@ -237,7 +238,7 @@ function syncSfwFilter(sfw: boolean) {
     filters.rating.value = "general";
     filters.rating.disabled = true;
     filters.rating.title = "Зафиксировано глобальным режимом SFW";
-    lastVote = undefined;
+    undoHistory.length = 0;
     result.hidden = true;
     entries.replaceChildren();
   } else {
@@ -593,7 +594,7 @@ async function loadState() {
     const data = await json<ArenaState>(`${endpoint}/state`);
     if (data.sfw && revision === sfwRevision) syncSfwFilter(true);
     ratingMode.value = data.rating_mode;
-    lastVote = undefined;
+    undoHistory.length = 0;
     result.hidden = true;
     renderStats(data);
     renderJob(data.bootstrap_job);
@@ -618,7 +619,7 @@ document.addEventListener("visibilitychange", async () => {
   // A vote or another refresh may have completed while the tab was resuming.
   if (!data || busy || stats !== previous || revision !== sfwRevision) return;
   if (lastMatchId !== data.last_match?.match_id) {
-    lastVote = undefined;
+    undoHistory.length = 0;
     result.hidden = true;
   }
   if (ratingMode.value === previous.rating_mode) ratingMode.value = data.rating_mode;
@@ -698,8 +699,10 @@ function vote(outcome: Outcome, retry = false) {
       if (data.train_import_tagged?.length) notes.push(`meta:train_import · +${numbers.format(data.train_import_tagged.length)}`);
       message(notes.join(" · "));
     }
-    lastVote = pair;
-    lastMatchId = data.match?.match_id ?? payload.match_id;
+    const confirmedMatchId = data.match?.match_id ?? payload.match_id;
+    lastMatchId = confirmedMatchId;
+    undoHistory.push({ matchId: confirmedMatchId, pair });
+    if (undoHistory.length > MAX_UNDO_HISTORY) undoHistory.shift();
     const deltas = (key: "delta_elo" | "delta_score", digits: number) =>
       sides.map(side => signed(data[side][key], digits).replace("-", "−")).join(" / ");
     find("[data-result-text]").textContent = outcomeText[data.match?.outcome ?? outcome];
@@ -716,24 +719,35 @@ function vote(outcome: Outcome, retry = false) {
 
 function undoVote() {
   if (undo.disabled || !lastMatchId) return;
+  const targetMatchId = lastMatchId;
   void perform(async () => {
     let data: VoteResult;
     try {
       data = await json<VoteResult>(`${endpoint}/undo`, {
-        rating_mode: ratingMode.value, expected_match_id: lastMatchId,
+        rating_mode: ratingMode.value, expected_match_id: targetMatchId,
       });
     } catch (error) {
       if (error instanceof HttpError && error.status === 409) await loadState();
       throw error;
     }
+    const revision = sfwRevision;
     renderStats(data.state);
-    if (data.sfw || data.state.sfw) syncSfwFilter(true);
-    const pair = lastVote;
-    lastVote = undefined;
+    enforceArenaSfw(data.sfw || data.state.sfw);
+    let historyIndex = -1;
+    for (let i = undoHistory.length - 1; i >= 0; i--) {
+      if (undoHistory[i].matchId === targetMatchId) {
+        historyIndex = i;
+        break;
+      }
+    }
+    const pair = historyIndex >= 0 ? undoHistory.splice(historyIndex, 1)[0].pair : undefined;
     result.hidden = true;
-    if (!isSfw() && savedRatingFilter === null && pair &&
-        pair.left.rating === "general" && pair.right.rating === "general" &&
-        pair.left.md5 === data.left.md5 && pair.right.md5 === data.right.md5) {
+    const sfwAllowed = !isSfw() || (!!pair && pair.left.rating === "general" && pair.right.rating === "general");
+    const samePair = !!pair && (
+      (pair.left.md5 === data.left.md5 && pair.right.md5 === data.right.md5) ||
+      (pair.left.md5 === data.right.md5 && pair.right.md5 === data.left.md5)
+    );
+    if (revision === sfwRevision && pair && sfwAllowed && samePair) {
       updateRatings(pair, data);
       resetPairs(pair);
     } else {
@@ -873,7 +887,7 @@ let filterQueryTimer: number | undefined;
 function applyQueryFilter() {
   clearTimeout(filterQueryTimer);
   failedMd5s.clear();
-  lastVote = undefined;
+  undoHistory.length = 0;
   resetPairs();
   if (!board.hidden) void loadBoard(0);
 }
@@ -896,7 +910,7 @@ ingestDefault.addEventListener("change", () => {
   if (filterQuery.value.trim()) applyQueryFilter();
 });
 matchMode.addEventListener("change", () => {
-  lastVote = undefined;
+  undoHistory.length = 0;
   result.hidden = true;
   retryPairs();
 });
