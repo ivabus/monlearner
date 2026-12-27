@@ -44,7 +44,8 @@ function metricTable(headers: string[]) {
   return { table, add };
 }
 
-function renderMetrics(summary: HTMLDetailsElement, metrics: TrainingInfo["metrics"]) {
+function renderMetrics(summary: HTMLDetailsElement, metrics: TrainingInfo["metrics"], architecture?: string | null) {
+  const isDirect = Boolean(architecture && /\bBCE\b/i.test(architecture));
   const output = summary.querySelector<HTMLElement>("[data-metrics]")!;
   output.replaceChildren();
   summary.hidden = true;
@@ -56,15 +57,31 @@ function renderMetrics(summary: HTMLDetailsElement, metrics: TrainingInfo["metri
   if (!splits.length) return;
 
   const main = metricTable(["Метрика", ...splits.map(split => split.label)]);
-  const rows: [string, string, Intl.NumberFormat?][] = [
-    ["Изображения", "images"], ["MAE X", "mae_x"], ["MAE Y", "mae_y"],
+  const rows: [string, string, Intl.NumberFormat?][] = [["Изображения", "images"]];
+  if (!isDirect) rows.push(
+    ["MAE X", "mae_x"], ["MAE Y", "mae_y"],
     ["MAE", "mae"], ["RMSE", "rmse"], ["MedAE", "median_ae"],
     ["P90", "p90_ae"], ["R²", "r2"], ["Spearman", "spearman"], ["Bias", "bias", correlation],
+  );
+  rows.push(
     ["ROC-AUC", "roc_auc"], ["AP", "average_precision"], ["BalAcc", "balanced_accuracy"],
-    ["F1", "f1"], ["Precision", "precision"], ["Recall", "recall"], ["P@50", "precision_at_k"],
-    ["В зоне сомнения", "uncertain_share", percent], ["Auto-Precision вне зоны сомнения", "auto_precision"],
-    ["Точность парных сравнений", "pairwise_accuracy", percent], ["MAE сыгравших", "compared_mae"],
-  ];
+    ["F1", "f1"], ["Precision", "precision"], ["Recall", "recall"],
+  );
+  if (isDirect) rows.push(
+    ["Специфичность", "specificity"], ["Точность парных сравнений", "pairwise_accuracy", percent],
+  );
+  rows.push(["P@50", "precision_at_k"], ["В зоне сомнения", "uncertain_share", percent]);
+  if (isDirect) {
+    rows.push(
+      ["Auto-Precision", "auto_precision"], ["Auto-Recall", "auto_recall"],
+      ["Доля автоошибок", "auto_error_rate", percent],
+    );
+  } else {
+    rows.push(
+      ["Auto-Precision вне зоны сомнения", "auto_precision"],
+      ["Точность парных сравнений", "pairwise_accuracy", percent], ["MAE сыгравших", "compared_mae"],
+    );
+  }
   for (const [label, key, formatter] of rows) {
     const cells = splits.map(({ values }) => {
       const value = values[key];
@@ -76,14 +93,18 @@ function renderMetrics(summary: HTMLDetailsElement, metrics: TrainingInfo["metri
   }
   if (main.table.tBodies[0].rows.length) output.append(main.table);
 
-  const slices = metricTable(["Срез", "N", "MAE", "ROC-AUC", "BalAcc", "Prec", "Rec"]);
+  const columns = [
+    ["N", "images"], ["MAE", "mae"], ["ROC-AUC", "roc_auc"], ["BalAcc", "balanced_accuracy"],
+    ["Prec", "precision"], ["Rec", "recall"],
+  ].filter(([, key]) => !isDirect || key !== "mae");
+  const slices = metricTable(["Срез", ...columns.map(([label]) => label)]);
   for (const { label, values } of splits) {
     const ratings = record(values.by_rating);
     const groups = [["X > 0, Y > 0", values.positive_xy], ...Object.entries(ratings ?? {})] as const;
     for (const [name, group] of groups) {
       const slice = record(group);
       if (!slice) continue;
-      const cells = ["images", "mae", "roc_auc", "balanced_accuracy", "precision", "recall"].map(key => format(slice[key]));
+      const cells = columns.map(([, key]) => format(slice[key]));
       if (cells.some(cell => cell !== "—")) slices.add(`${label} · ${name}`, cells);
     }
   }
@@ -516,10 +537,10 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
   const comparisonResults = card.querySelector<HTMLElement>("[data-comparison-results]")!;
   const epochs = Array.from(card.querySelectorAll<HTMLInputElement>("[data-epochs]"));
   const learningRate = card.querySelector<HTMLInputElement>("[data-learning-rate]");
-  const importFields = (["pairwise_weight", "dropout", "played_weight", "unplayed_weight", "batch_size"] as const).map(key => ({
-    key,
-    input: card.querySelector<HTMLInputElement>(`[data-${key.replaceAll("_", "-")}]`),
-  }));
+  const importFields = (["pairwise_weight", "dropout", "played_weight", "unplayed_weight", "batch_size"] as const).flatMap(key => {
+    const input = card.querySelector<HTMLInputElement>(`[data-${key.replaceAll("_", "-")}]`);
+    return input ? [{ key, input }] : [];
+  });
   const offline = card.querySelector<HTMLInputElement>("input[data-offline]");
   const noOof = card.querySelector<HTMLInputElement>("input[data-no-oof]");
   const external = card.querySelector<HTMLInputElement>("input[data-external-embeddings]")!;
@@ -597,7 +618,7 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
     if (fingerprint === infoText) return;
     infoText = fingerprint;
     if (kind === "xy") void concepts.updateAxes(model.axes);
-    renderMetrics(metrics, model.metrics);
+    renderMetrics(metrics, model.metrics, model.architecture);
     const fields: [string, string | null | undefined, (string | null)?][] = [
       ["Активная модель", [model.checkpoint, model.encoder].filter(Boolean).join(" · ") || "Не загружена"],
       ["Тип модели", model.model_type ?? "—"],
@@ -635,7 +656,7 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
     for (const field of epochs) field.disabled = disabled || !capabilities.supports_epochs;
     if (learningRate) learningRate.disabled = disabled || !capabilities.supports_learning_rate;
     for (const { key, input } of importFields) {
-      if (input) input.disabled = disabled || !capabilities[`supports_${key}`];
+      input.disabled = disabled || !capabilities[`supports_${key}`];
     }
     if (offline) offline.disabled = disabled;
     if (noOof) noOof.disabled = disabled || !capabilities.supports_no_oof;
@@ -660,7 +681,7 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
         if (learningRate.value) hyperparameters.learning_rate = learningRate.valueAsNumber;
       }
       for (const { key, input } of importFields) {
-        if (!input || !capabilities[`supports_${key}`]) continue;
+        if (!capabilities[`supports_${key}`]) continue;
         if (key === "dropout") {
           const value = input.valueAsNumber;
           input.setCustomValidity(input.value && !(value >= 0 && value < 1)
@@ -767,7 +788,7 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
     }
   });
   learningRate?.addEventListener("input", () => learningRate.setCustomValidity(""));
-  for (const { input } of importFields) input?.addEventListener("input", () => input.setCustomValidity(""));
+  for (const { input } of importFields) input.addEventListener("input", () => input.setCustomValidity(""));
   card.addEventListener("invalid", () => {
     card.querySelector<HTMLDetailsElement>(".training-options")!.open = true;
   }, true);

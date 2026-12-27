@@ -57,6 +57,7 @@ export interface ChallengerScores {
 export interface ArenaDeps {
   rng?: () => number;
   isSfw?: () => boolean;
+  getModelScores?: () => Promise<ReadonlyMap<string, number>>;
   getChallengerScores?: (signal?: AbortSignal) => Promise<ChallengerScores>;
   getArenaSignals?: () => Promise<{
     uncertaintyByMd5?: ReadonlyMap<string, number>;
@@ -144,17 +145,11 @@ function fisherWeight(left: ArenaItem, right: ArenaItem) {
   return p * (1 - p);
 }
 
-function smartBatch(
+function matchComponents(
   items: ArenaItem[],
   matches: ArenaMatch[],
-  pool: ArenaItem[],
-  indices: number[],
-  opts: PairOptions,
+  onMatch?: (a: number, b: number) => void,
 ) {
-  const rng = opts.rng ?? Math.random;
-  const priorStd = opts.priorStd ?? BT_PRIOR_STD;
-  validatePrior(priorStd);
-  const precision = new Float64Array(items.length).fill((ELO_LOGIT_SCALE / priorStd) ** 2);
   const parent = new Uint32Array(items.length), compSize = new Uint32Array(items.length).fill(1);
   const index = new Map<string, number>();
   for (let i = 0; i < items.length; i++) {
@@ -168,22 +163,80 @@ function smartBatch(
     }
     return node;
   }
-  // Past opponents still contribute information even outside the current filters.
-  function observe(left: string, right: string) {
-    const a = index.get(left), b = index.get(right);
-    if (a === undefined || b === undefined || a === b) return;
-    const w = fisherWeight(items[a], items[b]);
-    precision[a] += w;
-    precision[b] += w;
+  function union(a: number, b: number) {
     let rootA = find(a), rootB = find(b);
     if (rootA === rootB) return;
     if (compSize[rootA] < compSize[rootB]) [rootA, rootB] = [rootB, rootA];
     parent[rootB] = rootA;
     compSize[rootA] += compSize[rootB];
   }
+  // Past opponents still contribute information even outside the current filters.
+  function observe(left: string, right: string) {
+    const a = index.get(left), b = index.get(right);
+    if (a === undefined || b === undefined || a === b) return;
+    onMatch?.(a, b);
+    union(a, b);
+  }
   for (const match of matches) {
     if (!match.undone) observe(match.left_md5, match.right_md5);
   }
+  return { index, find, compSize, observe, union };
+}
+
+function bridgeBatch(items: ArenaItem[], matches: ArenaMatch[], pool: ArenaItem[], indices: number[]) {
+  const { index, find, compSize, union } = matchComponents(items, matches);
+  const members = new Map<number, number[]>();
+  for (const i of indices) {
+    const root = find(index.get(pool[i].md5)!);
+    if (!members.has(root)) members.set(root, []);
+    members.get(root)!.push(i);
+  }
+  // Full component sizes determine priority, but only visible members can play.
+  const [giantRoot, ...smaller] = [...members.keys()].sort((a, b) => compSize[b] - compSize[a]);
+  const giant = members.get(giantRoot)!;
+  for (const root of smaller) {
+    const group = members.get(root)!;
+    if (group.length > 1) group.sort((a, b) => pool[b].elo - pool[a].elo);
+  }
+  return function chooseBridge(eligible: (a: number, b: number) => boolean) {
+    for (const root of smaller) {
+      if (find(root) === giantRoot) continue;
+      const group = members.get(root)!;
+      for (const a of group) {
+        let closest, gap = Infinity;
+        for (const b of giant) {
+          const distance = Math.abs(pool[a].elo - pool[b].elo);
+          if (distance >= gap || !eligible(a, b)) continue;
+          closest = b;
+          gap = distance;
+          if (gap === 0) break;
+        }
+        if (closest === undefined) continue;
+        // Union by size keeps giantRoot stable, including when sizes are equal.
+        union(giantRoot, root);
+        for (const i of group) giant.push(i);
+        return { left: pool[a], right: pool[closest] };
+      }
+    }
+  };
+}
+
+function smartBatch(
+  items: ArenaItem[],
+  matches: ArenaMatch[],
+  pool: ArenaItem[],
+  indices: number[],
+  opts: PairOptions,
+) {
+  const rng = opts.rng ?? Math.random;
+  const priorStd = opts.priorStd ?? BT_PRIOR_STD;
+  validatePrior(priorStd);
+  const precision = new Float64Array(items.length).fill((ELO_LOGIT_SCALE / priorStd) ** 2);
+  const { index, find, compSize, observe } = matchComponents(items, matches, (a, b) => {
+    const w = fisherWeight(items[a], items[b]);
+    precision[a] += w;
+    precision[b] += w;
+  });
 
   const threshold = opts.thresholdElo ?? ELO_CENTER, limit = 128, anchorLimit = 24;
   const disByMd5 = opts.disagreementByMd5;
@@ -472,7 +525,14 @@ export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: Pai
     return pairs;
   }
 
-  function choose(candidates: number[], mode: Exclude<ArenaMatchMode, "mixed" | "smart" | "challenger">) {
+  const bridgeItems = opts.rating === "general" ? items.filter((item) => item.rating === "general") : items;
+  const bridge = requestedMode === "bridge" ? bridgeBatch(bridgeItems, matches, pool, indices) : undefined;
+  const tierSize = Math.min(indices.length, Math.max(16, Math.min(250, Math.ceil(indices.length * 0.10))));
+  const topTier = requestedMode === "top"
+    ? indices.toSorted((a, b) => pool[b].elo - pool[a].elo).slice(0, tierSize)
+    : [];
+
+  function choose(candidates: number[], mode: "random" | "balanced" | "explore" | "inbox" | "top") {
     if (!candidates.length) return;
     if (mode === "random") {
       for (let i = 0; i < 32; i++) {
@@ -482,10 +542,15 @@ export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: Pai
     }
     const ordered = mode === "explore" || mode === "inbox"
       ? (byElo ??= indices.toSorted((a, b) => pool[a].elo - pool[b].elo))
-      : indices;
-    const first = mode === "balanced" ? weighted(candidates, weight, rng)! : randomItem(candidates, rng);
+      : mode === "top" ? candidates : indices;
+    const first = mode === "balanced" || mode === "top"
+      ? weighted(candidates, weight, rng)!
+      : randomItem(candidates, rng);
     const start = candidates.indexOf(first);
     function draw(left: ArenaItem) {
+      if (mode === "top") {
+        return weighted(opponents, (j) => 1 / (1 + Math.abs(left.elo - pool[j].elo) / 80), rng)!;
+      }
       if (mode === "balanced") {
         return weighted(opponents, (j) => weight(j) / (1 + Math.abs(left.elo - pool[j].elo) / 50), rng)!;
       }
@@ -494,7 +559,9 @@ export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: Pai
       return opponents[Math.floor(quantile * opponents.length)];
     }
     // Exhaust small pools. Bound both anchor probes and work per mode on large pools.
-    const probes = Math.min(candidates.length, 128, Math.ceil(32768 / indices.length));
+    const probes = mode === "top"
+      ? candidates.length
+      : Math.min(candidates.length, 128, Math.ceil(32768 / indices.length));
     for (let i = 0; i < probes; i++) {
       const a = candidates[(start + i) % candidates.length];
       const left = pool[a], denied = blocked.get(left.md5);
@@ -534,13 +601,18 @@ export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: Pai
     }
   }
   let freshCache: number[] | undefined;
+  let batchMode = requestedMode;
   for (let i = 0; i < count; i++) {
-    let mode = requestedMode;
+    let mode = batchMode;
     if (mode === "mixed") {
       const draw = rng();
       mode = draw < 0.35 ? "smart" : draw < 0.65 ? "balanced" : draw < 0.85 ? "random" : "explore";
     }
     let selected;
+    if (mode === "bridge" || mode === "top") {
+      selected = mode === "bridge" ? bridge!(eligible) : choose(topTier, mode);
+      if (!selected) mode = batchMode = "balanced";
+    }
     if (mode === "smart") {
       selected = smart!.choose(eligible);
       if (!selected) mode = "balanced";
@@ -610,6 +682,10 @@ function card(item: ArenaItem, source: Monbooru) {
   const original = `${url}&kind=original`;
   const page = item.sha256 ? `${source.endpoint}/i/${item.sha256}` : original;
   return { ...item, preview_url: `${url}&kind=thumb`, original_url: original, monbooru_url: page, page };
+}
+
+function scoredCard(item: ArenaItem, source: Monbooru, scores: ReadonlyMap<string, number>) {
+  return { ...card(item, source), model_score: scores.get(item.md5) ?? null };
 }
 
 async function imageResponse(deps: ArenaDeps, params: URLSearchParams, signal: AbortSignal) {
@@ -950,6 +1026,13 @@ class BootstrapJob {
 
 export function registerArena(router: Router, deps: ArenaDeps): () => Promise<void> {
   const { store } = deps;
+  async function getModelScores() {
+    try {
+      return await deps.getModelScores?.() ?? new Map<string, number>();
+    } catch {
+      return new Map<string, number>();
+    }
+  }
   const sfw = () => deps.isSfw?.() ?? routerSfw.get(router)?.enabled() ?? false;
   const sfwVersion = () => routerSfw.get(router)?.version();
   const job = new BootstrapJob(() => store.flush());
@@ -1183,6 +1266,7 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
     const params = url.searchParams;
     const sort = params.get("sort") ?? "elo";
     const suffix = /_(asc|desc)$/.exec(sort);
+    const modelScores = await getModelScores();
     const filter = filters(params, sfw());
     const { allowedMd5s } = await resolveQueryFilter(
       params.get("monbooru_query") ?? "", filter.gallery, false, request.signal,
@@ -1192,7 +1276,10 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
       ...filter,
       allowedMd5s,
       played_only: playedOnly,
-      sort: choice(sort.replace(/_(asc|desc)$/, ""), SORT_FIELDS, "sort"),
+      sort: sort === "conflict_desc"
+        ? undefined
+        : choice(sort.replace(/_(asc|desc)$/, ""), SORT_FIELDS, "sort"),
+      conflictScores: sort === "conflict_desc" ? modelScores : undefined,
       order: choice(params.get("order") ?? suffix?.[1] ?? "desc", ["asc", "desc"], "order"),
       q: params.get("q") ?? params.get("query") ?? "",
       limit: integer(params.get("limit"), 50),
@@ -1202,11 +1289,15 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
     const source = deps.getMonbooru();
     return json({
       ...board,
-      items: board.items.map((item, i) => ({ ...card(item, source), rank: board.offset + i + 1 })),
+      items: board.items.map((item, i) => ({
+        ...scoredCard(item, source, modelScores),
+        rank: board.offset + i + 1,
+      })),
     });
   });
   router.get("/api/arena/chains", async ({ url, request }) => {
     const params = url.searchParams;
+    const modelScores = await getModelScores();
     const enabled = sfw();
     const filter = filters(params, enabled);
     const { allowedMd5s } = await resolveQueryFilter(
@@ -1227,18 +1318,21 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
       ...data,
       chains: data.chains.map((chain) => ({
         ...chain,
-        preview_items: chain.preview_items.map((item) => card(item, source)),
+        preview_items: chain.preview_items.map((item) => scoredCard(item, source, modelScores)),
       })),
     });
   });
-  router.get("/api/arena/chain", ({ url }) => {
+  router.get("/api/arena/chain", async ({ url }) => {
     const id = url.searchParams.get("id") ?? "";
-    const detail = store.chainDetail(id, { sfw: sfw() });
+    const enabled = sfw();
+    const rating = enabled ? "general" : choice(url.searchParams.get("rating") ?? "all", ["all", ...RATINGS], "rating");
+    const modelScores = await getModelScores();
+    const detail = store.chainDetail(id, { sfw: enabled || rating === "general" });
     const source = deps.getMonbooru();
     return json({
       ...detail,
       nodes: detail.nodes.map(({ item, degree }, i) => ({
-        ...card(item, source),
+        ...scoredCard(item, source, modelScores),
         degree,
         rank: i + 1,
       })),

@@ -55,16 +55,6 @@ function TrainingJob({kind, title, action, href, review}) {
             <Field id="import-dropout" type="number" inputMode="decimal" min="0" step="any"
               data-dropout="" placeholder="0.3" disabled />
           </label>
-          <label className="training-epochs" htmlFor="import-played-weight">
-            Вес сыгравших (matches &gt; 0)
-            <Field id="import-played-weight" type="number" inputMode="decimal" min="0" step="any"
-              data-played-weight="" placeholder="4" disabled />
-          </label>
-          <label className="training-epochs" htmlFor="import-unplayed-weight">
-            Вес несыгравших
-            <Field id="import-unplayed-weight" type="number" inputMode="decimal" min="0" step="any"
-              data-unplayed-weight="" placeholder="1" disabled />
-          </label>
           <label className="training-epochs" htmlFor="import-batch-size">
             Размер батча
             <Field id="import-batch-size" type="number" min="1" max={Number.MAX_SAFE_INTEGER} step="1"
@@ -79,7 +69,6 @@ function TrainingJob({kind, title, action, href, review}) {
         </label>
         </div>
         <p id={`${kind}-embeddings-help`}>MonEmbedDB отдаёт готовые эмбеддинги; недостающие считаются локально.</p>
-        {kind === 'import' && <p>Вес сыгравших задаёт вклад изображений с матчами, а вес несыгравших — изображений только с начальным рейтингом.</p>}
       </details>
       {kind === 'import' && <p>
         Следующее обучение соберёт регрессор Арены от −10 до +10. Вес BT задаёт вклад парных сравнений в обучение.{' '}

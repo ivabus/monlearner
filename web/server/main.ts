@@ -196,6 +196,7 @@ export function createApp(settings: Options) {
     getMonbooru,
     () => annotation.source(),
   );
+  const arenaStore = new ArenaStore(settings.arenaDir);
   const recommendations = new Recommendations(
     getMonbooru,
     predictions,
@@ -205,13 +206,13 @@ export function createApp(settings: Options) {
     settings.importReportOverride,
     isSfw,
     store,
+    arenaStore,
   );
   recommendations.startOperations();
   const router = new Router();
   registerSfw(router, sfw);
   annotation.register(router);
   recommendations.register(router);
-  const arenaStore = new ArenaStore(settings.arenaDir);
   const importCandidate = trainingOutput(settings.importCheckpoint);
   const stopArena = registerArena(router, {
     store: arenaStore,
@@ -222,6 +223,7 @@ export function createApp(settings: Options) {
       return recommendations.getThresholdElo();
     },
     getArenaSignals: () => recommendations.getArenaSignals(),
+    getModelScores: () => recommendations.getModelScoreMap(),
     scoreBootstrap: async (items, signal) =>
       (await worker.predictArenaInit(items, settings.arenaBootstrap, { signal })).values,
     bootstrapCheckpointPath: settings.arenaBootstrap,

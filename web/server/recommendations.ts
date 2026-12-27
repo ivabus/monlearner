@@ -2,7 +2,7 @@ import { statSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { basename, dirname, extname, join } from "node:path";
 import type { ExplainNeighbor, ExplainResult } from "../client/contracts.d.ts";
-import { NORM_SIGMA_SPAN } from "./arena-storage.ts";
+import { type ArenaStore, NORM_SIGMA_SPAN } from "./arena-storage.ts";
 import {
   checksum,
   digest,
@@ -301,6 +301,7 @@ async function readReport(path: string, sha256: string | null, model: ModelInfo 
     return value?.trim() && Number.isFinite(n) && n >= 0 ? n : undefined;
   };
   const items = [];
+  const modelScores = new Map<string, number>();
   const hidden = new Set<string>();
   let total = 0, unlabelled = 0;
   for (const cells of rows) {
@@ -313,18 +314,21 @@ async function readReport(path: string, sha256: string | null, model: ModelInfo 
     if (!row.gallery || row.gallery.length > 256) continue;
     try {
       const id = identity(row.image_id, row.md5), fold = row.oof_fold || null;
-      // Arena rows without a binary label belong to the report, but cannot be errors.
-      if (row.label === "" && mode === "regression") {
+      const unlabelledArena = row.label === "" && mode === "regression";
+      if (!unlabelledArena && row.label !== "0" && row.label !== "1") continue;
+      const final = score(row.train_import_score || (!fold ? row.import_score : ""));
+      // Cache final scores even for Arena items without a binary label to review.
+      if (mode === "regression" && final !== null && Number.isFinite(final)) modelScores.set(id.md5, final);
+      if (unlabelledArena) {
         unlabelled++;
         continue;
       }
-      if (row.label !== "0" && row.label !== "1") continue;
       items.push({ ...id, gallery: row.gallery, fold, label: Number(row.label),
         oofStd: std(row.import_std), finalStd: std(row.train_import_std || (!fold ? row.import_std : "")),
-        oof: fold ? score(row.import_score) : null, final: score(row.train_import_score || (!fold ? row.import_score : "")) });
+        oof: fold ? score(row.import_score) : null, final });
     } catch { /* Skip a malformed identity, as for other invalid rows. */ }
   }
-  return { mode, ...limits, total, skipped: total - items.length - unlabelled, items, hidden };
+  return { mode, ...limits, total, skipped: total - items.length - unlabelled, items, hidden, modelScores };
 }
 
 export function galleryName(value: unknown): Gallery {
@@ -405,6 +409,7 @@ export class Recommendations {
     private reportOverride: boolean,
     private readonly isSfw: () => boolean = () => false,
     private readonly ratings?: Ratings,
+    private readonly arena?: ArenaStore,
   ) {}
 
   getThresholdElo() {
@@ -416,6 +421,18 @@ export class Recommendations {
       !Number.isFinite(sigma_span) || sigma_span <= 0 || !validImportScore(threshold, "regression")) return undefined;
     const elo = center + std * sigma_span * Math.atanh(threshold / 10);
     return Number.isFinite(elo) ? elo : undefined;
+  }
+
+  async getModelScoreMap(): Promise<ReadonlyMap<string, number>> {
+    const model = this.models.worker.cachedInfo()?.import;
+    if (model?.import_mode !== "regression") return new Map();
+    const sfw = this.isSfw();
+    try {
+      const report = await this.reportData(model, this.scope(model), sfw);
+      return this.isSfw() === sfw ? report.modelScores : new Map();
+    } catch {
+      return new Map();
+    }
   }
 
   async getArenaSignals(): Promise<ArenaSignals> {
@@ -598,9 +615,15 @@ export class Recommendations {
       oof: { scored: 0, errors: [] as ReportError[] },
       final: { scored: 0, errors: [] as ReportError[] },
     };
+    const sfw = this.isSfw();
+    const arenaItems = this.arena?.readItems();
+    const arenaByMd5 = arenaItems && new Map(arenaItems.map(item => [item.md5, item]));
+    const thresholdElo = this.getThresholdElo() ?? 1500;
     try {
-      const { mode, threshold, uncertainty, total, skipped, items } = await this.reportData(model, scope, this.isSfw());
+      const { mode, threshold, uncertainty, total, skipped, items } = await this.reportData(model, scope, sfw);
       for (const row of items) {
+        const a = arenaByMd5?.get(row.md5);
+        if (sfw && a && a.rating !== "general") continue;
         const label = labels.get(`${row.gallery}:${row.md5}`) ?? labels.get(`:${row.md5}`) ?? row.label;
         for (const name of ["oof", "final"] as const) {
           const score = row[name];
@@ -620,6 +643,17 @@ export class Recommendations {
               distance: Math.abs(score - threshold),
               uncertain: !!uncertainty && uncertainty[0] <= score &&
                 score <= uncertainty[1],
+              ...(a && {
+                arena_elo: a.elo,
+                arena_matches: a.matches,
+                arena_wins: a.wins,
+                arena_losses: a.losses,
+                arena_draws: a.draws,
+                arena_conflict: a.matches > 0 && (
+                  (label === 0 && predicted === 1 && a.elo >= thresholdElo + 50) ||
+                  (label === 1 && predicted === 0 && a.elo <= thresholdElo - 50)
+                ),
+              }),
             });
           }
         }
@@ -1892,4 +1926,10 @@ interface ReportError {
   std?: number;
   distance: number;
   uncertain: boolean;
+  arena_elo?: number | null;
+  arena_matches?: number;
+  arena_wins?: number;
+  arena_losses?: number;
+  arena_draws?: number;
+  arena_conflict?: boolean;
 }

@@ -227,7 +227,7 @@ Deno.test("only explicit no_oof on import training skips OOF in train-import", (
   assert.throws(() => trainingHyperparameters({ no_oof: true }, "xy"), { status: 400 });
 });
 
-Deno.test("import training advertises Arena settings and the active regressor", async () => {
+Deno.test("import training reports Arena settings for Smooth L1, BCE + BT and BCE regressors", async () => {
   const dir = Deno.makeTempDirSync();
   try {
     const settings = options([
@@ -239,12 +239,14 @@ Deno.test("import training advertises Arena settings and the active regressor", 
       train: { images: 250, mae: 0.8, precision_at_k: { "20": 0.95 } }, oof: null,
       validation: { images: 12, by_rating: { general: { images: 9, roc_auc: 0.75 } } },
     };
-    worker.info = () => Promise.resolve({ xy, import: {
+    const regressor = { members: 3, hidden_widths: [128, 64], pairwise_weight: 0.25 };
+    const model: ModelInfo = {
       ...xy, revision: "import", import_mode: "regression", import_architecture: "xy-style-import-regressor-v1",
       metrics,
       trained_at: "2026-12-25T12:00:00Z", activated_at: "2026-12-25T13:00:00Z",
-      import_regressor: { members: 3, hidden_widths: [128, 64], pairwise_weight: 0.25 },
-    } });
+      import_regressor: regressor,
+    };
+    worker.info = () => Promise.resolve({ xy, import: model });
     const router = new Router();
     const stop = registerRuntime(router, settings, new Ratings(dir), worker, () => DEFAULT_SOURCE);
     const { info } = await (await router.respond(new Request("http://localhost/api/map/import/training"))).json();
@@ -271,6 +273,23 @@ Deno.test("import training advertises Arena settings and the active regressor", 
     assert.equal(info.activated_at, "2026-12-25T13:00:00Z");
     assert.deepEqual(info.data, [join(dir, "arena-items.csv"), "Галереи default и streaming"]);
     assert.equal(info.architecture, "Регрессор импорта (−10…+10) · ансамбль 3 × MLP 128 → 64 · Smooth L1 + BT");
+    for (const [objective, label] of [["direct_bce_bt", "BCE + BT"], ["direct_bce", "BCE"]]) {
+      model.import_regressor = { ...regressor, objective };
+      const { info: direct } = await (await router.respond(new Request(url))).json();
+      assert.equal(direct.architecture, `Регрессор импорта (−10…+10) · ансамбль 3 × MLP 128 → 64 · ${label}`);
+      assert.deepEqual(direct.data, [
+        join(dir, "arena-items.csv"),
+        ...(objective === "direct_bce_bt" ? [join(dir, "arena-matches.csv")] : []),
+        "Галереи default и streaming",
+      ]);
+      assert.equal(direct.supports_played_weight, false);
+      assert.equal(direct.supports_unplayed_weight, false);
+      assert.equal(direct.supports_pairwise_weight, true);
+      assert.deepEqual(direct.metrics, metrics);
+    }
+    for (const body of [{ played_weight: -1 }, { unplayed_weight: 0 }, { pairwise_weight: -1 }, { dropout: 1 }]) {
+      await assert.rejects(router.respond(postJson("training/import", body)), { status: 400 });
+    }
     await stop();
   } finally { Deno.removeSync(dir, { recursive: true }); }
 });

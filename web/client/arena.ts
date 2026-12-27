@@ -18,6 +18,7 @@ interface Item extends ImageKey {
   init_elo: number;
   elo: number;
   score: number;
+  model_score?: number | null;
   matches: number;
   wins: number;
   losses: number;
@@ -26,7 +27,7 @@ interface Item extends ImageKey {
 
 interface Pair {
   pair_id: string;
-  mode: "mixed" | "balanced" | "random" | "explore" | "inbox" | "smart" | "challenger";
+  mode: "mixed" | "balanced" | "random" | "explore" | "inbox" | "smart" | "bridge" | "top" | "challenger";
   left: Item;
   right: Item;
 }
@@ -125,6 +126,8 @@ interface ChainEdge {
   left_md5: string;
   right_md5: string;
   outcome: Outcome;
+  left_elo_before?: number;
+  right_elo_before?: number;
   timestamp: string;
   mode: Pair["mode"];
 }
@@ -170,8 +173,8 @@ const challengerTally = find("[data-challenger-tally]");
 const challengerRate = find("[data-challenger-rate]");
 const challengerMode = () => matchMode.value === "challenger";
 const scoresVisible = () => !challengerMode() && showScores.checked;
-const offline = find<HTMLInputElement>("[data-bootstrap-offline]");
-const bootstrap = button("bootstrap");
+const offline = root.querySelector<HTMLInputElement>("[data-bootstrap-offline]");
+const bootstrap = root.querySelector<HTMLButtonElement>("[data-bootstrap]");
 const ingest = button("ingest-inbox");
 const recompute = button("recompute");
 const skip = button("skip");
@@ -274,7 +277,9 @@ function controls() {
   scoreOption.hidden = challengerMode();
   showScores.disabled = challengerMode() || busy || !!pending;
   undo.disabled = quickUndo.disabled = locked || !stats?.can_undo;
-  bootstrap.disabled = offline.disabled = ingest.disabled = locked;
+  if (bootstrap) bootstrap.disabled = locked;
+  if (offline) offline.disabled = locked;
+  ingest.disabled = locked;
   recompute.disabled = locked || !stats?.items_count;
   for (const field of [filters.source, filters.gallery, filters.label, filterQuery, ingestDefault, matchMode, ratingMode]) {
     field.disabled = busy || !!pending;
@@ -293,6 +298,7 @@ function syncSfwFilter(sfw: boolean) {
     result.hidden = true;
     entries.replaceChildren();
     chainsList.replaceChildren();
+    chainsSummaryEl.replaceChildren();
   } else {
     if (savedRatingFilter !== null) {
       filters.rating.value = savedRatingFilter;
@@ -737,6 +743,7 @@ function vote(outcome: Outcome, retry = false) {
       for (const side of sides) cards[side].classList.remove("arena-voted");
     }
     pendingVotes.delete(pair.pair_id);
+    if (revision !== sfwRevision) return;
     renderStats(data.state);
     enforceArenaSfw(data.sfw || data.state.sfw);
     if (revision !== sfwRevision) return;
@@ -774,6 +781,7 @@ function vote(outcome: Outcome, retry = false) {
 function undoVote() {
   if (undo.disabled || !lastMatchId) return;
   const targetMatchId = lastMatchId;
+  const revision = sfwRevision;
   void perform(async () => {
     let data: VoteResult;
     try {
@@ -784,7 +792,7 @@ function undoVote() {
       if (error instanceof HttpError && error.status === 409) await loadState();
       throw error;
     }
-    const revision = sfwRevision;
+    if (revision !== sfwRevision) return;
     renderStats(data.state);
     enforceArenaSfw(data.sfw || data.state.sfw);
     let historyIndex = -1;
@@ -811,10 +819,10 @@ function undoVote() {
   });
 }
 
-bootstrap.addEventListener("click", () => perform(async () => {
+if (bootstrap) bootstrap.addEventListener("click", () => perform(async () => {
   let job: Job;
   try {
-    job = await json<Job>(`${endpoint}/bootstrap`, { offline: offline.checked, external_embeddings: true });
+    job = await json<Job>(`${endpoint}/bootstrap`, { offline: offline?.checked ?? false, external_embeddings: true });
   } catch (error) {
     // A concurrent launch or a failed process start may have changed the job.
     const latest = await json<Job>(`${endpoint}/bootstrap`).catch(() => null);
@@ -855,6 +863,15 @@ let offset = 0;
 let boardRequest: AbortController | undefined;
 let searchTimer: number | undefined;
 
+function appendModelScore(parent: HTMLElement, item: Item) {
+  if (item.model_score == null) return;
+  const badge = document.createElement("span");
+  badge.className = "arena-badge";
+  badge.title = "Прогноз модели (import_score)";
+  badge.textContent = `М: ${signed(item.model_score, 1)}`;
+  parent.append(badge);
+}
+
 function entry(item: RankedItem) {
   const card = template.content.cloneNode(true) as DocumentFragment;
   const link = find<HTMLAnchorElement>("a", card);
@@ -867,6 +884,7 @@ function entry(item: RankedItem) {
   find("[data-rank]", card).textContent = `№ ${item.rank}`;
   find("[data-score]", card).textContent = signed(item.score);
   find("[data-elo]", card).textContent = `${Math.round(item.init_elo)} → ${Math.round(item.elo)} Elo`;
+  appendModelScore(find(".arena-metrics", card), item);
   find("[data-matches]", card).textContent = `Боёв · ${item.matches} (В ${item.wins} / П ${item.losses} / Н ${item.draws})`;
   const label = item.label === 1 ? "meta:import" : item.label === 0 ? "meta:no_import" : "Без метки";
   find("[data-origin]", card).textContent = `${label} · ${sources[item.source]}`;
@@ -1002,7 +1020,13 @@ function renderChainSvg(
     const isDraw = edge.outcome === "draw";
     const from = edge.outcome === "right" ? b : a;
     const to = edge.outcome === "right" ? a : b;
-    const isUpset = !isDraw && from.node.elo < to.node.elo;
+    const fromElo = edge.outcome === "right"
+      ? (edge.right_elo_before ?? from.node.elo)
+      : (edge.left_elo_before ?? from.node.elo);
+    const toElo = edge.outcome === "right"
+      ? (edge.left_elo_before ?? to.node.elo)
+      : (edge.right_elo_before ?? to.node.elo);
+    const isUpset = !isDraw && fromElo < toElo;
     const isActive = selectedMd5 !== null && (edge.left_md5 === selectedMd5 || edge.right_md5 === selectedMd5);
     const isDim = selectedMd5 !== null && !isActive;
 
@@ -1042,7 +1066,8 @@ function renderChainSvg(
     const g = el("g", { class: classes.join(" "), tabindex: 0 });
     g.append(el("rect", { x: box.x, y: box.y, width: nodeW, height: nodeH, rx: 6 }));
     const label = el("text", { x: box.x + 7, y: box.y + 14 });
-    label.textContent = `#${box.node.image_id}`;
+    const rawId = box.node.image_id;
+    label.textContent = rawId.length > 10 ? `#${rawId.slice(0, 9)}…` : `#${rawId}`;
     const sub = el("text", { x: box.x + 7, y: box.y + 27, class: "is-sub" });
     sub.textContent = `${Math.round(box.node.elo)} · ${signed(box.node.score, 1)}`;
     const title = el("title");
@@ -1127,6 +1152,7 @@ function renderChainDetail(container: HTMLElement, detail: ChainDetail) {
       const text = document.createElement("span");
       text.textContent = `#${node.image_id} · ${Math.round(node.elo)} (${node.degree})`;
       chip.append(img, text);
+      appendModelScore(chip, node);
       chip.addEventListener("click", () => {
         selectedMd5 = selectedMd5 === node.md5 ? null : node.md5;
         matchLimit = 60;
@@ -1155,8 +1181,9 @@ function renderChainDetail(container: HTMLElement, detail: ChainDetail) {
         img.src = item.preview_url;
         const label = document.createElement("span");
         label.textContent = `${nameOf(item)} · ${Math.round(item.elo)} Elo`;
-        if (rightSide) link.append(label, img);
-        else link.append(img, label);
+        link.append(rightSide ? label : img);
+        appendModelScore(link, item);
+        link.append(rightSide ? img : label);
         return link;
       };
       const outcomeBadge = document.createElement("span");
@@ -1188,7 +1215,7 @@ function renderChainDetail(container: HTMLElement, detail: ChainDetail) {
   draw();
 }
 
-function chainCard(chain: ChainPreview) {
+function chainCard(chain: ChainPreview, listSignal: AbortSignal, ratingFilter: string) {
   const card = document.createElement("article");
   card.className = "arena-chain-card";
 
@@ -1245,7 +1272,9 @@ function chainCard(chain: ChainPreview) {
     meta.append(sc, elText);
     const idLine = document.createElement("span");
     idLine.textContent = `#${item.image_id} · ${item.wins}В/${item.losses}П`;
-    tile.append(img, meta, idLine);
+    tile.append(img, meta);
+    appendModelScore(tile, item);
+    tile.append(idLine);
     strip.append(tile);
   });
   if (chain.has_more_items) {
@@ -1275,10 +1304,15 @@ function chainCard(chain: ChainPreview) {
     loadingDetail = true;
     detailEl.textContent = "Загружаю граф цепи…";
     try {
-      const response = await request(`${endpoint}/chain?id=${encodeURIComponent(chain.id)}`);
-      loadedDetail = await response.json();
-      if (loadedDetail) renderChainDetail(detailEl, loadedDetail);
+      const q = new URLSearchParams({ id: chain.id });
+      if (ratingFilter && ratingFilter !== "all") q.set("rating", ratingFilter);
+      const response = await request(`${endpoint}/chain?${q}`, { signal: listSignal });
+      const detail: ChainDetail = await response.json();
+      if (listSignal.aborted) return;
+      loadedDetail = detail;
+      renderChainDetail(detailEl, loadedDetail);
     } catch (error) {
+      if (listSignal.aborted) return;
       detailEl.textContent = errorMessage(error);
     } finally {
       loadingDetail = false;
@@ -1327,7 +1361,7 @@ async function loadChains(start = 0) {
       item.append(strong);
       chainsSummaryEl.append(item);
     }
-    chainsList.replaceChildren(...data.chains.map(chainCard));
+    chainsList.replaceChildren(...data.chains.map((chain) => chainCard(chain, controller.signal, filters.rating.value)));
     output.textContent = data.total ? `Показано цепей · ${numbers.format(data.total)}` : "Цепей по фильтру нет.";
     find("[data-chains-pagination]").hidden = data.total <= chainsPageSize;
     find("[data-chains-page]").textContent = `${start + 1}–${start + data.chains.length} из ${numbers.format(data.total)}`;
@@ -1336,6 +1370,7 @@ async function loadChains(start = 0) {
   } catch (error) {
     if (controller.signal.aborted) return;
     chainsList.replaceChildren();
+    chainsSummaryEl.replaceChildren();
     find("[data-chains-pagination]").hidden = true;
     output.textContent = errorMessage(error);
     output.dataset.error = "true";

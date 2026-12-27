@@ -32,6 +32,7 @@ export default function Page() {
                   <option value="">Все</option>
                   <option value="1">Лишняя рекомендация</option>
                   <option value="0">Пропущенная рекомендация</option>
+                  <option value="arena_conflict">Подтверждено Ареной (двойной конфликт)</option>
                 </SelectField>
               </div>
               <p>Справа показано расстояние от порога. Сначала идут самые уверенные ошибки.</p>
@@ -64,6 +65,7 @@ export default function Page() {
                     <tr><th scope="row">Метка для сравнения</th><td id="label"></td></tr>
                     <tr><th scope="row">Решение по порогу</th><td id="decision"></td></tr>
                     <tr><th scope="row">Прогноз / порог</th><td id="score"></td></tr>
+                    <tr id="arena-row" hidden><th scope="row">Арена (Elo / бои)</th><td id="arena-info"></td></tr>
                     <tr id="fold-row" hidden><th scope="row">Фолд</th><td id="fold"></td></tr>
                   </tbody>
                 </table>

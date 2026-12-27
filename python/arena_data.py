@@ -37,7 +37,7 @@ ARENA_META_FILENAME = "arena-meta.json"
 ARENA_VALIDATION_FILENAME = "arena-validation.json"
 ARENA_BOOTSTRAP_FILENAME = "arena-bootstrap.pt"
 GALLERIES = ("default", "streaming")
-MATCH_MODES = ("mixed", "balanced", "random", "explore", "inbox", "smart", "challenger")
+MATCH_MODES = ("mixed", "balanced", "random", "explore", "inbox", "smart", "bridge", "top", "challenger")
 ITEM_FIELDS = (
     "md5", "image_id", "gallery", "sha256", "phash", "rating", "label", "source",
     "init_elo", "elo", "score", "matches", "wins", "losses", "draws", "updated_at",

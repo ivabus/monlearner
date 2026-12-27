@@ -54,6 +54,8 @@ function ArenaControls() {
         <SelectField aria-label="Подбор пары" data-match-mode="">
           <option value="mixed">Смешанный (умные, равные и случайные пары)</option>
           <option value="smart">Умный (мосты, порог и сомнения модели)</option>
+          <option value="bridge">Сшивание цепей (связать оторванные)</option>
+          <option value="top">Топы / Грандмастера (верхний эшелон)</option>
           <option value="balanced">Близкий Elo</option>
           <option value="random">Случайный</option>
           <option value="challenger">Турнир моделей (Active vs .trained/)</option>
@@ -136,6 +138,7 @@ function Leaderboard() {
         <SelectField data-sort="" aria-label="Сортировка рейтинга">
           <option value="score_desc">Оценка по убыванию</option>
           <option value="score_asc">Оценка по возрастанию</option>
+          <option value="conflict_desc">Конфликты модели и Арены</option>
           <option value="matches_desc">Сначала больше боёв</option>
           <option value="elo_desc">Elo по убыванию</option>
           <option value="elo_asc">Elo по возрастанию</option>
@@ -218,10 +221,6 @@ export default function Page() {
         <div className="actions toolbar-actions">
           <Action type="button" data-ingest-inbox="" disabled>Подтянуть из ленты</Action>
           <Action type="button" data-recompute="" disabled>Пересчитать BT</Action>
-          <div className="actions arena-bootstrap-controls">
-            <Action type="button" data-bootstrap="" disabled>Инициализировать Tiny MLP</Action>
-            <label className="inline-checkbox"><input type="checkbox" data-bootstrap-offline="" /> Офлайн-режим</label>
-          </div>
         </div>
       </PageToolbar>
       <ArenaControls />

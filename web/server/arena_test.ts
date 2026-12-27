@@ -696,6 +696,62 @@ Deno.test("Arena smart joins three islands with two bridges, including after a m
   }
 });
 
+Deno.test("Arena bridge stitches six distinct played chains in decreasing size before singletons", () => {
+  const pool = [item(1)], history: ArenaMatch[] = [];
+  const starts: number[] = [];
+  for (let size = 2; size <= 8; size++) {
+    const start = pool.length + 1;
+    starts.push(start);
+    for (let i = 0; i < size; i++) {
+      pool.push(item(start + i, 1500 + size * 10 - i));
+      if (i) history.push(match(start + i - 1, start + i));
+    }
+  }
+  history.push(match(starts[0], starts[1], "draw", true));
+  const pairs = selectPairs(pool, history, { mode: "bridge", count: 8, rng: () => 0.5 });
+  assert.deepEqual(pairs.slice(0, 7).map((pair) => pair.mode), Array(7).fill("bridge"));
+  assert.deepEqual(pairs.slice(0, 7).map((pair) => Number(pair.left.image_id)), [
+    ...starts.slice(0, -1).reverse(), 1,
+  ]);
+  // The closest opponent for each successive chain belongs to the one just stitched.
+  assert.deepEqual(pairs.slice(0, 7).map((pair) => pair.right.elo), [1573, 1564, 1555, 1546, 1537, 1528, 1519]);
+  assert.equal(pairs[7].mode, "balanced");
+});
+
+Deno.test("Arena bridge finds the closest eligible member through filters, exclusions and pHash ties", () => {
+  const pool = [
+    item(1, 1500), item(2, 1580), clone(3, 1600), item(4, 1595), { ...item(5, 1600), phash: chain[1] }, item(6),
+  ];
+  const history = [match(1, 2), match(2, 3), match(3, 4), match(5, 6)];
+  const [pair] = selectPairs(pool, history, {
+    mode: "bridge", count: 1, exclude_md5: item(2).md5, exclude: [[item(4).md5, item(5).md5]],
+  });
+  assert.equal(pair.mode, "bridge");
+  assert.equal(pair.pair_id, `${item(1).md5}:${item(5).md5}`);
+});
+
+Deno.test("Arena top stays in the filtered upper Elo tier and respects its floor and cap", () => {
+  for (const [size, tier] of [[50, 16], [201, 21], [3000, 250]]) {
+    const pool = Array.from({ length: size }, (_, i) => item(i + 1, 2800 - size + i));
+    pool.push({ ...item(size + 1, 3000), rating: "explicit" });
+    const pairs = selectPairs(pool, [], { mode: "top", rating: "general", count: 12, rng: () => 0 });
+    assert.equal(pairs.length, 12);
+    assert.equal(new Set(pairs.map((pair) => pair.pair_id)).size, 12);
+    const participants = pairs.flatMap(({ left, right }) => [left, right]);
+    assert.equal(Math.min(...participants.map((row) => row.elo)), 2800 - tier);
+    assert(participants.every((row) => row.elo < 2800));
+    assert(pairs.every((pair) => pair.mode === "top"));
+  }
+});
+
+Deno.test("Arena top falls back to balanced when the entire tier consists of near duplicates", () => {
+  const pool = Array.from({ length: 16 }, (_, i) => ({ ...item(i + 1, 2400), phash: chain[0] }));
+  const other = item(17, 2300);
+  const [pair] = selectPairs([...pool, other], [], { mode: "top", count: 1 });
+  assert.equal(pair.mode, "balanced");
+  assert([pair.left, pair.right].includes(other));
+});
+
 Deno.test("Arena falls back to balanced and random when the smart shortlist contains only near duplicates", () => {
   const pool = Array.from({ length: 128 }, (_, i) => ({ ...item(i + 1), phash: "0000000000000000" }));
   const close = { ...item(129, 1580), phash: "ffffffffffffffff" };
@@ -2197,6 +2253,51 @@ Deno.test("Arena Monbooru query filters pairs, promotes external default items o
   const direct = await client.request("ingest", { from: "default", query: "tag:new", limit: 10 });
   assert.equal(direct.added, 1);
   assert.equal(temp.store.readItems().find((row) => row.image_id === "13")?.label, 0);
+});
+
+Deno.test("Arena ranks model conflicts before pagination and includes predictions in both chain views", async () => {
+  using temp = temporaryStore();
+  const { store } = temp;
+  store.upsertItems([item(1), item(2), item(3, 1300), item(4), item(5, 2000), item(6)]);
+  store.recordVote({ leftMd5: item(1).md5, rightMd5: item(2).md5, outcome: "left", mode: "top" });
+  store.recordVote({ leftMd5: item(3).md5, rightMd5: item(4).md5, outcome: "draw", mode: "bridge" });
+  const scores = new Map(store.readItems().map((row) => [row.md5, row.score]));
+  scores.set(item(3).md5, 8);
+  scores.set(item(6).md5, -2);
+  scores.delete(item(4).md5);
+  let calls = 0;
+  await using client = api(temp, {
+    getModelScores: () => {
+      calls++;
+      return Promise.resolve(scores);
+    },
+  });
+  const first = await client.request("leaderboard?sort=conflict_desc&limit=1");
+  assert.equal(first.total, 5);
+  assert.equal(first.items.length, 1);
+  assert.equal(first.items[0].image_id, "3");
+  assert.equal(first.items[0].model_score, 8);
+  // Equal gaps put played images first, then higher Elo.
+  const rest = await client.request("leaderboard?sort=conflict_desc&offset=1&limit=4");
+  assert.deepEqual(rest.items.map((row: ArenaItem) => row.image_id), ["6", "1", "2", "5"]);
+  assert.equal(rest.items[0].rank, 2);
+  assert.equal((await client.request("leaderboard?sort=conflict_desc&played_only=1")).total, 3);
+  const board = await client.request("leaderboard?sort=elo_desc");
+  const { chains } = await client.request("chains?q=3");
+  const detail = await client.request(`chain?id=${chains[0].id}`);
+  for (const cards of [board.items, chains[0].preview_items, detail.nodes]) {
+    assert.equal(cards.find((row: ArenaItem) => row.image_id === "3").model_score, 8);
+    assert.equal(cards.find((row: ArenaItem) => row.image_id === "4").model_score, null);
+  }
+  assert.equal(calls, 6);
+});
+
+Deno.test("Arena still serves cards when model scores are unavailable", async () => {
+  using temp = temporaryStore();
+  temp.store.upsertItems([item(1), item(2)]);
+  await using client = api(temp, { getModelScores: () => Promise.reject(new Error("offline")) });
+  assert.equal((await client.request("leaderboard")).items[0].model_score, null);
+  assert.equal((await client.request("leaderboard?sort=conflict_desc")).total, 0);
 });
 
 Deno.test("Arena chains API groups match components, filters, expands details, and enforces SFW", async () => {

@@ -684,6 +684,9 @@ export function registerRuntime(
     const stack = model?.import_stack;
     const ensemble = model?.import_ensemble;
     const reg = model?.import_regressor;
+    const directObjective = reg?.objective === "direct_bce_bt" ? "BCE + BT"
+      : reg?.objective === "direct_bce" ? "BCE" : null;
+    const supportsSampleWeights = kind === "import" && !directObjective;
     const output = trainingOutput(kind === "xy" ? settings.checkpoint : settings.importCheckpoint);
     const candidate = exists(output) ? await candidateRevision(output) : null;
     const info = {
@@ -706,11 +709,7 @@ export function registerRuntime(
               ? `MLP ${reg.hidden_widths.join(" → ")}`
               : `ансамбль ${reg.members} × MLP ${reg.hidden_widths.join(" → ")}`]
             : []),
-          reg?.objective === "direct_bce_bt"
-            ? "BCE + BT"
-            : reg?.objective === "direct_bce"
-            ? "BCE"
-            : (reg?.pairwise_weight ? "Smooth L1 + BT" : "Smooth L1"),
+          directObjective ?? (reg?.pairwise_weight ? "Smooth L1 + BT" : "Smooth L1"),
         ].join(" · ")
         : model?.import_architecture === "kernel-ridge-import-v1"
         ? "Совместная полная RBF · DINOv3 + SigLIP 2 + rating + X/Y · Platt"
@@ -732,12 +731,16 @@ export function registerRuntime(
       supports_learning_rate: true,
       supports_pairwise_weight: kind === "import",
       supports_dropout: kind === "import",
-      supports_played_weight: kind === "import",
-      supports_unplayed_weight: kind === "import",
+      supports_played_weight: supportsSampleWeights,
+      supports_unplayed_weight: supportsSampleWeights,
       supports_batch_size: kind === "import",
       supports_no_oof: kind === "import",
       metrics: model?.metrics ?? null,
-      data: kind === "xy" ? [store.csvPath] : [join(settings.arenaDir, "arena-items.csv"), "Галереи default и streaming"],
+      data: kind === "xy" ? [store.csvPath] : [
+        join(settings.arenaDir, "arena-items.csv"),
+        ...(reg?.objective === "direct_bce_bt" ? [join(settings.arenaDir, "arena-matches.csv")] : []),
+        "Галереи default и streaming",
+      ],
       output,
       trained_available: candidate !== null,
       candidate_revision: candidate,

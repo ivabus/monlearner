@@ -343,7 +343,6 @@ body:has(.arena-shell) { min-width: 0; }
 }
 .arena-chain-graph {
   display: block;
-  max-width: 100%;
   height: auto;
 }
 .arena-chain-edge {

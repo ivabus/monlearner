@@ -24,7 +24,9 @@ export const RATINGS = ["general", "sensitive", "questionable", "explicit", "unk
 export const SOURCES = ["import_dataset", "inbox", "manual"] as const;
 export const OUTCOMES = ["left", "right", "draw"] as const;
 export const RATING_MODES = ["bt-map", "elo-replay"] as const;
-export const MATCH_MODES = ["mixed", "balanced", "random", "explore", "inbox", "smart", "challenger"] as const;
+export const MATCH_MODES = [
+  "mixed", "balanced", "random", "explore", "inbox", "smart", "bridge", "top", "challenger",
+] as const;
 
 export type ArenaGallery = typeof GALLERIES[number];
 export type ArenaRating = typeof RATINGS[number];
@@ -812,6 +814,7 @@ function buildMatchChains(items: readonly ArenaItem[], matches: readonly ArenaMa
 
 interface LeaderboardOptions extends ArenaFilters {
   sort?: typeof SORT_FIELDS[number];
+  conflictScores?: ReadonlyMap<string, number>;
   order?: "asc" | "desc";
   offset?: number;
   limit?: number;
@@ -1367,11 +1370,17 @@ export class ArenaStore {
 
   leaderboard(opts: LeaderboardOptions = {}) {
     const q = opts.q?.trim().toLowerCase();
+    const scores = opts.conflictScores;
     const rows = filterItems(this.readItems(), opts).filter((item) =>
-      !q || item.image_id.includes(q) || item.md5.includes(q)
+      (!scores || scores.has(item.md5)) && (!q || item.image_id.includes(q) || item.md5.includes(q))
     );
     const sort = opts.sort ?? "elo", direction = opts.order === "asc" ? 1 : -1;
     rows.sort((a, b) => {
+      if (scores) {
+        const gapA = Math.abs(a.score - scores.get(a.md5)!);
+        const gapB = Math.abs(b.score - scores.get(b.md5)!);
+        return gapB - gapA || b.matches - a.matches || b.elo - a.elo || a.md5.localeCompare(b.md5);
+      }
       const x = a[sort], y = b[sort];
       if (x !== y) return direction * (x < y ? -1 : 1);
       if (sort === "score" && a.elo !== b.elo) return direction * (a.elo < b.elo ? -1 : 1);
@@ -1500,6 +1509,8 @@ export class ArenaStore {
         left_md5: match.left_md5,
         right_md5: match.right_md5,
         outcome: match.outcome,
+        left_elo_before: match.left_elo_before,
+        right_elo_before: match.right_elo_before,
         timestamp: match.timestamp,
         mode: match.mode,
       })),

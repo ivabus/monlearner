@@ -231,6 +231,12 @@ export interface ImportOutlier extends ImageKey {
   score: number;
   distance: number;
   uncertain: boolean;
+  arena_elo?: number | null;
+  arena_matches?: number;
+  arena_wins?: number;
+  arena_losses?: number;
+  arena_draws?: number;
+  arena_conflict?: boolean;
 }
 
 export interface ImportReport {

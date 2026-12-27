@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import type { ImportReport } from "../client/contracts.d.ts";
+import { ArenaStore } from "./arena-storage.ts";
 import { digest, HttpError, Router } from "./http.ts";
 import { Inference, type ModelInfo } from "./inference.ts";
 import { registerModels } from "./model-routes.ts";
@@ -40,6 +42,40 @@ Deno.test("Arena's Elo threshold follows active import model reloads and rejects
     }
     active = null;
     assert.equal(recommendations.getThresholdElo(), undefined);
+  } finally { reviews.close(); await Deno.remove(dir, { recursive: true }); }
+});
+
+Deno.test("Arena model scores reuse final regression predictions and follow SFW changes", async () => {
+  const dir = await Deno.makeTempDir();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  try {
+    const source = () => new Monbooru(DEFAULT_SOURCE, ["default"]);
+    const worker = new Inference(dir, []);
+    const path = join(dir, "report.csv");
+    let sfw = false;
+    const recommendations = new Recommendations(source, new Predictions(worker, source, source),
+      reviews, path, join(dir, "import.pt"), false, () => sfw);
+    assert.equal((await recommendations.getModelScoreMap()).size, 0);
+    const model: ModelInfo = {
+      revision: "reg", encoder_name: "test", image_size: 384, fusion: true, backbone: "test",
+      axes: { x: "X", y: "Y" }, oof_available: true, threshold: 0, uncertainty: null, import_mode: "regression",
+    };
+    worker.cachedInfo = () => ({ xy: null, import: model });
+    assert.equal((await recommendations.getModelScoreMap()).size, 0);
+    const a = "a".repeat(32), b = "b".repeat(32), c = "c".repeat(32);
+    await Deno.writeTextFile(path, "gallery,image_id,md5,label,import_score,train_import_score,oof_fold,rating\n" +
+      `default,1,${a},1,-3,2.5,0,general\n` +
+      `default,2,${b},0,-4,,,explicit\n` +
+      `default,3,${c},,1,0,1,general\n` +
+      `default,4,${"d".repeat(32)},1,2,,1,general\n` +
+      `default,5,${"e".repeat(32)},0,1,Infinity,2,general\n`);
+    const scores = await recommendations.getModelScoreMap();
+    assert.deepEqual(scores, new Map([[a, 2.5], [b, -4], [c, 0]]));
+    assert.equal(await recommendations.getModelScoreMap(), scores);
+    sfw = true;
+    assert.deepEqual(await recommendations.getModelScoreMap(), new Map([[a, 2.5], [c, 0]]));
+    model.import_mode = "classification";
+    assert.equal((await recommendations.getModelScoreMap()).size, 0);
   } finally { reviews.close(); await Deno.remove(dir, { recursive: true }); }
 });
 
@@ -775,6 +811,61 @@ Deno.test("outliers use the active checkpoint's immutable report and its own thr
     reviews.close();
     await Deno.remove(dir, { recursive: true });
   }
+});
+
+Deno.test("outliers flag played Arena items only when Elo backs the prediction by at least 50", async () => {
+  const dir = await Deno.makeTempDir();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  try {
+    const source = () => new Monbooru(DEFAULT_SOURCE, ["default"]);
+    const worker = new Inference(dir, []);
+    const model: ModelInfo = {
+      revision: "reg", encoder_name: "test", image_size: 384, fusion: true, backbone: "test",
+      axes: { x: "X", y: "Y" }, oof_available: true, threshold: 0, uncertainty: null,
+      import_mode: "regression", elo_scale: { center: 1600, std: 100 },
+    };
+    worker.cachedInfo = () => ({ xy: null, import: model });
+    worker.info = () => Promise.resolve({ xy: null, import: model });
+    const arena = new ArenaStore(dir);
+    const hash = (id: number) => String(id).repeat(32);
+    arena.upsertItems([1650, 1650, 1550, 1550, 1600, 1600, 1800].map((init_elo, i) => ({
+      image_id: String(i + 1), md5: hash(i + 1), gallery: "default", sha256: "", phash: "",
+      rating: "general", source: "manual", label: null, init_elo,
+    })), "elo-replay");
+    // Equal-rated draws keep both inclusive margins exact.
+    for (const id of [1, 3]) {
+      arena.recordVote({ leftMd5: hash(id), rightMd5: hash(id + 1), outcome: "draw", mode: "mixed" });
+    }
+    arena.recordVote({ leftMd5: hash(5), rightMd5: hash(6), outcome: "left", mode: "mixed" });
+    const path = join(dir, "report.csv");
+    const rows = [0, 1, 1, 0, 0, 1, 0, 1].map((label, i) => {
+      const score = label ? -2 : 2;
+      return `default,${i + 1},${hash(i + 1)},${label},${score},${score},1`;
+    });
+    await Deno.writeTextFile(path, "gallery,image_id,md5,label,import_score,train_import_score,oof_fold\n" +
+      rows.join("\n") + "\n");
+    const router = new Router();
+    new Recommendations(source, new Predictions(worker, source, source), reviews, path,
+      join(dir, "import.pt"), false, undefined, undefined, arena).register(router);
+    const read = async (): Promise<ImportReport> =>
+      (await router.respond(new Request("http://localhost/api/import-outliers"))).json();
+    const report = await read();
+    for (const { errors } of Object.values(report.sources)) {
+      assert.deepEqual(errors.map(row => row.arena_conflict), [true, false, true, false, false, false, false, undefined]);
+      assert.equal(errors[0].arena_elo, 1650);
+      assert.equal(errors[2].arena_elo, 1550);
+      assert.equal(errors[0].arena_matches, 1);
+      assert.equal(errors[0].arena_draws, 1);
+      assert.equal(errors[4].arena_wins, 1);
+      assert.equal(errors[5].arena_losses, 1);
+      assert.equal(errors[6].arena_matches, 0);
+      assert.equal(errors[7].arena_elo, undefined);
+    }
+    model.elo_scale = null;
+    const fallback = (await read()).sources.final.errors;
+    assert.equal(fallback[2].arena_conflict, false);
+    assert.equal(fallback[3].arena_conflict, true);
+  } finally { reviews.close(); await Deno.remove(dir, { recursive: true }); }
 });
 
 Deno.test("outliers detect Arena scores, enforce report bounds and measure distance from the cutoff", async (t) => {

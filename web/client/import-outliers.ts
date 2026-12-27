@@ -73,6 +73,11 @@ async function select(row?: ImportOutlier) {
   get("decision").textContent = label(row.predicted) + (row.uncertain ? " · в зоне неопределённости" : "");
   const formatter = report.mode === "regression" ? signedScore : probability;
   get("score").textContent = [row.score, report.threshold].map(value => formatter.format(value).replace("-", "−")).join(" / ");
+  get("arena-row").hidden = row.arena_elo == null;
+  get("arena-info").textContent = row.arena_elo == null ? "" :
+    `${Math.round(row.arena_elo)} Elo · боёв ${row.arena_matches ?? 0} ` +
+    `(${row.arena_wins ?? 0}В/${row.arena_losses ?? 0}П/${row.arena_draws ?? 0}Н)` +
+    (row.arena_conflict ? " · конфликт с меткой" : "");
   get("fold-row").hidden = prediction.value !== "oof";
   get("fold").textContent = row.fold;
   const controller = new AbortController();
@@ -133,7 +138,9 @@ async function loadTags(row: ImportOutlier, signal: AbortSignal) {
 
 function filteredErrors() {
   return (report?.sources[prediction.value as PredictionSource].errors ?? []).filter(row =>
-    !pendingLabels.has(decisionKey(row)) && (!filter.value || String(row.predicted) === filter.value));
+    !pendingLabels.has(decisionKey(row)) && (filter.value === "arena_conflict"
+      ? row.arena_conflict === true
+      : !filter.value || String(row.predicted) === filter.value));
 }
 
 function render(following?: ReadonlySet<string>) {
@@ -168,6 +175,11 @@ function render(following?: ReadonlySet<string>) {
     const title = document.createElement("span");
     const errorType = row.uncertain ? "У порога" : row.predicted ? "Лишняя" : "Пропущенная";
     title.textContent = `${name(row)} · ${errorType}`;
+    if (row.arena_conflict && row.arena_elo != null) {
+      const marker = document.createElement("small");
+      marker.textContent = `Арена ${Math.round(row.arena_elo)} Elo`;
+      title.append(document.createElement("br"), marker);
+    }
     const distance = document.createElement("strong");
     distance.textContent = report?.mode === "regression"
       ? scoreDistance.format(row.distance)
