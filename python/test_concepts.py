@@ -158,7 +158,7 @@ class ConceptTests(unittest.TestCase):
     def test_import_uses_all_three_members_and_context(self):
         z = features(48)
         xy, codes = torch.rand(len(z), 2), torch.arange(len(z)) % len(RATINGS)
-        head = ImportRegressorEnsemble(DIM).eval()
+        head = ImportRegressorEnsemble(DIM, member_count=3).eval()
         inputs = z.clone().requires_grad_()
         combined = import_features(inputs, xy)
         expected = head(combined, codes)

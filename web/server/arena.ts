@@ -25,6 +25,7 @@ import {
   validatePrior,
 } from "./arena-storage.ts";
 import {
+  boundedText,
   checksum,
   HttpError,
   identity,
@@ -37,7 +38,7 @@ import {
   type Router,
 } from "./http.ts";
 import { base64 } from "./inference.ts";
-import { type ImageRow, type Monbooru, monbooruEndpoint } from "./monbooru.ts";
+import { type ImageRow, type Monbooru, monbooruEndpoint, searchQuery } from "./monbooru.ts";
 import { ROOT } from "./options.ts";
 import { routerSfw } from "./predict.ts";
 import { assertSfwAllowed, isGeneralRating, withSfwQuery } from "./sfw.ts";
@@ -685,13 +686,23 @@ function metadata(input: unknown) {
   return arenaMetadata({ ...row, image_id: row.image_id ?? row.id });
 }
 
+function hasMetaTag(row: ImageRow, name: string) {
+  return Array.isArray(row.tags) && row.tags.some(tag => tag?.category === "meta" && tag.name === name);
+}
+
+function tagLabel(row: ImageRow): 0 | 1 | null {
+  if (hasMetaTag(row, "no_import")) return 0;
+  if (hasMetaTag(row, "import")) return 1;
+  return null;
+}
+
 async function inbox(deps: ArenaDeps, limit: number, signal: AbortSignal, sfw: boolean) {
   const seen = new Set(deps.store.readItems().map((item) => item.md5));
   const items: Metadata[] = [];
   const query = withSfwQuery(`${IMAGE_QUERY} inbox:true -meta:import -meta:no_import -meta:validation`, sfw);
   for await (const row of deps.getMonbooru().scan("streaming", query, "desc", undefined, 50, signal)) {
     if (row.is_missing || (sfw && !isGeneralRating(row))) continue;
-    if (Array.isArray(row.tags) && row.tags.some(tag => tag?.category === "meta" && tag.name === "validation")) continue;
+    if (hasMetaTag(row, "validation")) continue;
     try {
       if (seen.has(checksum(row.md5))) continue;
       const item = metadata({ ...row, gallery: "streaming", source: "inbox", label: null });
@@ -703,6 +714,36 @@ async function inbox(deps: ArenaDeps, limit: number, signal: AbortSignal, sfw: b
     if (items.length >= limit) break;
   }
   return items;
+}
+
+async function defaultGalleryRows(
+  deps: ArenaDeps,
+  rawQuery: string,
+  limit: number,
+  signal: AbortSignal,
+  sfw: boolean,
+) {
+  const query = boundedText(rawQuery, 1024, "Запрос monbooru").trim();
+  const source = deps.getMonbooru();
+  if (!source.config.token) throw new HttpError(409, "Подключите Monbooru для загрузки изображений из default.");
+  const { items: existing, validationMd5s } = deps.store.readSnapshot({ withValidation: true });
+  const seen = new Set(existing.map((item) => item.md5));
+  const incoming: Metadata[] = [];
+  const effective = searchQuery(withSfwQuery(query ? `${query} -meta:validation` : "-meta:validation", sfw), IMAGE_QUERY);
+  for await (const row of source.scan("default", effective, "desc", undefined, 100, signal)) {
+    if (row.is_missing || !row.md5 || (sfw && !isGeneralRating(row)) || hasMetaTag(row, "validation")) continue;
+    try {
+      const md5 = checksum(row.md5);
+      if (seen.has(md5) || validationMd5s?.has(md5)) continue;
+      const item = metadata({ ...row, gallery: "default", source: "manual", label: tagLabel(row) });
+      incoming.push(item);
+      seen.add(md5);
+    } catch {
+      throw new HttpError(502, "Monbooru вернул некорректные данные изображения.");
+    }
+    if (incoming.length >= limit) break;
+  }
+  return incoming;
 }
 
 async function initialRatings(deps: ArenaDeps, items: Metadata[], signal: AbortSignal) {
@@ -883,6 +924,71 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
   const sfw = () => deps.isSfw?.() ?? routerSfw.get(router)?.enabled() ?? false;
   const sfwVersion = () => routerSfw.get(router)?.version();
   const job = new BootstrapJob(() => store.flush());
+  const queryCache = new Map<string, { at: number; md5s: ReadonlySet<string>; ingestedDefault: boolean }>();
+
+  async function resolveQueryFilter(
+    rawQuery: string,
+    gallery: ArenaFilters["gallery"],
+    ingestDefault: boolean,
+    signal: AbortSignal,
+    ingestLimit = 50,
+  ): Promise<{ allowedMd5s?: ReadonlySet<string>; ingested: number }> {
+    const trimmed = boundedText(rawQuery, 1024, "Запрос monbooru").trim();
+    if (!trimmed) return { allowedMd5s: undefined, ingested: 0 };
+    const source = deps.getMonbooru();
+    if (!source.config.token) throw new HttpError(409, "Подключите Monbooru для фильтрации по запросу.");
+    const enabled = sfw(), version = sfwVersion();
+    const galleries = gallery && gallery !== "all" ? [gallery] : [...GALLERIES];
+    const shouldIngest = ingestDefault && galleries.includes("default");
+    const cacheKey = JSON.stringify([
+      source.config.url, source.config.token, version ?? "", enabled, galleries.join(","), trimmed,
+    ]);
+    const cached = queryCache.get(cacheKey);
+    if (cached && Date.now() - cached.at <= 30_000 && (!shouldIngest || cached.ingestedDefault)) {
+      return { allowedMd5s: cached.md5s, ingested: 0 };
+    }
+    const snapshot = shouldIngest ? store.readSnapshot({ withValidation: true }) : undefined;
+    const seen = shouldIngest ? new Set(snapshot!.items.map((item) => item.md5)) : undefined;
+    const validationMd5s = snapshot?.validationMd5s;
+    const allowedMd5s = new Set<string>();
+    const incoming: Metadata[] = [];
+    const effective = searchQuery(withSfwQuery(trimmed, enabled), IMAGE_QUERY);
+    for (const target of galleries) {
+      for await (const row of source.scan(target, effective, "asc", undefined, 200, signal)) {
+        if (sfw() !== enabled || sfwVersion() !== version) {
+          throw new HttpError(403, "Режим SFW изменился во время запроса — повторите запрос");
+        }
+        if (row.is_missing || !row.md5 || (enabled && !isGeneralRating(row))) continue;
+        let md5: string;
+        try {
+          md5 = checksum(row.md5);
+        } catch {
+          continue;
+        }
+        allowedMd5s.add(md5);
+        if (
+          shouldIngest && target === "default" && incoming.length < ingestLimit &&
+          !seen!.has(md5) && !validationMd5s?.has(md5) && !hasMetaTag(row, "validation")
+        ) {
+          try {
+            incoming.push(metadata({ ...row, gallery: "default", source: "manual", label: tagLabel(row) }));
+            seen!.add(md5);
+          } catch { /* Skip malformed candidate metadata during query auto-ingest. */ }
+        }
+      }
+    }
+    let ingested = 0;
+    if (incoming.length) {
+      const scored = await initialRatings(deps, incoming, signal);
+      if (sfw() !== enabled || sfwVersion() !== version) {
+        throw new HttpError(403, "Режим SFW изменился во время запроса — повторите запрос");
+      }
+      ingested = store.upsertItems(scored, undefined, { insertOnly: true }).added;
+    }
+    if (queryCache.size >= 8) queryCache.delete(queryCache.keys().next().value!);
+    queryCache.set(cacheKey, { at: Date.now(), md5s: allowedMd5s, ingestedDefault: shouldIngest });
+    return { allowedMd5s, ingested };
+  }
 
   async function challengerScores(signal: AbortSignal): Promise<ChallengerScores> {
     if (deps.getChallengerScores) return await deps.getChallengerScores(signal);
@@ -909,6 +1015,16 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
       ["0", "1"],
       "include_validation",
     );
+    const ingestDefault = choice(
+      params.get("ingest_default") ?? "0",
+      ["0", "1"],
+      "ingest_default",
+    ) === "1";
+    const filter = filters(params, sfw());
+    const rawQuery = params.get("query") ?? params.get("monbooru_query") ?? "";
+    const { allowedMd5s, ingested } = await resolveQueryFilter(
+      rawQuery, filter.gallery, ingestDefault, request.signal,
+    );
     const scores = mode === "challenger" ? await challengerScores(request.signal) : undefined;
     const needsSignals = mode === "smart" || mode === "mixed";
     const signals = needsSignals ? await deps.getArenaSignals?.() : undefined;
@@ -916,7 +1032,8 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
       withValidation: mode === "challenger" || includeValidation === "0",
     });
     const pairs = selectPairs(items, matches, {
-      ...filters(params, sfw()),
+      ...filter,
+      allowedMd5s,
       rng: deps.rng,
       validationMd5s,
       priorStd,
@@ -936,6 +1053,7 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
         left: card(pair.left, source),
         right: card(pair.right, source),
       })),
+      ...(ingested ? { ingested } : {}),
     });
   });
   router.get(
@@ -966,15 +1084,25 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
     const { ratingMode, priorStd, groupPriorStd } = ratingOptions(await readJson(request));
     return json(store.recompute(ratingMode, priorStd, groupPriorStd, sfw()));
   });
-  router.get("/api/arena/leaderboard", ({ url }) => {
+  router.get("/api/arena/leaderboard", async ({ url, request }) => {
     const params = url.searchParams;
     const sort = params.get("sort") ?? "elo";
     const suffix = /_(asc|desc)$/.exec(sort);
+    const filter = filters(params, sfw());
+    const ingestDefault = choice(
+      params.get("ingest_default") ?? "0",
+      ["0", "1"],
+      "ingest_default",
+    ) === "1";
+    const { allowedMd5s, ingested } = await resolveQueryFilter(
+      params.get("monbooru_query") ?? "", filter.gallery, ingestDefault, request.signal,
+    );
     const board = store.leaderboard({
-      ...filters(params, sfw()),
+      ...filter,
+      allowedMd5s,
       sort: choice(sort.replace(/_(asc|desc)$/, ""), SORT_FIELDS, "sort"),
       order: choice(params.get("order") ?? suffix?.[1] ?? "desc", ["asc", "desc"], "order"),
-      q: params.get("query") ?? params.get("q") ?? "",
+      q: params.get("q") ?? params.get("query") ?? "",
       limit: integer(params.get("limit"), 50),
       offset: params.has("offset") ? integer(params.get("offset"), 0) : undefined,
       page: integer(params.get("page"), 1),
@@ -983,6 +1111,7 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
     return json({
       ...board,
       items: board.items.map((item, i) => ({ ...card(item, source), rank: board.offset + i + 1 })),
+      ...(ingested ? { ingested } : {}),
     });
   });
   router.post("/api/arena/ingest", async ({ request }) => {
@@ -995,6 +1124,11 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
     let rows: Metadata[];
     if (body.from === "inbox" && body.items === undefined) {
       rows = await inbox(deps, Math.min(50, Math.max(1, integer(body.limit, 20))), request.signal, enabled);
+    } else if (body.from === "default" && body.items === undefined) {
+      const rawQuery = body.query === undefined ? "" : String(body.query);
+      rows = await defaultGalleryRows(
+        deps, rawQuery, Math.min(200, Math.max(1, integer(body.limit, 50))), request.signal, enabled,
+      );
     } else if (body.from === undefined && Array.isArray(body.items)) {
       rows = body.items.map(metadata);
       const ratings = new Map<string, Metadata["rating"]>();
@@ -1006,11 +1140,12 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
       }
     } else throw new HttpError(400, "Укажите изображения или выберите загрузку из ленты.");
     const scored = await initialRatings(deps, rows, request.signal);
-    if (body.from === "inbox" && (sfw() !== enabled || sfwVersion() !== version)) {
+    if ((body.from === "inbox" || body.from === "default") && (sfw() !== enabled || sfwVersion() !== version)) {
       throw new HttpError(403, "Режим SFW изменился во время запроса — повторите запрос");
     }
+    queryCache.clear();
     return json(store.upsertItems(scored, ratingMode, {
-      insertOnly: body.from === "inbox",
+      insertOnly: body.from === "inbox" || body.from === "default",
       overwrite: body.overwrite === true,
       priorStd,
       groupPriorStd,

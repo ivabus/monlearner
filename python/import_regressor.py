@@ -42,9 +42,13 @@ from train import (
 
 IMPORT_REGRESSOR_ARCH = "xy-style-import-regressor-v1"
 DEFAULT_REGRESSOR_WIDTHS = (256, 256)
-DEFAULT_REGRESSOR_ENSEMBLE = 3
-DEFAULT_REGRESSOR_DROPOUT = 0.25
-DEFAULT_REGRESSOR_LR = 2e-4
+DEFAULT_REGRESSOR_ENSEMBLE = 1
+DEFAULT_REGRESSOR_DROPOUT = 0.30
+DEFAULT_REGRESSOR_LR = 3e-4
+DEFAULT_REGRESSOR_WEIGHT_DECAY = 1e-2
+DEFAULT_REGRESSOR_BINARY_AUX_WEIGHT = 0.15
+DEFAULT_REGRESSOR_SWA_FRACTION = 0.2
+DEFAULT_REGRESSOR_SWA_MIN_EPOCHS = 5
 DEFAULT_REGRESSOR_BATCH_SIZE = 512
 DEFAULT_REGRESSOR_EPOCHS = 100
 DEFAULT_REGRESSOR_FOLDS = 5
@@ -386,10 +390,16 @@ def _mps_fused_adamw_supported():
     return True
 
 
-def _regressor_optimizer(parameters, lr, device):
+def _regressor_optimizer(parameters, lr, device, weight_decay=DEFAULT_REGRESSOR_WEIGHT_DECAY):
     if torch.device(device).type == "mps" and _mps_fused_adamw_supported():
-        return torch.optim.AdamW(parameters, lr=lr, weight_decay=1e-4, fused=True)
-    return torch.optim.AdamW(parameters, lr=lr, weight_decay=1e-4)
+        return torch.optim.AdamW(parameters, lr=lr, weight_decay=weight_decay, fused=True)
+    return torch.optim.AdamW(parameters, lr=lr, weight_decay=weight_decay)
+
+
+def _swa_window(target_epochs: int) -> int:
+    if target_epochs < DEFAULT_REGRESSOR_SWA_MIN_EPOCHS:
+        return 0
+    return max(1, round(target_epochs * DEFAULT_REGRESSOR_SWA_FRACTION))
 
 
 def _validate_binary_weight(weight):
@@ -422,7 +432,7 @@ def fit_regressor_member(
     data, feature_dim, widths, epochs, seed, device, lr, series, validation=None, *,
     dropout=DEFAULT_REGRESSOR_DROPOUT, weights=None, batch_size=DEFAULT_REGRESSOR_BATCH_SIZE,
     pair_indices=None, pairwise_weight=DEFAULT_PAIRWISE_WEIGHT, elo_half_span=400.0,
-    binary_labels=None, binary_aux_weight: float = 0.0,
+    binary_labels=None, binary_aux_weight: float = 0.0, weight_decay: float = DEFAULT_REGRESSOR_WEIGHT_DECAY,
 ):
     """Fit on signed Arena scores. Pair indices refer to rows in data only."""
     inputs, ratings, targets = data
@@ -447,7 +457,7 @@ def fit_regressor_member(
         hidden, output = member.head[:-2], member.head[-2:]
         binary_head = nn.Linear(member.head[-2].in_features, 1).to(device)
         parameters.extend(binary_head.parameters())
-    optimizer = _regressor_optimizer(parameters, lr, device)
+    optimizer = _regressor_optimizer(parameters, lr, device, weight_decay=weight_decay)
     criterion = nn.SmoothL1Loss(beta=1.5 / (SCORE_MAX - SCORE_MIN), reduction="none")
     inputs, ratings = inputs.to(device), ratings.to(device)
     targets = normalize(targets.flatten().float()).to(device)
@@ -461,6 +471,12 @@ def fit_regressor_member(
     if adaptive:
         valid_inputs, valid_ratings, valid_targets = (tensor.to(device) for tensor in validation)
     planned_epochs = DEFAULT_REGRESSOR_EPOCHS if epochs is None else epochs
+    scheduler = (
+        torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=planned_epochs, eta_min=lr * 0.05)
+        if planned_epochs > 1 else None
+    )
+    swa_window = 0 if adaptive else _swa_window(planned_epochs)
+    swa_sum, swa_count = None, 0
     best_mae, best_epoch, best_state = math.inf, 0, None
     for epoch in range(1, planned_epochs + 1):
         member.train()
@@ -492,6 +508,8 @@ def fit_regressor_member(
             optimizer.step()
             if loss_sum is not None:
                 loss_sum.add_(loss.detach(), alpha=len(batch))
+        if scheduler is not None:
+            scheduler.step()
         if loss_sum is not None:
             report_training_loss(series, "Smooth L1", epoch, loss_sum.item() / len(inputs), planned_epochs)
         if adaptive and epoch >= MIN_REGRESSOR_EPOCHS:
@@ -506,8 +524,18 @@ def fit_regressor_member(
                 best_state = {key: value.detach().clone() for key, value in member.state_dict().items()}
             elif epoch - best_epoch >= REGRESSOR_PATIENCE:
                 break
+        elif swa_window > 0 and epoch > planned_epochs - swa_window:
+            current = {key: value.detach().clone() for key, value in member.state_dict().items()}
+            if swa_sum is None:
+                swa_sum = current
+            else:
+                for key in swa_sum:
+                    swa_sum[key].add_(current[key])
+            swa_count += 1
     if best_state is not None:
         member.load_state_dict(best_state)
+    elif swa_sum is not None and swa_count > 0:
+        member.load_state_dict({key: value / swa_count for key, value in swa_sum.items()})
     if not (ratings == len(RATINGS) - 1).any():
         with torch.no_grad():
             member.rating.weight[-1].zero_()
@@ -529,7 +557,7 @@ def _fit_regressor_ensemble_batched(
     member_count=DEFAULT_REGRESSOR_ENSEMBLE, dropout=DEFAULT_REGRESSOR_DROPOUT,
     weights=None, batch_size=DEFAULT_REGRESSOR_BATCH_SIZE, pair_indices=None,
     pairwise_weight=DEFAULT_PAIRWISE_WEIGHT, elo_half_span=400.0,
-    binary_labels=None, binary_aux_weight: float = 0.0,
+    binary_labels=None, binary_aux_weight: float = 0.0, weight_decay: float = DEFAULT_REGRESSOR_WEIGHT_DECAY,
 ):
     """Train all ensemble members simultaneously with batched matrix multiplications."""
     inputs, ratings, targets = data
@@ -570,7 +598,7 @@ def _fit_regressor_ensemble_batched(
         binary_w = nn.Parameter(torch.stack([head.weight.T for head in binary_heads]).to(device))
         binary_b = nn.Parameter(torch.stack([head.bias for head in binary_heads]).to(device))
         parameters.extend((binary_w, binary_b))
-    optimizer = _regressor_optimizer(parameters, lr, device)
+    optimizer = _regressor_optimizer(parameters, lr, device, weight_decay=weight_decay)
     criterion = nn.SmoothL1Loss(beta=1.5 / (SCORE_MAX - SCORE_MIN), reduction="none")
 
     def pack_features(features, codes):
@@ -617,6 +645,13 @@ def _fit_regressor_ensemble_batched(
     best_mae = [math.inf] * member_count
     best_epoch = [0] * member_count
     best_states = [None] * member_count
+    scheduler = (
+        torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=planned_epochs, eta_min=lr * 0.05)
+        if planned_epochs > 1 else None
+    )
+    swa_windows = [0 if adaptive else _swa_window(target) for target in target_epochs]
+    swa_sums = [None] * member_count
+    swa_counts = [0] * member_count
     for epoch in range(1, planned_epochs + 1):
         loss_sum = torch.zeros((), device=device) if REPORT_TRAINING_LOSS and series is not None else None
         for batch, selected in _training_batches(len(inputs), batch_size, pair_total, generator, device):
@@ -645,6 +680,8 @@ def _fit_regressor_ensemble_batched(
             optimizer.step()
             if loss_sum is not None:
                 loss_sum.add_(member_losses.detach().mean(), alpha=b_len)
+        if scheduler is not None:
+            scheduler.step()
         if loss_sum is not None:
             report_training_loss(series, "Smooth L1", epoch, loss_sum.item() / len(inputs), planned_epochs)
         if adaptive:
@@ -663,7 +700,23 @@ def _fit_regressor_ensemble_batched(
                     break
         else:
             for m in range(member_count):
-                if epoch == target_epochs[m]:
+                if swa_windows[m] > 0 and target_epochs[m] - swa_windows[m] < epoch <= target_epochs[m]:
+                    rw, ws, bs = snapshot_member(m)
+                    if swa_sums[m] is None:
+                        swa_sums[m] = (rw, ws, bs)
+                    else:
+                        acc_rw, acc_ws, acc_bs = swa_sums[m]
+                        acc_rw.add_(rw)
+                        for a_w, w in zip(acc_ws, ws, strict=True):
+                            a_w.add_(w)
+                        for a_b, b in zip(acc_bs, bs, strict=True):
+                            a_b.add_(b)
+                    swa_counts[m] += 1
+                    if epoch == target_epochs[m]:
+                        acc_rw, acc_ws, acc_bs = swa_sums[m]
+                        c = swa_counts[m]
+                        best_states[m] = (acc_rw / c, [w / c for w in acc_ws], [b / c for b in acc_bs])
+                elif epoch == target_epochs[m]:
                     best_states[m] = snapshot_member(m)
 
     unknown_missing = not (ratings == len(RATINGS) - 1).any()
@@ -834,7 +887,8 @@ def validate_oof_options(args):
 
 
 def regressor_weights(args):
-    _validate_binary_weight(getattr(args, "binary_aux_weight", 0.0))
+    arg_aux = getattr(args, "binary_aux_weight", DEFAULT_REGRESSOR_BINARY_AUX_WEIGHT)
+    _validate_binary_weight(DEFAULT_REGRESSOR_BINARY_AUX_WEIGHT if arg_aux is None else arg_aux)
     pairwise_weight = getattr(args, "pairwise_weight", DEFAULT_PAIRWISE_WEIGHT)
     alpha = getattr(args, "match_weight_alpha", DEFAULT_MATCH_WEIGHT_ALPHA)
     played_weight = getattr(args, "played_weight", DEFAULT_PLAYED_WEIGHT)
@@ -887,7 +941,7 @@ def _print_regression_metrics(name, metrics):
 def train_import_regressor(args, encoder, score_model, source, *, items=None, matches=None, elo_scale=None,
                            rating_mode=None, prior_std=arena_data.BT_PRIOR_STD,
                            group_prior_std=arena_data.BT_GROUP_PRIOR_STD, validation_samples=None,
-                           binary_aux_weight: float = 0.0, _paths=None):
+                           binary_aux_weight: float | None = None, _paths=None):
     from import_training import import_progress, split_import_datasets, validate_import_training_paths
 
     validate_oof_options(args)
@@ -905,10 +959,10 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
     epochs = getattr(args, "epochs", None)
     no_oof = bool(getattr(args, "no_oof", False))
     pairwise_weight, alpha, played_weight, unplayed_weight = regressor_weights(args)
-    if binary_aux_weight == 0.0:
-        binary_aux_weight = getattr(args, "binary_aux_weight", 0.0)
-    else:
-        _validate_binary_weight(binary_aux_weight)
+    if binary_aux_weight is None:
+        arg_aux = getattr(args, "binary_aux_weight", None)
+        binary_aux_weight = DEFAULT_REGRESSOR_BINARY_AUX_WEIGHT if arg_aux is None else arg_aux
+    _validate_binary_weight(binary_aux_weight)
     if not 0 <= dropout < 1:
         raise ValueError("Dropout должен быть в диапазоне [0, 1).")
     if member_count < 1 or batch_size < 1 or (epochs is not None and epochs < 1):
@@ -935,10 +989,10 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
     if not rows:
         raise ValueError("Вне групп meta:validation не осталось изображений Арены.")
     import_progress(f"Арена · обучение {len(rows)} · отложенная выборка meta:validation {len(validation_rows)}")
-    rows, inputs, coordinates = import_inputs(args, rows, encoder, score_model, source, use_oof_xy=True)
+    rows, inputs, coordinates = import_inputs(args, rows, encoder, score_model, source, use_oof_xy=False)
     if validation_rows:
         covered, validation_inputs, validation_xy = import_inputs(
-            args, validation_rows, encoder, score_model, source, use_oof_xy=True,
+            args, validation_rows, encoder, score_model, source, use_oof_xy=False,
         )
         if len(covered) != len(validation_rows):
             raise ValueError(f"Эмбеддинги для meta:validation доступны у {len(covered)} из {len(validation_rows)} картинок.")
@@ -1098,6 +1152,8 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
         "ensemble_seeds": list(range(args.seed, args.seed + member_count)),
         "dropout": dropout,
         "learning_rate": lr,
+        "weight_decay": DEFAULT_REGRESSOR_WEIGHT_DECAY,
+        "binary_aux_weight": binary_aux_weight,
         "batch_size": batch_size,
         "pairwise_weight": pairwise_weight,
         "match_weight_alpha": alpha,

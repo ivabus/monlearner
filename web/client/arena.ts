@@ -104,6 +104,8 @@ const filters = {
   source: select("filter-source"), gallery: select("filter-gallery"),
   rating: select("filter-rating"), label: select("filter-label"),
 };
+const filterQuery = get("arena-monbooru-query", "input");
+const ingestDefault = find<HTMLInputElement>("[data-ingest-default]");
 const matchMode = select("match-mode");
 const ratingMode = select("rating-mode");
 const showScores = find<HTMLInputElement>("[data-show-scores]");
@@ -155,6 +157,11 @@ let pollTimer: number | undefined;
 function parameters() {
   const params = new URLSearchParams();
   for (const [name, field] of Object.entries(filters)) params.set(name, field.value);
+  const monbooruQuery = filterQuery.value.trim();
+  if (monbooruQuery) {
+    params.set("monbooru_query", monbooruQuery);
+    if (ingestDefault.checked) params.set("ingest_default", "1");
+  }
   return params;
 }
 
@@ -214,7 +221,9 @@ function controls() {
   undo.disabled = quickUndo.disabled = locked || !stats?.can_undo;
   bootstrap.disabled = offline.disabled = ingest.disabled = locked;
   recompute.disabled = locked || !stats?.items_count;
-  for (const field of [filters.source, filters.gallery, filters.label, matchMode, ratingMode]) field.disabled = busy || !!pending;
+  for (const field of [filters.source, filters.gallery, filters.label, filterQuery, ingestDefault, matchMode, ratingMode]) {
+    field.disabled = busy || !!pending;
+  }
   filters.rating.disabled = busy || !!pending || isSfw() || savedRatingFilter !== null;
   for (const tab of root.querySelectorAll<HTMLButtonElement>("[data-arena-tab]")) tab.disabled = busy;
 }
@@ -502,7 +511,7 @@ function display(pair?: Prepared) {
 
 async function fillQueue() {
   if (pendingPairs || queue.length >= 4 || !stats || running || stage.hidden) return;
-  if (stats.items_count < 2) {
+  if (stats.items_count < 2 && !(filterQuery.value.trim() && ingestDefault.checked)) {
     find("[data-pair-status]").textContent = "Для боя нужны хотя бы два изображения.";
     return;
   }
@@ -515,8 +524,12 @@ async function fillQueue() {
   if (failedMd5s.size) params.set("exclude_md5", [...failedMd5s].join(","));
   try {
     const response = await request(`${endpoint}/pairs?${params}`, { signal: controller.signal });
-    const { pairs }: { pairs: Pair[] } = await response.json();
+    const { pairs, ingested = 0 }: { pairs: Pair[]; ingested?: number } = await response.json();
     if (controller.signal.aborted) return;
+    if (ingested > 0) {
+      message(`Подтянуто из default · ${numbers.format(ingested)}`);
+      void loadState();
+    }
     for (const pair of pairs) {
       if (queue.length >= MAX_QUEUE_SIZE) break;
       queue.push(prepare(pair));
@@ -524,7 +537,10 @@ async function fillQueue() {
     if (!current) {
       if (queue.length) display(queue.shift());
       else if (!reserved.length) {
-        find("[data-pair-status]").textContent = "Нет пары для выбранных фильтров.";
+        const hasQuery = !!filterQuery.value.trim();
+        find("[data-pair-status]").textContent = hasQuery && !ingestDefault.checked
+          ? "Нет пары по запросу в Арене. Включите «Подтягивать из default по запросу»."
+          : "Нет пары для выбранных фильтров.";
         button("retry-pairs").hidden = false;
       }
     } else {
@@ -789,7 +805,7 @@ async function loadBoard(start = 0) {
   offset = start;
   const params = parameters();
   params.set("sort", sort.value);
-  params.set("query", query.value.trim());
+  params.set("q", query.value.trim());
   params.set("limit", String(pageSize));
   params.set("offset", String(start));
   const output = find("[data-board-status]");
@@ -800,8 +816,12 @@ async function loadBoard(start = 0) {
   button("retry-board").hidden = true;
   try {
     const response = await request(`${endpoint}/leaderboard?${params}`, { signal: controller.signal });
-    const { items, total }: Leaderboard = await response.json();
+    const { items, total, ingested = 0 }: Leaderboard & { ingested?: number } = await response.json();
     if (controller.signal.aborted) return;
+    if (ingested > 0) {
+      message(`Подтянуто из default · ${numbers.format(ingested)}`);
+      void loadState();
+    }
     entries.replaceChildren(...items.map(entry));
     output.textContent = total ? `Изображений · ${numbers.format(total)}` : "Ничего не найдено.";
     find("[data-pagination]").hidden = total <= pageSize;
@@ -844,14 +864,32 @@ function retryPairs() {
   void refreshChallenger(true);
 }
 
-for (const filter of Object.values(filters)) {
-  filter.addEventListener("change", () => {
-    failedMd5s.clear();
-    lastVote = undefined;
-    resetPairs();
-    if (!board.hidden) void loadBoard();
-  });
+let filterQueryTimer: number | undefined;
+function applyQueryFilter() {
+  clearTimeout(filterQueryTimer);
+  failedMd5s.clear();
+  lastVote = undefined;
+  resetPairs();
+  if (!board.hidden) void loadBoard(0);
 }
+
+for (const filter of Object.values(filters)) {
+  filter.addEventListener("change", applyQueryFilter);
+}
+filterQuery.addEventListener("input", () => {
+  clearTimeout(filterQueryTimer);
+  filterQueryTimer = window.setTimeout(applyQueryFilter, 350);
+});
+filterQuery.addEventListener("search", applyQueryFilter);
+filterQuery.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    applyQueryFilter();
+  }
+});
+ingestDefault.addEventListener("change", () => {
+  if (filterQuery.value.trim()) applyQueryFilter();
+});
 matchMode.addEventListener("change", () => {
   lastVote = undefined;
   result.hidden = true;

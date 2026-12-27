@@ -161,7 +161,7 @@ class TrainingHyperparametersTest(unittest.TestCase):
         defaults = parser.parse_args(["train"])
         self.assertEqual((defaults.shared_trunk, defaults.gap_loss_weight, defaults.cosine_lr), (False, 0., False))
         self.assertEqual((defaults.input_dropout, defaults.swa_epochs, defaults.ema_decay), (0., 0, 0.))
-        self.assertEqual(parser.parse_args(["train-import"]).binary_aux_weight, 0.)
+        self.assertIsNone(parser.parse_args(["train-import"]).binary_aux_weight)
         xy = parser.parse_args([
             "train", "--shared-trunk", "--gap-loss-weight", ".4", "--cosine-lr",
             "--input-dropout", ".2", "--swa-epochs", "5",

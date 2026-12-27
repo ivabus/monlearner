@@ -701,7 +701,11 @@ export function registerRuntime(
       architecture: model?.import_architecture === "xy-style-import-regressor-v1"
         ? [
           "Регрессор импорта (−10…+10)",
-          ...(reg ? [`ансамбль ${reg.members} × MLP ${reg.hidden_widths.join(" → ")}`] : []),
+          ...(reg
+            ? [reg.members === 1
+              ? `MLP ${reg.hidden_widths.join(" → ")}`
+              : `ансамбль ${reg.members} × MLP ${reg.hidden_widths.join(" → ")}`]
+            : []),
           reg?.pairwise_weight ? "Smooth L1 + BT" : "Smooth L1",
         ].join(" · ")
         : model?.import_architecture === "kernel-ridge-import-v1"

@@ -2081,3 +2081,79 @@ Deno.test("global SFW overrides Arena filters, restricts inbox and checks stored
     });
   }
 });
+
+Deno.test("Arena Monbooru query filters pairs and leaderboard and auto-ingests external default images", async () => {
+  using temp = temporaryStore();
+  temp.store.upsertItems([item(1), item(2), item(3)]);
+  const source = new Monbooru({ ...DEFAULT_SOURCE, token: "test" }, ["default", "streaming"]);
+  let scans = 0;
+  source.scan = async function* (gallery, query) {
+    scans++;
+    if (query.includes("artist:empty")) return;
+    if (gallery === "default") {
+      // Existing item 1, plus three external default images (no meta:streaming): untagged, meta:import, meta:validation.
+      yield { id: "1", gallery, md5: item(1).md5, sha256: item(1).sha256, tags: [{ category: "rating", name: "general" }] };
+      yield { id: "10", gallery, md5: item(10).md5, sha256: item(10).sha256, tags: [{ category: "rating", name: "general" }] };
+      yield {
+        id: "11", gallery, md5: item(11).md5, sha256: item(11).sha256,
+        tags: [{ category: "rating", name: "explicit" }, { category: "meta", name: "import" }],
+      };
+      yield {
+        id: "12", gallery, md5: item(12).md5, sha256: item(12).sha256,
+        tags: [{ category: "rating", name: "general" }, { category: "meta", name: "validation" }],
+      };
+    }
+  };
+  let sfw = false;
+  await using client = api(temp, {
+    isSfw: () => sfw,
+    getMonbooru: () => source,
+    scoreBootstrap: (rows) => Promise.resolve(Object.fromEntries(rows.map((r, i) => [r.md5, 1520 + i * 10]))),
+  });
+
+  // Empty query match never falls back to the unfiltered Arena pool.
+  assert.equal((await client.request("pairs?query=artist:empty")).pairs.length, 0);
+
+  // Without ingest_default, only existing Arena item #1 matches, so no pair can be formed and nothing is added.
+  const before = await client.request("pairs?query=artist:foo");
+  assert.equal(before.pairs.length, 0);
+  assert.equal(temp.store.readItems().length, 3);
+  const scansAfterFirst = scans;
+  // Second identical query reuses the short TTL cache.
+  assert.equal((await client.request("pairs?query=artist:foo")).pairs.length, 0);
+  assert.equal(scans, scansAfterFirst);
+
+  // Enabling ingest_default pulls external default images #10 (label=null) and #11 (label=1), skips #12 (meta:validation).
+  const pulled = await client.request("pairs?query=artist:foo&ingest_default=1&count=2");
+  assert.equal(pulled.ingested, 2);
+  assert.equal(pulled.pairs.length, 2);
+  const stored = new Map(temp.store.readItems().map((row) => [row.image_id, row]));
+  assert.equal(stored.get("10")?.source, "manual");
+  assert.equal(stored.get("10")?.label, null);
+  assert.equal(stored.get("11")?.label, 1);
+  assert.equal(stored.has("12"), false);
+
+  // Leaderboard respects monbooru_query alongside local q filter.
+  const board = await client.request("leaderboard?monbooru_query=artist:foo");
+  assert.deepEqual(board.items.map((row: ArenaItem) => row.image_id).sort(), ["1", "10", "11"]);
+  const narrowed = await client.request("leaderboard?monbooru_query=artist:foo&q=11");
+  assert.deepEqual(narrowed.items.map((row: ArenaItem) => row.image_id), ["11"]);
+
+  // Global SFW hides explicit #11 even when querying.
+  sfw = true;
+  const sfwBoard = await client.request("leaderboard?monbooru_query=artist:foo");
+  assert.deepEqual(sfwBoard.items.map((row: ArenaItem) => row.image_id).sort(), ["1", "10"]);
+
+  // Explicit POST /api/arena/ingest { from: "default" } also ingests external no_import images without meta:streaming.
+  sfw = false;
+  source.scan = async function* (gallery) {
+    assert.equal(gallery, "default");
+    yield {
+      id: "13", gallery, md5: item(13).md5, sha256: item(13).sha256,
+      tags: [{ category: "rating", name: "general" }, { category: "meta", name: "no_import" }],
+    };
+  };
+  const direct = await client.request("ingest", { from: "default", query: "tag:new", limit: 10 });
+  assert.equal(direct.added, 1);
+  assert.equal(temp.store.readItems().find((row) => row.image_id === "13")?.label, 0);
+});

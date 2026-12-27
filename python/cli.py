@@ -26,8 +26,8 @@ from import_model import (
 )
 from import_regressor import (
     DEFAULT_MATCH_WEIGHT_ALPHA, DEFAULT_PAIRWISE_WEIGHT, DEFAULT_PLAYED_WEIGHT, DEFAULT_REGRESSOR_BATCH_SIZE,
-    DEFAULT_REGRESSOR_DROPOUT, DEFAULT_REGRESSOR_ENSEMBLE, DEFAULT_REGRESSOR_LR, DEFAULT_REGRESSOR_WIDTHS,
-    DEFAULT_UNPLAYED_WEIGHT, validate_oof_options,
+    DEFAULT_REGRESSOR_BINARY_AUX_WEIGHT, DEFAULT_REGRESSOR_DROPOUT, DEFAULT_REGRESSOR_ENSEMBLE, DEFAULT_REGRESSOR_LR,
+    DEFAULT_REGRESSOR_WIDTHS, DEFAULT_UNPLAYED_WEIGHT, validate_oof_options,
 )
 from import_training import (
     IMPORT_ENSEMBLE_WIDTHS, IMPORT_EPOCHS, IMPORT_TRAIN_TAG_MULTIPLIER, recompute_arena_files, train_import,
@@ -162,8 +162,10 @@ def make_parser():
     train_promotion.add_argument("--ensemble-size", type=positive_int, default=DEFAULT_REGRESSOR_ENSEMBLE)
     train_promotion.add_argument("--dropout", type=float, default=DEFAULT_REGRESSOR_DROPOUT)
     train_promotion.add_argument("--pairwise-weight", type=float, default=DEFAULT_PAIRWISE_WEIGHT)
-    train_promotion.add_argument("--binary-aux-weight", type=float, default=0.0,
-                                 help="Вес дополнительной бинарной задачи для --architecture regressor.")
+    train_promotion.add_argument(
+        "--binary-aux-weight", type=float, default=None,
+        help=f"Вес дополнительной бинарной задачи для --architecture regressor (по умолчанию {DEFAULT_REGRESSOR_BINARY_AUX_WEIGHT}).",
+    )
     train_promotion.add_argument("--match-weight-alpha", type=float, default=DEFAULT_MATCH_WEIGHT_ALPHA)
     train_promotion.add_argument("--recompute-arena", choices=("none", "bt-map", "elo-replay"), default="bt-map")
     train_promotion.add_argument("--output", type=Path, default=DEFAULT_IMPORT_MODEL)
@@ -299,6 +301,8 @@ def run_import_command(args, config, token):
         validate_oof_options(args)
         if args.no_oof and not regression:
             raise ValueError("--no-oof применяется с --architecture regressor.")
+        if args.binary_aux_weight is None:
+            args.binary_aux_weight = DEFAULT_REGRESSOR_BINARY_AUX_WEIGHT if regression else 0.0
         if not math.isfinite(args.binary_aux_weight) or args.binary_aux_weight < 0:
             raise ValueError("Требуется конечный --binary-aux-weight >= 0.")
         if args.binary_aux_weight and not regression:

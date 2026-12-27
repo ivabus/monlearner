@@ -680,10 +680,12 @@ export interface ArenaFilters {
   gallery?: ArenaGallery | "all";
   rating?: ArenaRating | "all";
   label?: "all" | "1" | "0" | "unlabelled" | 0 | 1;
+  allowedMd5s?: ReadonlySet<string>;
 }
 
 export function filterItems(items: ArenaItem[], opts: ArenaFilters) {
   return items.filter((item) =>
+    (!opts.allowedMd5s || opts.allowedMd5s.has(item.md5)) &&
     (!opts.source || opts.source === "all" || item.source === opts.source) &&
     (!opts.gallery || opts.gallery === "all" || item.gallery === opts.gallery) &&
     (!opts.rating || opts.rating === "all" || item.rating === opts.rating) &&

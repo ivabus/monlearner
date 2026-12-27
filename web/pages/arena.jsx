@@ -36,6 +36,19 @@ function ArenaControls() {
           <option value="unlabelled">Без метки</option>
         </SelectField>
       </div>
+      <div className="actions arena-query-bar">
+        <Field
+          id="arena-monbooru-query"
+          data-filter-query=""
+          type="search"
+          aria-label="Запрос Monbooru"
+          placeholder="Запрос Monbooru (теги, artist:…, -meta:streaming)"
+          autoComplete="off"
+        />
+        <label className="inline-checkbox" data-ingest-default-option="">
+          <input type="checkbox" data-ingest-default="" autoComplete="off" /> Подтягивать из default по запросу
+        </label>
+      </div>
       <div className="actions arena-modes" data-battle-controls="">
         <SelectField aria-label="Подбор пары" data-match-mode="">
           <option value="mixed">Смешанный (умные, равные и случайные пары)</option>

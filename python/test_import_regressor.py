@@ -466,7 +466,7 @@ class ArenaTrainingTest(unittest.TestCase):
         self.features[:, 0] = torch.arange(len(self.features))
 
     def inputs(self, args, rows, encoder, score_model, source, *, use_oof_xy=False):
-        self.assertTrue(use_oof_xy)
+        self.assertFalse(use_oof_xy)
         return rows, self.features[[row.image_id for row in rows]], torch.zeros(len(rows), 2)
 
     def test_played_arena_requires_journal_before_recompute_or_training(self):
@@ -1192,3 +1192,20 @@ class ArenaTrainingTest(unittest.TestCase):
         metrics = regression_metrics(preds, targets[96:])
         self.assertGreater(metrics["spearman"], 0.85)
         self.assertLess(metrics["mae"], 2.0)
+
+    def test_single_mlp_default_converges_with_cosine_and_swa(self):
+        rng = torch.Generator().manual_seed(123)
+        inputs = torch.randn(128, 10, generator=rng)
+        ratings = torch.randint(4, (128,), generator=rng)
+        targets = 6.0 * torch.tanh(0.8 * inputs[:, 0] - 0.6 * inputs[:, 1])
+        labels = (targets > 0).long()
+        model, epochs = fit_regressor_ensemble(
+            inputs[:96], ratings[:96], targets[:96], 8, (32, 16), 20, 42, "cpu", 0.005,
+            dropout=0.0, batch_size=32, binary_labels=labels[:96], binary_aux_weight=0.15,
+        )
+        self.assertEqual(len(model.members), 1)
+        self.assertEqual(epochs, [20])
+        preds = model(inputs[96:], ratings[96:])
+        metrics = regression_metrics(preds, targets[96:], binary_labels=labels[96:])
+        self.assertGreater(metrics["spearman"], 0.85)
+        self.assertGreater(metrics["roc_auc"], 0.90)
