@@ -47,13 +47,13 @@ function TrainingJob({kind, title, action, href, review}) {
         {kind === 'import' && <label className="training-epochs" htmlFor="import-pairwise-weight">
           Вес парного BT
           <Field id="import-pairwise-weight" type="number" inputMode="decimal" min="0" step="any"
-            data-pairwise-weight="" placeholder="0.25" disabled />
+            data-pairwise-weight="" placeholder="0.5" disabled />
         </label>}
         {kind === 'import' && <>
           <label className="training-epochs" htmlFor="import-dropout">
             Dropout
             <Field id="import-dropout" type="number" inputMode="decimal" min="0" step="any"
-              data-dropout="" placeholder="0.25" disabled />
+              data-dropout="" placeholder="0.3" disabled />
           </label>
           <label className="training-epochs" htmlFor="import-played-weight">
             Вес сыгравших (matches &gt; 0)

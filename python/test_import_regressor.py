@@ -1209,3 +1209,64 @@ class ArenaTrainingTest(unittest.TestCase):
         metrics = regression_metrics(preds, targets[96:], binary_labels=labels[96:])
         self.assertGreater(metrics["spearman"], 0.85)
         self.assertGreater(metrics["roc_auc"], 0.90)
+
+    def test_direct_bce_bt_ignores_bootstrap_targets_and_converges(self):
+        rng = torch.Generator().manual_seed(2026)
+        inputs = torch.randn(160, 10, generator=rng)
+        ratings = torch.randint(4, (160,), generator=rng)
+        true_score = 4.0 * inputs[:, 0] - 3.0 * inputs[:, 1]
+        labels = (true_score > 0).long()
+        labels[:20] = -1  # Unlabelled external images participating via Arena matches only.
+        left, right = torch.randint(120, (2, 80), generator=rng)
+        pairs = (left, right, (true_score[left] > true_score[right]).float())
+        for members in (1, 2):
+            with self.subTest(members=members):
+                # Targets are deliberately zeroed out to prove zero dependence on Tiny MLP / init_elo.
+                zeros = torch.zeros(120)
+                model, epochs = fit_regressor_ensemble(
+                    inputs[:120], ratings[:120], zeros, 8, (32, 16), 25, 42, "cpu", 0.005,
+                    member_count=members, dropout=0.0, batch_size=32, pair_indices=pairs, pairwise_weight=0.5,
+                    binary_labels=labels[:120], objective="direct", label_smoothing=0.05, logit_l2=0.005,
+                )
+                self.assertEqual(len(model.members), members)
+                self.assertEqual(epochs, [25] * members)
+                preds = model(inputs[120:], ratings[120:])
+                self.assertTrue(torch.isfinite(preds).all())
+                metrics = regression_metrics(preds, true_score[120:], binary_labels=labels[120:])
+                self.assertGreater(metrics["roc_auc"], 0.92)
+                self.assertGreater(metrics["spearman"], 0.85)
+
+    def test_direct_pair_only_zero_l2_and_sparse_validation_stay_safe(self):
+        rng = torch.Generator().manual_seed(314)
+        inputs = torch.randn(4, 6, generator=rng)
+        ratings = torch.zeros(4, dtype=torch.long)
+        zeros = torch.zeros(4)
+        one_pair = (torch.tensor([0]), torch.tensor([1]), torch.tensor([1.0]))
+        for members in (1, 2):
+            model, epochs = fit_regressor_ensemble(
+                inputs, ratings, zeros, 4, (8,), 2, 7, "cpu", 1e-3,
+                member_count=members, dropout=0.0, batch_size=2, pair_indices=one_pair,
+                pairwise_weight=0.5, binary_labels=None, objective="direct", logit_l2=0.0,
+            )
+            self.assertEqual(epochs, [2] * members)
+            self.assertTrue(torch.isfinite(model(inputs, ratings)).all())
+
+        # Adaptive direct mode must never depend on valid_targets when validation has no labels or pairs.
+        tr_inputs = torch.randn(10, 6, generator=rng)
+        tr_ratings = torch.zeros(10, dtype=torch.long)
+        tr_labels = torch.tensor([0, 1, 0, 1, 0, 1, 0, 1, -1, -1])
+        groups = [[i] for i in range(10)]
+        with patch("import_regressor.DEFAULT_REGRESSOR_DIRECT_FALLBACK_EPOCHS", 3):
+            m1, e1 = fit_regressor_ensemble(
+                tr_inputs, tr_ratings, torch.zeros(10), 4, (8,), None, 7, "cpu", 1e-3,
+                member_count=1, dropout=0.0, batch_size=4, binary_labels=tr_labels,
+                objective="direct", groups=groups,
+            )
+            m2, e2 = fit_regressor_ensemble(
+                tr_inputs, tr_ratings, torch.linspace(-9, 9, 10), 4, (8,), None, 7, "cpu", 1e-3,
+                member_count=1, dropout=0.0, batch_size=4, binary_labels=tr_labels,
+                objective="direct", groups=groups,
+            )
+        self.assertEqual(e1, e2)
+        for k in m1.state_dict():
+            torch.testing.assert_close(m1.state_dict()[k], m2.state_dict()[k])

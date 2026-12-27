@@ -47,6 +47,9 @@ DEFAULT_REGRESSOR_DROPOUT = 0.30
 DEFAULT_REGRESSOR_LR = 3e-4
 DEFAULT_REGRESSOR_WEIGHT_DECAY = 1e-2
 DEFAULT_REGRESSOR_BINARY_AUX_WEIGHT = 0.15
+DEFAULT_REGRESSOR_LABEL_SMOOTHING = 0.05
+DEFAULT_REGRESSOR_LOGIT_L2 = 0.005
+DEFAULT_REGRESSOR_DIRECT_FALLBACK_EPOCHS = 35
 DEFAULT_REGRESSOR_SWA_FRACTION = 0.2
 DEFAULT_REGRESSOR_SWA_MIN_EPOCHS = 5
 DEFAULT_REGRESSOR_BATCH_SIZE = 512
@@ -54,7 +57,7 @@ DEFAULT_REGRESSOR_EPOCHS = 100
 DEFAULT_REGRESSOR_FOLDS = 5
 MIN_REGRESSOR_EPOCHS = 10
 REGRESSOR_PATIENCE = 12
-DEFAULT_PAIRWISE_WEIGHT = 0.25
+DEFAULT_PAIRWISE_WEIGHT = 0.5
 DEFAULT_PLAYED_WEIGHT = 4.0
 DEFAULT_UNPLAYED_WEIGHT = 1.0
 DEFAULT_MATCH_WEIGHT_ALPHA = 2.0
@@ -407,6 +410,16 @@ def _validate_binary_weight(weight):
         raise ValueError("Вес бинарной функции потерь должен быть конечным и неотрицательным.")
 
 
+def _validate_label_smoothing(value):
+    if not math.isfinite(value) or not 0 <= value < 0.5:
+        raise ValueError("Параметр label smoothing должен быть в диапазоне [0, 0.5).")
+
+
+def _validate_logit_l2(value):
+    if not math.isfinite(value) or value < 0:
+        raise ValueError("Вес L2-регуляризации логита должен быть конечным и неотрицательным.")
+
+
 def _binary_targets(binary_labels, weight, n, device):
     _validate_binary_weight(weight)
     if not weight or binary_labels is None:
@@ -420,10 +433,12 @@ def _binary_targets(binary_labels, weight, n, device):
     return labels.to(device=device, dtype=torch.float32).masked_fill(~known.to(device), -1)
 
 
-def _binary_aux_loss(logits, labels):
+def _binary_aux_loss(logits, labels, label_smoothing: float = 0.0):
     # Mask before BCE so missing labels cannot produce NaNs, even in an entirely unlabelled batch.
     known = labels >= 0
     targets = labels.clamp_min(0).expand_as(logits)
+    if label_smoothing > 0:
+        targets = targets * (1.0 - label_smoothing) + 0.5 * label_smoothing
     losses = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")
     return (losses * known).sum(dim=-1) / known.sum().clamp_min(1)
 
@@ -433,27 +448,41 @@ def fit_regressor_member(
     dropout=DEFAULT_REGRESSOR_DROPOUT, weights=None, batch_size=DEFAULT_REGRESSOR_BATCH_SIZE,
     pair_indices=None, pairwise_weight=DEFAULT_PAIRWISE_WEIGHT, elo_half_span=400.0,
     binary_labels=None, binary_aux_weight: float = 0.0, weight_decay: float = DEFAULT_REGRESSOR_WEIGHT_DECAY,
+    objective: str = "smooth_l1", label_smoothing: float = DEFAULT_REGRESSOR_LABEL_SMOOTHING,
+    logit_l2: float = DEFAULT_REGRESSOR_LOGIT_L2, valid_binary_labels=None, valid_pairs=None,
 ):
-    """Fit on signed Arena scores. Pair indices refer to rows in data only."""
+    """Fit on signed Arena scores or directly on binary labels + pairwise Arena matches."""
+    if objective not in ("smooth_l1", "direct"):
+        raise ValueError(f"Неизвестный режим функции потерь регрессора: {objective}.")
+    _validate_label_smoothing(label_smoothing)
+    _validate_logit_l2(logit_l2)
     inputs, ratings, targets = data
-    labels = _binary_targets(binary_labels, binary_aux_weight, len(inputs), device)
+    direct = objective == "direct"
+    labels = _binary_targets(binary_labels, 1.0 if direct else binary_aux_weight, len(inputs), device)
     use_pairs = pairwise_weight > 0 and pair_indices is not None and len(pair_indices[0]) > 0
+    if direct and labels is None and not use_pairs:
+        raise ValueError("Для прямого обучения BCE+BT нужны бинарные метки или парные матчи Арены.")
     # Normalize on CPU (MPS has no float64), scaling first to avoid overflow in the mean.
     weights = torch.ones(len(inputs), dtype=torch.float64) if weights is None else weights.flatten().cpu().double()
     if not torch.isfinite(weights).all():
         raise ValueError("Веса обучающих примеров должны быть конечными.")
     has_point_weights = bool(weights.sum() > 0)
-    if not has_point_weights:
+    if not direct and not has_point_weights:
         if not use_pairs:
             raise ValueError("Суммарный вес обучающих примеров равен нулю при отсутствии парных матчей.")
-    else:
+    elif has_point_weights:
         weights = weights / weights.max()
         weights = weights / weights.mean()
     weights = weights.to(device=device, dtype=torch.float32)
     torch.manual_seed(seed)
     member = ImportRegressorMember(feature_dim, widths, dropout).to(device)
     parameters = list(member.parameters())
-    if labels is not None:
+    if direct:
+        logits_net = member.head[:-1]
+        bias_param = nn.Parameter(torch.zeros(1, device=device))
+        scale_param = nn.Parameter(torch.ones(1, device=device))
+        parameters.extend((bias_param, scale_param))
+    elif labels is not None:
         hidden, output = member.head[:-2], member.head[-2:]
         binary_head = nn.Linear(member.head[-2].in_features, 1).to(device)
         parameters.extend(binary_head.parameters())
@@ -468,59 +497,109 @@ def fit_regressor_member(
         pair_total = len(left)
     pair_scale = min(1.0, pair_total / len(inputs)) if has_point_weights else 1.0
     adaptive = epochs is None and validation is not None
+    val_labels_d = None
+    val_pairs_d = None
     if adaptive:
         valid_inputs, valid_ratings, valid_targets = (tensor.to(device) for tensor in validation)
-    planned_epochs = DEFAULT_REGRESSOR_EPOCHS if epochs is None else epochs
+        if direct:
+            val_labels_d = _binary_targets(valid_binary_labels, 1.0, len(valid_inputs), device)
+            if pairwise_weight > 0 and valid_pairs is not None and len(valid_pairs[0]) > 0:
+                val_pairs_d = tuple(tensor.to(device) for tensor in valid_pairs)
+            if val_labels_d is None and val_pairs_d is None:
+                # Never silently fall back to Tiny MLP / Arena target MAE in direct mode.
+                adaptive = False
+    fallback_epochs = (
+        min(DEFAULT_REGRESSOR_EPOCHS, DEFAULT_REGRESSOR_DIRECT_FALLBACK_EPOCHS)
+        if direct else DEFAULT_REGRESSOR_EPOCHS
+    )
+    planned_epochs = (
+        (DEFAULT_REGRESSOR_EPOCHS if adaptive else fallback_epochs)
+        if epochs is None else epochs
+    )
+    # Keep adaptive epoch selection on constant LR so early stopping is not distorted by a T_max=100 cosine curve.
     scheduler = (
         torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=planned_epochs, eta_min=lr * 0.05)
-        if planned_epochs > 1 else None
+        if not adaptive and planned_epochs > 1 else None
     )
     swa_window = 0 if adaptive else _swa_window(planned_epochs)
     swa_sum, swa_count = None, 0
-    best_mae, best_epoch, best_state = math.inf, 0, None
+    best_metric, best_epoch, best_state = math.inf, 0, None
+    loss_label = ("BCE + BT" if use_pairs else "BCE") if direct else "Smooth L1"
     for epoch in range(1, planned_epochs + 1):
         member.train()
         loss_sum = torch.zeros((), device=device) if REPORT_TRAINING_LOSS and series is not None else None
         for batch, selected in _training_batches(len(inputs), batch_size, pair_total, generator, device):
-            if not has_point_weights and selected is None and labels is None:
+            if direct and labels is None and selected is None and logit_l2 == 0:
+                continue
+            if not direct and not has_point_weights and selected is None and labels is None:
                 continue
             optimizer.zero_grad(set_to_none=True)
-            indices = batch
-            if selected is not None:
-                indices = torch.cat((batch, left[selected], right[selected]))
-            if labels is None:
-                predictions = member(inputs[indices], ratings[indices]).squeeze(1)
+            indices = batch if selected is None else torch.cat((batch, left[selected], right[selected]))
+            b_len = len(batch)
+            if direct:
+                raw_u = logits_net(member.features(inputs[indices], ratings[indices])).squeeze(1)
+                loss = raw_u.new_zeros(())
+                if labels is not None:
+                    k_scale = F.softplus(scale_param) + 0.2
+                    loss = loss + _binary_aux_loss(
+                        k_scale * (raw_u[:b_len] - bias_param), labels[batch], label_smoothing=label_smoothing,
+                    )
+                if selected is not None:
+                    count = len(selected)
+                    loss = loss + pairwise_weight * F.binary_cross_entropy_with_logits(
+                        raw_u[b_len:b_len + count] - raw_u[b_len + count:], outcomes[selected],
+                    )
+                if logit_l2 > 0:
+                    loss = loss + logit_l2 * raw_u[:b_len].square().mean()
             else:
-                h = hidden(member.features(inputs[indices], ratings[indices]))
-                predictions = output(h).squeeze(1)
-            loss = (criterion(predictions[:len(batch)], targets[batch]) * weights[batch]).mean()
-            if labels is not None:
-                logits = binary_head(h[:len(batch)]).squeeze(1)
-                loss = loss + binary_aux_weight * _binary_aux_loss(logits, labels[batch])
-            if selected is not None:
-                count = len(selected)
-                pair_left = torch.arange(count, device=device)
-                pair_right = pair_left + count
-                loss = loss + (pairwise_weight * pair_scale) * pairwise_bt_loss(
-                    predictions[len(batch):], pair_left, pair_right, outcomes[selected], elo_half_span=elo_half_span,
-                )
+                if labels is None:
+                    predictions = member(inputs[indices], ratings[indices]).squeeze(1)
+                else:
+                    h = hidden(member.features(inputs[indices], ratings[indices]))
+                    predictions = output(h).squeeze(1)
+                loss = (criterion(predictions[:b_len], targets[batch]) * weights[batch]).mean()
+                if labels is not None:
+                    logits = binary_head(h[:b_len]).squeeze(1)
+                    loss = loss + binary_aux_weight * _binary_aux_loss(logits, labels[batch])
+                if selected is not None:
+                    count = len(selected)
+                    pair_left = torch.arange(count, device=device)
+                    pair_right = pair_left + count
+                    loss = loss + (pairwise_weight * pair_scale) * pairwise_bt_loss(
+                        predictions[b_len:], pair_left, pair_right, outcomes[selected], elo_half_span=elo_half_span,
+                    )
             loss.backward()
             optimizer.step()
             if loss_sum is not None:
-                loss_sum.add_(loss.detach(), alpha=len(batch))
+                loss_sum.add_(loss.detach(), alpha=b_len)
         if scheduler is not None:
             scheduler.step()
         if loss_sum is not None:
-            report_training_loss(series, "Smooth L1", epoch, loss_sum.item() / len(inputs), planned_epochs)
+            report_training_loss(series, loss_label, epoch, loss_sum.item() / len(inputs), planned_epochs)
         if adaptive and epoch >= MIN_REGRESSOR_EPOCHS:
             member.eval()
             with torch.inference_mode():
-                scores = denormalize(member(valid_inputs, valid_ratings)).flatten()
-                mae = F.l1_loss(scores, valid_targets.flatten()).item()
-            if not math.isfinite(mae):
-                raise ValueError(f"{series}: не удалось получить конечную MAE на валидации.")
-            if mae < best_mae:
-                best_mae, best_epoch = mae, epoch
+                if direct and (val_labels_d is not None or val_pairs_d is not None):
+                    u_val = logits_net(member.features(valid_inputs, valid_ratings)).squeeze(1)
+                    val_loss = u_val.new_zeros(())
+                    if val_labels_d is not None:
+                        k_scale = F.softplus(scale_param) + 0.2
+                        val_loss = val_loss + _binary_aux_loss(
+                            k_scale * (u_val - bias_param), val_labels_d, label_smoothing=0.0,
+                        )
+                    if val_pairs_d is not None:
+                        vl, vr, vo = val_pairs_d
+                        val_loss = val_loss + pairwise_weight * F.binary_cross_entropy_with_logits(
+                            u_val[vl] - u_val[vr], vo,
+                        )
+                    metric = val_loss.item()
+                else:
+                    scores = denormalize(member(valid_inputs, valid_ratings)).flatten()
+                    metric = F.l1_loss(scores, valid_targets.flatten()).item()
+            if not math.isfinite(metric):
+                raise ValueError(f"{series}: не удалось получить конечную метрику на валидации.")
+            if metric < best_metric:
+                best_metric, best_epoch = metric, epoch
                 best_state = {key: value.detach().clone() for key, value in member.state_dict().items()}
             elif epoch - best_epoch >= REGRESSOR_PATIENCE:
                 break
@@ -558,19 +637,28 @@ def _fit_regressor_ensemble_batched(
     weights=None, batch_size=DEFAULT_REGRESSOR_BATCH_SIZE, pair_indices=None,
     pairwise_weight=DEFAULT_PAIRWISE_WEIGHT, elo_half_span=400.0,
     binary_labels=None, binary_aux_weight: float = 0.0, weight_decay: float = DEFAULT_REGRESSOR_WEIGHT_DECAY,
+    objective: str = "smooth_l1", label_smoothing: float = DEFAULT_REGRESSOR_LABEL_SMOOTHING,
+    logit_l2: float = DEFAULT_REGRESSOR_LOGIT_L2, valid_binary_labels=None, valid_pairs=None,
 ):
     """Train all ensemble members simultaneously with batched matrix multiplications."""
+    if objective not in ("smooth_l1", "direct"):
+        raise ValueError(f"Неизвестный режим функции потерь регрессора: {objective}.")
+    _validate_label_smoothing(label_smoothing)
+    _validate_logit_l2(logit_l2)
     inputs, ratings, targets = data
-    labels = _binary_targets(binary_labels, binary_aux_weight, len(inputs), device)
+    direct = objective == "direct"
+    labels = _binary_targets(binary_labels, 1.0 if direct else binary_aux_weight, len(inputs), device)
     use_pairs = pairwise_weight > 0 and pair_indices is not None and len(pair_indices[0]) > 0
+    if direct and labels is None and not use_pairs:
+        raise ValueError("Для прямого обучения BCE+BT нужны бинарные метки или парные матчи Арены.")
     weights = torch.ones(len(inputs), dtype=torch.float64) if weights is None else weights.flatten().cpu().double()
     if not torch.isfinite(weights).all():
         raise ValueError("Веса обучающих примеров должны быть конечными.")
     has_point_weights = bool(weights.sum() > 0)
-    if not has_point_weights:
+    if not direct and not has_point_weights:
         if not use_pairs:
             raise ValueError("Суммарный вес обучающих примеров равен нулю при отсутствии парных матчей.")
-    else:
+    elif has_point_weights:
         weights = weights / weights.max()
         weights = weights / weights.mean()
     weights = weights.to(device=device, dtype=torch.float32)
@@ -579,7 +667,7 @@ def _fit_regressor_ensemble_batched(
     for index in range(member_count):
         torch.manual_seed(seed + index)
         members.append(ImportRegressorMember(feature_dim, widths, dropout).to(device))
-        if labels is not None:
+        if not direct and labels is not None:
             binary_heads.append(nn.Linear(members[-1].head[-2].in_features, 1))
     linears = [[layer for layer in member.head if isinstance(layer, nn.Linear)] for member in members]
     num_layers = len(linears[0])
@@ -593,7 +681,11 @@ def _fit_regressor_ensemble_batched(
         for i in range(num_layers)
     ]
     parameters = [rating_w, *layer_ws, *layer_bs]
-    if labels is not None:
+    if direct:
+        bias_p = nn.Parameter(torch.zeros((member_count, 1), device=device))
+        scale_p = nn.Parameter(torch.ones((member_count, 1), device=device))
+        parameters.extend((bias_p, scale_p))
+    elif labels is not None:
         # Training-only parameters stay outside snapshots and exported member state.
         binary_w = nn.Parameter(torch.stack([head.weight.T for head in binary_heads]).to(device))
         binary_b = nn.Parameter(torch.stack([head.bias for head in binary_heads]).to(device))
@@ -614,14 +706,29 @@ def _fit_regressor_ensemble_batched(
         pair_total = len(left)
     pair_scale = min(1.0, pair_total / len(inputs)) if has_point_weights else 1.0
     adaptive = epochs is None and validation is not None
+    val_labels_d = None
+    val_pairs_d = None
     if adaptive:
         valid_inputs, valid_ratings = pack_features(*validation[:2])
         valid_targets = validation[2].flatten().float().to(device)
+        if direct:
+            val_labels_d = _binary_targets(valid_binary_labels, 1.0, len(valid_inputs), device)
+            if pairwise_weight > 0 and valid_pairs is not None and len(valid_pairs[0]) > 0:
+                val_pairs_d = tuple(tensor.to(device) for tensor in valid_pairs)
+            if val_labels_d is None and val_pairs_d is None:
+                adaptive = False
     if isinstance(epochs, (list, tuple)):
         target_epochs = [int(value) for value in epochs]
         planned_epochs = max(target_epochs)
     else:
-        planned = DEFAULT_REGRESSOR_EPOCHS if epochs is None else int(epochs)
+        fallback_epochs = (
+            min(DEFAULT_REGRESSOR_EPOCHS, DEFAULT_REGRESSOR_DIRECT_FALLBACK_EPOCHS)
+            if direct else DEFAULT_REGRESSOR_EPOCHS
+        )
+        planned = (
+            (DEFAULT_REGRESSOR_EPOCHS if adaptive else fallback_epochs)
+            if epochs is None else int(epochs)
+        )
         target_epochs = [planned] * member_count
         planned_epochs = planned
 
@@ -633,7 +740,8 @@ def _fit_regressor_ensemble_batched(
             h = F.gelu(torch.bmm(h, layer_ws[i]) + layer_bs[i])
             if dropout > 0:
                 h = F.dropout(h, p=dropout, training=training)
-        return torch.sigmoid(torch.bmm(h, layer_ws[-1]) + layer_bs[-1]).squeeze(-1), h
+        raw_u = (torch.bmm(h, layer_ws[-1]) + layer_bs[-1]).squeeze(-1)
+        return torch.sigmoid(raw_u), raw_u, h
 
     def snapshot_member(m):
         return (
@@ -642,39 +750,60 @@ def _fit_regressor_ensemble_batched(
             [b.detach()[m].clone() for b in layer_bs],
         )
 
-    best_mae = [math.inf] * member_count
+    best_metric = [math.inf] * member_count
     best_epoch = [0] * member_count
     best_states = [None] * member_count
     scheduler = (
         torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=planned_epochs, eta_min=lr * 0.05)
-        if planned_epochs > 1 else None
+        if not adaptive and planned_epochs > 1 else None
     )
     swa_windows = [0 if adaptive else _swa_window(target) for target in target_epochs]
     swa_sums = [None] * member_count
     swa_counts = [0] * member_count
+    loss_label = ("BCE + BT" if use_pairs else "BCE") if direct else "Smooth L1"
     for epoch in range(1, planned_epochs + 1):
         loss_sum = torch.zeros((), device=device) if REPORT_TRAINING_LOSS and series is not None else None
         for batch, selected in _training_batches(len(inputs), batch_size, pair_total, generator, device):
-            if not has_point_weights and selected is None and labels is None:
+            if direct and labels is None and selected is None and logit_l2 == 0:
+                continue
+            if not direct and not has_point_weights and selected is None and labels is None:
                 continue
             optimizer.zero_grad(set_to_none=True)
             indices = batch if selected is None else torch.cat((batch, left[selected], right[selected]))
-            predictions, h = forward_batch(inputs[indices], ratings[indices], training=True)
+            predictions, raw_u, h = forward_batch(inputs[indices], ratings[indices], training=True)
             b_len = len(batch)
-            member_losses = (criterion(predictions[:, :b_len], targets[batch].unsqueeze(0).expand(member_count, -1))
-                             * weights[batch].unsqueeze(0)).mean(dim=1)
-            if labels is not None:
-                logits = torch.bmm(h[:, :b_len], binary_w).squeeze(-1) + binary_b
-                member_losses = member_losses + binary_aux_weight * _binary_aux_loss(logits, labels[batch])
-            if selected is not None:
-                count = len(selected)
-                pred_pairs = predictions[:, b_len:]
-                delta_elo = (pred_pairs[:, :count] - pred_pairs[:, count:]) * (2.0 * elo_half_span)
-                bt_targets = outcomes[selected].unsqueeze(0).expand(member_count, -1).to(delta_elo.dtype)
-                bt_losses = F.binary_cross_entropy_with_logits(
-                    delta_elo / ELO_LOGIT_SCALE, bt_targets, reduction="none",
-                ).mean(dim=1)
-                member_losses = member_losses + (pairwise_weight * pair_scale) * bt_losses
+            if direct:
+                member_losses = raw_u.new_zeros((member_count,))
+                if labels is not None:
+                    k_s = F.softplus(scale_p) + 0.2
+                    member_losses = member_losses + _binary_aux_loss(
+                        k_s * (raw_u[:, :b_len] - bias_p), labels[batch], label_smoothing=label_smoothing,
+                    )
+                if selected is not None:
+                    count = len(selected)
+                    u_pairs = raw_u[:, b_len:]
+                    bt_targets = outcomes[selected].unsqueeze(0).expand(member_count, -1).to(u_pairs.dtype)
+                    bt_losses = F.binary_cross_entropy_with_logits(
+                        u_pairs[:, :count] - u_pairs[:, count:], bt_targets, reduction="none",
+                    ).mean(dim=1)
+                    member_losses = member_losses + pairwise_weight * bt_losses
+                if logit_l2 > 0:
+                    member_losses = member_losses + logit_l2 * raw_u[:, :b_len].square().mean(dim=1)
+            else:
+                member_losses = (criterion(predictions[:, :b_len], targets[batch].unsqueeze(0).expand(member_count, -1))
+                                 * weights[batch].unsqueeze(0)).mean(dim=1)
+                if labels is not None:
+                    logits = torch.bmm(h[:, :b_len], binary_w).squeeze(-1) + binary_b
+                    member_losses = member_losses + binary_aux_weight * _binary_aux_loss(logits, labels[batch])
+                if selected is not None:
+                    count = len(selected)
+                    pred_pairs = predictions[:, b_len:]
+                    delta_elo = (pred_pairs[:, :count] - pred_pairs[:, count:]) * (2.0 * elo_half_span)
+                    bt_targets = outcomes[selected].unsqueeze(0).expand(member_count, -1).to(delta_elo.dtype)
+                    bt_losses = F.binary_cross_entropy_with_logits(
+                        delta_elo / ELO_LOGIT_SCALE, bt_targets, reduction="none",
+                    ).mean(dim=1)
+                    member_losses = member_losses + (pairwise_weight * pair_scale) * bt_losses
             loss = member_losses.sum()
             loss.backward()
             optimizer.step()
@@ -683,18 +812,33 @@ def _fit_regressor_ensemble_batched(
         if scheduler is not None:
             scheduler.step()
         if loss_sum is not None:
-            report_training_loss(series, "Smooth L1", epoch, loss_sum.item() / len(inputs), planned_epochs)
+            report_training_loss(series, loss_label, epoch, loss_sum.item() / len(inputs), planned_epochs)
         if adaptive:
             if epoch >= MIN_REGRESSOR_EPOCHS:
                 with torch.inference_mode():
-                    predictions, _ = forward_batch(valid_inputs, valid_ratings, training=False)
-                    scores = denormalize(predictions)
-                    maes = (scores - valid_targets.unsqueeze(0)).abs().mean(dim=1).tolist()
-                for m, mae in enumerate(maes):
-                    if not math.isfinite(mae):
-                        raise ValueError(f"{series}: не удалось получить конечную MAE на валидации.")
-                    if mae < best_mae[m]:
-                        best_mae[m], best_epoch[m] = mae, epoch
+                    predictions, raw_u, _ = forward_batch(valid_inputs, valid_ratings, training=False)
+                    if direct and (val_labels_d is not None or val_pairs_d is not None):
+                        val_losses = raw_u.new_zeros((member_count,))
+                        if val_labels_d is not None:
+                            k_s = F.softplus(scale_p) + 0.2
+                            val_losses = val_losses + _binary_aux_loss(
+                                k_s * (raw_u - bias_p), val_labels_d, label_smoothing=0.0,
+                            )
+                        if val_pairs_d is not None:
+                            vl, vr, vo = val_pairs_d
+                            bt_t = vo.unsqueeze(0).expand(member_count, -1).to(raw_u.dtype)
+                            val_losses = val_losses + pairwise_weight * F.binary_cross_entropy_with_logits(
+                                raw_u[:, vl] - raw_u[:, vr], bt_t, reduction="none",
+                            ).mean(dim=1)
+                        metrics = val_losses.tolist()
+                    else:
+                        scores = denormalize(predictions)
+                        metrics = (scores - valid_targets.unsqueeze(0)).abs().mean(dim=1).tolist()
+                for m, metric in enumerate(metrics):
+                    if not math.isfinite(metric):
+                        raise ValueError(f"{series}: не удалось получить конечную метрику на валидации.")
+                    if metric < best_metric[m]:
+                        best_metric[m], best_epoch[m] = metric, epoch
                         best_states[m] = snapshot_member(m)
                 if all(epoch - best_epoch[m] >= REGRESSOR_PATIENCE for m in range(member_count)):
                     break
@@ -740,7 +884,8 @@ def fit_regressor_ensemble(
     member_count=DEFAULT_REGRESSOR_ENSEMBLE, dropout=DEFAULT_REGRESSOR_DROPOUT,
     weights=None, batch_size=DEFAULT_REGRESSOR_BATCH_SIZE, pair_indices=None, pairwise_weight=DEFAULT_PAIRWISE_WEIGHT,
     elo_half_span=400.0, groups=None, tuning_partition=None, on_holdout=None,
-    binary_labels=None, binary_aux_weight: float = 0.0,
+    binary_labels=None, binary_aux_weight: float = 0.0, objective: str = "smooth_l1",
+    label_smoothing: float = DEFAULT_REGRESSOR_LABEL_SMOOTHING, logit_l2: float = DEFAULT_REGRESSOR_LOGIT_L2,
 ):
     """Choose epochs on an inner pHash split, then refit each member on the complete outer training set."""
     model = ImportRegressorEnsemble(feature_dim, widths, member_count, dropout)
@@ -748,7 +893,8 @@ def fit_regressor_ensemble(
 
     def fit_members(rows, counts, series, **options):
         options.update(feature_dim=feature_dim, widths=widths, device=device, lr=lr, dropout=dropout,
-                       batch_size=batch_size, pairwise_weight=pairwise_weight, binary_aux_weight=binary_aux_weight)
+                       batch_size=batch_size, pairwise_weight=pairwise_weight, binary_aux_weight=binary_aux_weight,
+                       objective=objective, label_smoothing=label_smoothing, logit_l2=logit_l2)
         if fit_regressor_member is _DEFAULT_FIT_REGRESSOR_MEMBER and member_count > 1:
             members, epochs_used = _fit_regressor_ensemble_batched(
                 rows, epochs=counts, series=series, seed=seed, member_count=member_count, **options,
@@ -777,14 +923,29 @@ def fit_regressor_ensemble(
             train_half_span = elo_half_span_from_scale(train_scale)
         train_data = inputs[train], ratings[train], train_targets
         train_pairs = subset_pairs(pair_indices, train, len(inputs))
+        valid_pairs = subset_pairs(pair_indices, valid, len(inputs))
         train_labels = binary_labels[train] if binary_labels is not None else None
-        epochs = fit_members(
-            train_data, None, f"{stage} · подбор эпох", validation=validation, weights=train_weights,
-            pair_indices=train_pairs, elo_half_span=train_half_span, binary_labels=train_labels,
+        valid_labels = binary_labels[valid] if binary_labels is not None else None
+        has_train_direct = (
+            (train_labels is not None and bool(((train_labels == 0) | (train_labels == 1)).any())) or
+            (pairwise_weight > 0 and train_pairs is not None and len(train_pairs[0]) > 0)
         )
-        if on_holdout is not None:
-            # Score the untouched groups before replacing the tuning members with the full refit.
-            on_holdout(model.eval(), valid)
+        if objective == "direct" and not has_train_direct:
+            epochs = [min(DEFAULT_REGRESSOR_EPOCHS, DEFAULT_REGRESSOR_DIRECT_FALLBACK_EPOCHS)] * member_count
+        else:
+            tuned_epochs = fit_members(
+                train_data, None, f"{stage} · подбор эпох", validation=validation, weights=train_weights,
+                pair_indices=train_pairs, elo_half_span=train_half_span, binary_labels=train_labels,
+                valid_binary_labels=valid_labels, valid_pairs=valid_pairs,
+            )
+            if on_holdout is not None:
+                # Score the untouched groups before replacing the tuning members with the full refit.
+                on_holdout(model.eval(), valid)
+            # Final refit in direct mode uses CosineAnnealingLR (mean LR ~0.525x) + SWA; scale epochs modestly for step budget.
+            epochs = (
+                [min(DEFAULT_REGRESSOR_EPOCHS, max(1, round(count * 1.25))) for count in tuned_epochs]
+                if objective == "direct" and lr > 0 else tuned_epochs
+            )
     member_epochs = fit_members(
         data, epochs, stage, weights=weights, pair_indices=pair_indices, elo_half_span=elo_half_span,
         binary_labels=binary_labels,
@@ -889,6 +1050,8 @@ def validate_oof_options(args):
 def regressor_weights(args):
     arg_aux = getattr(args, "binary_aux_weight", DEFAULT_REGRESSOR_BINARY_AUX_WEIGHT)
     _validate_binary_weight(DEFAULT_REGRESSOR_BINARY_AUX_WEIGHT if arg_aux is None else arg_aux)
+    arg_smooth = getattr(args, "label_smoothing", DEFAULT_REGRESSOR_LABEL_SMOOTHING)
+    _validate_label_smoothing(DEFAULT_REGRESSOR_LABEL_SMOOTHING if arg_smooth is None else arg_smooth)
     pairwise_weight = getattr(args, "pairwise_weight", DEFAULT_PAIRWISE_WEIGHT)
     alpha = getattr(args, "match_weight_alpha", DEFAULT_MATCH_WEIGHT_ALPHA)
     played_weight = getattr(args, "played_weight", DEFAULT_PLAYED_WEIGHT)
@@ -963,6 +1126,9 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
         arg_aux = getattr(args, "binary_aux_weight", None)
         binary_aux_weight = DEFAULT_REGRESSOR_BINARY_AUX_WEIGHT if arg_aux is None else arg_aux
     _validate_binary_weight(binary_aux_weight)
+    arg_smooth = getattr(args, "label_smoothing", None)
+    label_smoothing = DEFAULT_REGRESSOR_LABEL_SMOOTHING if arg_smooth is None else arg_smooth
+    _validate_label_smoothing(label_smoothing)
     if not 0 <= dropout < 1:
         raise ValueError("Dropout должен быть в диапазоне [0, 1).")
     if member_count < 1 or batch_size < 1 or (epochs is not None and epochs < 1):
@@ -1045,6 +1211,8 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
         return local_groups, (local_targets, local_weights, scale)
 
     pairs = training_pairs(rows, matches) if pairwise_weight > 0 else None
+    has_binary = bool(((labels[:n] == 0) | (labels[:n] == 1)).any())
+    objective = "direct" if (has_binary or pairs is not None) else "smooth_l1"
     folds = [] if no_oof else grouped_folds(groups, args.seed, fold_count=DEFAULT_REGRESSOR_FOLDS)
     fold_numbers = [None] * len(all_rows) if folds else None
     if folds:
@@ -1068,11 +1236,16 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
 
         import_progress(f"{stage} · обучение {len(indices)} изображений · {member_count} MLP · {device}")
         local_groups, (local_targets, weights, scale) = partition(indices)
+        fold_pairs = subset_pairs(pairs, indices, n)
+        fold_has_binary = bool(((labels[indices] == 0) | (labels[indices] == 1)).any())
+        fold_objective = "direct" if (objective == "direct" and (fold_has_binary or fold_pairs is not None)) else "smooth_l1"
         model, member_epochs = fit_regressor_ensemble(
             inputs[indices], ratings[indices], local_targets, inputs.shape[1] - 2, widths, target_epochs, args.seed,
             device, lr, stage=stage, member_count=member_count, dropout=dropout, weights=weights,
-            batch_size=batch_size, pair_indices=subset_pairs(pairs, indices, n), pairwise_weight=pairwise_weight,
-            binary_labels=labels[indices] if binary_aux_weight else None, binary_aux_weight=binary_aux_weight,
+            batch_size=batch_size, pair_indices=fold_pairs, pairwise_weight=pairwise_weight,
+            binary_labels=labels[indices] if (fold_objective == "direct" or binary_aux_weight) else None,
+            binary_aux_weight=binary_aux_weight, objective=fold_objective, label_smoothing=label_smoothing,
+            logit_l2=DEFAULT_REGRESSOR_LOGIT_L2,
             elo_half_span=elo_half_span_from_scale(scale), groups=local_groups,
             tuning_partition=lambda train: partition([indices[i] for i in train])[1],
             on_holdout=capture_holdout if no_oof else None,
@@ -1154,6 +1327,11 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
         "learning_rate": lr,
         "weight_decay": DEFAULT_REGRESSOR_WEIGHT_DECAY,
         "binary_aux_weight": binary_aux_weight,
+        "training_objective": (
+            ("direct_bce_bt" if pairs is not None else "direct_bce") if objective == "direct" else "smooth_l1"
+        ),
+        "label_smoothing": label_smoothing,
+        "logit_l2": DEFAULT_REGRESSOR_LOGIT_L2,
         "batch_size": batch_size,
         "pairwise_weight": pairwise_weight,
         "match_weight_alpha": alpha,

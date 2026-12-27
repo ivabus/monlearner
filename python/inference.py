@@ -302,6 +302,7 @@ class LoadedModel:
                     "members": int(self.saved.get("ensemble_size", DEFAULT_REGRESSOR_ENSEMBLE)),
                     "hidden_widths": list(self.saved.get("hidden_widths", DEFAULT_REGRESSOR_WIDTHS)),
                     "pairwise_weight": self.saved.get("pairwise_weight"),
+                    **({"objective": self.saved["training_objective"]} if "training_objective" in self.saved else {}),
                 } if regression else None,
             })
         return info

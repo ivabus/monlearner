@@ -26,8 +26,9 @@ from import_model import (
 )
 from import_regressor import (
     DEFAULT_MATCH_WEIGHT_ALPHA, DEFAULT_PAIRWISE_WEIGHT, DEFAULT_PLAYED_WEIGHT, DEFAULT_REGRESSOR_BATCH_SIZE,
-    DEFAULT_REGRESSOR_BINARY_AUX_WEIGHT, DEFAULT_REGRESSOR_DROPOUT, DEFAULT_REGRESSOR_ENSEMBLE, DEFAULT_REGRESSOR_LR,
-    DEFAULT_REGRESSOR_WIDTHS, DEFAULT_UNPLAYED_WEIGHT, validate_oof_options,
+    DEFAULT_REGRESSOR_BINARY_AUX_WEIGHT, DEFAULT_REGRESSOR_DROPOUT, DEFAULT_REGRESSOR_ENSEMBLE,
+    DEFAULT_REGRESSOR_LABEL_SMOOTHING, DEFAULT_REGRESSOR_LR, DEFAULT_REGRESSOR_WIDTHS, DEFAULT_UNPLAYED_WEIGHT,
+    validate_oof_options,
 )
 from import_training import (
     IMPORT_ENSEMBLE_WIDTHS, IMPORT_EPOCHS, IMPORT_TRAIN_TAG_MULTIPLIER, recompute_arena_files, train_import,
@@ -165,6 +166,10 @@ def make_parser():
     train_promotion.add_argument(
         "--binary-aux-weight", type=float, default=None,
         help=f"Вес дополнительной бинарной задачи для --architecture regressor (по умолчанию {DEFAULT_REGRESSOR_BINARY_AUX_WEIGHT}).",
+    )
+    train_promotion.add_argument(
+        "--label-smoothing", type=float, default=None,
+        help=f"Label smoothing для прямого BCE регрессора (по умолчанию {DEFAULT_REGRESSOR_LABEL_SMOOTHING}).",
     )
     train_promotion.add_argument("--match-weight-alpha", type=float, default=DEFAULT_MATCH_WEIGHT_ALPHA)
     train_promotion.add_argument("--recompute-arena", choices=("none", "bt-map", "elo-replay"), default="bt-map")
@@ -307,6 +312,12 @@ def run_import_command(args, config, token):
             raise ValueError("Требуется конечный --binary-aux-weight >= 0.")
         if args.binary_aux_weight and not regression:
             raise ValueError("--binary-aux-weight применяется с --architecture regressor.")
+        if args.label_smoothing is None:
+            args.label_smoothing = DEFAULT_REGRESSOR_LABEL_SMOOTHING if regression else 0.0
+        if not math.isfinite(args.label_smoothing) or not 0 <= args.label_smoothing < 0.5:
+            raise ValueError("Требуется 0 <= --label-smoothing < 0.5.")
+        if args.label_smoothing and not regression:
+            raise ValueError("--label-smoothing применяется с --architecture regressor.")
         if args.batch_size is None:
             args.batch_size = DEFAULT_REGRESSOR_BATCH_SIZE if regression else IMPORT_BATCH_SIZE
         if args.epochs is None and not regression:

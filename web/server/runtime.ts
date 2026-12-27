@@ -706,7 +706,11 @@ export function registerRuntime(
               ? `MLP ${reg.hidden_widths.join(" → ")}`
               : `ансамбль ${reg.members} × MLP ${reg.hidden_widths.join(" → ")}`]
             : []),
-          reg?.pairwise_weight ? "Smooth L1 + BT" : "Smooth L1",
+          reg?.objective === "direct_bce_bt"
+            ? "BCE + BT"
+            : reg?.objective === "direct_bce"
+            ? "BCE"
+            : (reg?.pairwise_weight ? "Smooth L1 + BT" : "Smooth L1"),
         ].join(" · ")
         : model?.import_architecture === "kernel-ridge-import-v1"
         ? "Совместная полная RBF · DINOv3 + SigLIP 2 + rating + X/Y · Platt"

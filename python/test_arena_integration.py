@@ -325,9 +325,10 @@ class ArenaIntegrationTest(unittest.TestCase):
         self.assertEqual((defaults.architecture, defaults.epochs, defaults.lr, defaults.hidden_widths),
                          ("mlp", None, None, None))
         self.assertEqual((defaults.ensemble_size, defaults.dropout, defaults.pairwise_weight, defaults.match_weight_alpha,
-                          defaults.recompute_arena), (1, .3, .25, 2., "bt-map"))
+                          defaults.recompute_arena), (1, .3, .5, 2., "bt-map"))
         self.assertIsNone(defaults.batch_size)
         self.assertIsNone(defaults.binary_aux_weight)
+        self.assertIsNone(defaults.label_smoothing)
         for architecture in ("mlp", "rbf", "regressor"):
             with self.subTest(architecture=architecture), patch("cli.train_import") as train:
                 self.run_cli(*self.train, "--architecture", architecture)
@@ -336,6 +337,7 @@ class ArenaIntegrationTest(unittest.TestCase):
                 self.assertEqual((args.epochs, args.lr, args.hidden_widths), expected)
                 self.assertEqual(args.batch_size, 512 if architecture == "regressor" else 32)
                 self.assertEqual(args.binary_aux_weight, .15 if architecture == "regressor" else 0.)
+                self.assertEqual(args.label_smoothing, .05 if architecture == "regressor" else 0.)
                 if architecture == "regressor":
                     self.assertEqual((args.played_weight, args.unplayed_weight), (4., 1.))
 

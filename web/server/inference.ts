@@ -26,7 +26,12 @@ export interface ModelInfo {
   import_mode?: ImportMode;
   score_range?: [number, number];
   elo_scale?: { center: number; std: number; sigma_span?: number } | null;
-  import_regressor?: { members: number; hidden_widths: number[]; pairwise_weight?: number | null } | null;
+  import_regressor?: {
+    members: number;
+    hidden_widths: number[];
+    pairwise_weight?: number | null;
+    objective?: string | null;
+  } | null;
   import_architecture?: string | null;
   import_calibrated?: boolean;
   import_routing?: { cluster_count: number; neighbors: number } | null;
