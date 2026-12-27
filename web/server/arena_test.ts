@@ -747,9 +747,54 @@ Deno.test("Arena top stays in the filtered upper Elo tier and respects its floor
 Deno.test("Arena top falls back to balanced when the entire tier consists of near duplicates", () => {
   const pool = Array.from({ length: 16 }, (_, i) => ({ ...item(i + 1, 2400), phash: chain[0] }));
   const other = item(17, 2300);
-  const [pair] = selectPairs([...pool, other], [], { mode: "top", count: 1 });
+  const [pair] = selectPairs([...pool, other], [], { mode: "top", count: 1, rng: () => 0 });
   assert.equal(pair.mode, "balanced");
   assert([pair.left, pair.right].includes(other));
+});
+
+Deno.test("Arena top mixes rising contenders and high model-score gems against top-tier defenders", () => {
+  const top = Array.from({ length: 16 }, (_, i) => ({ ...item(i + 1, 2000 + i * 5), matches: 5 }));
+  const rising = Array.from({ length: 40 }, (_, i) => ({ ...item(100 + i, 1750 + i * 2), matches: 0 }));
+  const gem = { ...item(999, 1400), matches: 0 };
+  const pool = [...top, ...rising, gem];
+  const topMd5s = new Set(top.map((r) => r.md5));
+  const modelScores = new Map<string, number>([[gem.md5, 9.8]]);
+  // rng = 0.8 triggers qualifier duels (~28% share) where one side is outside topTier and one is inside topTier.
+  const pairs = selectPairs(pool, [], { mode: "top", count: 6, rng: () => 0.8, modelScores });
+  assert.equal(pairs.length, 6);
+  assert(pairs.every((p) => p.mode === "top"));
+  assert(pairs.every((p) => topMd5s.has(p.left.md5) !== topMd5s.has(p.right.md5)));
+});
+
+Deno.test("Arena query_one_side pairs exactly one query image against the rest of the pool across modes", async () => {
+  const pool = [
+    item(1, 1600),
+    item(2, 1610),
+    ...Array.from({ length: 20 }, (_, i) => item(10 + i, 1500 + i * 10)),
+  ];
+  const anchors = new Set([pool[0].md5, pool[1].md5]);
+  for (const mode of ["balanced", "random", "smart", "top", "mixed"] as const) {
+    const pairs = selectPairs(pool, [], { mode, count: 4, anchorMd5s: anchors });
+    assert(pairs.length > 0, `expected pairs for ${mode}`);
+    for (const pair of pairs) {
+      assert.equal(anchors.has(pair.left.md5) !== anchors.has(pair.right.md5), true, `mode=${mode}`);
+    }
+  }
+  // End-to-end HTTP check for query_one_side=1
+  using temp = temporaryStore();
+  temp.store.upsertItems(pool);
+  const source = new Monbooru({ ...DEFAULT_SOURCE, token: "test-token" }, ["default", "streaming"]);
+  source.scan = async function* (gallery) {
+    if (gallery === "default") {
+      yield { id: "1", gallery, md5: pool[0].md5, sha256: pool[0].sha256, tags: [{ category: "rating", name: "general" }] };
+    }
+  };
+  await using client = api(temp, { getMonbooru: () => source });
+  const res = await client.request("pairs?mode=balanced&monbooru_query=artist:test&query_one_side=1&count=3");
+  assert.equal(res.pairs.length, 3);
+  for (const pair of res.pairs) {
+    assert.equal((pair.left.md5 === pool[0].md5) !== (pair.right.md5 === pool[0].md5), true);
+  }
 });
 
 Deno.test("Arena falls back to balanced and random when the smart shortlist contains only near duplicates", () => {
@@ -2098,7 +2143,7 @@ Deno.test("global SFW overrides Arena filters, restricts inbox and checks stored
     ...item(4),
     rating: "unknown",
   }]);
-  const source = new Monbooru(DEFAULT_SOURCE, ["default", "streaming"]);
+  const source = new Monbooru({ ...DEFAULT_SOURCE, token: "test-token" }, ["default", "streaming"]);
   source.scan = async function* (gallery, query) {
     assert.equal(gallery, "streaming");
     assert.match(query, /rating:general/);

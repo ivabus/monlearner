@@ -91,6 +91,8 @@ interface PairOptions extends ArenaFilters {
   count?: number;
   priorStd?: number;
   validationMd5s?: ReadonlySet<string>;
+  anchorMd5s?: ReadonlySet<string>;
+  modelScores?: ReadonlyMap<string, number>;
   getArenaSignals?: () => Promise<{
     uncertaintyByMd5?: ReadonlyMap<string, number>;
     disagreementByMd5?: ReadonlyMap<string, number>;
@@ -286,6 +288,18 @@ function smartBatch(
       if (included.has(i)) continue;
       const pos = shortlist.findLastIndex((row) => !reserved.has(row.i));
       shortlist[pos] = candidate(i);
+    }
+  }
+  if (opts.anchorMd5s?.size) {
+    const querySet = opts.anchorMd5s;
+    const included = new Set(shortlist.map(({ i }) => i));
+    const queryCandidates = indices.filter((i) => querySet.has(pool[i].md5) && !included.has(i));
+    const injectLimit = Math.min(48, queryCandidates.length, Math.floor(shortlist.length / 2));
+    for (let k = 0; k < injectLimit; k++) {
+      const pick = queryCandidates[Math.floor((k * queryCandidates.length) / injectLimit)];
+      const pos = shortlist.findLastIndex((row) => !querySet.has(pool[row.i].md5));
+      if (pos < 0) break;
+      shortlist[pos] = candidate(pick);
     }
   }
   const hasAnyAnchorInShortlist = shortlist.some(({ i }) => pool[i].matches >= 3);
@@ -510,9 +524,19 @@ export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: Pai
     return left === null || right === null || bitCount(left ^ right) > PHASH_GROUP_MAX_BITS;
   }
 
+  const anchorSet = opts.anchorMd5s;
+  const anchorIndices = anchorSet ? indices.filter((i) => anchorSet.has(pool[i].md5)) : undefined;
+  if (anchorIndices && !anchorIndices.length) return pairs;
+  const nonAnchorIndices = anchorSet ? indices.filter((i) => !anchorSet.has(pool[i].md5)) : undefined;
+  function anchorOk(left: ArenaItem, right: ArenaItem) {
+    if (!anchorSet) return true;
+    const a = anchorSet.has(left.md5), b = anchorSet.has(right.md5);
+    return nonAnchorIndices!.length ? a !== b : a || b;
+  }
+
   function eligible(a: number, b: number) {
     const left = pool[a], right = pool[b];
-    return left.md5 !== right.md5 && !blocked.get(left.md5)?.has(right.md5) && distinct(a, b);
+    return left.md5 !== right.md5 && !blocked.get(left.md5)?.has(right.md5) && distinct(a, b) && anchorOk(left, right);
   }
 
   const count = Math.min(12, Math.max(1, Math.trunc(opts.count ?? 6)));
@@ -528,25 +552,83 @@ export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: Pai
   const bridgeItems = opts.rating === "general" ? items.filter((item) => item.rating === "general") : items;
   const bridge = requestedMode === "bridge" ? bridgeBatch(bridgeItems, matches, pool, indices) : undefined;
   const tierSize = Math.min(indices.length, Math.max(16, Math.min(250, Math.ceil(indices.length * 0.10))));
-  const topTier = requestedMode === "top"
-    ? indices.toSorted((a, b) => pool[b].elo - pool[a].elo).slice(0, tierSize)
+  const eloOrdered = requestedMode === "top"
+    ? indices.toSorted((a, b) => pool[b].elo - pool[a].elo)
     : [];
+  const topTier = requestedMode === "top" ? eloOrdered.slice(0, tierSize) : [];
+  const contenderTier: number[] = [];
+  if (requestedMode === "top" && !anchorSet && eloOrdered.length > tierSize) {
+    const inTop = new Set(topTier);
+    const seen = new Set<number>();
+    const bandEnd = Math.min(eloOrdered.length, tierSize * 5);
+    for (let k = tierSize; k < bandEnd; k++) {
+      const idx = eloOrdered[k];
+      seen.add(idx);
+      contenderTier.push(idx);
+    }
+    if (opts.modelScores?.size) {
+      const byModel = indices
+        .filter((i) => !inTop.has(i) && !seen.has(i) && Number.isFinite(opts.modelScores!.get(pool[i].md5)))
+        .toSorted((a, b) => opts.modelScores!.get(pool[b].md5)! - opts.modelScores!.get(pool[a].md5)!)
+        .slice(0, 150);
+      for (const idx of byModel) contenderTier.push(idx);
+    }
+  }
+  const contenderWeight = (i: number) => (pool[i].matches <= 1 ? 3 : 1) / Math.sqrt(1 + pool[i].matches);
+
+  function chooseTopQualifier() {
+    if (!contenderTier.length || !topTier.length) return;
+    const first = weighted(contenderTier, contenderWeight, rng)!;
+    const start = contenderTier.indexOf(first);
+    const probes = Math.min(contenderTier.length, 64);
+    for (let i = 0; i < probes; i++) {
+      const a = contenderTier[(start + i) % contenderTier.length];
+      const left = pool[a], denied = blocked.get(left.md5);
+      let length = 0;
+      for (const b of topTier) {
+        const other = pool[b];
+        if (other.md5 === left.md5 || denied?.has(other.md5) || !anchorOk(left, other)) continue;
+        opponents[length++] = b;
+      }
+      if (!length) continue;
+      opponents.length = length;
+      const pickOpponent = () =>
+        weighted(opponents, (j) => weight(j) / (1 + Math.abs(left.elo - pool[j].elo) / 140), rng)!;
+      const b = pickOpponent();
+      if (distinct(a, b)) return { left, right: pool[b] };
+      length = 0;
+      for (const j of opponents) {
+        if (distinct(a, j)) opponents[length++] = j;
+      }
+      opponents.length = length;
+      if (length) return { left, right: pool[pickOpponent()] };
+    }
+  }
 
   function choose(candidates: number[], mode: "random" | "balanced" | "explore" | "inbox" | "top") {
-    if (!candidates.length) return;
+    let sourceCandidates = candidates;
+    if (anchorSet) {
+      const anchored = candidates.filter((i) => anchorSet.has(pool[i].md5));
+      sourceCandidates = anchored.length ? anchored : anchorIndices!;
+    }
+    if (!sourceCandidates.length) return;
+    const opponentPool = anchorSet && nonAnchorIndices!.length ? nonAnchorIndices! : indices;
     if (mode === "random") {
       for (let i = 0; i < 32; i++) {
-        const a = randomItem(indices, rng), b = randomItem(indices, rng);
+        const a = randomItem(sourceCandidates, rng), b = randomItem(opponentPool, rng);
         if (eligible(a, b)) return { left: pool[a], right: pool[b] };
       }
     }
     const ordered = mode === "explore" || mode === "inbox"
-      ? (byElo ??= indices.toSorted((a, b) => pool[a].elo - pool[b].elo))
-      : mode === "top" ? candidates : indices;
+      ? (anchorSet ? opponentPool.toSorted((a, b) => pool[a].elo - pool[b].elo) : (byElo ??= indices.toSorted((a, b) => pool[a].elo - pool[b].elo)))
+      : mode === "top"
+        ? (anchorSet ? topTier.filter((i) => !nonAnchorIndices!.length || !anchorSet.has(pool[i].md5)) : candidates)
+        : opponentPool;
+    const effectiveOrdered = ordered.length ? ordered : opponentPool;
     const first = mode === "balanced" || mode === "top"
-      ? weighted(candidates, weight, rng)!
-      : randomItem(candidates, rng);
-    const start = candidates.indexOf(first);
+      ? weighted(sourceCandidates, weight, rng)!
+      : randomItem(sourceCandidates, rng);
+    const start = sourceCandidates.indexOf(first);
     function draw(left: ArenaItem) {
       if (mode === "top") {
         return weighted(opponents, (j) => 1 / (1 + Math.abs(left.elo - pool[j].elo) / 80), rng)!;
@@ -560,15 +642,15 @@ export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: Pai
     }
     // Exhaust small pools. Bound both anchor probes and work per mode on large pools.
     const probes = mode === "top"
-      ? candidates.length
-      : Math.min(candidates.length, 128, Math.ceil(32768 / indices.length));
+      ? sourceCandidates.length
+      : Math.min(sourceCandidates.length, 128, Math.ceil(32768 / Math.max(1, effectiveOrdered.length)));
     for (let i = 0; i < probes; i++) {
-      const a = candidates[(start + i) % candidates.length];
+      const a = sourceCandidates[(start + i) % sourceCandidates.length];
       const left = pool[a], denied = blocked.get(left.md5);
       let length = 0;
-      for (const b of ordered) {
+      for (const b of effectiveOrdered) {
         const other = pool[b];
-        if (other.md5 === left.md5 || denied?.has(other.md5)) continue;
+        if (other.md5 === left.md5 || denied?.has(other.md5) || !anchorOk(left, other)) continue;
         if (mode === "balanced" && Math.abs(other.elo - left.elo) > 220) continue;
         opponents[length++] = b;
       }
@@ -596,6 +678,7 @@ export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: Pai
       const a = byMd5.get(match.left_md5), b = byMd5.get(match.right_md5);
       if (a === undefined || b === undefined || a === b || !distinct(a, b)) continue;
       const left = pool[a], right = pool[b];
+      if (!anchorOk(left, right)) continue;
       if (mode === "balanced" && Math.abs(left.elo - right.elo) > 220) continue;
       return { left, right };
     }
@@ -610,7 +693,12 @@ export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: Pai
     }
     let selected;
     if (mode === "bridge" || mode === "top") {
-      selected = mode === "bridge" ? bridge!(eligible) : choose(topTier, mode);
+      if (mode === "bridge") {
+        selected = bridge!(eligible);
+      } else {
+        const tryQualifier = !anchorSet && contenderTier.length > 0 && rng() >= 0.72;
+        selected = tryQualifier ? (chooseTopQualifier() ?? choose(topTier, "top")) : choose(topTier, "top");
+      }
       if (!selected) mode = batchMode = "balanced";
     }
     if (mode === "smart") {
@@ -1158,6 +1246,11 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
       ["0", "1"],
       "ingest_default",
     ) === "1";
+    const queryOneSide = choice(
+      params.get("query_one_side") ?? "0",
+      ["0", "1"],
+      "query_one_side",
+    ) === "1";
     const filter = filters(params, sfw());
     const rawQuery = params.get("query") ?? params.get("monbooru_query") ?? "";
     const { allowedMd5s, extraItems } = await resolveQueryFilter(
@@ -1166,13 +1259,16 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
     const scores = mode === "challenger" ? await challengerScores(request.signal) : undefined;
     const needsSignals = mode === "smart" || mode === "mixed";
     const signals = needsSignals ? await deps.getArenaSignals?.() : undefined;
+    const modelScores = mode === "top" ? await getModelScores() : undefined;
     const { items, matches, validationMd5s, centerElo, priorStd } = store.readSnapshot({
       withValidation: mode === "challenger" || includeValidation === "0",
     });
     const pool = extraItems.length ? [...items, ...extraItems] : items;
     const pairs = selectPairs(pool, matches, {
       ...filter,
-      allowedMd5s,
+      allowedMd5s: queryOneSide && allowedMd5s ? undefined : allowedMd5s,
+      anchorMd5s: queryOneSide && allowedMd5s ? allowedMd5s : undefined,
+      modelScores,
       rng: deps.rng,
       validationMd5s,
       priorStd,

@@ -163,6 +163,7 @@ const filters = {
 };
 const filterQuery = get("arena-monbooru-query", "input");
 const ingestDefault = find<HTMLInputElement>("[data-ingest-default]");
+const queryOneSide = find<HTMLInputElement>("[data-query-one-side]");
 const matchMode = select("match-mode");
 const ratingMode = select("rating-mode");
 const showScores = find<HTMLInputElement>("[data-show-scores]");
@@ -219,6 +220,7 @@ function parameters() {
   if (monbooruQuery) {
     params.set("monbooru_query", monbooruQuery);
     if (ingestDefault.checked) params.set("ingest_default", "1");
+    if (queryOneSide.checked) params.set("query_one_side", "1");
   }
   return params;
 }
@@ -1232,7 +1234,7 @@ function chainCard(chain: ChainPreview, listSignal: AbortSignal, ratingFilter: s
   matchesBadge.textContent = `${numbers.format(chain.matches_count)} боёв`;
   const topoBadge = document.createElement("span");
   topoBadge.className = "arena-badge";
-  topoBadge.textContent = chain.cycles > 0 ? `циклов · ${numbers.format(chain.cycles)}` : "дерево";
+  topoBadge.textContent = chain.cycles > 0 ? `перекрёстных · ${numbers.format(chain.cycles)}` : "дерево";
   const eloSpan = document.createElement("span");
   eloSpan.textContent = `${Math.round(chain.min_elo)}–${Math.round(chain.max_elo)} Elo (Δ ${Math.round(chain.span_elo)})`;
 
@@ -1432,6 +1434,9 @@ filterQuery.addEventListener("keydown", (event) => {
   }
 });
 ingestDefault.addEventListener("change", () => {
+  if (filterQuery.value.trim()) applyQueryFilter();
+});
+queryOneSide.addEventListener("change", () => {
   if (filterQuery.value.trim()) applyQueryFilter();
 });
 matchMode.addEventListener("change", () => {

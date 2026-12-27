@@ -49,6 +49,9 @@ function ArenaControls() {
         <label className="inline-checkbox" data-ingest-default-option="">
           <input type="checkbox" data-ingest-default="" autoComplete="off" /> Подтягивать из default по запросу
         </label>
+        <label className="inline-checkbox" data-query-one-side-option="">
+          <input type="checkbox" data-query-one-side="" autoComplete="off" /> Запрос только для одной картинки
+        </label>
       </div>
       <div className="actions arena-modes" data-battle-controls="">
         <SelectField aria-label="Подбор пары" data-match-mode="">
