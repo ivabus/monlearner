@@ -135,7 +135,7 @@ class PipelineTest(unittest.TestCase):
         self.assertAlmostEqual(scale["std"], statistics.pstdev(item.elo for item in rated))
         for item in rated:
             self.assertTrue(-10 < item.score < 10, item)
-            self.assertAlmostEqual(item.score, 10 * (item.elo - scale["center"]) / (3 * scale["std"]))
+            self.assertAlmostEqual(item.score, 10 * math.tanh((item.elo - scale["center"]) / (3 * scale["std"])))
             if item.image_id <= 18:
                 self.assertEqual(item.matches, 2)
                 self.assertNotAlmostEqual(item.elo, item.init_elo)

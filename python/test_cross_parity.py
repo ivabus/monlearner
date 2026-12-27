@@ -156,12 +156,13 @@ class CrossParityTest(unittest.TestCase):
                         elif row.phash and not row.matches:
                             self.assertNotEqual(row.elo, row.init_elo)
 
-    def test_normalization_clips_both_tails(self):
-        items = [item(1, 500), item(2, 2500)] + [item(i) for i in range(3, 23)]
+    def test_normalization_compresses_both_tails_smoothly(self):
+        items = [item(1, 500), item(2, 2500), item(3, 3200)] + [item(i) for i in range(4, 24)]
         result, = deno_ratings([(items, [])], "bt-map")
         rows = self.assert_ratings(items, [], result, "bt-map", 1e-5)
-        self.assertEqual([i.score for i in rows[:2]], [-10, 10])
-        self.assertEqual([i["score"] for i in result["items"][:2]], [-10, 10])
+        self.assertTrue(-10 < rows[0].score < -5)
+        self.assertTrue(5 < rows[1].score < rows[2].score < 10)
+        self.assertAlmostEqual(rows[2].score, result["items"][2]["score"], delta=1e-5)
 
     def test_replay_timestamp_order(self):
         a, b, c, d = items = [item(i, offset=100 * i) for i in range(1, 5)]

@@ -172,16 +172,33 @@ Deno.test("Arena uses the median, population standard deviation, and symmetric s
   const scale = normalizeEloScores(items);
   assert.equal(scale.center, 1300);
   assert.equal(scale.std, Math.sqrt(140000));
-  assert.equal(items[1].score, -1000 / (3 * scale.std));
+  assert.equal(items[1].score, 10 * Math.tanh(-100 / (3 * scale.std)));
   const outliers = [
     item(1, 0),
     ...Array.from({ length: 30 }, (_, i) => item(i + 2, 1485 + i)),
-    item(32, 3000),
+    item(32, 2400),
+    item(33, 3000),
   ];
   normalizeEloScores(outliers);
-  assert.equal(outliers[0].score, -10);
-  assert.equal(outliers.at(-1)!.score, 10);
+  assert(outliers[0].score > -10 && outliers[0].score < -7);
+  assert(outliers.at(-2)!.score < outliers.at(-1)!.score && outliers.at(-1)!.score < 10);
   assert(outliers.every(({ score }, i) => Math.abs(score) <= 10 && (!i || outliers[i - 1].score < score)));
+});
+
+Deno.test("Arena leaderboard tie-breaks equal scores by Elo and supports played_only", () => {
+  using temp = temporaryStore();
+  const { store } = temp;
+  // Two extreme outliers saturate float64 tanh to +10.0; tie-breaking must still rank higher Elo first.
+  const bulk = Array.from({ length: 20 }, (_, i) => item(i + 10, 1500));
+  const gmLow = item(1, 1e6);
+  const gmHigh = item(2, 2e6);
+  const mid = item(3, 1600);
+  store.upsertItems([gmLow, gmHigh, mid, ...bulk]);
+  store.recordVote({ leftMd5: gmHigh.md5, rightMd5: mid.md5, outcome: "left", mode: "random", ratingMode: "bt-map" });
+  const topTwo = store.leaderboard({ sort: "score", order: "desc", limit: 2 });
+  assert.deepEqual(topTwo.items.map((x) => x.image_id), ["2", "1"]);
+  const played = store.leaderboard({ sort: "score", order: "desc", played_only: true });
+  assert.deepEqual(played.items.map((x) => x.image_id), ["2", "3"]);
 });
 
 for (const mode of ["bt-map", "elo-replay"] as const) {
@@ -1389,12 +1406,13 @@ Deno.test("Arena rejects ineffective BT precisions and persists finite scores fo
     store.recordVote(vote);
     store.recompute(mode);
     const [left, right] = new ArenaStore(dir).readItems();
-    assert(Math.abs(left.score + 10 / 3) < 1e-12);
-    assert(Math.abs(right.score - 10 / 3) < 1e-12);
+    const expected = 10 * Math.tanh(1 / 3);
+    assert(Math.abs(left.score + expected) < 1e-12);
+    assert(Math.abs(right.score - expected) < 1e-12);
   }
   const extremes = [item(1, -Number.MAX_VALUE), item(2, Number.MAX_VALUE)];
   assert.equal(normalizeEloScores(extremes).std, Number.MAX_VALUE);
-  assert.deepEqual(extremes.map(row => row.score), [-10 / 3, 10 / 3]);
+  assert.deepEqual(extremes.map(row => row.score), [-10 * Math.tanh(1 / 3), 10 * Math.tanh(1 / 3)]);
 });
 
 Deno.test("Orphan matches stay in the journal without blocking undo or forcing repeated checkpoints", () => {
@@ -1685,7 +1703,7 @@ Deno.test("ArenaStore appends one durable line per vote and checkpoints only at 
   const first = store.recordVote({ ...vote, matchId: "one" });
   assert.equal(first.left.elo_after, 1524);
   assert.equal(first.right.elo_after, 1476);
-  assert.equal(first.left.delta_score, 10 * 24 / 450);
+  assert.equal(first.left.delta_score, 10 * Math.tanh(24 / 450));
   assert.equal(first.state.pending_bt_matches, 1);
   const line = Deno.readTextFileSync(matches), journalInode = Deno.statSync(matches).ino;
   assert.equal(line.split("\r\n").length, 3);

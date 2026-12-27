@@ -112,11 +112,11 @@ function distribution(values: number[]) {
 }
 
 function scoreFor(elo: number, scale: EloScale) {
-  const numerator = 10 * (elo - scale.center), denominator = scale.sigma_span * scale.std;
-  const score = Number.isFinite(numerator) && Number.isFinite(denominator)
-    ? numerator / denominator
-    : 10 * (elo / scale.std - scale.center / scale.std) / scale.sigma_span;
-  return Math.max(-10, Math.min(10, score));
+  const delta = elo - scale.center, denominator = scale.sigma_span * scale.std;
+  const z = Number.isFinite(delta) && Number.isFinite(denominator)
+    ? delta / denominator
+    : (elo / scale.std - scale.center / scale.std) / scale.sigma_span;
+  return 10 * Math.tanh(z);
 }
 
 function eloScale(items: ArenaItem[], sigmaSpan = NORM_SIGMA_SPAN) {
@@ -681,11 +681,13 @@ export interface ArenaFilters {
   rating?: ArenaRating | "all";
   label?: "all" | "1" | "0" | "unlabelled" | 0 | 1;
   allowedMd5s?: ReadonlySet<string>;
+  played_only?: boolean;
 }
 
 export function filterItems(items: ArenaItem[], opts: ArenaFilters) {
   return items.filter((item) =>
     (!opts.allowedMd5s || opts.allowedMd5s.has(item.md5)) &&
+    (!opts.played_only || item.matches > 0) &&
     (!opts.source || opts.source === "all" || item.source === opts.source) &&
     (!opts.gallery || opts.gallery === "all" || item.gallery === opts.gallery) &&
     (!opts.rating || opts.rating === "all" || item.rating === opts.rating) &&
@@ -1268,7 +1270,9 @@ export class ArenaStore {
     const sort = opts.sort ?? "elo", direction = opts.order === "asc" ? 1 : -1;
     rows.sort((a, b) => {
       const x = a[sort], y = b[sort];
-      return x === y ? a.md5.localeCompare(b.md5) : direction * (x < y ? -1 : 1);
+      if (x !== y) return direction * (x < y ? -1 : 1);
+      if (sort === "score" && a.elo !== b.elo) return direction * (a.elo < b.elo ? -1 : 1);
+      return a.md5.localeCompare(b.md5);
     });
     const limit = Math.max(1, Math.min(200, Math.trunc(opts.limit ?? 50)));
     const offset = Math.max(0, Math.trunc(opts.offset ?? ((opts.page ?? 1) - 1) * limit));

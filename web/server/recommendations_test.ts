@@ -25,13 +25,14 @@ Deno.test("Arena's Elo threshold follows active import model reloads and rejects
     };
     let active: ModelInfo | null = regression;
     worker.cachedInfo = () => ({ xy: null, import: active });
-    assert.equal(recommendations.getThresholdElo(), 1480);
+    assert.equal(recommendations.getThresholdElo(), 1600 + 120 * 4 * Math.atanh(-0.25));
     active = { ...regression, revision: "reg2", threshold: 2, elo_scale: { center: 1500, std: 100 } };
-    assert.equal(recommendations.getThresholdElo(), 1560);
+    assert.equal(recommendations.getThresholdElo(), 1500 + 100 * 3 * Math.atanh(0.2));
     active = { ...regression, threshold: null };
     assert.equal(recommendations.getThresholdElo(), 1600);
     for (const change of [
       { import_mode: "classification" as const, threshold: 0.5 }, { elo_scale: null }, { threshold: NaN },
+      { threshold: 10 }, { threshold: -10 },
       { elo_scale: { center: 1500, std: 0 } }, { elo_scale: { center: 1500, std: 100, sigma_span: -1 } },
     ]) {
       active = { ...regression, ...change };

@@ -1186,9 +1186,11 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
     const { allowedMd5s } = await resolveQueryFilter(
       params.get("monbooru_query") ?? "", filter.gallery, false, request.signal,
     );
+    const playedOnly = params.get("played_only") === "1" || params.get("played_only") === "true";
     const board = store.leaderboard({
       ...filter,
       allowedMd5s,
+      played_only: playedOnly,
       sort: choice(sort.replace(/_(asc|desc)$/, ""), SORT_FIELDS, "sort"),
       order: choice(params.get("order") ?? suffix?.[1] ?? "desc", ["asc", "desc"], "order"),
       q: params.get("q") ?? params.get("query") ?? "",

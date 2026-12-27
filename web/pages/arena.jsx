@@ -140,6 +140,9 @@ function Leaderboard() {
           <option value="elo_asc">Elo по возрастанию</option>
         </SelectField>
         <Field id="arena-query" data-query="" type="search" aria-label="Поиск по ID или MD5" placeholder="ID или MD5" autoComplete="off" />
+        <label className="inline-checkbox">
+          <input type="checkbox" data-played-only="" autoComplete="off" /> Только с боями
+        </label>
         <p className="status" role="status" data-board-status=""></p>
         <Action type="button" data-retry-board="" hidden>Повторить загрузку</Action>
       </div>

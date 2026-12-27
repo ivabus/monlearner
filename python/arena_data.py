@@ -452,12 +452,12 @@ def _normalized_elo_scores(elos, sigma_span, anchor_scale):
         raise ValueError("Для нормализации Elo нужен положительный конечный диапазон.")
     scores = []
     for elo in elos:
-        numerator = 10.0 * (elo - center)
-        if math.isfinite(numerator) and math.isfinite(half_span):
-            score = numerator / half_span
+        delta = elo - center
+        if math.isfinite(delta) and math.isfinite(half_span):
+            z = delta / half_span
         else:
-            score = 10.0 * (elo / std - center / std) / sigma_span
-        scores.append(max(-10.0, min(10.0, score)))
+            z = (elo / std - center / std) / sigma_span
+        scores.append(10.0 * math.tanh(z))
     return scores, {"center": center, "std": std, "sigma_span": sigma_span}
 
 

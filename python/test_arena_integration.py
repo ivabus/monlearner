@@ -2,6 +2,7 @@ import base64
 import csv
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
@@ -240,7 +241,7 @@ class ArenaIntegrationTest(unittest.TestCase):
         anchor = {"center": 1450., "std": 100., "sigma_span": 2.}
         singleton, scale = normalize_elo_scores(items[:1], anchor_scale=anchor)
         self.assertEqual(scale, anchor)
-        self.assertEqual(singleton[0].score, 2.5)
+        self.assertAlmostEqual(singleton[0].score, 10. * math.tanh(50. / 200.))
         extra = [ArenaItem(f"{i:032x}", i, "default", init_elo=2200.) for i in range(5, 11)]
         for mode in ("bt-map", "elo-replay"):
             with self.subTest(mode=mode):
@@ -248,21 +249,21 @@ class ArenaIntegrationTest(unittest.TestCase):
                 shifted, scale = recompute_arena_ratings(items + extra, matches, mode=mode, anchor_scale=anchor)
                 self.assertEqual(scale, anchor)
                 self.assertEqual(shifted[:len(items)], initial)
-                self.assertEqual(shifted[-1].score, 10.)
+                self.assertAlmostEqual(shifted[-1].score, 10. * math.tanh((2200. - 1450.) / 200.))
                 for row in initial:
-                    self.assertAlmostEqual(row.score, (row.elo - 1450.) / 20.)
+                    self.assertAlmostEqual(row.score, 10. * math.tanh((row.elo - 1450.) / 200.))
 
     def test_large_finite_elo_spread_does_not_saturate_scores(self):
         for spread in (4e307, sys.float_info.max):
             items = [ArenaItem(str(i), i, "default", elo=elo) for i, elo in enumerate((-spread, spread), 1)]
             rows, scale = normalize_elo_scores(items)
             self.assertEqual(scale["std"], spread)
-            self.assertAlmostEqual(rows[0].score, -10 / 3)
-            self.assertAlmostEqual(rows[1].score, 10 / 3)
+            self.assertAlmostEqual(rows[0].score, -10 * math.tanh(1 / 3))
+            self.assertAlmostEqual(rows[1].score, 10 * math.tanh(1 / 3))
         rows, scale = normalize_elo_scores([items[0], items[1], items[1], items[1]])
         self.assertEqual(scale["center"], sys.float_info.max)
         self.assertAlmostEqual(scale["std"] / sys.float_info.max, 3 ** .5 / 2)
-        self.assertAlmostEqual(rows[0].score, -40 / (3 * 3 ** .5))
+        self.assertAlmostEqual(rows[0].score, 10 * math.tanh(-4 / (3 * 3 ** .5)))
         self.assertEqual(rows[1].score, 0.)
 
     def test_image_axis_limit_applies_to_width_and_height(self):

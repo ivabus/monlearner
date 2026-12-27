@@ -778,6 +778,7 @@ recompute.addEventListener("click", () => perform(async () => {
 const pageSize = 40;
 const sort = select("sort");
 const query = get("arena-query", "input");
+const playedOnly = find<HTMLInputElement>("[data-played-only]");
 const entries = find("[data-board-items]");
 const template = get("arena-entry", "template");
 const previous = button("prev");
@@ -813,6 +814,7 @@ async function loadBoard(start = 0) {
   const params = parameters();
   params.set("sort", sort.value);
   params.set("q", query.value.trim());
+  if (playedOnly.checked) params.set("played_only", "1");
   params.set("limit", String(pageSize));
   params.set("offset", String(start));
   const output = find("[data-board-status]");
@@ -903,6 +905,7 @@ showScores.addEventListener("change", () => {
   else renderScores();
 });
 sort.addEventListener("change", () => loadBoard());
+playedOnly.addEventListener("change", () => loadBoard());
 query.addEventListener("input", () => {
   boardRequest?.abort();
   clearTimeout(searchTimer);

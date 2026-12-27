@@ -414,7 +414,7 @@ export class Recommendations {
     const threshold = model.threshold ?? 0;
     if (!Number.isFinite(center) || !Number.isFinite(std) || std <= 0 ||
       !Number.isFinite(sigma_span) || sigma_span <= 0 || !validImportScore(threshold, "regression")) return undefined;
-    const elo = center + threshold * std * sigma_span / 10;
+    const elo = center + std * sigma_span * Math.atanh(threshold / 10);
     return Number.isFinite(elo) ? elo : undefined;
   }
 

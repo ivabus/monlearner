@@ -672,7 +672,7 @@ class ArenaRatingsTest(unittest.TestCase):
         self.assertEqual([row.score for row in rows], [0.0, 0.0, 0.0])
         self.assertEqual(scale["std"], ELO_BOOTSTRAP_SCALE)
 
-    def test_normalization_uses_population_std_median_and_clips_outliers(self):
+    def test_normalization_uses_population_std_median_and_smooth_tanh(self):
         items = [item(i, elo) for i, elo in enumerate((1000.0, 1300.0, 1500.0, 2200.0))]
         rows, scale = normalize_elo_scores(items)
         self.assertEqual(scale["center"], 1400.0)
@@ -680,8 +680,10 @@ class ArenaRatingsTest(unittest.TestCase):
         scores = [r.score for r in rows]
         self.assertTrue(all(-10 < score < 10 for score in scores))
         self.assertTrue(all(a < b for a, b in zip(scores, scores[1:])))
-        clipped, _ = normalize_elo_scores(items, sigma_span=0.25)
-        self.assertEqual((clipped[0].score, clipped[-1].score), (-10, 10))
+        # Grandmaster outliers stay strictly ordered inside (-10, 10) instead of clamping to a flat +10 plateau.
+        tight, _ = normalize_elo_scores([item(1, 1000.0), item(2, 1500.0), item(3, 2200.0), item(4, 2600.0)], sigma_span=0.5)
+        self.assertTrue(all(-10 <= r.score <= 10 for r in tight))
+        self.assertLess(tight[2].score, tight[3].score)
         for same in ([], [item(1)], [item(1), item(2)]):
             rows, scale = normalize_elo_scores(same)
             self.assertEqual(scale, {"center": ELO_CENTER, "std": ELO_BOOTSTRAP_SCALE, "sigma_span": 3.0})
@@ -693,7 +695,7 @@ class ArenaRatingsTest(unittest.TestCase):
             if spread < MIN_ELO_STD:
                 self.assertEqual([row.score for row in rows], [0.0, 0.0])
             else:
-                self.assertAlmostEqual(rows[1].score, 10 / 3)
+                self.assertAlmostEqual(rows[1].score, 10.0 * math.tanh(1.0 / 3.0))
 
     def test_merge_updates_metadata_and_preserves_inbox_manual_and_matches(self):
         a, b = item(1), replace(item(2), gallery="streaming", source="inbox")
