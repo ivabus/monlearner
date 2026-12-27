@@ -443,6 +443,74 @@ def _binary_aux_loss(logits, labels, label_smoothing: float = 0.0):
     return (losses * known).sum(dim=-1) / known.sum().clamp_min(1)
 
 
+def _direct_validation_metric(u_val, val_labels, val_pairs, pairwise_weight, scale_param, bias_param):
+    """Scale-invariant ranking error for direct BCE+BT early stopping (falls back to NLL on degenerate splits)."""
+    u_cpu = u_val.detach().cpu().double()
+    if not torch.isfinite(u_cpu).all():
+        return math.nan
+    bin_err = None
+    if val_labels is not None:
+        labels_cpu = val_labels.detach().cpu()
+        known = labels_cpu >= 0
+        if known.any():
+            scores = u_cpu[known]
+            targets = labels_cpu[known].long()
+            pos = int((targets == 1).sum())
+            neg = int((targets == 0).sum())
+            if pos > 0 and neg > 0:
+                order = scores.argsort()
+                sorted_scores = scores[order]
+                sorted_targets = targets[order]
+                _, counts = torch.unique_consecutive(sorted_scores, return_counts=True)
+                ends = counts.cumsum(0)
+                avg_ranks = (ends - (counts - 1) / 2.0).repeat_interleave(counts)
+                auc = float((avg_ranks[sorted_targets == 1].sum().item() - pos * (pos + 1) / 2.0) / (pos * neg))
+                bin_err = 1.0 - auc
+    pair_err = None
+    n_decisive = 0
+    if val_pairs is not None:
+        vl, vr, vo = val_pairs
+        diff = (u_val[vl] - u_val[vr]).detach().cpu().double()
+        out = vo.detach().cpu().double()
+        decisive = out != 0.5
+        n_decisive = int(decisive.sum())
+        if n_decisive > 0:
+            d = diff[decisive]
+            y = out[decisive] > 0.5
+            correct = ((d > 0) & y) | ((d < 0) & ~y)
+            ties = d == 0
+            pair_acc = float((correct.double() + 0.5 * ties.double()).mean().item())
+            pair_err = 1.0 - pair_acc
+    if bin_err is not None and pair_err is not None:
+        # Scale pair contribution by sample size so sparse ~150 holdout pairs cannot drown out thousands of binary labels.
+        pair_share = min(0.25, n_decisive / 1000.0) * min(1.0, pairwise_weight)
+        return bin_err + pair_share * pair_err
+    if bin_err is not None:
+        return bin_err
+    if pair_err is not None:
+        vl, vr, vo = val_pairs
+        u_std = u_cpu.std(unbiased=False)
+        if u_std > 1e-6:
+            u_norm = (u_cpu - u_cpu.mean()) / u_std
+            smooth_bt = float(F.binary_cross_entropy_with_logits(
+                u_norm[vl.cpu()] - u_norm[vr.cpu()], vo.detach().cpu().double(),
+            ).item())
+            return pair_err + 0.05 * smooth_bt
+        return pair_err
+    val_loss = u_val.new_zeros(())
+    if val_labels is not None:
+        k_scale = F.softplus(scale_param) + 0.2
+        val_loss = val_loss + _binary_aux_loss(
+            k_scale * (u_val - bias_param), val_labels, label_smoothing=0.0,
+        )
+    if val_pairs is not None:
+        vl, vr, vo = val_pairs
+        val_loss = val_loss + pairwise_weight * F.binary_cross_entropy_with_logits(
+            u_val[vl] - u_val[vr], vo,
+        )
+    return float(val_loss.item())
+
+
 def fit_regressor_member(
     data, feature_dim, widths, epochs, seed, device, lr, series, validation=None, *,
     dropout=DEFAULT_REGRESSOR_DROPOUT, weights=None, batch_size=DEFAULT_REGRESSOR_BATCH_SIZE,
@@ -581,18 +649,9 @@ def fit_regressor_member(
             with torch.inference_mode():
                 if direct and (val_labels_d is not None or val_pairs_d is not None):
                     u_val = logits_net(member.features(valid_inputs, valid_ratings)).squeeze(1)
-                    val_loss = u_val.new_zeros(())
-                    if val_labels_d is not None:
-                        k_scale = F.softplus(scale_param) + 0.2
-                        val_loss = val_loss + _binary_aux_loss(
-                            k_scale * (u_val - bias_param), val_labels_d, label_smoothing=0.0,
-                        )
-                    if val_pairs_d is not None:
-                        vl, vr, vo = val_pairs_d
-                        val_loss = val_loss + pairwise_weight * F.binary_cross_entropy_with_logits(
-                            u_val[vl] - u_val[vr], vo,
-                        )
-                    metric = val_loss.item()
+                    metric = _direct_validation_metric(
+                        u_val, val_labels_d, val_pairs_d, pairwise_weight, scale_param, bias_param,
+                    )
                 else:
                     scores = denormalize(member(valid_inputs, valid_ratings)).flatten()
                     metric = F.l1_loss(scores, valid_targets.flatten()).item()
@@ -818,19 +877,13 @@ def _fit_regressor_ensemble_batched(
                 with torch.inference_mode():
                     predictions, raw_u, _ = forward_batch(valid_inputs, valid_ratings, training=False)
                     if direct and (val_labels_d is not None or val_pairs_d is not None):
-                        val_losses = raw_u.new_zeros((member_count,))
-                        if val_labels_d is not None:
-                            k_s = F.softplus(scale_p) + 0.2
-                            val_losses = val_losses + _binary_aux_loss(
-                                k_s * (raw_u - bias_p), val_labels_d, label_smoothing=0.0,
+                        metrics = [
+                            _direct_validation_metric(
+                                raw_u[m], val_labels_d, val_pairs_d, pairwise_weight,
+                                scale_p[m].squeeze(0), bias_p[m].squeeze(0),
                             )
-                        if val_pairs_d is not None:
-                            vl, vr, vo = val_pairs_d
-                            bt_t = vo.unsqueeze(0).expand(member_count, -1).to(raw_u.dtype)
-                            val_losses = val_losses + pairwise_weight * F.binary_cross_entropy_with_logits(
-                                raw_u[:, vl] - raw_u[:, vr], bt_t, reduction="none",
-                            ).mean(dim=1)
-                        metrics = val_losses.tolist()
+                            for m in range(member_count)
+                        ]
                     else:
                         scores = denormalize(predictions)
                         metrics = (scores - valid_targets.unsqueeze(0)).abs().mean(dim=1).tolist()

@@ -1270,3 +1270,19 @@ class ArenaTrainingTest(unittest.TestCase):
         self.assertEqual(e1, e2)
         for k in m1.state_dict():
             torch.testing.assert_close(m1.state_dict()[k], m2.state_dict()[k])
+
+    def test_direct_validation_metric_is_scale_invariant(self):
+        from import_regressor import _direct_validation_metric
+
+        u = torch.tensor([-2.0, -0.5, 0.2, 1.5, 0.8, -1.2])
+        labels = torch.tensor([0.0, 0.0, 1.0, 1.0, 0.0, 1.0])  # Contains deliberate label noise.
+        pairs = (torch.tensor([3, 2, 0]), torch.tensor([0, 1, 5]), torch.tensor([1.0, 1.0, 0.0]))
+        s = torch.tensor(0.0)
+        b = torch.tensor(0.0)
+        m1 = _direct_validation_metric(u, labels, pairs, 0.5, s, b)
+        m10 = _direct_validation_metric(u * 10.0 + 3.0, labels, pairs, 0.5, s, b)
+        self.assertAlmostEqual(m1, m10, places=12)
+        # Pair-only mode is also scale- and shift-invariant.
+        p1 = _direct_validation_metric(u, None, pairs, 0.5, s, b)
+        p10 = _direct_validation_metric(u * 10.0 - 4.0, None, pairs, 0.5, s, b)
+        self.assertAlmostEqual(p1, p10, places=7)
