@@ -1,0 +1,458 @@
+import AppKit
+import Foundation
+import MonLearnerCore
+import Observation
+import SwiftUI
+
+public enum AppSection: String, CaseIterable, Identifiable, Sendable {
+    case arena = "arena"
+    case importReview = "import-review"
+    case viewer = "viewer"
+    case annotation = "annotation"
+    case map = "map"
+    case axisView = "axis-view"
+    case similar = "similar"
+    case outliers = "outliers"
+    case importOutliers = "import-outliers"
+    case inference = "inference"
+    case training = "training"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .arena: return "Арена"
+        case .importReview: return "Лента рекомендаций"
+        case .viewer: return "Просмотр"
+        case .annotation: return "Разметка"
+        case .map: return "Карта оценок"
+        case .axisView: return "Вид оси"
+        case .similar: return "Похожие"
+        case .outliers: return "Выбросы модели"
+        case .importOutliers: return "Выбросы рекомендаций"
+        case .inference: return "Инференс"
+        case .training: return "Модели и обучение"
+        }
+    }
+
+    public var symbol: String {
+        switch self {
+        case .arena: return "trophy"
+        case .importReview: return "checklist"
+        case .viewer: return "photo.stack"
+        case .annotation: return "photo.on.rectangle"
+        case .map: return "chart.xyaxis.line"
+        case .axisView: return "slider.horizontal.3"
+        case .similar: return "square.on.square"
+        case .outliers: return "exclamationmark.triangle"
+        case .importOutliers: return "exclamationmark.bubble"
+        case .inference: return "scope"
+        case .training: return "cpu"
+        }
+    }
+
+    public var shortcutDigit: KeyEquivalent? {
+        switch self {
+        case .arena: return "1"
+        case .importReview: return "2"
+        case .viewer: return nil
+        case .annotation: return "3"
+        case .map: return "4"
+        case .axisView: return "5"
+        case .similar: return "6"
+        case .outliers: return "7"
+        case .importOutliers: return "8"
+        case .inference: return "9"
+        case .training: return "0"
+        }
+    }
+
+    public static let primarySections: [AppSection] = [
+        .arena, .importReview, .viewer, .annotation, .map, .axisView,
+    ]
+
+    public static let analysisSections: [AppSection] = [
+        .similar, .outliers, .importOutliers, .inference, .training,
+    ]
+}
+
+public enum ArenaSubTab: String, CaseIterable, Identifiable, Sendable {
+    case battle = "battle"
+    case leaderboard = "leaderboard"
+    case chains = "chains"
+    case variants = "variants"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .battle: return "Бой"
+        case .leaderboard: return "Рейтинг"
+        case .chains: return "Цепи"
+        case .variants: return "Варианты"
+        }
+    }
+
+    public var symbol: String {
+        switch self {
+        case .battle: return "bolt.horizontal"
+        case .leaderboard: return "list.number"
+        case .chains: return "point.3.connected.trianglepath.dotted"
+        case .variants: return "square.stack.3d.up"
+        }
+    }
+}
+
+public struct ToastMessage: Identifiable, Sendable, Equatable {
+    public let id = UUID()
+    public let text: String
+    public let isError: Bool
+    public let symbol: String
+
+    public init(_ text: String, isError: Bool = false, symbol: String? = nil) {
+        self.text = text
+        self.isError = isError
+        self.symbol = symbol ?? (isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+    }
+}
+
+@MainActor
+@Observable
+public final class AppState {
+    public var selectedSection: AppSection = .arena {
+        didSet {
+            guard selectedSection != oldValue else { return }
+            clearInspector()
+            UserDefaults.standard.set(selectedSection.rawValue, forKey: "monlearner.selectedSection")
+        }
+    }
+    public var arenaTab: ArenaSubTab = .battle {
+        didSet {
+            guard arenaTab != oldValue else { return }
+            clearInspector()
+            UserDefaults.standard.set(arenaTab.rawValue, forKey: "monlearner.arenaTab")
+        }
+    }
+    public var pendingVariantSearchQuery: String?
+
+    public private(set) var serverURLString: String
+
+    public var autoStartServer: Bool {
+        didSet { UserDefaults.standard.set(autoStartServer, forKey: "monlearner.autoStartServer") }
+    }
+
+    public var imageCacheLimitMB: Int {
+        didSet {
+            UserDefaults.standard.set(imageCacheLimitMB, forKey: "monlearner.imageCacheLimitMB")
+            imageCache.updateMemoryLimit(mb: imageCacheLimitMB)
+        }
+    }
+
+    public private(set) var client: APIClient
+    public private(set) var imageCache: ImageCache
+    public let serverManager = ServerManager()
+
+    public var serverStatus: ServerStatus = .disconnected
+    public var config: ModelConfig?
+    public var sfw: Bool = false
+    public var sfwVersion: Int = 0
+    public var sfwEpoch: String = ""
+    public var sfwNonce: Int = 0
+    public var isTogglingSfw: Bool = false
+
+    public var showInspector: Bool = false {
+        didSet { UserDefaults.standard.set(showInspector, forKey: "monlearner.showInspector") }
+    }
+    public var suppressInspector: Bool = false
+    public var inspectedImage: InspectedImage?
+    public var explainResult: ExplainResultDTO?
+    public var isLoadingExplain: Bool = false
+    public var explainError: String?
+
+    public var toast: ToastMessage?
+    private var toastTask: Task<Void, Never>?
+    private var explainTask: Task<Void, Never>?
+    private var explainRequestID = 0
+    private var configRequestID: Int = 0
+    private var retiredSfwEpochs: Set<String> = []
+
+    public init() {
+        let savedURL = UserDefaults.standard.string(forKey: "monlearner.serverURL") ?? ""
+        let url = Self.validatedServerURL(savedURL) ?? URL(string: "http://127.0.0.1:8766")!
+        let savedAuto = UserDefaults.standard.object(forKey: "monlearner.autoStartServer") as? Bool ?? true
+        let savedCache = UserDefaults.standard.object(forKey: "monlearner.imageCacheLimitMB") as? Int ?? 256
+        if let rawSection = UserDefaults.standard.string(forKey: "monlearner.selectedSection"),
+           let restored = AppSection(rawValue: rawSection) {
+            self.selectedSection = restored
+        }
+        if let rawTab = UserDefaults.standard.string(forKey: "monlearner.arenaTab"),
+           let restoredTab = ArenaSubTab(rawValue: rawTab) {
+            self.arenaTab = restoredTab
+        }
+        self.showInspector = UserDefaults.standard.bool(forKey: "monlearner.showInspector")
+        self.serverURLString = url.absoluteString
+        self.autoStartServer = savedAuto
+        let cacheLimit = max(64, min(2048, savedCache))
+        self.imageCacheLimitMB = cacheLimit
+
+        let api = APIClient(baseURL: url)
+        self.client = api
+        self.imageCache = ImageCache(client: api, memoryLimitMB: cacheLimit)
+        serverManager.onUnexpectedExit = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.serverStatus == .connected(managed: true),
+                      !self.serverManager.isManaging(self.client.baseURL) else { return }
+                self.clearInspector()
+                self.serverStatus = .failed("Локальный сервер неожиданно завершил работу.")
+            }
+        }
+    }
+
+    public var axes: Axes {
+        config?.axes ?? Axes()
+    }
+
+    public static func validatedServerURL(_ rawURL: String) -> URL? {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed, encodingInvalidCharacters: false),
+              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty else { return nil }
+        if let port = url.port, !(1...65535).contains(port) { return nil }
+        return url
+    }
+
+    public func bootstrap() async {
+        let activeClient = client
+        serverStatus = .starting
+        let status = await serverManager.ensureRunning(client: activeClient, autoStart: autoStartServer)
+        guard activeClient === client else { return }
+        if status == .connected(managed: true), !serverManager.isManaging(activeClient.baseURL) {
+            serverStatus = .failed("Локальный сервер неожиданно завершил работу.")
+            return
+        }
+        serverStatus = status
+        if case .connected = status {
+            await refreshConfig()
+        }
+    }
+
+    public func updateServerURLAndReconnect(_ rawURL: String) async {
+        guard applyServerURL(rawURL) else { return }
+        await bootstrap()
+    }
+
+    public func reconnect() async {
+        await updateServerURLAndReconnect(serverURLString)
+    }
+
+    private func applyServerURL(_ rawURL: String) -> Bool {
+        guard let url = Self.validatedServerURL(rawURL) else {
+            showToast("Укажите полный адрес, например http://127.0.0.1:8766", isError: true)
+            return false
+        }
+        if url != client.baseURL {
+            config = nil
+            sfw = false
+            sfwEpoch = ""
+            sfwVersion = 0
+            retiredSfwEpochs.removeAll()
+        }
+        serverURLString = url.absoluteString
+        UserDefaults.standard.set(serverURLString, forKey: "monlearner.serverURL")
+        clearInspector()
+        isTogglingSfw = false
+        imageCache.purgeAll()
+        client = APIClient(baseURL: url)
+        imageCache = ImageCache(client: client, memoryLimitMB: imageCacheLimitMB)
+        sfwNonce += 1
+        return true
+    }
+
+    public func refreshConfig(forceSfwReconcile: Bool = false) async {
+        configRequestID += 1
+        let reqID = configRequestID
+        let activeClient = client
+        do {
+            let loaded: ModelConfig = try await activeClient.get("/api/config")
+            guard reqID == configRequestID, activeClient === client else { return }
+            config = loaded
+            if !isTogglingSfw || forceSfwReconcile, let remoteSfw = loaded.sfw {
+                applySfwState(
+                    enabled: remoteSfw,
+                    version: loaded.sfw_version ?? sfwVersion,
+                    epoch: loaded.sfw_epoch ?? sfwEpoch
+                )
+            }
+            if case .disconnected = serverStatus {
+                serverStatus = .connected(managed: false)
+            }
+        } catch {
+            guard reqID == configRequestID, activeClient === client else { return }
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    public func refreshSfwIfConnected() async {
+        guard case .connected = serverStatus, !isTogglingSfw else { return }
+        await refreshSfw()
+    }
+
+    private func refreshSfw(force: Bool = false) async {
+        let activeClient = client
+        guard let state: SfwConfig = try? await activeClient.get("/api/sfw"),
+              activeClient === client, force || !isTogglingSfw else { return }
+        applySfwState(enabled: state.sfw, version: state.version ?? sfwVersion, epoch: state.epoch ?? sfwEpoch)
+    }
+
+    public func toggleSfw() async {
+        await setSfw(!sfw)
+    }
+
+    public func setSfw(_ enabled: Bool) async {
+        guard !isTogglingSfw else { return }
+        isTogglingSfw = true
+        let activeClient = client
+        let previousSfw = sfw
+        defer {
+            if activeClient === client { isTogglingSfw = false }
+        }
+        if enabled {
+            // Immediately invalidate caches, views and inspector BEFORE awaiting network.
+            clearInspector()
+            imageCache.purgeAll()
+            sfw = true
+            sfwNonce += 1
+        }
+        do {
+            struct Body: Encodable { let sfw: Bool }
+            let result: SfwConfig = try await activeClient.post("/api/sfw", body: Body(sfw: enabled))
+            guard activeClient === client else { return }
+            applySfwState(
+                enabled: result.sfw,
+                version: result.version ?? (sfwVersion + 1),
+                epoch: result.epoch ?? sfwEpoch
+            )
+            showToast(
+                result.sfw ? "Режим SFW включён" : "Режим SFW выключен",
+                symbol: result.sfw ? "shield.checkered" : "shield.slash"
+            )
+        } catch {
+            guard activeClient === client else { return }
+            // Do not keep optimistic protection if both reconciliation requests fail.
+            if enabled && !previousSfw {
+                applySfwState(enabled: false, version: sfwVersion, epoch: sfwEpoch)
+            }
+            showToast("Не удалось переключить SFW: \(error.localizedDescription)", isError: true)
+            await refreshConfig(forceSfwReconcile: true)
+            guard activeClient === client else { return }
+            await refreshSfw(force: true)
+        }
+    }
+
+    public func applySfwState(enabled: Bool, version: Int, epoch: String) {
+        if !epoch.isEmpty && epoch != sfwEpoch {
+            if retiredSfwEpochs.contains(epoch) { return }
+            if !sfwEpoch.isEmpty { retiredSfwEpochs.insert(sfwEpoch) }
+            sfwEpoch = epoch
+            sfwVersion = -1
+        }
+        if version < sfwVersion { return }
+        let policyChanged = (enabled != sfw)
+        let versionChanged = (version != sfwVersion)
+        sfw = enabled
+        sfwVersion = version
+        if policyChanged {
+            if enabled {
+                imageCache.purgeAll()
+                clearInspectorIfUnsafe()
+            } else {
+                cancelExplain()
+            }
+            sfwNonce += 1
+        } else if versionChanged && enabled {
+            clearInspectorIfUnsafe()
+        }
+    }
+
+    private func cancelExplain() {
+        explainRequestID += 1
+        explainTask?.cancel()
+        explainTask = nil
+        isLoadingExplain = false
+        explainResult = nil
+        explainError = nil
+    }
+
+    public func clearInspector() {
+        cancelExplain()
+        inspectedImage = nil
+    }
+
+    private func clearInspectorIfUnsafe() {
+        cancelExplain()
+        if let item = inspectedImage, item.rating != "general" && !item.sfwVerified {
+            inspectedImage = nil
+        }
+    }
+
+    public func inspect(_ image: InspectedImage, openPanel: Bool = true) {
+        guard !isTogglingSfw else { return }
+        if sfw, image.rating != "general" && !image.sfwVerified {
+            return
+        }
+        inspectedImage = image
+        if openPanel && !suppressInspector {
+            showInspector = true
+        }
+        loadExplain(for: image.md5)
+    }
+
+    public func openConfirmedVariantGroup(query: String) {
+        pendingVariantSearchQuery = query
+        selectedSection = .arena
+        arenaTab = .variants
+    }
+
+    public func loadExplain(for md5: String) {
+        cancelExplain()
+        let requestID = explainRequestID
+        isLoadingExplain = true
+        let expectedNonce = sfwNonce
+        explainTask = Task { [client] in
+            defer {
+                if requestID == explainRequestID {
+                    isLoadingExplain = false
+                    explainTask = nil
+                }
+            }
+            do {
+                try Task.checkCancellation()
+                let res: ExplainResultDTO = try await client.get("/api/explain/\(md5)")
+                guard !Task.isCancelled, requestID == explainRequestID, expectedNonce == sfwNonce else { return }
+                explainResult = res
+            } catch {
+                guard !Task.isCancelled, requestID == explainRequestID, expectedNonce == sfwNonce else { return }
+                explainError = error.localizedDescription
+            }
+        }
+    }
+
+    public func showToast(_ text: String, isError: Bool = false, symbol: String? = nil) {
+        toastTask?.cancel()
+        toast = ToastMessage(text, isError: isError, symbol: symbol)
+        toastTask = Task {
+            try? await Task.sleep(for: .seconds(isError ? 4.5 : 2.6))
+            guard !Task.isCancelled else { return }
+            toast = nil
+        }
+    }
+
+    public func openExternalURL(_ string: String?) {
+        guard let string, !string.isEmpty, let url = URL(string: string) else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    public func shutdown() {
+        serverManager.stop()
+    }
+}

@@ -1,0 +1,1101 @@
+import AppKit
+import Foundation
+import MonLearnerCore
+import SwiftUI
+
+private enum ModelKind: String, CaseIterable, Sendable {
+    case recommender = "import"
+    case xy
+
+    var title: String { self == .xy ? "Оценки X/Y" : "Рекомендации к импорту" }
+    var symbol: String { self == .xy ? "chart.xyaxis.line" : "sparkles" }
+    var path: String { self == .xy ? "/api/training" : "/api/training/import" }
+}
+
+private enum TrainingStatus: String, Decodable, Sendable {
+    case idle, running, failed, succeeded, unavailable
+
+    var title: String {
+        switch self {
+        case .idle: "Можно запустить обучение"
+        case .running: "Идёт обучение"
+        case .failed: "Ошибка обучения"
+        case .succeeded: "Обучение завершено"
+        case .unavailable: "Обучение недоступно на этом сервере"
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .idle: .secondary
+        case .running: .accentColor
+        case .failed: .red
+        case .succeeded: .green
+        case .unavailable: .orange
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .idle: "circle"
+        case .running: "waveform.path.ecg"
+        case .failed: "exclamationmark.circle.fill"
+        case .succeeded: "checkmark.circle.fill"
+        case .unavailable: "minus.circle"
+        }
+    }
+}
+
+private struct TrainingState: Decodable, Sendable {
+    let status: TrainingStatus
+    let message: String
+    let log: [String]
+    let log_path: String?
+    let run_id: String?
+    let loss: [TrainingLossSeries]
+    let info: TrainingInfo?
+}
+
+private struct TrainingInfo: Decodable, Sendable {
+    let model_type, checkpoint, revision, candidate_revision: String?
+    let trained_at, activated_at, architecture, encoder, output: String?
+    let trained_available, supports_epochs, supports_learning_rate: Bool?
+    let supports_pairwise_weight, supports_dropout, supports_batch_size: Bool?
+    let supports_no_oof, supports_external_embeddings: Bool?
+    let metrics: [String: JSONValue]?
+}
+
+private struct RuntimeResult: Decodable, Sendable {
+    let ok: Bool
+    let message, warning: String?
+}
+
+private extension ReloadResult {
+    var failures: [String] {
+        ModelKind.allCases.compactMap { kind in
+            let reason: String
+            switch models[kind.rawValue] {
+            case "loaded", "current": return nil
+            case "missing": reason = "нет чекпойнта"
+            case "unavailable": reason = "модель недоступна"
+            default: reason = "не удалось обновить модель"
+            }
+            return "\(kind.title) — \(reason)"
+        }
+    }
+}
+
+private enum TrainingCommand {
+    case start(ModelKind, [String: JSONValue])
+    case activate(ModelKind, String?)
+    case deploy, restart, refresh
+
+    var progress: String {
+        switch self {
+        case .start: "Запускаю обучение…"
+        case .activate: "Активирую чекпойнт…"
+        case .deploy: "Загружаю модели на рантайм…"
+        case .restart: "Перезапускаю рантайм…"
+        case .refresh: "Обновляю данные…"
+        }
+    }
+}
+
+public struct TrainingView: View {
+    @Environment(AppState.self) private var appState
+
+    public init() {}
+
+    public var body: some View {
+        TrainingSession(client: appState.client)
+            .id(ObjectIdentifier(appState.client))
+            .navigationTitle("Модели")
+    }
+}
+
+private struct TrainingSession: View {
+    let client: APIClient
+
+    @Environment(AppState.self) private var appState
+    @ViewState private var jobs: [ModelKind: TrainingState] = [:]
+    @ViewState private var errors: [ModelKind: String] = [:]
+    @ViewState private var confirmRestart = false
+    @ViewState private var generation = 0
+    @ViewState private var progress: String? = "Получаю состояние моделей…"
+    @ViewState private var notice: String?
+    @ViewState private var noticeIsError = false
+
+    private var running: Bool { jobs.values.contains { $0.status == .running } }
+    private var locked: Bool { progress != nil || running }
+
+    var body: some View {
+        GeometryReader { geometry in
+            let layout = geometry.size.width >= 1_040
+                ? AnyLayout(HStackLayout(alignment: .top, spacing: 16))
+                : AnyLayout(VStackLayout(spacing: 16))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if let progress {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text(progress).foregroundStyle(.secondary)
+                        }
+                    } else if let notice {
+                        Label(notice, systemImage: noticeIsError ? "exclamationmark.triangle" : "checkmark.circle")
+                            .foregroundStyle(noticeIsError ? Color.orange : Color.secondary)
+                            .textSelection(.enabled)
+                    }
+                    layout {
+                        ForEach(ModelKind.allCases, id: \.self) { kind in
+                            TrainingCard(kind: kind, job: jobs[kind], error: errors[kind],
+                                         locked: locked, perform: submit)
+                        }
+                    }
+                }
+                .padding(20)
+                .frame(maxWidth: 1_480, alignment: .leading)
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .toolbar {
+            ToolbarItem(placement: .automatic) {
+                Button("Обновить состояние", systemImage: "arrow.clockwise") { submit(.refresh) }
+                    .help("Обновить состояние моделей")
+                    .disabled(locked)
+            }
+            ToolbarItem(placement: .secondaryAction) {
+                Menu("Обслуживание", systemImage: "wrench.and.screwdriver") {
+                    Button("Перезапустить рантайм…", systemImage: "restart") { confirmRestart = true }
+                }
+                .help("Обслуживание рантайма")
+                .disabled(locked)
+            }
+            if #available(macOS 26.0, *) {
+                ToolbarSpacer(.fixed, placement: .primaryAction)
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Button("Загрузить модели на рантайм", systemImage: "arrow.up.to.line") { submit(.deploy) }
+                    .help("Активировать совместимые чекпойнты и загрузить модели на рантайм")
+                    .disabled(locked)
+            }
+        }
+        .alert("Перезапустить рантайм?", isPresented: $confirmRestart) {
+            Button("Перезапустить", role: .destructive) { submit(.restart) }
+            Button("Отмена", role: .cancel) {}
+        } message: {
+            Text("Во время перезапуска модели будут временно недоступны. Текущие запросы могут прерваться.")
+        }
+        .task(id: generation) { await monitor() }
+    }
+
+    private func submit(_ command: TrainingCommand) {
+        guard !locked else { return }
+        progress = command.progress
+        notice = nil
+        // A deployment must still reload the local models if the user leaves this screen.
+        // Only the status reader is tied to the view's lifetime.
+        Task {
+            await execute(command)
+            generation += 1
+        }
+    }
+
+    private func monitor() async {
+        while !Task.isCancelled {
+            let nextPoll = ContinuousClock.now.advanced(by: .milliseconds(1_500))
+            async let importJob = fetch(.recommender)
+            async let xyJob = fetch(.xy)
+            let results = await [importJob, xyJob]
+            guard !Task.isCancelled else { return }
+            var completed = false
+            for result in results {
+                switch result {
+                case let .loaded(kind, job):
+                    errors[kind] = nil
+                    let previous = jobs.updateValue(job, forKey: kind)
+                    if previous?.status == .running, previous?.run_id == job.run_id,
+                       job.status == .succeeded || job.status == .failed {
+                        let failed = job.status == .failed
+                        _ = NSSound(named: failed ? "Basso" : "Glass")?.play()
+                        appState.showToast("\(kind.title) · \(job.status.title)", isError: failed)
+                        completed = true
+                    }
+                case let .failure(kind, message):
+                    errors[kind] = message
+                }
+            }
+            if completed { await appState.refreshConfig() }
+            guard !Task.isCancelled else { return }
+            progress = nil
+            guard running else { return }
+            do { try await Task.sleep(until: nextPoll, clock: .continuous) }
+            catch { return }
+        }
+    }
+
+    private enum JobResponse: Sendable {
+        case loaded(ModelKind, TrainingState)
+        case failure(ModelKind, String)
+    }
+
+    private func fetch(_ kind: ModelKind) async -> JobResponse {
+        do {
+            return .loaded(kind, try await client.get(kind.path))
+        } catch {
+            return .failure(kind, error.localizedDescription)
+        }
+    }
+
+    private func execute(_ command: TrainingCommand) async {
+        var refreshConfig = false
+        var message = ""
+        var failed = false
+        do {
+            switch command {
+            case .refresh:
+                return
+            case let .start(kind, payload):
+                let job: TrainingState = try await client.post(kind.path, body: payload)
+                guard !Task.isCancelled else { return }
+                jobs[kind] = job
+                return
+            case let .activate(kind, revision):
+                refreshConfig = true
+                var body = ["kind": kind.rawValue]
+                body["expected_revision"] = revision
+                let _: RuntimeResult = try await client.post("/api/training/activate", body: body)
+                message = "\(kind.title) · чекпойнт активирован локально."
+            case .deploy:
+                refreshConfig = true
+                let runtime = APIClient(baseURL: client.baseURL, timeout: 600)
+                let deployment: RuntimeResult = try await runtime.post("/api/runtime/deploy-models")
+                message = deployment.message ?? "Модели загружены на рантайм."
+                if let warning = deployment.warning { message += " " + warning }
+                progress = "Обновляю локальные модели…"
+                let reload: ReloadResult = try await client.post("/api/models/reload")
+                let failures = reload.failures
+                if !failures.isEmpty {
+                    failed = true
+                    message += " " + failures.joined(separator: ". ")
+                }
+            case .restart:
+                let runtime = APIClient(baseURL: client.baseURL, timeout: 600)
+                let _: RuntimeResult = try await runtime.post("/api/runtime/restart")
+                message = "Рантайм перезапущен."
+            }
+        } catch {
+            failed = true
+            message += (message.isEmpty ? "" : " Не удалось обновить локальные модели. ") + error.localizedDescription
+        }
+        guard !Task.isCancelled, client === appState.client else { return }
+        notice = message
+        noticeIsError = failed
+        appState.showToast(message, isError: failed)
+        if refreshConfig { await appState.refreshConfig() }
+    }
+}
+
+// MARK: - Model details and launch options
+
+private struct TrainingPreferences: Codable, Equatable {
+    var settings = LaunchSettings()
+    var showSettings = false
+    var showDetails = false
+    var showMetrics = false
+    var showLog: Bool?
+    var followLog = true
+
+    private static func key(for kind: ModelKind) -> String { "monlearner.training.\(kind.rawValue)" }
+
+    static func load(for kind: ModelKind) -> Self {
+        guard let data = UserDefaults.standard.data(forKey: key(for: kind)),
+              let saved = try? PropertyListDecoder().decode(Self.self, from: data) else { return Self() }
+        return saved
+    }
+
+    func save(for kind: ModelKind) {
+        if let data = try? PropertyListEncoder().encode(self) {
+            UserDefaults.standard.set(data, forKey: Self.key(for: kind))
+        }
+    }
+}
+
+private struct TrainingCard: View {
+    let kind: ModelKind
+    let job: TrainingState?
+    let error: String?
+    let locked: Bool
+    let perform: (TrainingCommand) -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ViewState private var preferences: TrainingPreferences
+    @ViewState private var confirmActivation = false
+    @ViewState private var pendingStart: [String: JSONValue]?
+    @ViewState private var revealFailureLog = false
+    @ViewState private var validationError: String?
+
+    init(kind: ModelKind, job: TrainingState?, error: String?, locked: Bool, perform: @escaping (TrainingCommand) -> Void) {
+        self.kind = kind
+        self.job = job
+        self.error = error
+        self.locked = locked
+        self.perform = perform
+        _preferences = ViewState(initialValue: TrainingPreferences.load(for: kind))
+    }
+
+    private var disabled: Bool { locked || job?.status == .unavailable || error != nil }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label(kind.title, systemImage: kind.symbol)
+                .font(.title2.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
+            if let error {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+                Button("Повторить") { perform(.refresh) }
+                    .disabled(locked)
+            }
+            if let job {
+                status(job)
+                if let info = job.info {
+                    Divider()
+                    modelDetails(info)
+                    if let metrics = info.metrics {
+                        TrainingMetrics(metrics: metrics, architecture: info.architecture, isExpanded: $preferences.showMetrics)
+                    }
+                    Divider()
+                    launchControls(info)
+                }
+                if !job.loss.isEmpty {
+                    LossChart(series: job.loss)
+                } else if job.status == .running {
+                    Text("Ожидаю первую эпоху…").foregroundStyle(.secondary)
+                }
+                if !job.log.isEmpty {
+                    DisclosureGroup("Журнал обучения · последние 40 строк", isExpanded: Binding(
+                        get: { revealFailureLog || (preferences.showLog ?? (job.status == .failed)) },
+                        set: {
+                            revealFailureLog = false
+                            preferences.showLog = $0
+                        }
+                    )) {
+                        TrainingLog(lines: job.log, follow: $preferences.followLog)
+                    }
+                }
+            }
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .higContentCard()
+        .onChange(of: preferences) { preferences.save(for: kind) }
+        .onChange(of: job?.status) { previous, status in
+            // Reveal a new failure, but respect a log collapsed after a previous failure.
+            revealFailureLog = previous == .running && status == .failed
+        }
+    }
+
+    private func status(_ job: TrainingState) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                if job.status == .running {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: job.status.symbol)
+                        .symbolEffect(.bounce, value: reduceMotion ? nil : job.status)
+                }
+                Text(job.status.title).fontWeight(.medium)
+            }
+            .foregroundStyle(job.status.tint)
+            if !job.message.isEmpty {
+                Text(job.message)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func modelDetails(_ info: TrainingInfo) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(info.checkpoint ?? "Модель не загружена")
+                    .font(.headline)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 4)
+                if let revision = info.revision {
+                    Text(String(revision.prefix(12)))
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .help(revision)
+                }
+            }
+            if let type = info.model_type {
+                Text(type).foregroundStyle(.secondary)
+            }
+            DisclosureGroup("Сведения о модели", isExpanded: $preferences.showDetails) {
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 7) {
+                    detail("Энкодер", info.encoder)
+                    detail("Архитектура", info.architecture)
+                    detail("Ревизия", info.revision)
+                    detail("Обучена", dateLabel(info.trained_at))
+                    detail("Активирована", dateLabel(info.activated_at))
+                    detail("Результат", info.output)
+                    detail("Полный журнал", job?.log_path)
+                }
+                .font(.callout)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 6)
+            }
+        }
+    }
+
+    @ViewBuilder private func detail(_ title: String, _ value: String?) -> some View {
+        if let value, !value.isEmpty {
+            GridRow(alignment: .firstTextBaseline) {
+                Text(title).foregroundStyle(.secondary)
+                Text(value).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func dateLabel(_ string: String?) -> String? {
+        guard let string else { return nil }
+        let date = try? Date(string, strategy: .iso8601.time(includingFractionalSeconds: true))
+        let fallback = try? Date(string, strategy: .iso8601)
+        return (date ?? fallback)?.formatted(date: .abbreviated, time: .shortened) ?? string
+    }
+
+    private func launchControls(_ info: TrainingInfo) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            DisclosureGroup("Настройки запуска", isExpanded: $preferences.showSettings) {
+                LaunchForm(kind: kind, info: info, settings: $preferences.settings)
+                    .padding(.top, 8)
+                    .disabled(disabled)
+                    .onChange(of: preferences.settings) { validationError = nil }
+            }
+            if let validationError {
+                Label(validationError, systemImage: "exclamationmark.circle").foregroundStyle(.red)
+            }
+            if info.trained_available == true {
+                Label("Готов новый чекпойнт", systemImage: "checkmark.seal")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.green)
+                if kind == .xy {
+                    Text("После активации X/Y переобучите рекомендатель перед загрузкой моделей на рантайм.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { buttons(info) }.fixedSize()
+                VStack(alignment: .leading, spacing: 8) { buttons(info) }
+            }
+            .disabled(disabled)
+        }
+        .confirmationDialog("Заменить активный чекпойнт?", isPresented: $confirmActivation, titleVisibility: .visible) {
+            Button("Активировать чекпойнт") { perform(.activate(kind, info.candidate_revision)) }
+            Button("Отмена", role: .cancel) {}
+        } message: {
+            Text(kind.title + (info.candidate_revision.map { " · " + $0.prefix(12) } ?? ""))
+        }
+        .alert("Заменить готовый чекпойнт?", isPresented: Binding(
+            get: { pendingStart != nil },
+            set: { if !$0 { pendingStart = nil } }
+        ), presenting: pendingStart) { body in
+            Button("Заменить и начать обучение", role: .destructive) { perform(.start(kind, body)) }
+            Button("Отмена", role: .cancel) {}
+        } message: { _ in
+            Text("Новое обучение перезапишет готовый чекпойнт модели «\(kind.title)». Восстановить его не получится.")
+        }
+    }
+
+    @ViewBuilder private func buttons(_ info: TrainingInfo) -> some View {
+        Button("Начать обучение", systemImage: "play.fill") {
+            do {
+                let body = try preferences.settings.payload(for: kind, info: info)
+                validationError = nil
+                if info.trained_available == true {
+                    pendingStart = body
+                } else {
+                    perform(.start(kind, body))
+                }
+            } catch {
+                withAnimation(reduceMotion ? nil : HIGMotion.snappy) {
+                    preferences.showSettings = true
+                    validationError = error.localizedDescription
+                }
+            }
+        }
+        .buttonStyle(.borderedProminent)
+        if info.trained_available == true {
+            Button("Активировать чекпойнт", systemImage: "checkmark.seal") { confirmActivation = true }
+                .buttonStyle(.bordered)
+        }
+    }
+}
+
+private struct LaunchSettings: Codable, Equatable {
+    var learningRate = ""
+    var epochs = ""
+    var epochsX = ""
+    var epochsY = ""
+    var pairwiseWeight = "0.5"
+    var dropout = "0.3"
+    var batchSize = "512"
+    var noOOF = UserDefaults.standard.object(forKey: "monlearner.training.import.noOOF") as? Bool ?? false
+    var offline = false
+    var externalEmbeddings = true
+
+    func payload(for kind: ModelKind, info: TrainingInfo) throws -> [String: JSONValue] {
+        var body: [String: JSONValue] = [:]
+        func integer(_ key: String, _ input: String, _ label: String) throws {
+            let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return }
+            guard let value = Int(text), (1...9_007_199_254_740_991).contains(value) else {
+                throw APIError(status: 400, message: "\(label) — введите положительное целое число.")
+            }
+            body[key] = JSONValue(.int(value))
+        }
+        func decimal(_ key: String, _ input: String, _ message: String, valid: (Double) -> Bool) throws {
+            let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return }
+            guard let value = Double(text.replacingOccurrences(of: ",", with: ".")), value.isFinite, valid(value) else {
+                throw APIError(status: 400, message: message)
+            }
+            body[key] = JSONValue(.double(value))
+        }
+        if info.supports_learning_rate == true {
+            try decimal("learning_rate", learningRate, "Скорость обучения должна быть больше нуля.") { $0 > 0 }
+        }
+        if info.supports_epochs == true {
+            if kind == .xy {
+                try integer("epochs_x", epochsX, "Эпохи X")
+                try integer("epochs_y", epochsY, "Эпохи Y")
+            } else {
+                try integer("epochs", epochs, "Эпохи")
+            }
+        }
+        if kind == .recommender {
+            if info.supports_pairwise_weight == true {
+                try decimal("pairwise_weight", pairwiseWeight, "Вес парного BT не может быть отрицательным.") { $0 >= 0 }
+            }
+            if info.supports_dropout == true {
+                try decimal("dropout", dropout, "Dropout должен быть от 0 до 1, не включая 1.") { (0..<1).contains($0) }
+            }
+            if info.supports_batch_size == true { try integer("batch_size", batchSize, "Размер батча") }
+            if info.supports_no_oof == true && noOOF { body["no_oof"] = JSONValue(.bool(true)) }
+            if offline { body["offline"] = JSONValue(.bool(true)) }
+        }
+        if info.supports_external_embeddings == true && externalEmbeddings && !offline {
+            body["external_embeddings"] = JSONValue(.bool(true))
+        }
+        return body
+    }
+}
+
+private struct LaunchForm: View {
+    let kind: ModelKind
+    let info: TrainingInfo
+    @Binding var settings: LaunchSettings
+
+    var body: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 8) {
+                    field("Скорость обучения", $settings.learningRate, info.supports_learning_rate)
+                    if kind == .xy {
+                        field("Эпохи X", $settings.epochsX, info.supports_epochs)
+                        field("Эпохи Y", $settings.epochsY, info.supports_epochs)
+                    } else {
+                        field("Эпохи", $settings.epochs, info.supports_epochs)
+                        field("Вес парного BT", $settings.pairwiseWeight, info.supports_pairwise_weight)
+                        field("Dropout", $settings.dropout, info.supports_dropout)
+                        field("Размер батча", $settings.batchSize, info.supports_batch_size)
+                    }
+                }
+                Divider()
+                if kind == .recommender {
+                    Toggle("Без OOF-фолдов (быстрое обучение)", isOn: $settings.noOOF)
+                        .disabled(info.supports_no_oof != true)
+                    Toggle("Офлайн-режим", isOn: $settings.offline)
+                }
+                Toggle("Использовать MonEmbedDB", isOn: $settings.externalEmbeddings)
+                    .disabled(info.supports_external_embeddings != true || settings.offline)
+                Text(settings.offline ? "В офлайн-режиме MonEmbedDB не используется."
+                     : "MonEmbedDB отдаёт готовые эмбеддинги. Недостающие вычисляются локально.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .toggleStyle(.checkbox)
+            .padding(8)
+        }
+    }
+
+    private func field(_ label: String, _ value: Binding<String>, _ supported: Bool?) -> some View {
+        GridRow(alignment: .firstTextBaseline) {
+            Text(label)
+            TextField(label, text: value, prompt: Text("По умолчанию"))
+                .labelsHidden()
+                .textFieldStyle(.roundedBorder)
+                .monospacedDigit()
+                .frame(maxWidth: 180)
+        }
+        .disabled(supported != true)
+    }
+}
+
+// MARK: - Checkpoint metrics
+
+private typealias MetricValues = [String: JSONValue.AnySendable]
+
+private struct MetricSplit {
+    let title: String
+    let values: MetricValues
+
+    init?(_ key: String, _ title: String, metrics: [String: JSONValue]) {
+        self.title = title
+        if let split = metrics[key]?.objectValue, !split.isEmpty {
+            values = split
+        } else if let axes = metrics[key + "_mae"]?.objectValue {
+            var split = MetricValues()
+            split["mae_x"] = axes["x"]
+            split["mae_y"] = axes["y"]
+            values = split
+        } else {
+            return nil
+        }
+    }
+
+    var slices: [(String, MetricValues)] {
+        var result: [(String, MetricValues)] = []
+        if case let .object(positive) = values["positive_xy"] {
+            result.append(("X > 0, Y > 0", positive))
+        }
+        if case let .object(ratings) = values["by_rating"] {
+            let order = ["general", "sensitive", "questionable", "explicit"]
+            for key in order + ratings.keys.filter({ !order.contains($0) }).sorted() {
+                if case let .object(slice) = ratings[key] { result.append((key, slice)) }
+            }
+        }
+        return result
+    }
+}
+
+private struct Metric {
+    let title: String
+    let key: String
+    let percent: Bool
+
+    init(_ title: String, _ key: String, percent: Bool = false) {
+        self.title = title
+        self.key = key
+        self.percent = percent
+    }
+
+    func formatted(_ values: MetricValues) -> String {
+        guard var raw = values[key] else { return "—" }
+        if case let .object(nested) = raw {
+            raw = nested[key == "precision_at_k" ? "50" : "accuracy"] ?? .null
+        }
+        guard let value = JSONValue(raw).doubleValue, value.isFinite else { return "—" }
+        if percent { return value.formatted(.percent.precision(.fractionLength(0...1))) }
+        if key == "bias" {
+            return value.formatted(.number.sign(strategy: .always(includingZero: false)).precision(.fractionLength(3)))
+        }
+        return value.formatted(.number.precision(.fractionLength(0...3)))
+    }
+
+    static let main = [
+        Metric("Изображения", "images"), Metric("MAE X", "mae_x"), Metric("MAE Y", "mae_y"),
+        Metric("MAE", "mae"), Metric("RMSE", "rmse"), Metric("MedAE", "median_ae"),
+        Metric("P90", "p90_ae"), Metric("R²", "r2"), Metric("Spearman", "spearman"), Metric("Bias", "bias"),
+        Metric("ROC-AUC", "roc_auc"), Metric("AP", "average_precision"), Metric("BalAcc", "balanced_accuracy"),
+        Metric("F1", "f1"), Metric("Precision", "precision"), Metric("Recall", "recall"),
+        Metric("Специфичность", "specificity"), Metric("Точность парных сравнений", "pairwise_accuracy", percent: true),
+        Metric("P@50", "precision_at_k"), Metric("В зоне сомнения", "uncertain_share", percent: true),
+        Metric("Auto-Precision", "auto_precision"), Metric("Auto-Recall", "auto_recall"),
+        Metric("Доля автоошибок", "auto_error_rate", percent: true), Metric("MAE сыгравших", "compared_mae"),
+    ]
+
+    static let slice = [
+        Metric("N", "images"), Metric("MAE", "mae"), Metric("ROC-AUC", "roc_auc"),
+        Metric("BalAcc", "balanced_accuracy"), Metric("Prec", "precision"), Metric("Rec", "recall"),
+    ]
+}
+
+private struct TrainingMetrics: View {
+    private let isExpanded: Binding<Bool>
+    private let headers: [String]
+    private let main: [[String]]
+    private let sliceHeaders: [String]
+    private let slices: [[String]]
+
+    init(metrics: [String: JSONValue], architecture: String?, isExpanded: Binding<Bool>) {
+        self.isExpanded = isExpanded
+        let splits = [("validation", "Валидация"), ("train", "Обучение"), ("oof", "OOF")].compactMap {
+            MetricSplit($0.0, $0.1, metrics: metrics)
+        }
+        let direct = architecture?.localizedCaseInsensitiveContains("BCE") == true
+        headers = ["Метрика"] + splits.map(\.title)
+        main = Metric.main.compactMap { metric in
+            let cells = splits.map { metric.formatted($0.values) }
+            guard cells.contains(where: { $0 != "—" }) else { return nil }
+            let name = !direct && metric.key == "auto_precision" ? "Auto-Precision вне зоны сомнения" : metric.title
+            return [name] + cells
+        }
+        let columns = Metric.slice.filter { !direct || $0.key != "mae" }
+        sliceHeaders = ["Срез"] + columns.map(\.title)
+        slices = splits.flatMap { split in
+            split.slices.compactMap { name, values -> [String]? in
+                let cells = columns.map { $0.formatted(values) }
+                guard cells.contains(where: { $0 != "—" }) else { return nil }
+                return ["\(split.title) · \(name)"] + cells
+            }
+        }
+    }
+
+    var body: some View {
+        if !main.isEmpty || !slices.isEmpty {
+            DisclosureGroup("Метрики активной модели", isExpanded: isExpanded) {
+                VStack(alignment: .leading, spacing: 12) {
+                    if !main.isEmpty { table(headers, rows: main) }
+                    if !slices.isEmpty {
+                        Text("Срезы по оценкам и рейтингу").font(.headline)
+                        ViewThatFits(in: .horizontal) {
+                            table(sliceHeaders, rows: slices).fixedSize(horizontal: true, vertical: false)
+                            ScrollView(.horizontal) { table(sliceHeaders, rows: slices).padding(.bottom, 8) }
+                        }
+                    }
+                }
+                .padding(.vertical, 8)
+            }
+        }
+    }
+
+    private func table(_ titles: [String], rows: [[String]]) -> some View {
+        Grid(alignment: .trailing, horizontalSpacing: 12, verticalSpacing: 6) {
+            GridRow {
+                ForEach(titles.indices, id: \.self) { column in
+                    Text(titles[column])
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .gridColumnAlignment(column == 0 ? .leading : .trailing)
+                }
+            }
+            Divider().gridCellUnsizedAxes(.horizontal)
+            ForEach(rows.indices, id: \.self) { index in
+                GridRow(alignment: .firstTextBaseline) {
+                    ForEach(titles.indices, id: \.self) { column in
+                        Text(rows[index][column])
+                            .frame(maxWidth: column == 0 ? .infinity : nil, alignment: .leading)
+                            .fixedSize(horizontal: column != 0, vertical: true)
+                    }
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .font(.callout.monospacedDigit())
+        .textSelection(.enabled)
+    }
+}
+
+// MARK: - Live journal
+
+private struct TrainingLog: View {
+    let lines: [String]
+    @Environment(AppState.self) private var appState
+    @Binding var follow: Bool
+
+    var body: some View {
+        let text = lines.joined(separator: "\n")
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Toggle("Прокручивать вниз", isOn: $follow).toggleStyle(.checkbox)
+                Spacer()
+                Button("Скопировать", systemImage: "doc.on.doc") {
+                    let pasteboard = NSPasteboard.general
+                    pasteboard.clearContents()
+                    if pasteboard.setString(text, forType: .string) {
+                        appState.showToast("Журнал скопирован", symbol: "doc.on.doc")
+                    }
+                }
+            }
+            .controlSize(.small)
+            ScrollViewReader { reader in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(text)
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Color.clear.frame(height: 1).id("end")
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                }
+                .frame(height: 184)
+                .defaultScrollAnchor(.bottom, for: .initialOffset)
+                .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+                .onChange(of: text, initial: true) {
+                    if follow { reader.scrollTo("end", anchor: .bottom) }
+                }
+                .onChange(of: follow) {
+                    if follow { reader.scrollTo("end", anchor: .bottom) }
+                }
+            }
+        }
+        .padding(.top, 8)
+    }
+}
+
+// MARK: - Logarithmic loss chart
+
+private struct LossPoint: Decodable, Sendable {
+    let epoch: Int
+    let loss: Double
+
+    init(from decoder: Decoder) throws {
+        var pair = try decoder.unkeyedContainer()
+        epoch = try pair.decode(Int.self)
+        loss = try pair.decode(Double.self)
+    }
+}
+
+private struct TrainingLossSeries: Decodable, Sendable {
+    let label, metric: String
+    let planned_epochs: Int?
+    let points: [LossPoint]
+
+    var stage: LossStage {
+        if label.localizedCaseInsensitiveContains("подбор эпох") { return .tuning }
+        if label.hasPrefix("OOF, ") { return .fold }
+        if label.hasPrefix("Итоговая модель") || label.hasPrefix("MLP ") { return .final }
+        return .other
+    }
+
+    var group: String {
+        label.components(separatedBy: " · ").last ?? label
+    }
+
+    var color: Color {
+        switch stage {
+        case .final:
+            if group == "Y" || group == "MLP 2/3" { return .accentColor.opacity(0.65) }
+            if group == "MLP 3/3" { return .accentColor.opacity(0.4) }
+            return .accentColor
+        case .tuning: return .secondary
+        case .fold: return .secondary.opacity(0.55)
+        case .other: return .secondary
+        }
+    }
+}
+
+private enum LossStage: String, CaseIterable {
+    case fold = "OOF"
+    case tuning = "Подбор эпох"
+    case other = "Другие этапы"
+    case final = "Итоговая модель"
+
+    var stroke: StrokeStyle {
+        let dash: [CGFloat] = switch self {
+        case .final: []
+        case .fold: [2, 5]
+        case .tuning: [6, 4]
+        case .other: [4, 4]
+        }
+        return StrokeStyle(lineWidth: self == .final ? 2.4 : 1.4, lineCap: .round, lineJoin: .round, dash: dash)
+    }
+}
+
+private struct LossChart: View {
+    let series: [TrainingLossSeries]
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        if let latest = series.last(where: { !$0.points.isEmpty }), let point = latest.points.last {
+            let plan = latest.stage == .tuning ? "" : latest.planned_epochs.map { " из \($0)" } ?? ""
+            VStack(alignment: .leading, spacing: 8) {
+                Divider()
+                HStack(alignment: .firstTextBaseline) {
+                    Text("Лосс обучения").font(.headline)
+                    Text("Лог. шкала").font(.caption).foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    Text(lossLabel(point.loss))
+                        .font(.title3.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .contentTransition(reduceMotion ? .identity : .numericText())
+                        .animation(reduceMotion ? nil : HIGMotion.snappy, value: point.loss)
+                }
+                Text("\(latest.label) · \(latest.metric) · эпоха \(point.epoch)\(plan)")
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Canvas { context, size in
+                    draw(in: &context, size: size, latest: latest)
+                }
+                .frame(height: 217)
+                .accessibilityLabel("Лосс по эпохам, логарифмическая шкала")
+                .accessibilityValue("Эпоха \(point.epoch), \(lossLabel(point.loss))")
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 14) { legend }.fixedSize()
+                    VStack(alignment: .leading, spacing: 5) { legend }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder private var legend: some View {
+        ForEach(LossStage.allCases.reversed(), id: \.self) { stage in
+            let curves = series.filter { $0.stage == stage }
+            if let first = curves.first {
+                if stage == .final && curves.count > 1 {
+                    Text(stage.rawValue).fontWeight(.medium)
+                    ForEach(curves, id: \.label) { curve in
+                        key(curve, label: curve.group)
+                    }
+                } else {
+                    key(first, label: stage.rawValue)
+                }
+            }
+        }
+    }
+
+    private func stroke(for curve: TrainingLossSeries) -> StrokeStyle {
+        var style = curve.stage.stroke
+        guard curve.stage == .final else { return style }
+        let index = series.prefix { $0.label != curve.label }.count { $0.stage == .final }
+        switch index {
+        case 0: break
+        case 1: style.dash = [9, 5]
+        case 2: style.dash = [9, 4, 2, 4]
+        default: style.dash = [CGFloat(index * 2), 4, 2, 4, 2, 4]
+        }
+        return style
+    }
+
+    private func key(_ curve: TrainingLossSeries, label: String) -> some View {
+        HStack(spacing: 5) {
+            Canvas { context, size in
+                var path = Path()
+                path.move(to: CGPoint(x: 1, y: size.height / 2))
+                path.addLine(to: CGPoint(x: size.width - 1, y: size.height / 2))
+                context.stroke(path, with: .color(curve.color), style: stroke(for: curve))
+            }
+            .frame(width: 24, height: 8)
+            Text(label)
+        }
+    }
+
+    private func lossLabel(_ value: Double) -> String {
+        if value > 0 && (value < 0.0001 || value >= 10_000) {
+            return value.formatted(.number.notation(.scientific).precision(.significantDigits(3)))
+        }
+        return value.formatted(.number.precision(.significantDigits(1...5)))
+    }
+
+    private func logTicks(low: Double, high: Double) -> [Double] {
+        let span = high - low
+        if span >= 2 {
+            let step = ceil(span / 6)
+            return Array(stride(from: ceil(low / step) * step, through: high, by: step))
+        }
+        let ticks = (Int(floor(low))...Int(floor(high))).flatMap { power in
+            [1.0, 2.0, 5.0].map { Double(power) + log10($0) }
+        }.filter { (low...high).contains($0) }
+        if ticks.count >= 3 { return ticks }
+        // A short run can stay well within a single decade.
+        return (0...4).map { low + span * Double($0) / 4 }
+    }
+
+    private func draw(in context: inout GraphicsContext, size: CGSize, latest: TrainingLossSeries) {
+        var maxEpoch = 1
+        var low = Double.infinity
+        var high = -Double.infinity
+        var hasZero = false
+        for curve in series {
+            maxEpoch = max(maxEpoch, curve.planned_epochs ?? 1, curve.points.last?.epoch ?? 1)
+            for point in curve.points {
+                if point.loss == 0 { hasZero = true }
+                guard point.loss > 0 else { continue }
+                let exponent = log10(point.loss)
+                low = min(low, exponent)
+                high = max(high, exponent)
+            }
+        }
+        let hasPositive = low.isFinite
+        if !hasPositive {
+            low = -1
+            high = 0
+        }
+        let padding = max(0.05, (high - low) * 0.08)
+        low -= padding
+        high += padding
+
+        let left: CGFloat = 66
+        let right = size.width - 20
+        let top: CGFloat = 12
+        let bottom = size.height - 38
+        // Zero cannot be mapped through log10. Reserve a separate baseline when needed.
+        let logBottom = bottom - (hasZero ? 19 : 0)
+        guard right > left, logBottom > top else { return }
+        func x(_ epoch: Int) -> CGFloat {
+            left + CGFloat(epoch - 1) / CGFloat(max(1, maxEpoch - 1)) * (right - left)
+        }
+        func position(_ point: LossPoint) -> CGPoint {
+            let y = point.loss > 0
+                ? logBottom - (log10(point.loss) - low) / (high - low) * (logBottom - top) : bottom
+            return CGPoint(x: x(point.epoch), y: y)
+        }
+        func tick(_ text: String) -> Text {
+            Text(text).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+        }
+        var grid = Path()
+        if hasPositive {
+            for exponent in logTicks(low: low, high: high) {
+                let fraction = (exponent - low) / (high - low)
+                let y = logBottom - fraction * (logBottom - top)
+                let value = pow(10, exponent)
+                guard value.isFinite && value > 0 else { continue }
+                grid.move(to: CGPoint(x: left, y: y))
+                grid.addLine(to: CGPoint(x: right, y: y))
+                context.draw(tick(lossLabel(value)), at: CGPoint(x: left - 8, y: y), anchor: .trailing)
+            }
+        }
+        if hasZero {
+            grid.move(to: CGPoint(x: left, y: bottom))
+            grid.addLine(to: CGPoint(x: right, y: bottom))
+            context.draw(tick("0"), at: CGPoint(x: left - 8, y: bottom), anchor: .trailing)
+        }
+        let intervals = min(maxEpoch - 1, max(1, Int((right - left) / 64)))
+        for index in 0...intervals {
+            let epoch = 1 + Int((Double(maxEpoch - 1) * Double(index) / Double(max(1, intervals))).rounded())
+            grid.move(to: CGPoint(x: x(epoch), y: top))
+            grid.addLine(to: CGPoint(x: x(epoch), y: bottom))
+            context.draw(tick(String(epoch)), at: CGPoint(x: x(epoch), y: bottom + 12))
+        }
+        context.stroke(grid, with: .color(.secondary.opacity(0.24)), lineWidth: 0.6)
+        context.draw(tick("Эпоха"), at: CGPoint(x: (left + right) / 2, y: size.height - 9))
+
+        for stage in LossStage.allCases {
+            for curve in series where curve.stage == stage {
+                guard let first = curve.points.first, let last = curve.points.last else { continue }
+                var path = Path()
+                path.move(to: position(first))
+                for point in curve.points.dropFirst() { path.addLine(to: position(point)) }
+                context.stroke(path, with: .color(curve.color), style: stroke(for: curve))
+                let isLatest = curve.label == latest.label
+                if isLatest || stage == .final || curve.points.count == 1 {
+                    let end = position(last)
+                    let radius: CGFloat = isLatest ? 4 : 2.5
+                    let dot = CGRect(x: end.x - radius, y: end.y - radius, width: radius * 2, height: radius * 2)
+                    context.fill(Path(ellipseIn: dot), with: .color(curve.color))
+                }
+            }
+        }
+    }
+}

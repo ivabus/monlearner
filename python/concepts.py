@@ -489,10 +489,31 @@ def _content_box(image, side):
     return [left / side, top / side, (left + width) / side, (top + height) / side]
 
 
-def compute_patch_heatmap(encoder, head_model, image_bytes, *, head_kind="x", xy_head=None, device="cpu"):
+def _shift_fusion_pixels(pixels, dy, dx):
+    if dy == 0 and dx == 0:
+        return pixels
+    # pixels: (1, 2, 3, H, W). Sample base[y + dy, x + dx] with replicate border padding.
+    b, t, c, h, w = pixels.shape
+    flat = pixels.reshape(b * t, c, h, w)
+    pad_left = max(0, -dx)
+    pad_right = max(0, dx)
+    pad_top = max(0, -dy)
+    pad_bottom = max(0, dy)
+    padded = F.pad(flat, (pad_left, pad_right, pad_top, pad_bottom), mode="replicate")
+    y0 = pad_top + dy
+    x0 = pad_left + dx
+    shifted = padded[:, :, y0:y0 + h, x0:x0 + w]
+    return shifted.reshape(b, t, c, h, w)
+
+
+def compute_patch_heatmap(
+    encoder, head_model, image_bytes, *, head_kind="x", xy_head=None, device="cpu", subpixel=1,
+):
     """Differentiate the pooled head only. Positive values support the requested score."""
     if head_kind not in ("x", "y", "import"):
         raise ValueError("Unknown heatmap head.")
+    if subpixel not in (1, 2):
+        raise ValueError("subpixel must be 1 or 2.")
     unavailable = {
         "available": False, "problem": "Patch heatmaps require the 384px fusion-v03 encoder.",
         "head": head_kind, "grid_rows": 0, "grid_cols": 0, "combined": [], "dino_share": 0.,
@@ -505,30 +526,67 @@ def compute_patch_heatmap(encoder, head_model, image_bytes, *, head_kind="x", xy
     box = _content_box(image, encoder.image_size)
     if box is None or box[2] <= box[0] or box[3] <= box[1]:
         return {**unavailable, "problem": "Слишком экстремальные пропорции изображения для карты внимания"}
-    with torch.no_grad():
-        pixels = encoder.prepare(image).unsqueeze(0).to(device)
-        siglip = encoder.siglip
-        pool = getattr(siglip, "attn_pool", None)
-        if pool is None:
-            return unavailable
-        dino_tokens, = encoder.dino.model.forward_intermediates(
-            pixels[:, 0], indices=[encoder.blocks[-1] - 1], return_prefix_tokens=False,
-            norm=True, stop_early=True, output_fmt="NLC", intermediates_only=True,
-        )
-        siglip_tokens = siglip.forward_features(pixels[:, 1])
-        if dino_tokens.shape != (1, 576, DINO_DIM) or siglip_tokens.shape != (1, 576, SIGLIP_DIM):
-            return unavailable
 
-    with torch.inference_mode(False), torch.enable_grad():
-        dino, sig = (tokens.detach().float().clone().requires_grad_() for tokens in (dino_tokens, siglip_tokens))
-        # Copy only the small attention pool, never either transformer.
-        attention = _frozen(pool, device) if isinstance(pool, nn.Module) else pool
-        features = fuse_features(dino.mean(1), attention(sig))
-        model = _frozen(head_model, device)
-        xy = _frozen(xy_head, device) if head_kind == "import" and xy_head is not None else None
-        score = _target(model, features, head_kind, xy_head=xy)
-        gd, gs = torch.autograd.grad(score.sum(), (dino, sig))
-        d, s = ((tokens.detach() * grad).sum(-1).flatten().cpu() for tokens, grad in ((dino, gd), (sig, gs)))
+    siglip = encoder.siglip
+    pool = getattr(siglip, "attn_pool", None)
+    if pool is None:
+        return unavailable
+
+    with torch.no_grad():
+        base_pixels = encoder.prepare(image).unsqueeze(0).to(device)
+    patch_step = 16 // subpixel
+    half_offset = (16 - patch_step) // 2
+    shifts = [(sy, sx) for sy in range(subpixel) for sx in range(subpixel)]
+    grid_side = 24 * subpixel
+    d_grid = torch.zeros((grid_side, grid_side), dtype=torch.float32)
+    s_grid = torch.zeros((grid_side, grid_side), dtype=torch.float32)
+
+    attention = None
+    model = None
+    xy = None
+    batch_size = 4
+
+    for start in range(0, len(shifts), batch_size):
+        chunk = shifts[start:start + batch_size]
+        batch_n = len(chunk)
+        with torch.no_grad():
+            batch_pixels = torch.cat([
+                _shift_fusion_pixels(
+                    base_pixels,
+                    sy * patch_step - half_offset,
+                    sx * patch_step - half_offset,
+                )
+                for sy, sx in chunk
+            ], dim=0)
+            dino_tokens, = encoder.dino.model.forward_intermediates(
+                batch_pixels[:, 0], indices=[encoder.blocks[-1] - 1], return_prefix_tokens=False,
+                norm=True, stop_early=True, output_fmt="NLC", intermediates_only=True,
+            )
+            siglip_tokens = siglip.forward_features(batch_pixels[:, 1])
+            if dino_tokens.shape != (batch_n, 576, DINO_DIM) or siglip_tokens.shape != (batch_n, 576, SIGLIP_DIM):
+                return unavailable
+
+        with torch.inference_mode(False), torch.enable_grad():
+            if model is None:
+                if head_model is None:
+                    return unavailable
+                attention = _frozen(pool, device) if isinstance(pool, nn.Module) else pool
+                model = _frozen(head_model, device)
+                xy = _frozen(xy_head, device) if head_kind == "import" and xy_head is not None else None
+            dino, sig = (tokens.detach().float().clone().requires_grad_() for tokens in (dino_tokens, siglip_tokens))
+            features = fuse_features(dino.mean(1), attention(sig))
+            score = _target(model, features, head_kind, xy_head=xy)
+            gd, gs = torch.autograd.grad(score.sum(), (dino, sig))
+            d_maps, s_maps = (
+                (tokens.detach() * grad).sum(-1).reshape(batch_n, 24, 24).cpu()
+                for tokens, grad in ((dino, gd), (sig, gs))
+            )
+        for idx, (sy, sx) in enumerate(chunk):
+            d_grid[sy::subpixel, sx::subpixel] = d_maps[idx]
+            s_grid[sy::subpixel, sx::subpixel] = s_maps[idx]
+
+    d = d_grid.flatten()
+    s = s_grid.flatten()
     combined = _finite(d + s)
     scale = float(combined.abs().quantile(.98)) or float(combined.abs().max()) or 1.
     d_share, s_share = _shares(d.abs().sum(), s.abs().sum())
@@ -537,7 +595,8 @@ def compute_patch_heatmap(encoder, head_model, image_bytes, *, head_kind="x", xy
         return (values / scale).clamp(-1, 1).tolist()
 
     return {
-        "available": True, "problem": None, "head": head_kind, "grid_rows": 24, "grid_cols": 24,
+        "available": True, "problem": None, "head": head_kind,
+        "grid_rows": grid_side, "grid_cols": grid_side,
         "combined": grid(combined), "dino": grid(d), "siglip": grid(s),
         "dino_share": d_share, "siglip_share": s_share, "content_box": box,
     }

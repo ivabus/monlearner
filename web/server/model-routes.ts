@@ -251,13 +251,16 @@ export function registerModels(
   }));
   router.get("/api/inference/metrics", () => json(model.metrics()));
   router.post("/api/inference/heatmap", guard(async ({ request }, startedSfw, checkSfw) => {
-    const { head = "x", data, gallery, image_id, md5, expected_revision } = await readJson(request, HEATMAP_BODY_LIMIT);
+    const { head = "x", data, gallery, image_id, md5, expected_revision, subpixel } = await readJson(request, HEATMAP_BODY_LIMIT);
     checkSfw();
     if (head !== "x" && head !== "y" && head !== "import") {
       throw new HttpError(400, "Выберите модель X, Y или импорта.");
     }
     if (expected_revision !== undefined && typeof expected_revision !== "string") {
       throw new HttpError(400, "Некорректная версия модели.");
+    }
+    if (subpixel !== undefined && subpixel !== 1 && subpixel !== 2) {
+      throw new HttpError(400, "Параметр subpixel должен быть 1 или 2.");
     }
     const { signal } = request;
     const monbooru = source();
@@ -275,7 +278,7 @@ export function registerModels(
         await verifyGeneralUpload(monbooru, imageDigests(Uint8Array.fromBase64(data)), signal);
         checkSfw();
       }
-      return json(await model.patchHeatmap({ head, data, expected_revision }, { signal }));
+      return json(await model.patchHeatmap({ head, data, expected_revision, ...(subpixel ? { subpixel } : {}) }, { signal }));
     }
 
     const hash = checksum(md5);
@@ -299,7 +302,7 @@ export function registerModels(
     verifyGalleryOriginal(file.bytes, file.row, hash);
     const general = !file.row.is_missing && isGeneralRating(file.row) && !!(file.row.md5 || file.row.sha256);
     assertSfwAllowed(general, startedSfw);
-    return json(await model.patchHeatmap({ head, data: base64(file.bytes), expected_revision }, { signal }));
+    return json(await model.patchHeatmap({ head, data: base64(file.bytes), expected_revision, ...(subpixel ? { subpixel } : {}) }, { signal }));
   }));
   router.get("/api/inference/weights", async ({ request }) => {
     return json(await model.weights({ signal: request.signal }));
@@ -319,30 +322,42 @@ export function registerModels(
     if (!links) throw new HttpError(404, "Такого нейрона в выбранном слое нет.");
     return json(links);
   });
-  router.post("/api/inference", async ({ request }) => {
+  const predict = guard(async ({ request, url }, startedSfw, checkSfw) => {
     const body = await readJson(request);
     const { signal } = request;
     const query = boundedText(body.query, 1024, "Запрос monbooru");
+    const selector = url.searchParams.get("gallery") ?? body.gallery;
+    const gallery = selector === undefined ? undefined : boundedText(selector, 256, "Галерея");
+    if (gallery === "") throw new HttpError(400, "Укажите непустое имя галереи.");
     const monbooru = source();
-    const isSfw = () => sfw?.enabled() ?? monbooru.sfw;
     if (!monbooru.config.token) {
       throw new HttpError(409, "Подключите monbooru во вкладке «Разметка».");
     }
+    const configured = monbooru.galleries.length ? monbooru.galleries : [monbooru.gallery];
+    if (gallery && configured.some(Boolean) && !configured.includes(gallery)) {
+      throw new HttpError(400, "Галерея не подключена.");
+    }
     const { xy, import: recommender } = await model.info();
+    checkSfw();
     if (!xy) throw new HttpError(409, "Чекпойнт модели X/Y отсутствует.");
     const md5 = MD5.exec(query)?.[2]?.toLowerCase(),
       id = IMAGE_ID.exec(query)?.[1];
     let row: ImageRow | undefined;
     let bytes: Uint8Array;
-    if (md5) {
+    if (md5 && !gallery) {
       const file = await monbooru.original(checksum(md5), undefined, undefined, signal);
       row = file.row;
       bytes = file.bytes;
     } else {
-      if (id) {
+      if (gallery && (id || md5)) {
+        const { results } = await monbooru.search(gallery, id ? `id:${id}` : `md5:${md5}`,
+          { sort: "id", limit: 1, include_total: "false" }, false, signal);
+        row = results.find(item => !item.is_missing && monbooru.galleryFor(item) === gallery &&
+          (id ? String(item.id) === id : item.md5?.toLowerCase() === md5));
+      } else if (id) {
         row = (await monbooru.matches([id], "id", "", signal)).find((item) => !item.is_missing);
       } else {
-        const galleries = monbooru.galleries.length ? monbooru.galleries : [monbooru.gallery];
+        const galleries = gallery ? [gallery] : configured;
         const pages = await Promise.all(
           galleries.map((gallery) =>
             monbooru.search(gallery, searchQuery(query), {
@@ -351,16 +366,20 @@ export function registerModels(
             }, galleries.length > 1, signal)
           ),
         );
-        const matches = pages.flatMap(({ results }) => results.filter((item) => !item.is_missing));
+        const matches = pages.flatMap(({ results }) =>
+          results.filter(item => !item.is_missing && (!gallery || monbooru.galleryFor(item) === gallery))
+        );
         row = matches[Math.floor(Math.random() * matches.length)];
       }
       if (!row) throw new HttpError(404, "По этому запросу нет изображений.");
-      assertSfwAllowed(isGeneralRating(row), isSfw());
+      checkSfw();
+      assertSfwAllowed(isGeneralRating(row), startedSfw);
       bytes = (await monbooru.file(row, false, signal)).bytes;
     }
+    checkSfw();
     const { md5: actual, sha256 } = verifyGalleryOriginal(bytes, row, md5);
-    assertSfwAllowed(isGeneralRating(row), isSfw());
-    const response = await predictImage(
+    assertSfwAllowed(isGeneralRating(row), startedSfw);
+    return predictImage(
       bytes,
       {
         md5: actual,
@@ -374,9 +393,9 @@ export function registerModels(
       recommender,
       signal,
     );
-    assertSfwAllowed(isGeneralRating(row), isSfw());
-    return response;
   });
+  router.post("/api/inference/predict", predict);
+  router.post("/api/inference", predict);
   router.post("/api/inference/file", guard(async ({ request, url }, startedSfw, checkSfw) => {
     if (request.headers.get("content-type") !== "application/octet-stream") {
       throw new HttpError(415, "Ожидается файл изображения.");

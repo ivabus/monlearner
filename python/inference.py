@@ -932,6 +932,9 @@ class Inference:
         head = request["head"]
         if head not in ("x", "y", "import"):
             raise ValueError("Неизвестная ось тепловой карты.")
+        subpixel = request.get("subpixel", 1)
+        if type(subpixel) is not int or subpixel not in (1, 2):
+            raise ValueError("Некорректное разрешение тепловой карты.")
         model = self.models["import" if head == "import" else "xy"]
         revision = model.id if model else None
         try:
@@ -946,7 +949,8 @@ class Inference:
             # The heatmap helper runs decode_image on these bytes before preparing either tower.
             result = concepts.compute_patch_heatmap(
                 model.encoder, model.head.regressor if head == "import" else model.head, raw,
-                head_kind=head, xy_head=model.head.score_head if head == "import" else None, device=self.device,
+                head_kind=head, xy_head=model.head.score_head if head == "import" else None,
+                device=self.device, subpixel=subpixel,
             )
             return {**result, "model_revision": revision}
         except ImageError:

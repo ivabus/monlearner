@@ -409,11 +409,11 @@ class FakeFusion:
 
     def dino_forward(self, pixels, **options):
         self.calls.append(("dino", torch.is_grad_enabled(), float(pixels.mean()), options))
-        return [self.d]
+        return [self.d.expand(pixels.shape[0], -1, -1)]
 
     def siglip_forward(self, pixels):
         self.calls.append(("siglip", torch.is_grad_enabled(), float(pixels.mean())))
-        return self.s
+        return self.s.expand(pixels.shape[0], -1, -1)
 
 
 def analytic_attribution(tokens, spatial, weights):
@@ -510,6 +510,22 @@ class HeatmapTests(unittest.TestCase):
         encoder = FakeFusion()
         encoder.d = encoder.d[:, :-1]
         self.assertFalse(concepts.compute_patch_heatmap(encoder, None, image_bytes((32, 32)))["available"])
+
+    def test_subpixel_2_produces_48x48_grid(self):
+        with torch.inference_mode():
+            encoder = FakeFusion()
+            head = nn.Linear(DIM, 2, bias=False)
+            head.weight[0].copy_(torch.linspace(-1., 1., DIM))
+            result = concepts.compute_patch_heatmap(
+                encoder, head, image_bytes((384, 384)), subpixel=2
+            )
+            self.assertTrue(result["available"])
+            self.assertEqual((result["grid_rows"], result["grid_cols"]), (48, 48))
+            self.assertEqual(len(result["combined"]), 48 * 48)
+            self.assertEqual(len(result["dino"]), 48 * 48)
+            self.assertEqual(len(result["siglip"]), 48 * 48)
+            self.assertAlmostEqual(result["dino_share"] + result["siglip_share"], 1.0, places=6)
+            json.dumps(result, allow_nan=False)
 
 
 if __name__ == "__main__":

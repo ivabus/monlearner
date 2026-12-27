@@ -31,6 +31,8 @@ web/.build-*/
 /web/dist/
 monembeddb/data/
 monembeddb/target/
+macos/.build/
+macos/build/
 
 # OS / editor junk
 .DS_Store

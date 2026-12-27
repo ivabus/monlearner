@@ -461,7 +461,7 @@ export class Inference {
     );
   }
   patchHeatmap(
-    params: { head: PatchHeatmapResult["head"]; data: string; expected_revision?: string },
+    params: { head: PatchHeatmapResult["head"]; data: string; expected_revision?: string; subpixel?: 1 | 2 },
     options?: WorkOptions,
   ) {
     return this.call<PatchHeatmapResult>({ op: "patch_heatmap", ...params }, options);

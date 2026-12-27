@@ -15,6 +15,7 @@ import { registerRuntime, RUNTIME_HOST, trainingOutput } from "./runtime.ts";
 import { SfwState } from "./sfw.ts";
 import { registerSimilar } from "./similar.ts";
 import { DEFAULT_SOURCE, exists, ImportReviews, Ratings, readConfig } from "./storage.ts";
+import { registerViewer } from "./viewer.ts";
 
 const PAGES = [
   "index",
@@ -239,6 +240,7 @@ export function createApp(settings: Options) {
   });
   registerMaps(router, annotation, recommendations, predictions, isSfw);
   registerSimilar(router, annotation, recommendations, worker, isSfw);
+  registerViewer(router, getMonbooru, isSfw);
   registerModels(router, worker, getMonbooru, () => annotation.source(), sfw, {
     xy: trainingOutput(settings.checkpoint),
     import: importCandidate,

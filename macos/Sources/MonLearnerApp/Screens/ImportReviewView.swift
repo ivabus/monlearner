@@ -1,0 +1,1220 @@
+import CoreGraphics
+import Foundation
+import MonLearnerCore
+import Observation
+import SwiftUI
+
+public struct ImportReviewView: View {
+    @Environment(AppState.self) private var appState
+    @ViewState private var filters = ReviewFilters()
+
+    public init() {}
+
+    public var body: some View {
+        // Replace the entire session, including decoded images and pending requests,
+        // before displaying cards under a different SFW policy.
+        Group {
+            if appState.isTogglingSfw {
+                ProgressView()
+            } else {
+                ReviewSession(filters: $filters, client: appState.client, nonce: appState.sfwNonce)
+                    .id(filters)
+                    .id(ObjectIdentifier(appState.client))
+                    .id(appState.sfwNonce)
+            }
+        }
+        .onChange(of: filters) { previous, current in current.saveChanges(from: previous) }
+    }
+}
+
+private enum ReviewSetting: String {
+    case rating, category, sort, order, trainingOnly, gallery, showFilmstrip, loupe
+
+    var key: String { "monlearner.importReview." + rawValue }
+
+    func selection(default fallback: String, alternatives: [String]) -> String {
+        guard let value = UserDefaults.standard.string(forKey: key), alternatives.contains(value) else {
+            return fallback
+        }
+        return value
+    }
+
+    func flag(default fallback: Bool = false) -> Bool {
+        UserDefaults.standard.object(forKey: key) as? Bool ?? fallback
+    }
+}
+
+private struct ReviewFilters: Hashable {
+    var rating = ReviewSetting.rating.selection(
+        default: "general", alternatives: ["all", "sensitive", "questionable", "explicit", "unrated"]
+    )
+    var category = ReviewSetting.category.selection(default: "all", alternatives: ReviewCategory.allCases.map(\.rawValue))
+    var sort = ReviewSetting.sort.selection(default: "id", alternatives: ["filesize", "recommendation", "random"])
+    var order = ReviewSetting.order.selection(default: "desc", alternatives: ["asc"])
+    var trainingOnly = ReviewSetting.trainingOnly.flag()
+    var gallery = ReviewSetting.gallery.selection(default: "all", alternatives: ["streaming", "default"])
+    var revision = 0
+
+    func saveChanges(from previous: Self) {
+        let defaults = UserDefaults.standard
+        if rating != previous.rating { defaults.set(rating, forKey: ReviewSetting.rating.key) }
+        if category != previous.category { defaults.set(category, forKey: ReviewSetting.category.key) }
+        if sort != previous.sort { defaults.set(sort, forKey: ReviewSetting.sort.key) }
+        if order != previous.order { defaults.set(order, forKey: ReviewSetting.order.key) }
+        if trainingOnly != previous.trainingOnly { defaults.set(trainingOnly, forKey: ReviewSetting.trainingOnly.key) }
+        if gallery != previous.gallery { defaults.set(gallery, forKey: ReviewSetting.gallery.key) }
+    }
+
+    func query(before: String?, sfw: Bool) -> [URLQueryItem] {
+        // The server fixes the page size at eight and owns the multi-gallery cursor.
+        var items = [
+            URLQueryItem(name: "rating", value: sfw ? "general" : rating),
+            URLQueryItem(name: "recommendation", value: category),
+            URLQueryItem(name: "sort", value: sort)
+        ]
+        if sort != "random" { items.append(.init(name: "order", value: order)) }
+        if trainingOnly { items.append(.init(name: "train_import_only", value: "1")) }
+        if let before { items.append(.init(name: "before", value: before)) }
+        return items
+    }
+}
+
+private enum ReviewCategory: String, Codable, CaseIterable {
+    case recommended, uncertain, rejected
+
+    var title: String {
+        switch self {
+        case .recommended: "Рекомендовано"
+        case .uncertain: "Сомнение"
+        case .rejected: "Отклонить"
+        }
+    }
+
+    var tint: Color { HIGScoreColor.forCategory(rawValue) }
+
+    var symbol: String {
+        switch self {
+        case .recommended: "checkmark.circle.fill"
+        case .uncertain: "questionmark.circle.fill"
+        case .rejected: "xmark.circle.fill"
+        }
+    }
+}
+
+private struct ReviewPage: Decodable, Sendable {
+    let cards: [ReviewCard]
+    let before: String?
+}
+
+private struct ReviewCard: Decodable, Identifiable, Sendable {
+    struct Tag: Decodable, Sendable {
+        let category: String
+        let name: String
+    }
+
+    struct Point: Decodable, Sendable {
+        let x: Double
+        let y: Double
+    }
+
+    let image_id: String
+    let md5: String
+    let gallery: String
+    let sha256: String
+    let phash: String?
+    let training_sample: Bool
+    let page: String
+    let tags: [Tag]
+    let point: Point?
+    let recommendation: ReviewCategory?
+    let import_score: Double?
+    let import_score_mode: String?
+    let import_std: Double?
+    let std: Double?
+    let threshold: Double?
+
+    var id: String { md5 }
+    var key: String { "\(image_id)/\(md5)" }
+    var thumbnail: String { "/api/import-review/thumbnail/\(key)?gallery=\(gallery)" }
+    var image: String { "/api/import-review/image/\(key)?gallery=\(gallery)" }
+    var rating: String? { tags.first { $0.category == "rating" }?.name }
+    var generalOnly: Bool {
+        let ratings = tags.filter { $0.category == "rating" }
+        return !ratings.isEmpty && ratings.allSatisfy { $0.name.lowercased() == "general" }
+    }
+
+    func inspection(score: Double?) -> InspectedImage {
+        InspectedImage(
+            md5: md5, imageID: image_id, gallery: gallery,
+            previewURL: thumbnail, originalURL: image, pageURL: page,
+            rating: rating, modelScore: score, sfwVerified: generalOnly
+        )
+    }
+}
+
+private struct ReviewPrediction: Decodable, Sendable {
+    let category: ReviewCategory
+    let score: Double?
+    let probability: Double?
+    let mode: String?
+    let import_std: Double?
+    let std: Double?
+    let threshold: Double?
+    var value: Double? { score ?? probability }
+}
+
+private struct ReviewArenaItem: Encodable, Sendable {
+    let md5: String
+    let image_id: String
+    let gallery: String
+    let sha256: String
+    let phash: String?
+    let rating: String
+    let source = "inbox"
+}
+
+private struct ReviewArenaResult: Decodable, Sendable {
+    let added: Int
+}
+
+private struct ExpectedReview: Codable, Sendable {
+    let training: Bool
+    let importing: Bool
+    let rejecting: Bool
+    let inbox: Bool
+    let default_exists: Bool
+    let default_importing: Bool
+    let default_rejecting: Bool
+
+    func permits(_ card: ReviewCard) -> Bool {
+        (inbox || card.training_sample) && !importing && !rejecting && !default_importing && !default_rejecting
+    }
+}
+
+private enum ReviewDecision: String, Codable {
+    case accept = "import"
+    case reject
+    case acceptTraining = "import_train"
+    case rejectTraining = "reject_train"
+
+    var title: String {
+        switch self {
+        case .accept: "Импортировать"
+        case .reject: "Отклонить"
+        case .acceptTraining: "Импортировать и добавить в обучение"
+        case .rejectTraining: "Отклонить и добавить в обучение"
+        }
+    }
+}
+
+private struct QueuedDecision: Encodable, Sendable {
+    let id: String
+    let image_id: String
+    let md5: String
+    let decision: ReviewDecision
+    let expected: ExpectedReview
+    let training_sample: Bool
+    let recommendation: ReviewCategory?
+}
+
+private struct TrainingLabel: Encodable, Sendable {
+    let gallery: String
+    let decision: ReviewDecision
+    let expected: ExpectedReview
+    let training_sample: Bool
+}
+
+private struct LabelResult: Decodable, Sendable {
+    let warning: String?
+}
+
+private struct DeleteRequest: Encodable, Sendable {
+    let gallery: String
+    let sha256: String
+}
+
+private struct DeleteResult: Decodable, Sendable {
+    let deleted: Bool
+    let kept_changed_files: Bool
+}
+
+private struct OperationReceipt: Decodable, Sendable {
+    let id: String
+}
+
+private struct ReviewOperation: Decodable, Identifiable, Equatable, Sendable {
+    let id: String
+    let image_id: String
+    let md5: String
+    let decision: ReviewDecision
+    let status: String
+    let error: String?
+    let conflict: Bool
+    let saved_decision: ReviewDecision?
+    let retryable: Bool
+
+    var blocksCard: Bool { !conflict || saved_decision != nil }
+}
+
+@Observable @MainActor
+private final class SwipeState {
+    var offset: CGFloat = 0
+}
+
+private struct SwipeCardStage<Content: View>: View {
+    let swipe: SwipeState
+    let threshold: CGFloat
+    let reduceMotion: Bool
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        let offset = swipe.offset
+        let distance = abs(offset)
+        let accepting = offset >= 0
+        let badgeOpacity = distance <= 16 ? 0.0 : min(1.0, Double((distance - 16) / (threshold - 16)))
+
+        ZStack {
+            content()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .rotationEffect(.degrees(reduceMotion ? 0 : Double(offset) * 0.015))
+                .offset(x: offset)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
+        .overlay(alignment: .top) {
+            // Keep the glass pill pre-mounted at opacity 0 so Liquid Glass never stalls mid-swipe.
+            Label(accepting ? ReviewDecision.accept.title : ReviewDecision.reject.title,
+                  systemImage: accepting ? "checkmark.circle.fill" : "xmark.circle.fill")
+                .font(.headline)
+                .foregroundStyle(accepting ? Color.green : Color.orange)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .floatingGlassChrome(in: Capsule())
+                .scaleEffect(reduceMotion ? 1 : (0.94 + 0.06 * badgeOpacity))
+                .opacity(badgeOpacity)
+                .padding(.top, 24)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+    }
+}
+
+private struct ReviewSession: View {
+    @Environment(AppState.self) private var appState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Binding var filters: ReviewFilters
+    let client: APIClient
+    let nonce: Int
+
+    @ViewState private var cards: [ReviewCard] = []
+    @ViewState private var seenCardIDs: Set<String> = []
+    @ViewState private var excludedCardIDs: Set<String> = []
+    @ViewState private var pendingScoreIDs: Set<String> = []
+    @ViewState private var addedToArena: Set<String> = []
+    @ViewState private var index = 0
+    @ViewState private var before: String?
+    @ViewState private var ended = false
+    @ViewState private var stripNearEnd = false
+    @ViewState private var pageError: String?
+    @ViewState private var scores: [String: ReviewPrediction] = [:]
+    @ViewState private var scoreBatches: [[ReviewCard]] = []
+    @ViewState private var operations: [ReviewOperation] = []
+    @ViewState private var operationsError: String?
+    @ViewState private var checkedOperations = false
+    @ViewState private var pollRevision = 0
+    @ViewState private var showOperations = false
+    @ViewState private var retrying: Set<String> = []
+    @ViewState private var submitting = false
+    @ViewState private var pendingDecision: QueuedDecision?
+    @ViewState private var confirmingDelete = false
+    @ViewState private var loupe = ReviewSetting.loupe.flag()
+    @ViewState private var showFilmstrip = ReviewSetting.showFilmstrip.flag(default: true)
+    @ViewState private var swipe = SwipeState()
+    @ViewState private var currentImage: CGImage?
+    @ViewState private var expected: ExpectedReview?
+    @ViewState private var preparationError: String?
+    @ViewState private var retryRevision = 0
+    @ViewState private var imports = 0
+    @FocusState private var viewerFocused: Bool
+
+    private var current: ReviewCard? { cards.indices.contains(index) ? cards[index] : nil }
+    private var needsPage: Bool {
+        !ended && pageError == nil && ((showFilmstrip && stripNearEnd) || cards.count - index <= 5)
+    }
+    private var nextImages: [String] { cards.dropFirst(index + 1).prefix(4).map(\.image) }
+    private var active: Bool { nonce == appState.sfwNonce && !appState.isTogglingSfw && client === appState.client }
+    private var motion: Animation? { reduceMotion ? nil : HIGMotion.snappy }
+    private var readyToSubmit: Bool {
+        active && checkedOperations && currentImage != nil && expected != nil
+            && !submitting && !confirmingDelete && !showOperations
+    }
+    private var canDecide: Bool { readyToSubmit && pendingDecision == nil }
+    private var canSwipe: Bool { canDecide && !loupe }
+    private static let swipeThreshold: CGFloat = 100
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            Divider()
+            if let card = current {
+                viewer(card)
+                if showFilmstrip {
+                    Divider()
+                    filmstrip
+                }
+            } else if let pageError {
+                HIGEmptyState("Лента недоступна", symbol: "wifi.exclamationmark",
+                              message: pageError, actionTitle: "Повторить") { self.pageError = nil }
+            } else if ended {
+                HIGEmptyState("Карточек больше нет", symbol: "checkmark.circle",
+                              message: "Обновите ленту или измените фильтры.", actionTitle: "Обновить", action: reload)
+            } else {
+                ProgressView("Загружаю карточки…").frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+        .defaultFocus($viewerFocused, true)
+        .task(id: pollRevision) { await pollOperations() }
+        .task(id: needsPage) { await loadPages() }
+        .task(id: scoreBatches.first?.first?.id) { await loadScores() }
+        .task(id: nextImages) {
+            if active && !Task.isCancelled {
+                appState.imageCache.prefetch(paths: nextImages, maxPixelSize: 1600)
+            }
+        }
+        .onChange(of: current?.id, initial: true) { _, _ in
+            swipe.offset = 0
+            syncInspector()
+        }
+        .onChange(of: appState.sfwNonce) { _, _ in swipe.offset = 0 }
+        .onChange(of: canSwipe) { _, enabled in
+            if !enabled && swipe.offset != 0 { withAnimation(motion) { swipe.offset = 0 } }
+        }
+        .onChange(of: appState.showInspector) { _, _ in syncInspector() }
+        .onChange(of: loupe) { _, enabled in
+            UserDefaults.standard.set(enabled, forKey: ReviewSetting.loupe.key)
+        }
+        .onChange(of: showFilmstrip) { _, shown in
+            UserDefaults.standard.set(shown, forKey: ReviewSetting.showFilmstrip.key)
+            if !shown { stripNearEnd = false }
+        }
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    sortControls
+                    Divider().frame(height: 18)
+                    ratingAndCategory
+                    sourceAndGallery
+                    Spacer(minLength: 0)
+                    headerActions
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        sortControls
+                        Spacer(minLength: 0)
+                        headerActions
+                    }
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 10) {
+                            ratingAndCategory
+                            sourceAndGallery
+                        }
+                        VStack(alignment: .leading, spacing: 6) {
+                            ratingAndCategory
+                            sourceAndGallery
+                        }
+                    }
+                }
+            }
+            if let card = current {
+                ScrollView(.horizontal) {
+                    metadata(card).fixedSize()
+                }
+                .scrollIndicators(.hidden)
+                .fixedSize(horizontal: false, vertical: true)
+                .id(card.id)
+                tags(card)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+    }
+
+    private func metadata(_ card: ReviewCard) -> some View {
+        let prediction = scores[card.id]
+        let category = prediction?.category ?? card.recommendation
+        let mode = prediction?.mode ?? card.import_score_mode
+        return HStack(spacing: 9) {
+            Text("#\(card.image_id)").font(.headline.monospacedDigit())
+            let inArena = addedToArena.contains(card.id)
+            Button(inArena ? "В Арене" : "В Арену", systemImage: inArena ? "checkmark" : "plus") {
+                ingest(card)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(!canDecide || inArena)
+            .help("Добавить изображение в Арену без решения об импорте")
+            if let category {
+                MetricPill(category.title, tint: category.tint, monospaced: false)
+            } else if pendingScoreIDs.contains(card.id) {
+                ProgressView().controlSize(.mini)
+                Text("Прогноз…").foregroundStyle(.secondary)
+            } else {
+                Text("Нет прогноза").foregroundStyle(.secondary)
+            }
+            if let score = prediction?.value ?? card.import_score {
+                let deviation = prediction?.import_std ?? prediction?.std ?? card.import_std ?? card.std
+                let threshold = prediction?.threshold ?? card.threshold
+                Text(scoreText(score, mode: mode, deviation: deviation, threshold: threshold))
+                    .font(.body.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(category?.tint ?? .primary)
+                    .contentTransition(.numericText())
+            }
+            if let point = card.point {
+                Text(String(format: "X %.2f   Y %.2f", point.x, point.y))
+                    .monospacedDigit().foregroundStyle(.secondary)
+            }
+            if card.training_sample {
+                MetricPill("meta:train_import", tint: .blue)
+            }
+        }
+        .font(.callout)
+    }
+
+    private func scoreText(_ score: Double, mode: String?, deviation: Double?, threshold: Double?) -> String {
+        let percent = mode == "classification"
+        func value(_ number: Double) -> String {
+            percent ? String(format: "%.2f%%", number * 100) : String(format: "%+.2f", number)
+        }
+        var text = value(score)
+        if let deviation {
+            text += percent ? String(format: " ±%.2f%%", deviation * 100) : String(format: " ±%.2f", deviation)
+        }
+        if let threshold { text += " · порог \(value(threshold))" }
+        return text
+    }
+
+    private func tags(_ card: ReviewCard) -> some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 6) {
+                Text(card.gallery).font(.caption).foregroundStyle(.secondary)
+                if let rating = card.rating {
+                    MetricPill(rating, tint: HIGScoreColor.forRating(rating), monospaced: false)
+                }
+                ForEach(card.tags.indices, id: \.self) { position in
+                    let tag = card.tags[position]
+                    if tag.category == "artist" || tag.category == "character" {
+                        MetricPill(tag.name, tint: tag.category == "artist" ? .blue : .secondary, monospaced: false)
+                            .help("\(tag.category):\(tag.name)")
+                    }
+                }
+            }
+        }
+        .scrollIndicators(.hidden)
+        .fixedSize(horizontal: false, vertical: true)
+        .id(card.id)
+    }
+
+    private var sortControls: some View {
+        HStack(spacing: 4) {
+            Picker("Сортировка", selection: $filters.sort) {
+                Text("По ID").tag("id")
+                Text("По размеру").tag("filesize")
+                Text("По баллу импорта").tag("recommendation")
+                Text("Случайно").tag("random")
+            }
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .help("Сортировка ленты")
+
+            let ascending = filters.order == "asc"
+            Button(ascending ? "По возрастанию" : "По убыванию",
+                   systemImage: ascending ? "arrow.up" : "arrow.down") {
+                filters.order = ascending ? "desc" : "asc"
+            }
+            .labelStyle(.iconOnly)
+            .disabled(filters.sort == "random")
+            .help(ascending ? "По возрастанию. Сменить на убывание" : "По убыванию. Сменить на возрастание")
+        }
+        .controlSize(.small)
+        .disabled(submitting || pendingDecision != nil)
+    }
+
+    private var ratingAndCategory: some View {
+        HStack(spacing: 6) {
+            Picker("Рейтинг", selection: appState.sfw ? .constant("general") : $filters.rating) {
+                Text("Все рейтинги").tag("all")
+                Text("General").tag("general")
+                Text("Sensitive").tag("sensitive")
+                Text("Questionable").tag("questionable")
+                Text("Explicit").tag("explicit")
+                Text("Без рейтинга").tag("unrated")
+            }
+            .disabled(appState.sfw)
+            .help(appState.sfw ? "В режиме SFW доступен только General" : "Рейтинг")
+
+            Picker("Прогноз", selection: $filters.category) {
+                Text("Все прогнозы").tag("all")
+                ForEach(ReviewCategory.allCases, id: \.self) { category in
+                    Text(category.title).tag(category.rawValue)
+                }
+            }
+            .help("Категория рекомендации")
+        }
+        .pickerStyle(.menu)
+        .labelsHidden()
+        .controlSize(.small)
+        .disabled(submitting || pendingDecision != nil)
+    }
+
+    private var sourceAndGallery: some View {
+        HStack(spacing: 6) {
+            Picker("Источник", selection: $filters.trainingOnly) {
+                Text("Входящие").tag(false)
+                Text("meta:train_import").tag(true)
+            }
+            .help("Входящие или карточки с тегом meta:train_import")
+
+            Picker("Галерея", selection: filters.trainingOnly ? $filters.gallery : .constant("streaming")) {
+                Text("Все галереи").tag("all")
+                Text("streaming").tag("streaming")
+                Text("default").tag("default")
+            }
+            .disabled(!filters.trainingOnly)
+            .help(filters.trainingOnly ? "Галерея" : "Входящие доступны только в streaming")
+        }
+        .pickerStyle(.menu)
+        .labelsHidden()
+        .controlSize(.small)
+        .disabled(submitting || pendingDecision != nil)
+    }
+
+    private var headerActions: some View {
+        HStack(spacing: 8) {
+            Toggle("Миниатюры", systemImage: "filmstrip", isOn: $showFilmstrip)
+                .toggleStyle(.button)
+                .labelStyle(.iconOnly)
+                .help(showFilmstrip ? "Скрыть миниатюры" : "Показать миниатюры")
+            Divider().frame(height: 18)
+            operationsPill
+            Button("Обновить ленту", systemImage: "arrow.clockwise", action: reload)
+                .labelStyle(.iconOnly)
+                .buttonStyle(.borderless)
+                .disabled(submitting)
+                .help("Обновить ленту")
+        }
+        .fixedSize()
+    }
+
+    private func viewer(_ card: ReviewCard) -> some View {
+        GeometryReader { geometry in
+            ZStack(alignment: .bottom) {
+                SwipeCardStage(swipe: swipe, threshold: Self.swipeThreshold, reduceMotion: reduceMotion) {
+                    if let currentImage {
+                        ZoomableImageView(
+                            cgImage: currentImage,
+                            loupe100: loupe,
+                            onSwipeChanged: canSwipe ? { swipeChanged($0, for: card) } : nil,
+                            onSwipeEnded: canSwipe ? { swipeEnded($0, for: card) } : nil
+                        )
+                        .accessibilityLabel("Изображение №\(card.image_id)")
+                    } else if let preparationError {
+                        HIGEmptyState("Не удалось открыть карточку", symbol: "photo.badge.exclamationmark",
+                                      message: preparationError, actionTitle: "Повторить") {
+                            retryRevision += 1
+                        }
+                    } else {
+                        ProgressView()
+                    }
+                }
+                .task(id: "\(retryRevision)|\(loupe)") { await prepare(card) }
+                .id(card.id)
+
+                Group {
+                    if let pendingDecision {
+                        pendingBar(pendingDecision, for: card)
+                    } else {
+                        decisionBar(card, compact: geometry.size.width < 690)
+                    }
+                }
+                .padding(.bottom, 14)
+            }
+        }
+        .focusable()
+        .focusEffectDisabled()
+        .focused($viewerFocused)
+        .onKeyPress(keys: [.leftArrow, .rightArrow, .downArrow], phases: .down) { key in
+            guard key.modifiers.intersection([.command, .control, .option, .shift]).isEmpty,
+                  viewerFocused, !submitting, pendingDecision == nil, !confirmingDelete, !showOperations else { return .ignored }
+            switch key.key {
+            case .rightArrow: submit(.accept, for: card)
+            case .leftArrow: submit(.reject, for: card)
+            case .downArrow: skip(card)
+            default: return .ignored
+            }
+            return .handled
+        }
+        .confirmationDialog("Удалить оригинал №\(card.image_id) навсегда?",
+                            isPresented: $confirmingDelete, titleVisibility: .visible, presenting: card) { target in
+            Button("Удалить навсегда", role: .destructive) { delete(target) }
+            Button("Отмена", role: .cancel) {}
+        } message: { target in
+            Text("Оригинал будет удалён из галереи \(target.gallery). Это действие нельзя отменить.")
+        }
+    }
+
+    private func swipeChanged(_ deltaX: CGFloat, for card: ReviewCard) {
+        guard canSwipe, current?.id == card.id else { return }
+        // Keep the badge and decision threshold aligned, then resist further travel.
+        let distance = abs(deltaX)
+        let overshoot = max(0, distance - Self.swipeThreshold)
+        let travel = min(distance, Self.swipeThreshold) + overshoot * 0.4
+        swipe.offset = (deltaX < 0 ? -1 : 1) * min(220, travel)
+    }
+
+    private func swipeEnded(_ finalX: CGFloat, for card: ReviewCard) {
+        guard current?.id == card.id else { return }
+        withAnimation(motion) { swipe.offset = 0 }
+        guard canSwipe, abs(finalX) >= Self.swipeThreshold else { return }
+        submit(finalX > 0 ? .accept : .reject, for: card)
+    }
+
+    private func pendingBar(_ request: QueuedDecision, for card: ReviewCard) -> some View {
+        HStack(spacing: 8) {
+            if submitting {
+                ProgressView().controlSize(.small)
+                Text("Сохраняю решение…")
+            } else {
+                Text("Не подтверждено · \(request.decision.title)")
+                Button("Повторить") { submit(request.decision, for: card) }
+                    .disabled(!readyToSubmit)
+                Button("Обновить ленту", action: reload)
+                    .help("Сверить состояние с сервером без повторной отправки")
+            }
+        }
+        .padding(10)
+        .higContentCard(cornerRadius: 10)
+    }
+
+    private func decisionBar(_ card: ReviewCard, compact: Bool) -> some View {
+        GlassActionGroup(spacing: 7) {
+            Button("Отклонить", systemImage: "xmark") { submit(.reject, for: card) }
+                .keyboardShortcut("2", modifiers: [])
+                .higGlassButton()
+                .tint(.orange)
+                .disabled(!canDecide)
+                .help("Отклонить импорт (2 или ←)")
+
+            Button("Пропустить", systemImage: "forward.end") { skip(card) }
+                .keyboardShortcut(.space, modifiers: [])
+                .higGlassButton()
+                .disabled(submitting || confirmingDelete || showOperations)
+                .help("Пропустить без решения (Пробел или ↓)")
+
+            Button {
+                submit(.accept, for: card)
+            } label: {
+                Label("Импортировать", systemImage: "checkmark")
+                    .symbolEffect(.bounce, value: reduceMotion ? 0 : imports)
+            }
+            .keyboardShortcut("1", modifiers: [])
+            .higGlassButton(prominent: true)
+            .tint(.green)
+            .disabled(!canDecide)
+            .help("Импортировать (1 или →)")
+
+            Menu("Решения с обучением", systemImage: "ellipsis.circle") {
+                Button(ReviewDecision.acceptTraining.title, systemImage: "checkmark") {
+                    submit(.acceptTraining, for: card)
+                }
+                Button(ReviewDecision.rejectTraining.title, systemImage: "xmark") {
+                    submit(.rejectTraining, for: card)
+                }
+            }
+            .labelStyle(.iconOnly)
+            .menuStyle(.button)
+            .menuIndicator(.hidden)
+            .higGlassButton()
+            .disabled(!canDecide)
+            .help("Решения с обучением")
+
+            Divider().frame(height: 20)
+            Button("Лупа 100%", systemImage: loupe ? "minus.magnifyingglass" : "plus.magnifyingglass") {
+                loupe.toggle()
+            }
+            .labelStyle(.iconOnly)
+            .keyboardShortcut("l", modifiers: [])
+            .higGlassButton()
+            .tint(loupe ? Color.accentColor : nil)
+            .accessibilityValue(loupe ? "Включена" : "Выключена")
+            .disabled(currentImage == nil)
+            .help(loupe ? "Вписать в окно (L)" : "Лупа 100% (L)")
+
+            Button("Инспектор", systemImage: "sidebar.trailing") {
+                appState.inspect(inspection(card))
+            }
+            .labelStyle(.iconOnly)
+            .higGlassButton()
+            .help("Показать в инспекторе")
+
+            Button("Открыть в Monbooru", systemImage: "arrow.up.right.square") {
+                appState.openExternalURL(card.page)
+            }
+            .labelStyle(.iconOnly)
+            .higGlassButton()
+            .help("Открыть в Monbooru")
+
+            Divider().frame(height: 20)
+            Button("Удалить", systemImage: "trash", role: .destructive) { confirmingDelete = true }
+                .labelStyle(.iconOnly)
+                .higGlassButton()
+                .tint(.red)
+                .disabled(!canDecide)
+                .help("Удалить оригинал…")
+        }
+        .labelStyle(DecisionLabelStyle(compact: compact))
+        .controlSize(.regular)
+        .padding(4)
+        .overlay(alignment: .top) {
+            if submitting || (currentImage != nil && (expected == nil || !checkedOperations)) {
+                ProgressView().controlSize(.small).offset(y: -24)
+            }
+        }
+    }
+
+    private struct DecisionLabelStyle: LabelStyle {
+        let compact: Bool
+        func makeBody(configuration: Configuration) -> some View {
+            HStack(spacing: 5) {
+                configuration.icon
+                if !compact { configuration.title }
+            }
+        }
+    }
+
+    private var filmstrip: some View {
+        ScrollViewReader { reader in
+            ScrollView(.horizontal) {
+                LazyHStack(spacing: 7) {
+                    ForEach(cards) { card in
+                        let selected = card.id == current?.id
+                        let category = scores[card.id]?.category ?? card.recommendation
+                        Button {
+                            if let position = cards.firstIndex(where: { $0.id == card.id }) {
+                                select(position)
+                            }
+                        } label: {
+                            RemoteImageView(path: card.thumbnail, maxPixelSize: 160, contentMode: .fill)
+                                .frame(width: 64, height: 56)
+                                .background(Color(nsColor: .controlBackgroundColor))
+                                .clipShape(RoundedRectangle(cornerRadius: 7))
+                                .overlay(alignment: .bottomTrailing) {
+                                    if let category {
+                                        Image(systemName: category.symbol)
+                                            .font(.system(size: 15, weight: .semibold))
+                                            .symbolRenderingMode(.palette)
+                                            .foregroundStyle(.white, category.tint)
+                                            .background(.white, in: Circle())
+                                            .padding(4)
+                                    }
+                                }
+                                .padding(2)
+                                .overlay {
+                                    if selected {
+                                        RoundedRectangle(cornerRadius: 9)
+                                            .strokeBorder(Color.accentColor, lineWidth: 2)
+                                    }
+                                }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("#\(card.image_id) · \(category?.title ?? "Нет прогноза")")
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                        .help("#\(card.image_id) · \(category?.title ?? "Нет прогноза")")
+                        .id(card.id)
+                    }
+                    if let pageError {
+                        Button("Повторить загрузку", systemImage: "arrow.clockwise") { self.pageError = nil }
+                            .help(pageError)
+                    }
+                }
+                .padding(.horizontal, 12)
+            }
+            .scrollIndicators(.hidden)
+            .frame(height: 78)
+            .disabled(submitting || confirmingDelete || pendingDecision != nil)
+            .onScrollGeometryChange(for: Bool.self) { geometry in
+                geometry.visibleRect.maxX >= geometry.contentSize.width - 140
+            } action: { _, nearEnd in
+                stripNearEnd = nearEnd
+            }
+            .overlay(alignment: .trailing) {
+                if needsPage {
+                    ProgressView().controlSize(.small).padding(6)
+                        .background(Color(nsColor: .controlBackgroundColor), in: Circle())
+                        .padding(.trailing, 6)
+                        .allowsHitTesting(false)
+                }
+            }
+            .onChange(of: current?.id, initial: true) { _, id in
+                if let id { withAnimation(motion) { reader.scrollTo(id, anchor: .center) } }
+            }
+        }
+    }
+
+    private var operationsPill: some View {
+        let pending = operations.filter { $0.status == "pending" }.count
+        let failed = operations.filter { $0.status == "failed" }.count
+        return Button {
+            showOperations.toggle()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "tray.full")
+                Text("\(pending)").contentTransition(.numericText())
+                if failed > 0 || operationsError != nil {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text("\(failed)").contentTransition(.numericText()).foregroundStyle(.orange)
+                }
+            }
+            .font(.callout.monospacedDigit().weight(.medium))
+        }
+        .buttonStyle(.bordered)
+        .buttonBorderShape(.capsule)
+        .accessibilityLabel("В очереди \(pending), ошибок \(failed)")
+        .help("Операции импорта")
+        .popover(isPresented: $showOperations, arrowEdge: .bottom) {
+            operationsList
+                .labelStyle(.titleAndIcon)
+                .buttonStyle(.automatic)
+        }
+    }
+
+    private var operationsList: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Операции импорта").font(.headline)
+            if let operationsError {
+                Text(operationsError).font(.callout).foregroundStyle(.red)
+            }
+            if operations.isEmpty && operationsError == nil {
+                Label("Очередь пуста", systemImage: "checkmark.circle").foregroundStyle(.secondary)
+            } else if !operations.isEmpty {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(operations) { operation in
+                            Divider()
+                            operationRow(operation)
+                        }
+                    }
+                }
+                .frame(maxHeight: 340)
+            }
+        }
+        .padding(16)
+        .frame(width: 350, alignment: .leading)
+    }
+
+    private func operationRow(_ operation: ReviewOperation) -> some View {
+        let failed = operation.status == "failed"
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Image(systemName: failed ? "exclamationmark.circle" : "clock")
+                    .foregroundStyle(failed ? Color.red : Color.secondary)
+                Text("#\(operation.image_id) · \(operation.decision.title)")
+                    .font(.callout.weight(.medium))
+                Spacer()
+                if retrying.contains(operation.id) { ProgressView().controlSize(.mini) }
+            }
+            if let error = operation.error {
+                Text(error).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            if let saved = operation.saved_decision {
+                Text("Ранее сохранено решение «\(saved.title)».").font(.caption)
+            } else if failed && !operation.retryable {
+                Text("Требуется ручная проверка файлов в Monbooru.").font(.caption)
+            } else if failed && operation.conflict {
+                Button("Обновить ленту", action: reload).disabled(submitting)
+            } else if failed {
+                Button("Повторить") { retry(operation) }
+                    .disabled(!checkedOperations || retrying.contains(operation.id))
+            }
+        }
+    }
+
+    // MARK: - Feed and selection
+
+    private func reload() {
+        filters.revision += 1
+    }
+
+    private func loadPages() async {
+        // A page can be empty after server-side filtering and still have a successor.
+        while active && !Task.isCancelled && needsPage {
+            do {
+                let page: ReviewPage = try await client.get(
+                    "/api/import-review", query: filters.query(before: before, sfw: appState.sfw)
+                )
+                guard active, !Task.isCancelled else { return }
+                let batch = page.cards.filter { card in
+                    if appState.sfw && !card.generalOnly { return false }
+                    // The inbox is streaming-only. Training pages merge both galleries
+                    // under one cursor, so filter before deduplication and prefetch.
+                    if filters.trainingOnly && filters.gallery != "all" && card.gallery != filters.gallery {
+                        return false
+                    }
+                    return !excludedCardIDs.contains(card.id) && seenCardIDs.insert(card.id).inserted
+                }
+                ended = page.before == nil || page.before == before
+                before = page.before
+                cards.append(contentsOf: batch)
+                // Sorting by saved score must preserve the prediction used for ordering.
+                if !batch.isEmpty && filters.sort != "recommendation" {
+                    pendingScoreIDs.formUnion(batch.map(\.id))
+                    scoreBatches.append(batch)
+                }
+            } catch {
+                if active && !Task.isCancelled { pageError = error.localizedDescription }
+                return
+            }
+        }
+    }
+
+    private func loadScores() async {
+        guard let batch = scoreBatches.first else { return }
+        // IDs are gallery-local. The non-streaming response combines all detailed updates.
+        for (gallery, group) in Dictionary(grouping: batch, by: \.gallery) {
+            guard active, !Task.isCancelled else { return }
+            var query = group.map { URLQueryItem(name: "id", value: $0.image_id) }
+            query.append(.init(name: "gallery", value: gallery))
+            query.append(.init(name: "details", value: "1"))
+            let result: [String: ReviewPrediction]? = try? await client.get(
+                "/api/import-review/recommendations", query: query
+            )
+            guard active, !Task.isCancelled else { return }
+            withAnimation(motion) {
+                for card in group where seenCardIDs.contains(card.id) {
+                    pendingScoreIDs.remove(card.id)
+                    scores[card.id] = result?[card.image_id]
+                }
+            }
+            if appState.showInspector, let card = current, appState.inspectedImage?.id == card.id {
+                appState.inspectedImage = inspection(card)
+            }
+        }
+        scoreBatches.removeFirst()
+    }
+
+    private func decisionState(for card: ReviewCard) async throws -> ExpectedReview {
+        // Loupe changes need a new bitmap but can reuse the current decision snapshot.
+        if let expected { return expected }
+        return try await client.get("/api/import-outliers/decision/\(card.key)", query: [
+            URLQueryItem(name: "gallery", value: card.gallery),
+            URLQueryItem(name: "sha256", value: card.sha256)
+        ])
+    }
+
+    private func prepare(_ card: ReviewCard) async {
+        preparationError = nil
+        do {
+            async let state = decisionState(for: card)
+            let decoded: CGImage
+            do {
+                decoded = try await appState.imageCache.image(path: card.image, maxPixelSize: loupe ? nil : 1600)
+            } catch where loupe {
+                guard active, !Task.isCancelled, current?.id == card.id else { return }
+                // Restart the image task at display size if the original cannot be decoded.
+                loupe = false
+                appState.showToast("Оригинал недоступен. Лупа выключена.", isError: true)
+                return
+            }
+            guard active, !Task.isCancelled, current?.id == card.id else { return }
+            currentImage = decoded
+            let flags = try await state
+            guard active, !Task.isCancelled, current?.id == card.id else { return }
+            guard flags.permits(card) else {
+                remove([card.id])
+                return
+            }
+            expected = flags
+        } catch {
+            guard active, !Task.isCancelled, current?.id == card.id else { return }
+            currentImage = nil
+            preparationError = error.localizedDescription
+        }
+    }
+
+    private func inspection(_ card: ReviewCard) -> InspectedImage {
+        card.inspection(score: scores[card.id]?.value ?? card.import_score)
+    }
+
+    private func syncInspector() {
+        guard active, appState.showInspector else { return }
+        if let current {
+            let item = inspection(current)
+            if appState.inspectedImage != item { appState.inspect(item, openPanel: false) }
+        } else {
+            appState.inspectedImage = nil
+        }
+    }
+
+    private func select(_ position: Int) {
+        guard position != index else { return }
+        withAnimation(motion) {
+            clearSelection()
+            index = position
+        }
+    }
+
+    private func clearSelection() {
+        currentImage = nil
+        expected = nil
+        preparationError = nil
+        confirmingDelete = false
+        pendingDecision = nil
+    }
+
+    private func remove(_ ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        excludedCardIDs.formUnion(ids)
+        guard !seenCardIDs.isDisjoint(with: ids) else { return }
+        seenCardIDs.subtract(ids)
+        pendingScoreIDs.subtract(ids)
+        let selected = current?.id
+        let prior = cards.prefix(index).filter { !ids.contains($0.id) }.count
+        withAnimation(motion) {
+            cards.removeAll { ids.contains($0.id) }
+            for id in ids { scores[id] = nil }
+            index = min(prior, max(0, cards.count - 1))
+            if current?.id != selected { clearSelection() }
+        }
+    }
+
+    private func skip(_ card: ReviewCard) {
+        // There is no "skip" decision. Keep this hash out of the current session only.
+        guard current?.id == card.id, !submitting, pendingDecision == nil, !confirmingDelete, !showOperations else { return }
+        remove([card.id])
+    }
+
+    // MARK: - Mutations and operations
+
+    private func ingest(_ card: ReviewCard) {
+        guard canDecide, current?.id == card.id, !addedToArena.contains(card.id) else { return }
+        let item = ReviewArenaItem(md5: card.md5, image_id: card.image_id, gallery: card.gallery,
+                                   sha256: card.sha256, phash: card.phash, rating: card.rating ?? "unknown")
+        submitting = true
+        Task {
+            defer { submitting = false }
+            do {
+                let result: ReviewArenaResult = try await client.post("/api/arena/ingest", body: ["items": [item]])
+                guard active else { return }
+                guard result.added == 0 || result.added == 1 else {
+                    throw APIError(status: 200, message: "Сервер не подтвердил добавление в Арену.")
+                }
+                addedToArena.insert(card.id)
+                appState.showToast(result.added == 1 ? "Добавлено в Арену" : "Уже в Арене")
+            } catch {
+                if active { appState.showToast(error.localizedDescription, isError: true) }
+            }
+        }
+    }
+
+    private func submit(_ decision: ReviewDecision, for card: ReviewCard) {
+        guard readyToSubmit, current?.id == card.id, let expected else { return }
+        if let pendingDecision {
+            guard pendingDecision.md5 == card.md5, pendingDecision.decision == decision else { return }
+        }
+        // Reuse the full payload, even if a prediction arrived after the first attempt.
+        let request = card.gallery == "default" ? nil : pendingDecision ?? QueuedDecision(
+            id: UUID().uuidString.lowercased(), image_id: card.image_id, md5: card.md5,
+            decision: decision, expected: expected, training_sample: card.training_sample,
+            recommendation: scores[card.id]?.category ?? card.recommendation
+        )
+        submitting = true
+        Task {
+            defer { submitting = false }
+            do {
+                if let request {
+                    let receipt: OperationReceipt = try await client.post("/api/import-review/operations", body: request)
+                    guard receipt.id == request.id else {
+                        throw APIError(status: 200, message: "Сервер не подтвердил запись решения.")
+                    }
+                } else {
+                    // The operations worker always reads streaming. Samples already
+                    // in default are labelled in place, just as in the web client.
+                    let body = TrainingLabel(gallery: card.gallery, decision: decision,
+                                             expected: expected, training_sample: card.training_sample)
+                    let result: LabelResult = try await client.post("/api/import-review/decision/\(card.key)", body: body)
+                    if let warning = result.warning, active { appState.showToast(warning, isError: true) }
+                }
+                guard active else { return }
+                if decision == .accept || decision == .acceptTraining { imports += 1 }
+                remove([card.id])
+                pollRevision += 1
+            } catch {
+                guard active else { return }
+                pendingDecision = request
+                checkedOperations = false
+                appState.showToast(error.localizedDescription, isError: true)
+                pollRevision += 1
+            }
+        }
+    }
+
+    private func delete(_ card: ReviewCard) {
+        guard active, checkedOperations, current?.id == card.id, expected != nil,
+              !submitting, pendingDecision == nil else { return }
+        submitting = true
+        Task {
+            defer { submitting = false }
+            do {
+                let body = DeleteRequest(gallery: card.gallery, sha256: card.sha256)
+                let result: DeleteResult = try await client.post("/api/import-review/delete/\(card.key)", body: body)
+                guard active else { return }
+                if result.deleted {
+                    remove([card.id])
+                    if result.kept_changed_files {
+                        appState.showToast("Запись удалена. Изменённые файлы оставлены на диске.", isError: true)
+                    }
+                }
+            } catch {
+                if active { appState.showToast(error.localizedDescription, isError: true) }
+            }
+        }
+    }
+
+    private func pollOperations() async {
+        while active && !Task.isCancelled {
+            do {
+                let rows: [ReviewOperation] = try await client.get("/api/import-review/operations")
+                guard active, !Task.isCancelled else { return }
+                operationsError = nil
+                let visible = rows.filter { $0.status == "failed" || $0.status == "pending" }
+                if operations != visible { withAnimation(motion) { operations = visible } }
+                var blocked = Set(rows.filter(\.blocksCard).map(\.md5))
+                if submitting, let current { blocked.remove(current.id) }
+                remove(blocked)
+                checkedOperations = true
+            } catch {
+                guard active, !Task.isCancelled else { return }
+                checkedOperations = false
+                operationsError = error.localizedDescription
+            }
+            try? await Task.sleep(for: .seconds(2))
+        }
+    }
+
+    private func retry(_ operation: ReviewOperation) {
+        guard active, checkedOperations, operation.retryable, !operation.conflict,
+              retrying.insert(operation.id).inserted else { return }
+        Task {
+            defer { retrying.remove(operation.id) }
+            do {
+                let _: OperationReceipt = try await client.post("/api/import-review/operations/\(operation.id)/retry")
+                if active { pollRevision += 1 }
+            } catch {
+                if active { operationsError = error.localizedDescription }
+            }
+        }
+    }
+}
