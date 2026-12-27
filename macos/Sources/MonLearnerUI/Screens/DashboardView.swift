@@ -62,17 +62,15 @@ public struct DashboardView: View {
                     }
                 } else {
                     arenaCard(dash.arena)
-                    LazyVGrid(
-                        columns: [
-                            GridItem(.flexible(), spacing: 14, alignment: .top),
-                            GridItem(.flexible(), spacing: 14, alignment: .top),
-                        ],
-                        spacing: 14
-                    ) {
-                        activityCard(dash.activity_14d)
-                        breakdownCard(dash.arena)
-                        modelsCard(dash.models, axes: dash.axes)
-                        annotationsCard(dash.annotations, axes: dash.axes)
+                    Grid(horizontalSpacing: 14, verticalSpacing: 14) {
+                        GridRow {
+                            activityCard(dash.activity_14d)
+                            breakdownCard(dash.arena)
+                        }
+                        GridRow {
+                            modelsCard(dash.models, axes: dash.axes)
+                            annotationsCard(dash.annotations, axes: dash.axes)
+                        }
                     }
                     servicesCard(dash.services, review: dash.review)
                 }
@@ -171,51 +169,59 @@ public struct DashboardView: View {
         let goalPct = arena.daily_goal > 0
             ? min(100, Int(round(Double(arena.today_matches) / Double(arena.daily_goal) * 100)))
             : 0
-        let columns = isCompact
-            ? [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
-            : [
-                GridItem(.flexible(), spacing: 12),
-                GridItem(.flexible(), spacing: 12),
-                GridItem(.flexible(), spacing: 12),
-                GridItem(.flexible(), spacing: 12),
-            ]
 
-        return LazyVGrid(columns: columns, spacing: isCompact ? 10 : 12) {
-            kpiTile(
-                title: "Покрытие Арены",
-                value: String(format: "%.1f%%", arena.compared_pct),
-                subtitle: "\(arena.compared.formatted()) / \(arena.pool.formatted()) · пружины \(String(format: "%.1f%%", arena.effective_pct))",
-                tint: arena.compared_pct >= 50 ? .green : .accentColor
-            )
-            kpiTile(
-                title: "Бои сегодня",
-                value: "\(arena.today_matches.formatted()) / \(arena.daily_goal.formatted())",
-                subtitle: "\(goalPct)% цели · всего \(arena.active_matches.formatted())",
-                tint: arena.today_matches >= arena.daily_goal ? .green : .blue
-            )
-            kpiTile(
-                title: "Регрессор импорта",
-                value: imp.validation_auc.map { String(format: "AUC %.3f", $0) } ?? (imp.loaded ? "Активен" : "Нет модели"),
-                subtitle: imp.loaded
-                    ? "ρ \(Self.fmt(imp.validation_spearman, 3)) · парн. \(Self.pct(imp.train_pairwise_acc))"
-                    : "Обучите в «Модели»",
-                tint: (imp.validation_auc ?? 0) >= 0.9 ? .green : .secondary
-            )
-            kpiTile(
-                title: "Разметка X/Y",
-                value: dash.annotations.total.formatted(),
-                subtitle: "pHash \(String(format: "%.0f%%", dash.annotations.phash_pct)) · Лента 24ч: \(dash.review.saved_24h.formatted())",
-                tint: .teal
-            )
+        let t1 = kpiTile(
+            title: "Покрытие Арены",
+            value: String(format: "%.1f%%", arena.compared_pct),
+            subtitle: "\(arena.compared.formatted()) / \(arena.pool.formatted()) · пружины \(String(format: "%.1f%%", arena.effective_pct))",
+            tint: arena.compared_pct >= 50 ? .green : .accentColor
+        )
+        let t2 = kpiTile(
+            title: "Бои сегодня",
+            value: "\(arena.today_matches.formatted()) / \(arena.daily_goal.formatted())",
+            subtitle: "\(goalPct)% цели · всего \(arena.active_matches.formatted())",
+            tint: arena.today_matches >= arena.daily_goal ? .green : .blue
+        )
+        let t3 = kpiTile(
+            title: "Регрессор импорта",
+            value: imp.validation_auc.map { String(format: "AUC %.3f", $0) } ?? (imp.loaded ? "Активен" : "Нет модели"),
+            subtitle: imp.loaded
+                ? "ρ \(Self.fmt(imp.validation_spearman, 3)) · парн. \(Self.pct(imp.train_pairwise_acc))"
+                : "Обучите в «Модели»",
+            tint: (imp.validation_auc ?? 0) >= 0.9 ? .green : .secondary
+        )
+        let t4 = kpiTile(
+            title: "Разметка X/Y",
+            value: dash.annotations.total.formatted(),
+            subtitle: "pHash \(String(format: "%.0f%%", dash.annotations.phash_pct)) · Лента 24ч: \(dash.review.saved_24h.formatted())",
+            tint: .teal
+        )
+
+        return Group {
+            if isCompact {
+                Grid(horizontalSpacing: 10, verticalSpacing: 10) {
+                    GridRow { t1; t2 }
+                    GridRow { t3; t4 }
+                }
+            } else {
+                Grid(horizontalSpacing: 12, verticalSpacing: 12) {
+                    GridRow { t1; t2; t3; t4 }
+                }
+            }
         }
     }
 
     private func kpiTile(title: String, value: String, subtitle: String, tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(tint)
+                    .frame(width: 7, height: 7)
+                Text(title)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
             Text(value)
                 .font(.title2.weight(.bold).monospacedDigit())
                 .foregroundStyle(.primary)
@@ -225,17 +231,12 @@ public struct DashboardView: View {
                 .font(.caption2.monospacedDigit())
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .padding(13)
         .higContentCard(cornerRadius: 12)
-        .overlay(alignment: .topLeading) {
-            Capsule()
-                .fill(tint.opacity(0.8))
-                .frame(width: 28, height: 3)
-                .padding(.leading, 13)
-                .padding(.top, 1)
-        }
     }
 
     // MARK: - Arena Coverage & Graph Card
@@ -273,52 +274,70 @@ public struct DashboardView: View {
             }
             .frame(height: 11)
 
-            HStack(spacing: 12) {
+            let legendContent = Group {
                 legendDot(.green, "Сыграно \(arena.compared.formatted()) (\(String(format: "%.1f%%", arena.compared_pct)))")
                 legendDot(.blue, "Пружиной +\(arena.spring_linked.formatted())")
-                legendDot(.secondary.opacity(0.4), "Без боёв \(arena.unplayed.formatted())")
+                legendDot(.secondary.opacity(0.45), "Без боёв \(arena.unplayed.formatted())")
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) { legendContent }
+                VStack(alignment: .leading, spacing: 4) { legendContent }
             }
             .font(.caption2.monospacedDigit())
             .foregroundStyle(.secondary)
 
-            // Match Depth Histogram (Swift Charts)
+            // Match Depth Histogram — pixel-aligned native bars (zero label overlap, zero clipping)
             Text("Глубина покрытия (боёв на картинку)")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
 
-            Chart(arena.match_depth) { row in
-                BarMark(
-                    x: .value("Изображений", row.count),
-                    y: .value("Боёв", row.bucket)
-                )
-                .foregroundStyle(row.bucket == "0" ? Color.secondary.opacity(0.45) : Color.accentColor)
-                .cornerRadius(4)
-                .annotation(position: .trailing, alignment: .leading) {
-                    Text(row.count.formatted())
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
+            let maxBucket = max(1, arena.match_depth.map(\.count).max() ?? 1)
+            VStack(spacing: 8) {
+                ForEach(arena.match_depth) { row in
+                    let share = arena.pool > 0 ? Double(row.count) / Double(arena.pool) * 100.0 : 0
+                    let barFrac = Double(row.count) / Double(maxBucket)
+                    HStack(spacing: 10) {
+                        Text(row.bucket)
+                            .font(.caption.weight(.medium).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 30, alignment: .trailing)
+
+                        GeometryReader { geo in
+                            let fillW = row.count > 0 ? max(4, geo.size.width * barFrac) : 0
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(.primary.opacity(0.08))
+                                if fillW > 0 {
+                                    Capsule()
+                                        .fill(row.bucket == "0" ? Color.secondary.opacity(0.45) : Color.accentColor)
+                                        .frame(width: fillW)
+                                }
+                            }
+                        }
+                        .frame(height: 8)
+
+                        Text("\(row.count.formatted()) · \(String(format: "%.1f%%", share))")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: isCompact ? 86 : 98, alignment: .trailing)
+                            .lineLimit(1)
+                    }
                 }
             }
-            .chartXAxis(.hidden)
-            .chartYAxis {
-                AxisMarks { value in
-                    AxisValueLabel()
-                        .font(.caption2.monospacedDigit())
-                }
-            }
-            .frame(height: 132)
 
             Divider()
 
             // Graph & Variants metrics
-            LazyVGrid(
-                columns: [
-                    GridItem(.flexible(), spacing: 10, alignment: .leading),
-                    GridItem(.flexible(), spacing: 10, alignment: .leading),
-                    GridItem(.flexible(), spacing: 10, alignment: .leading),
-                ],
-                spacing: 10
-            ) {
+            let statColumns = isCompact
+                ? [
+                    GridItem(.flexible(), spacing: 12, alignment: .leading),
+                    GridItem(.flexible(), spacing: 12, alignment: .leading),
+                ]
+                : [
+                    GridItem(.flexible(), spacing: 12, alignment: .leading),
+                    GridItem(.flexible(), spacing: 12, alignment: .leading),
+                    GridItem(.flexible(), spacing: 12, alignment: .leading),
+                ]
+            LazyVGrid(columns: statColumns, spacing: 10) {
                 miniStat("Гигантская цепь", "\(arena.graph.giant_size.formatted()) (\(String(format: "%.0f%%", arena.graph.giant_pct)))")
                 miniStat("Компонент / пар", "\(arena.graph.components) · пар \(arena.graph.isolated_pairs)")
                 miniStat("Циклы", "\(arena.graph.cycles) (цепей \(arena.graph.chains_with_cycles))")
@@ -374,8 +393,19 @@ public struct DashboardView: View {
                 "Лента": Color.orange.opacity(0.85),
             ])
             .chartLegend(.hidden)
+            .chartXAxis {
+                AxisMarks(values: .automatic) { _ in
+                    AxisValueLabel()
+                        .font(.caption2.monospacedDigit())
+                }
+            }
             .chartYAxis {
-                AxisMarks(position: .leading, values: .automatic(desiredCount: 3))
+                AxisMarks(position: .leading, values: .automatic(desiredCount: 3)) {
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                        .foregroundStyle(.secondary.opacity(0.2))
+                    AxisValueLabel()
+                        .font(.caption2.monospacedDigit())
+                }
             }
             .frame(height: 150)
 
@@ -386,7 +416,9 @@ public struct DashboardView: View {
             }
             .font(.caption2.monospacedDigit())
             .foregroundStyle(.secondary)
+            Spacer(minLength: 0)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .padding(14)
         .higContentCard(cornerRadius: 12)
     }
@@ -406,19 +438,21 @@ public struct DashboardView: View {
                             .frame(width: 7, height: 7)
                         Text(row.rating)
                             .font(.caption.weight(.medium))
-                            .frame(width: 82, alignment: .leading)
+                            .frame(width: isCompact ? 74 : 82, alignment: .leading)
+                            .lineLimit(1)
                         GeometryReader { geo in
                             ZStack(alignment: .leading) {
                                 Capsule().fill(.primary.opacity(0.08))
                                 Capsule().fill(HIGScoreColor.forRating(row.rating).opacity(0.8))
-                                    .frame(width: max(2, geo.size.width * min(1, row.pct / 100.0)))
+                                    .frame(width: max(row.compared > 0 ? 3 : 0, geo.size.width * min(1, row.pct / 100.0)))
                             }
                         }
                         .frame(height: 6)
                         Text("\(row.compared.formatted())/\(row.total.formatted())")
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
-                            .frame(width: 78, alignment: .trailing)
+                            .frame(width: isCompact ? 68 : 78, alignment: .trailing)
+                            .lineLimit(1)
                         Text(String(format: "%.0f%%", row.pct))
                             .font(.caption2.weight(.semibold).monospacedDigit())
                             .frame(width: 34, alignment: .trailing)
@@ -428,12 +462,17 @@ public struct DashboardView: View {
 
             Divider()
 
-            HStack(spacing: 6) {
-                MetricPill("import \(arena.by_label.import.formatted())", tint: .green)
-                MetricPill("no_import \(arena.by_label.no_import.formatted())", tint: .red)
-                MetricPill("без метки \(arena.by_label.unlabelled.formatted())")
+            ScrollView(.horizontal) {
+                HStack(spacing: 6) {
+                    MetricPill("import \(arena.by_label.import.formatted())", tint: .green)
+                    MetricPill("no_import \(arena.by_label.no_import.formatted())", tint: .red)
+                    MetricPill("без метки \(arena.by_label.unlabelled.formatted())")
+                }
             }
+            .scrollIndicators(.hidden)
+            Spacer(minLength: 0)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .padding(14)
         .higContentCard(cornerRadius: 12)
     }
@@ -516,7 +555,9 @@ public struct DashboardView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            Spacer(minLength: 0)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .padding(14)
         .higContentCard(cornerRadius: 12)
     }
@@ -555,7 +596,9 @@ public struct DashboardView: View {
                 kvRow("Аудит MAE (X / Y)", "\(Self.fmt(ann.audit.mae_x, 2)) / \(Self.fmt(ann.audit.mae_y, 2))")
                 kvRow("Дрейф (X / Y)", "\(Self.signed(ann.audit.drift_x)) / \(Self.signed(ann.audit.drift_y))")
             }
+            Spacer(minLength: 0)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .padding(14)
         .higContentCard(cornerRadius: 12)
     }

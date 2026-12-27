@@ -953,15 +953,15 @@ dialog .primary { justify-self: end; }
 .dashboard-dot--unplayed { background: var(--sunken); border: 1px solid var(--border); }
 
 .dashboard-bars { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
-.dashboard-bar-row { display: grid; grid-template-columns: 3.5rem 1fr 7.5rem; align-items: center; gap: 8px; font-size: .8125rem; font-variant-numeric: tabular-nums; }
-.dashboard-bar-label { color: var(--muted); text-align: right; }
+.dashboard-bar-row { display: grid; grid-template-columns: 3.2rem 1fr 8.5rem; align-items: center; gap: 10px; font-size: .8125rem; font-variant-numeric: tabular-nums; }
+.dashboard-bar-label { color: var(--muted); text-align: right; white-space: nowrap; }
 .dashboard-bar-track { height: 8px; border-radius: 4px; background: var(--sunken); overflow: hidden; }
 .dashboard-bar-fill { height: 100%; border-radius: 4px; background: #77b6ff; }
 .dashboard-bar-fill--muted { background: var(--muted); opacity: .55; }
-.dashboard-bar-val { text-align: right; color: var(--muted); }
+.dashboard-bar-val { text-align: right; color: var(--muted); white-space: nowrap; }
 
 .dashboard-dl {
-  display: grid; grid-template-columns: auto 1fr; gap: 6px 14px; margin: 0;
+  display: grid; grid-template-columns: auto 1fr; align-items: baseline; gap: 6px 14px; margin: 0;
   font-size: .8125rem; font-variant-numeric: tabular-nums;
 }
 .dashboard-dl dt { color: var(--muted); }
