@@ -1,4 +1,4 @@
 [submodule "monbooru"]
 	path = monbooru
-	url = https://github.com/monbooru/monbooru.git
+	url = https://github.com/ivabus/monbooru.git
 	branch = numeric-model-tags

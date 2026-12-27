@@ -1,5 +1,7 @@
 # MonLearner
 
+[![CI](https://github.com/ivabus/monlearner/actions/workflows/ci.yml/badge.svg)](https://github.com/ivabus/monlearner/actions/workflows/ci.yml)
+
 > Проект целиком и полностью навайбкожен с помощью **GPT-6.2-Astra**, **GPT-6.3-Astra** и **Gemini Neon**.
 
 Персональный ML-стек для оценки, ранжирования и отбора изображений поверх [Monbooru](https://github.com/monbooru/monbooru): обучение на Apple Silicon (PyTorch MPS), нативный Rust/Metal-инференс, LMDB-хранилище эмбеддингов, Deno API-сервер, веб-интерфейс, Telegram-бот и нативные клиенты под **macOS 27** и **iOS/iPadOS 27** (Swift 6 + Liquid Glass).
@@ -64,7 +66,7 @@ flowchart LR
 | `monembeddb/` | Rust, Axum, LMDB (`heed`), NEON | Хранилище эмбеддингов по MD5 и быстрый косинусный поиск | [monembeddb/README.md](monembeddb/README.md) |
 | `monbooru-streaming/` | Python, Shell, launchd | Потоковый импорт Danbooru → `streaming`, TTL-очистка, пересчёт и выкладка `./monctl` | [monbooru-streaming/README.md](monbooru-streaming/README.md) |
 | `monbot/` | Deno, grammY | Telegram-бот для разбора входящих из `streaming` | [monbot/README.md](monbot/README.md) |
-| `monbooru/` | Submodule (Go) | Сервер галерей Monbooru (ветка `numeric-model-tags`) | [monbooru/README.md](monbooru/README.md) |
+| `monbooru/` | Submodule (Go) | Форк [ivabus/monbooru](https://github.com/ivabus/monbooru) (ветка `numeric-model-tags`) | [monbooru/README.md](monbooru/README.md) |
 
 ## Разделы клиента (macOS / iOS / Web)
 
