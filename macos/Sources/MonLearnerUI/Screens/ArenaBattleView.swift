@@ -398,7 +398,7 @@ public struct ArenaBattleView: View {
     }
 
     private var ratingPicker: some View {
-        Picker("Расчёт рейтинга", selection: Binding(get: { ratingMode }, set: selectRatingMode)) {
+        Picker("Расчёт рейтинга", selection: Binding(get: { ratingMode }, set: { selectRatingMode($0) })) {
             Text("Bradley–Terry").tag(BattleRatingMode.bradleyTerry)
             Text("Elo").tag(BattleRatingMode.elo)
         }
