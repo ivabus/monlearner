@@ -127,9 +127,14 @@ export function challengerScorer(worker: Inference, path: string) {
   };
 }
 
-export function isAllowedHost(host: string, lan: boolean): boolean {
-  const hostname = host.replace(/:\d+$/, "");
+export function isAllowedHost(
+  host: string,
+  lan: boolean,
+  publicHosts: readonly string[] = [],
+): boolean {
+  const hostname = host.replace(/:\d+$/, "").toLowerCase();
   if (/^(?:127\.0\.0\.1|localhost|\[::1\])$/i.test(hostname)) return true;
+  if (publicHosts.includes(hostname)) return true;
   if (!lan) return false;
   if (/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.local$/i.test(hostname)) return true;
   if (!isIPv4(hostname)) return false;
@@ -145,8 +150,70 @@ function authorizationDigest(value: string) {
   return createHash("sha256").update(value).digest();
 }
 
+function readCookie(header: string | null, name: string): string | undefined {
+  if (!header) return undefined;
+  for (const part of header.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq < 0) continue;
+    if (part.slice(0, eq).trim() === name) {
+      try {
+        return decodeURIComponent(part.slice(eq + 1).trim());
+      } catch {
+        return part.slice(eq + 1).trim();
+      }
+    }
+  }
+  return undefined;
+}
+
+function safeNextPath(raw: string | null | undefined): string {
+  if (!raw || !raw.startsWith("/") || raw.startsWith("//")) return "/dashboard";
+  return raw;
+}
+
+function loginPageHtml(nextPath: string, error?: string): string {
+  const esc = (s: string) =>
+    s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+  return `<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Вход · MonLearner</title>
+<style>
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #16141a; color: #eceaf2; font: 15px/1.45 -apple-system, BlinkMacSystemFont, system-ui, sans-serif; }
+  form { width: min(360px, calc(100vw - 32px)); padding: 24px; border-radius: 14px; background: #211e27; border: 1px solid #353040; display: flex; flex-direction: column; gap: 12px; }
+  h1 { margin: 0; font-size: 1.25rem; }
+  p { margin: 0; color: #a7a1b5; font-size: .875rem; }
+  input { padding: 10px 12px; border-radius: 8px; border: 1px solid #403a4d; background: #15131a; color: inherit; font: 14px ui-monospace, monospace; }
+  button { padding: 10px 14px; border-radius: 8px; border: 0; background: #f9b38c; color: #19151c; font-weight: 600; cursor: pointer; }
+  .err { color: #ff6b73; font-size: .85rem; }
+</style>
+</head>
+<body>
+  <form method="post" action="/auth/login">
+    <h1>MonLearner</h1>
+    <p>Введите API-токен для доступа к веб-интерфейсу.</p>
+    <input type="hidden" name="next" value="${esc(nextPath)}">
+    <input type="password" name="token" placeholder="API-токен" autocomplete="current-password" required autofocus>
+    ${error ? `<div class="err">${esc(error)}</div>` : ""}
+    <button type="submit">Войти</button>
+  </form>
+</body>
+</html>`;
+}
+
 export function createApp(settings: Options) {
+  const publicHosts = settings.publicHosts ?? [];
   const authorization = settings.apiToken ? authorizationDigest("Bearer " + settings.apiToken) : undefined;
+  const isAuthorized = (request: Request): boolean => {
+    if (!authorization) return true;
+    const supplied = request.headers.get("authorization") ?? "";
+    if (supplied && timingSafeEqual(authorization, authorizationDigest(supplied))) return true;
+    const cookie = readCookie(request.headers.get("cookie"), "monlearner_token");
+    if (cookie && timingSafeEqual(authorization, authorizationDigest("Bearer " + cookie))) return true;
+    return false;
+  };
   const store = new Ratings(settings.store);
   store.recoverLegacyEdit();
   const reviews = new ImportReviews(settings.reviews);
@@ -283,8 +350,53 @@ export function createApp(settings: Options) {
   for (const page of PAGES) {
     router.get(
       page === "index" ? "/" : `/${page}`,
-      () => staticFile(`${page}.html`),
+      ({ request, url }) => {
+        if (authorization && !isAuthorized(request)) {
+          return new Response(loginPageHtml(safeNextPath(url.pathname + url.search)), {
+            status: 401,
+            headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+          });
+        }
+        return staticFile(`${page}.html`);
+      },
     );
+  }
+  if (authorization) {
+    router.post("/auth/login", async ({ request, url }) => {
+      let token = "";
+      let nextPath = "/dashboard";
+      const ct = request.headers.get("content-type") ?? "";
+      if (ct.includes("application/json")) {
+        const body = await readJson(request);
+        token = typeof body.token === "string" ? body.token.trim() : "";
+        nextPath = safeNextPath(typeof body.next === "string" ? body.next : "/dashboard");
+      } else {
+        const form = new URLSearchParams(await request.text());
+        token = (form.get("token") ?? "").trim();
+        nextPath = safeNextPath(form.get("next"));
+      }
+      if (!token || !timingSafeEqual(authorization, authorizationDigest("Bearer " + token))) {
+        return new Response(loginPageHtml(nextPath, "Неверный токен."), {
+          status: 401,
+          headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+        });
+      }
+      const secure = url.protocol === "https:" || request.headers.get("x-forwarded-proto") === "https";
+      const cookie = `monlearner_token=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000${secure ? "; Secure" : ""}`;
+      return new Response(null, {
+        status: 303,
+        headers: { Location: nextPath, "Set-Cookie": cookie, "Cache-Control": "no-store" },
+      });
+    });
+    router.post("/auth/logout", () =>
+      new Response(null, {
+        status: 303,
+        headers: {
+          Location: "/",
+          "Set-Cookie": "monlearner_token=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
+          "Cache-Control": "no-store",
+        },
+      }));
   }
   router.get("/static/:file+", ({ params }) => {
     if (
@@ -300,14 +412,11 @@ export function createApp(settings: Options) {
       const url = new URL(request.url);
       try {
         const host = request.headers.get("host") ?? url.host;
-        if (!isAllowedHost(host, Boolean(settings.lan))) {
+        if (!isAllowedHost(host, Boolean(settings.lan), publicHosts)) {
           throw new HttpError(400, "Недопустимый адрес сервера.");
         }
-        if (authorization && url.pathname.startsWith("/api/")) {
-          const supplied = request.headers.get("authorization") ?? "";
-          if (!timingSafeEqual(authorization, authorizationDigest(supplied))) {
-            throw new HttpError(401, "Требуется действительный токен API.");
-          }
+        if (authorization && url.pathname.startsWith("/api/") && !isAuthorized(request)) {
+          throw new HttpError(401, "Требуется действительный токен API.");
         }
         const fetchSite = request.headers.get("sec-fetch-site");
         if (
@@ -318,9 +427,13 @@ export function createApp(settings: Options) {
           throw new HttpError(403, "Запрос с другого сайта отклонён.");
         }
         const origin = request.headers.get("origin");
+        const isPublic = publicHosts.includes(host.replace(/:\d+$/, "").toLowerCase());
+        const httpsOrigin = (isPublic || request.headers.get("x-forwarded-proto") === "https")
+          ? `https://${host}`
+          : null;
         if (
           origin && request.method !== "GET" && request.method !== "HEAD" &&
-          origin !== `http://${host}`
+          origin !== `http://${host}` && origin !== httpsOrigin
         ) {
           throw new HttpError(403, "Запрос с другого сайта отклонён.");
         }

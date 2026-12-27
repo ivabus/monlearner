@@ -20,10 +20,13 @@ export function options(args: string[]) {
   const values = new Map<string, string>();
   const flags = new Set<string>();
   const galleries: string[] = [];
+  const publicHosts: string[] = [];
   const allowed = new Set([
     "--port",
     "--host",
     "--api-token",
+    "--api-token-file",
+    "--public-host",
     "--device",
     "--weights",
     "--monbooru-config",
@@ -56,6 +59,7 @@ export function options(args: string[]) {
       throw new Error(`Проверьте аргумент ${name}.`);
     }
     if (name === "--gallery") galleries.push(value.trim());
+    else if (name === "--public-host") publicHosts.push(value.trim().toLowerCase());
     else if (values.has(name)) {
       throw new Error(`Аргумент ${name} указан несколько раз.`);
     } else values.set(name, value);
@@ -79,8 +83,26 @@ export function options(args: string[]) {
   }
   const lan = flags.has("--lan") || /^(?:1|true)$/i.test(env("MONLEARNER_LAN") ?? "");
   const host = values.get("--host") ?? (lan ? "0.0.0.0" : "127.0.0.1");
-  const apiToken = values.get("--api-token") ?? (env("MONLEARNER_API_TOKEN") || undefined);
   const cwd = env("INIT_CWD") ?? Deno.cwd();
+  if (values.has("--api-token") && values.has("--api-token-file")) {
+    throw new Error("Укажите только один из флагов: --api-token или --api-token-file.");
+  }
+  let apiToken = values.get("--api-token") ?? (env("MONLEARNER_API_TOKEN") || undefined);
+  if (values.has("--api-token-file")) {
+    const tokenPath = resolve(cwd, values.get("--api-token-file")!);
+    const raw = Deno.readTextFileSync(tokenPath).trim();
+    if (!raw) throw new Error(`Файл токена API пуст: ${tokenPath}`);
+    apiToken = raw;
+  }
+  const normalizedPublicHosts = [...new Set(publicHosts)];
+  for (const ph of normalizedPublicHosts) {
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i.test(ph)) {
+      throw new Error(`Некорректный --public-host: ${ph}`);
+    }
+  }
+  if (normalizedPublicHosts.length > 0 && !apiToken) {
+    throw new Error("Для --public-host обязательно укажите --api-token или --api-token-file.");
+  }
   const scorerUrl = (values.get("--scorer-url") ?? env("MONLEARNER_SCORER_URL"))?.trim().replace(/\/+$/, "");
   const scorerToken = values.get("--scorer-token-file") ?? env("MONLEARNER_SCORER_TOKEN_FILE");
   if (scorerUrl) {
@@ -104,6 +126,7 @@ export function options(args: string[]) {
     port,
     lan,
     host,
+    publicHosts: normalizedPublicHosts,
     apiToken,
     device,
     galleries: galleries.length ? [...new Set(galleries)] : DEFAULT_GALLERIES,

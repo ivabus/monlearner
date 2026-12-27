@@ -95,6 +95,64 @@ Deno.test("Host allows only loopback by default and private addresses or single-
   ]) {
     for (const lan of [false, true]) assert.equal(isAllowedHost(host, lan), false, host);
   }
+  assert.equal(isAllowedHost("monlearner.ivabus.dev", false, ["monlearner.ivabus.dev"]), true);
+  assert.equal(isAllowedHost("MONLEARNER.IVABUS.DEV:443", false, ["monlearner.ivabus.dev"]), true);
+  assert.equal(isAllowedHost("evil.ivabus.dev", false, ["monlearner.ivabus.dev"]), false);
+});
+
+Deno.test("Public host requires API token, supports --api-token-file, HTTPS Origin, and browser cookie auth", {
+  permissions: { env: false, read: "inherit", write: "inherit" },
+}, async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const tokenFile = join(dir, "api.token");
+    await Deno.writeTextFile(tokenFile, "super-secret-token\n");
+    const base = [
+      "--ratings-dir", dir, "--arena-dir", dir, "--reviews-db", join(dir, "reviews.sqlite"),
+      "--checkpoint", join(dir, "head.pt"), "--import-checkpoint", join(dir, "import.pt"), "--no-monembeddb",
+    ];
+    assert.throws(() => options([...base, "--public-host", "monlearner.ivabus.dev"]), /api-token/);
+    const app = createApp(options([
+      ...base, "--public-host", "monlearner.ivabus.dev", "--api-token-file", tokenFile,
+    ]));
+    try {
+      assert.equal((await app.fetch(new Request("http://monlearner.ivabus.dev/api/sfw"))).status, 401);
+      assert.equal((await app.fetch(new Request("http://monlearner.ivabus.dev/dashboard"))).status, 401);
+      // Login via form -> sets HttpOnly cookie and unlocks both HTML and API
+      const loginRes = await app.fetch(new Request("http://monlearner.ivabus.dev/auth/login", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          "Origin": "https://monlearner.ivabus.dev",
+          "X-Forwarded-Proto": "https",
+        },
+        body: "token=super-secret-token&next=/dashboard",
+      }));
+      assert.equal(loginRes.status, 303);
+      assert.equal(loginRes.headers.get("location"), "/dashboard");
+      const setCookie = loginRes.headers.get("set-cookie") ?? "";
+      assert(setCookie.includes("monlearner_token=super-secret-token"));
+      assert(setCookie.includes("HttpOnly"));
+      assert(setCookie.includes("Secure"));
+      const cookiePair = setCookie.split(";")[0];
+      const apiWithCookie = await app.fetch(new Request("http://monlearner.ivabus.dev/api/sfw", {
+        headers: { Cookie: cookiePair },
+      }));
+      assert.equal(apiWithCookie.status, 200);
+      const postHttps = await app.fetch(new Request("http://monlearner.ivabus.dev/api/sfw", {
+        method: "POST",
+        headers: {
+          "Authorization": "Bearer super-secret-token",
+          "Content-Type": "application/json",
+          "Origin": "https://monlearner.ivabus.dev",
+        },
+        body: JSON.stringify({ sfw: false }),
+      }));
+      assert.equal(postHttps.status, 200);
+    } finally { await app.close(); }
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
 });
 
 Deno.test("API Bearer authentication covers local and LAN requests and preserves origin checks", {
