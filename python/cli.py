@@ -17,6 +17,7 @@ from arena_bootstrap import (
     DEFAULT_BOOTSTRAP_WEIGHT_DECAY, DEFAULT_BOOTSTRAP_WIDTHS, train_arena_bootstrap,
 )
 from arena_data import BT_PRIOR_STD, read_arena_records
+from arena_variants import VARIANT_MIN_SIMILARITY, VARIANT_TOP_K, sync_arena_variants
 from images import DEFAULT_GALLERIES, LOCAL_MONBOORU, Monbooru, MonbooruError
 from import_evaluation import evaluate_import, sample_import
 from import_model import DEFAULT_LEARNING_RATE as DEFAULT_IMPORT_LR
@@ -88,6 +89,10 @@ def make_parser():
     train = commands.add_parser("train", help="Извлечь эмбеддинги и обучить голову на CSV.")
     init_arena = commands.add_parser("init-arena", help="Обучить начальную модель Арены и обновить рейтинги.")
     recompute = commands.add_parser("recompute-arena", help="Пересчитать рейтинги Арены по матчам.")
+    sync_variants = commands.add_parser(
+        "sync-arena-variants",
+        help="Построить файл близких вариантов Арены по эмбеддингам и пересчитать рейтинги.",
+    )
     train_promotion = commands.add_parser("train-import", help="Обучить рекомендатель импорта из streaming в default.")
     predict_promotion = commands.add_parser("predict-import", help="Записать рекомендации для streaming в CSV.")
     sample_promotion = commands.add_parser("sample-import", help="Зафиксировать слепую контрольную выборку свежих входящих.")
@@ -120,10 +125,11 @@ def make_parser():
     for command in (train_promotion, predict_promotion, evaluate_promotion, init_arena):
         command.add_argument("--embed-batch-size", type=positive_int, default=2)
         command.add_argument("--workers", type=positive_int, default=4)
-    for command in (init_arena, recompute, train_promotion):
+    for command in (init_arena, recompute, sync_variants, train_promotion):
         command.add_argument("--arena-dir", type=Path, default=ROOT / ".monlearner")
     for command in (init_arena, recompute):
         command.add_argument("--prior-std", type=float, default=BT_PRIOR_STD)
+    sync_variants.add_argument("--prior-std", type=float, default=None)
     for command in (init_arena, train_promotion):
         command.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT, help="Голова для расчёта X/Y.")
         command.add_argument("--rating-checkpoint", type=Path, default=ROOT / ".monlearner" / "rating-model.pt",
@@ -141,6 +147,13 @@ def make_parser():
     init_arena.add_argument("--lr", type=float, default=DEFAULT_BOOTSTRAP_LR)
     init_arena.add_argument("--clip-z", type=float, default=DEFAULT_BOOTSTRAP_CLIP_Z)
     recompute.add_argument("--mode", choices=("bt-map", "elo-replay"), default="bt-map")
+    sync_variants.add_argument("--device", choices=("auto", "mps", "cuda", "cpu"), default="auto")
+    sync_variants.add_argument("--cache", type=Path, default=DEFAULT_CACHE, help="Каталог кеша эмбеддингов.")
+    sync_variants.add_argument("--min-similarity", type=float, default=VARIANT_MIN_SIMILARITY)
+    sync_variants.add_argument("--top-k", type=positive_int, default=VARIANT_TOP_K)
+    sync_variants.add_argument("--mode", choices=("bt-map", "elo-replay"), default=None)
+    sync_variants.add_argument("--no-recompute", action="store_true",
+                               help="Только обновить arena-variants.json без пересчёта рейтингов.")
 
     train_promotion.add_argument(
         "--hidden-widths", type=positive_int, nargs="+", default=None, metavar="N",
@@ -204,7 +217,7 @@ def make_parser():
     predict_promotion.add_argument("--report", type=Path, default=ROOT / ".monlearner" / "import-ranking.csv")
     predict_promotion.add_argument("--limit", type=positive_int, default=100, help="Сколько новых кандидатов оценить.")
 
-    for command in (train, train_promotion, init_arena):
+    for command in (train, train_promotion, init_arena, sync_variants):
         external = command.add_mutually_exclusive_group()
         external.add_argument("--monembeddb-url", help="Базовый URL внешнего MonEmbedDB для v0.3.")
         external.add_argument("--monembeddb-ssh", help="SSH-хост, на котором MonEmbedDB слушает 127.0.0.1:18458.")
@@ -408,6 +421,20 @@ def main():
     try:
         if args.command == "recompute-arena":
             recompute_arena_files(args.arena_dir, args.mode, args.prior_std)
+            return
+        if args.command == "sync-arena-variants":
+            sync_arena_variants(
+                args.arena_dir,
+                monembeddb_url=args.monembeddb_url,
+                monembeddb_ssh=args.monembeddb_ssh,
+                cache_dir=args.cache,
+                min_similarity=args.min_similarity,
+                top_k=args.top_k,
+                device=args.device,
+                recompute=not args.no_recompute,
+                mode=args.mode,
+                prior_std=args.prior_std,
+            )
             return
         offline = args.command in ("train-import", "init-arena") and args.offline
         external = getattr(args, "monembeddb_url", None) or getattr(args, "monembeddb_ssh", None)

@@ -13,6 +13,11 @@ export const BT_PRIOR_STD = 200;
 export const BT_GROUP_PRIOR_STD = 75;
 const BT_MAX_ITERATIONS = 1000;
 export const PHASH_GROUP_MAX_BITS = 9;
+export const ARENA_VARIANTS_FILENAME = "arena-variants.json";
+export const VARIANT_MIN_SIMILARITY = 0.93;
+export const VARIANT_HARD_SIMILARITY = 0.96;
+export const VARIANT_PRIOR_STD_MIN = 60.0;
+export const VARIANT_PRIOR_STD_MAX = 110.0;
 export const NORM_SIGMA_SPAN = 3;
 export const ARENA_ITEMS_COLUMNS =
   "md5,image_id,gallery,sha256,phash,rating,label,source,init_elo,elo,score,matches,wins,losses,draws,updated_at";
@@ -25,7 +30,7 @@ export const SOURCES = ["import_dataset", "inbox", "manual"] as const;
 export const OUTCOMES = ["left", "right", "draw"] as const;
 export const RATING_MODES = ["bt-map", "elo-replay"] as const;
 export const MATCH_MODES = [
-  "mixed", "balanced", "random", "explore", "inbox", "smart", "bridge", "top", "challenger",
+  "mixed", "balanced", "random", "explore", "inbox", "smart", "bridge", "top", "variants", "challenger",
 ] as const;
 
 export type ArenaGallery = typeof GALLERIES[number];
@@ -34,6 +39,7 @@ export type ArenaSource = typeof SOURCES[number];
 export type ArenaOutcome = typeof OUTCOMES[number];
 export type ArenaRatingMode = typeof RATING_MODES[number];
 export type ArenaMatchMode = typeof MATCH_MODES[number];
+export type VariantPair = readonly [string, string, number];
 export interface EloScale {
   center: number;
   std: number;
@@ -250,6 +256,36 @@ export function activePhashGroups(
 }
 
 type Edge = { left: number; right: number; value: number };
+type VariantEdge = { left: number; right: number; weight: number };
+type IndexedVariant = { left: number; right: number; sim: number };
+
+function compareMd5(a: string, b: string) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+export function variantSpringWeight(sim: number, degA: number, degB: number): number {
+  const clamped = Math.min(VARIANT_HARD_SIMILARITY, Math.max(VARIANT_MIN_SIMILARITY, sim));
+  const t = (clamped - VARIANT_MIN_SIMILARITY) / (VARIANT_HARD_SIMILARITY - VARIANT_MIN_SIMILARITY);
+  const std = VARIANT_PRIOR_STD_MAX - t * (VARIANT_PRIOR_STD_MAX - VARIANT_PRIOR_STD_MIN);
+  const basePrec = (ELO_LOGIT_SCALE / std) ** 2;
+  return basePrec / Math.max(1, 0.5 * (degA + degB));
+}
+
+function localVariantEdges(pairs: IndexedVariant[], local: Int32Array, count: number): VariantEdge[] {
+  if (!pairs.length) return [];
+  const degree = new Int32Array(count);
+  for (const pair of pairs) {
+    const a = local[pair.left], b = local[pair.right];
+    pair.left = Math.min(a, b);
+    pair.right = Math.max(a, b);
+    degree[pair.left]++;
+    degree[pair.right]++;
+  }
+  pairs.sort((a, b) => a.left - b.left || a.right - b.right);
+  return pairs.map(({ left, right, sim }) => ({
+    left, right, weight: variantSpringWeight(sim, degree[left], degree[right]),
+  }));
+}
 
 function fitBradleyTerry(
   nodes: ArenaItem[],
@@ -257,12 +293,16 @@ function fitBradleyTerry(
   priorStd: number,
   groups: number[][],
   groupPrecision: number,
+  variantEdges: VariantEdge[] = [],
 ) {
   const scale = ELO_LOGIT_SCALE, lambda = (scale / priorStd) ** 2;
   const prior = Float64Array.from(nodes, (item) => item.init_elo / scale);
   const u = Float64Array.from(nodes, (item) => item.elo / scale);
   const gradient = new Float64Array(nodes.length), diagonal = new Float64Array(nodes.length);
   const rightGradient = new Float64Array(nodes.length), rightDiagonal = new Float64Array(nodes.length);
+  const variantSize = variantEdges.length ? nodes.length : 0;
+  const varLeftGrad = new Float64Array(variantSize), varRightGrad = new Float64Array(variantSize);
+  const varLeftDiag = new Float64Array(variantSize), varRightDiag = new Float64Array(variantSize);
 
   // The likelihood only sees differences within a component. The Gaussian
   // prior fixes its mean exactly, even when thousands of edges dominate it.
@@ -280,6 +320,7 @@ function fitBradleyTerry(
     size[a] += size[b];
   }
   for (const edge of edges) connect(edge.left, edge.right);
+  for (const edge of variantEdges) connect(edge.left, edge.right);
   for (const group of groups) {
     for (let j = 1; j < group.length; j++) connect(group[0], group[j]);
   }
@@ -312,6 +353,26 @@ function fitBradleyTerry(
     for (let i = 0; i < u.length; i++) {
       gradient[i] = lambda * (u[i] - prior[i]) + (gradient[i] - rightGradient[i]);
       diagonal[i] = lambda + diagonal[i] + rightDiagonal[i];
+    }
+    if (variantEdges.length) {
+      // NumPy reduces the springs separately, after the match contributions.
+      varLeftGrad.fill(0);
+      varRightGrad.fill(0);
+      varLeftDiag.fill(0);
+      varRightDiag.fill(0);
+      for (const { left, right, weight } of variantEdges) {
+        const vdiff = u[left] - u[right];
+        const vforce = weight * vdiff;
+        const vcurv = 2 * weight;
+        varLeftGrad[left] += vforce;
+        varRightGrad[right] += vforce;
+        varLeftDiag[left] += vcurv;
+        varRightDiag[right] += vcurv;
+      }
+      for (let i = 0; i < u.length; i++) {
+        gradient[i] += varLeftGrad[i] - varRightGrad[i];
+        diagonal[i] += varLeftDiag[i] + varRightDiag[i];
+      }
     }
   }
 
@@ -382,8 +443,9 @@ function validateGroupPrior(std: unknown) {
   if (std !== null && std !== 0) validatePrior(std);
 }
 
-function validateBtBounds(prior: number, group: number | null, count: number, maxElo: number) {
-  const precision = (ELO_LOGIT_SCALE / prior) ** 2 + (group ? (ELO_LOGIT_SCALE / group) ** 2 : 0);
+function validateBtBounds(prior: number, group: number | null, count: number, maxElo: number, hasVariants = false) {
+  const precision = (ELO_LOGIT_SCALE / prior) ** 2 + (group ? (ELO_LOGIT_SCALE / group) ** 2 : 0) +
+    (group && hasVariants ? 2 * (ELO_LOGIT_SCALE / VARIANT_PRIOR_STD_MIN) ** 2 : 0);
   // Recentering can triple the initial magnitude. Each iteration has two
   // steps capped at 2, each followed by recentering. Bound differences and
   // whole-group derivative sums before a vote can enter the journal.
@@ -399,12 +461,13 @@ export function recomputeArenaRatings(
   mode: ArenaRatingMode = "bt-map",
   priorStd = BT_PRIOR_STD,
   groupPriorStd: number | null = BT_GROUP_PRIOR_STD,
+  variantPairs: readonly VariantPair[] = [],
 ) {
   validatePrior(priorStd);
   validateGroupPrior(groupPriorStd);
   if (mode === "bt-map") {
     const maxElo = items.reduce((max, row) => Math.max(max, Math.abs(row.init_elo), Math.abs(row.elo)), 0);
-    validateBtBounds(priorStd, groupPriorStd, items.length, maxElo);
+    validateBtBounds(priorStd, groupPriorStd, items.length, maxElo, variantPairs.length > 0);
   }
   const byMd5 = new Map<string, number>();
   for (let i = 0; i < items.length; i++) {
@@ -440,7 +503,7 @@ export function recomputeArenaRatings(
     activeMatches++;
     countOutcome(left, right, value);
   }
-  const indices: number[] = [];
+  let indices: number[] = [];
   for (let i = 0; i < items.length; i++) {
     if (items[i].matches) indices.push(i);
   }
@@ -449,9 +512,41 @@ export function recomputeArenaRatings(
   for (const group of groups) {
     for (const i of group) if (!items[i].matches) indices.push(i);
   }
+  const activeVariants: IndexedVariant[] = [];
+  if (mode === "bt-map" && edges.length && groupPriorStd && variantPairs.length) {
+    const matchedSet = new Set(indices.slice(0, activeItems));
+    const canonical = new Map<string, IndexedVariant>();
+    for (const [a, b, sim] of variantPairs) {
+      if (a === b || !Number.isFinite(sim) || sim < VARIANT_MIN_SIMILARITY) continue;
+      const ia = byMd5.get(a), ib = byMd5.get(b);
+      if (ia === undefined || ib === undefined) continue;
+      const left = Math.min(ia, ib), right = Math.max(ia, ib);
+      const key = `${left}:${right}`, previous = canonical.get(key);
+      if (!previous || sim > previous.sim) canonical.set(key, { left, right, sim: Math.min(1, sim) });
+    }
+
+    // Only played items seed expansion. Retain all edges inside the resulting subgraph.
+    const activeNodeSet = new Set(indices);
+    for (const { left, right } of canonical.values()) {
+      if (matchedSet.has(left)) activeNodeSet.add(right);
+      if (matchedSet.has(right)) activeNodeSet.add(left);
+    }
+    const phashGroupOf = new Int32Array(items.length).fill(-1);
+    groups.forEach((group, g) => {
+      for (const i of group) phashGroupOf[i] = g;
+    });
+    for (const pair of canonical.values()) {
+      const { left, right } = pair;
+      if (!activeNodeSet.has(left) || !activeNodeSet.has(right)) continue;
+      if (phashGroupOf[left] >= 0 && phashGroupOf[left] === phashGroupOf[right]) continue;
+      activeVariants.push(pair);
+    }
+    indices = [...activeNodeSet];
+  }
   const springLinkedItems = indices.length - activeItems;
   // Match Python's reduction order across item and journal permutations.
-  if (groups.length) indices.sort((a, b) => items[a].md5.localeCompare(items[b].md5));
+  const hasSprings = groups.length > 0 || activeVariants.length > 0;
+  if (hasSprings) indices.sort((a, b) => compareMd5(items[a].md5, items[b].md5));
   const local = new Int32Array(items.length).fill(-1);
   indices.forEach((i, j) => local[i] = j);
   if (edges.length) {
@@ -459,7 +554,7 @@ export function recomputeArenaRatings(
       edge.left = local[edge.left];
       edge.right = local[edge.right];
     }
-    if (groups.length) {
+    if (hasSprings) {
       // Python sorts outcomes lexically (draw, left, right).
       const order = [2, 0, 1];
       edges.sort((a, b) => a.left - b.left || a.right - b.right || order[2 * a.value] - order[2 * b.value]);
@@ -467,7 +562,8 @@ export function recomputeArenaRatings(
     const localGroups = groups.map((group) => group.map((i) => local[i]).sort((a, b) => a - b));
     localGroups.sort((a, b) => a[0] - b[0]);
     const groupPrecision = groupPriorStd ? (ELO_LOGIT_SCALE / groupPriorStd) ** 2 : 0;
-    fitBradleyTerry(indices.map((i) => items[i]), edges, priorStd, localGroups, groupPrecision);
+    const variantEdges = localVariantEdges(activeVariants, local, indices.length);
+    fitBradleyTerry(indices.map((i) => items[i]), edges, priorStd, localGroups, groupPrecision, variantEdges);
   }
   for (let i = 0; i < items.length; i++) {
     if (local[i] < 0) items[i].elo = items[i].init_elo;
@@ -571,6 +667,30 @@ function revision(path: string) {
     mtime: s?.mtimeNs ?? 0n,
     empty: !s?.size,
   };
+}
+
+export function readArenaVariants(path: string): VariantPair[] {
+  try {
+    const data = JSON.parse(Deno.readTextFileSync(path));
+    if (
+      !data || typeof data !== "object" || Array.isArray(data) ||
+      data.version !== 1 || !Array.isArray(data.pairs)
+    ) throw new Error();
+    const pairs = new Map<string, VariantPair>();
+    for (const entry of data.pairs) {
+      if (!Array.isArray(entry) || entry.length !== 3) throw new Error();
+      const a = checksum(entry[0]), b = checksum(entry[1]), sim = entry[2];
+      if (typeof sim !== "number" || !Number.isFinite(sim) || sim > 1 + 1e-5) throw new Error();
+      if (a === b || sim < VARIANT_MIN_SIMILARITY) continue;
+      const [left, right] = a < b ? [a, b] : [b, a];
+      const key = left + right, previous = pairs.get(key);
+      if (!previous || sim > previous[2]) pairs.set(key, [left, right, Math.min(1, sim)]);
+    }
+    return [...pairs.values()].sort((a, b) => compareMd5(a[0], b[0]) || compareMd5(a[1], b[1]));
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return [];
+    throw new HttpError(500, "Не удалось прочитать arena-variants.json.");
+  }
 }
 
 function readValidationMd5s(path: string, items: ArenaItem[]) {
@@ -912,6 +1032,8 @@ export class ArenaStore {
   private readonly metaPath: string;
   private readonly validationPath: string;
   private validationCache?: { key: string; md5s: Set<string> };
+  private readonly variantsPath: string;
+  private variantsCache?: { key: string; pairs: readonly VariantPair[] };
   private cachedRevision?: ReturnType<ArenaStore["revisions"]>;
   private itemsCache: ArenaItem[] = [];
   private matchesCache: ArenaMatch[] = [];
@@ -942,13 +1064,14 @@ export class ArenaStore {
     this.lockPath = join(directory, "arena.lock");
     this.metaPath = join(directory, "arena-meta.json");
     this.validationPath = join(directory, "arena-validation.json");
+    this.variantsPath = join(directory, ARENA_VARIANTS_FILENAME);
     using _lock = this.lock();
   }
 
   private revisions() {
     const items = revision(this.items.path), matches = revision(this.matches.path);
-    const meta = revision(this.metaPath);
-    return { items, matches, meta, key: [items.key, matches.key, meta.key].join("|") };
+    const meta = revision(this.metaPath), variants = revision(this.variantsPath);
+    return { items, matches, meta, variants, key: [items.key, matches.key, meta.key, variants.key].join("|") };
   }
 
   // Reads may have to repair a stale checkpoint. Hold one exclusive lock from
@@ -1033,17 +1156,41 @@ export class ArenaStore {
     }
   }
 
+  private readVariantsLocked(): readonly VariantPair[] {
+    const key = revision(this.variantsPath).key;
+    if (this.variantsCache?.key !== key) {
+      this.variantsCache = { key, pairs: readArenaVariants(this.variantsPath) };
+    }
+    return this.variantsCache.pairs;
+  }
+
+  readVariants(): readonly VariantPair[] {
+    using _lock = this.lock();
+    return this.readVariantsLocked();
+  }
+
   private computeSpringLinkedItems() {
     if (this.ratingMode !== "bt-map" || !this.groupPriorStd || !this.comparedItems) return 0;
     const matched: number[] = [];
     for (let i = 0; i < this.itemsCache.length; i++) {
       if (this.itemsCache[i].matches) matched.push(i);
     }
-    let linked = 0;
+    const linked = new Set<number>();
     for (const group of activePhashGroups(this.itemsCache, matched)) {
-      for (const i of group) if (!this.itemsCache[i].matches) linked++;
+      for (const i of group) if (!this.itemsCache[i].matches) linked.add(i);
     }
-    return linked;
+    const variants = this.readVariantsLocked();
+    if (variants.length) {
+      const indices = new Map<string, number>();
+      this.itemsCache.forEach((item, i) => indices.set(item.md5, i));
+      for (const [a, b] of variants) {
+        const left = indices.get(a), right = indices.get(b);
+        if (left === undefined || right === undefined) continue;
+        if (this.itemsCache[left].matches && !this.itemsCache[right].matches) linked.add(right);
+        if (this.itemsCache[right].matches && !this.itemsCache[left].matches) linked.add(left);
+      }
+    }
+    return linked.size;
   }
 
   private countMatch(match: ArenaMatch) {
@@ -1109,7 +1256,10 @@ export class ArenaStore {
     if (mode === "bt-map") {
       for (const item of this.itemsCache) item.elo = item.init_elo;
     }
-    const result = recomputeArenaRatings(this.itemsCache, this.matchesCache, mode, priorStd, groupPriorStd);
+    const variantPairs = mode === "bt-map" && groupPriorStd ? this.readVariantsLocked() : [];
+    const result = recomputeArenaRatings(
+      this.itemsCache, this.matchesCache, mode, priorStd, groupPriorStd, variantPairs,
+    );
     this.items.write(this.itemsCache);
     this.eloScale = result.scale;
     this.springLinkedItems = result.springLinkedItems;
@@ -1195,7 +1345,10 @@ export class ArenaStore {
   private validateJournalPriors(mode = this.ratingMode, prior = this.priorStd, group = this.groupPriorStd) {
     validatePrior(prior);
     validateGroupPrior(group);
-    if (mode === "bt-map") validateBtBounds(prior, group, this.itemsCache.length, this.maxPriorElo);
+    if (mode === "bt-map") {
+      const hasVariants = !!group && this.readVariantsLocked().length > 0;
+      validateBtBounds(prior, group, this.itemsCache.length, this.maxPriorElo, hasVariants);
+    }
   }
 
   recordVote({ leftMd5, rightMd5, outcome, mode, ratingMode, priorStd, groupPriorStd, matchId, sfw = false }: Vote) {
@@ -1263,8 +1416,14 @@ export class ArenaStore {
     this.groupPriorStd = groupPriorStd;
     this.dirtyItems = true;
     this.pendingBtMatches++;
-    if (this.pendingBtMatches >= this.autoFlushInterval) this.rebuild();
-    else this.saveMeta();
+    if (this.pendingBtMatches >= this.autoFlushInterval) {
+      this.rebuild();
+    } else {
+      if (this.ratingMode === "bt-map" && this.groupPriorStd && (left.matches === 1 || right.matches === 1)) {
+        this.springLinkedItems = this.computeSpringLinkedItems();
+      }
+      this.saveMeta();
+    }
     return this.voteResult(recorded, sfw);
   }
 

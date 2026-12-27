@@ -5,6 +5,7 @@ import {
   adaptiveKFactor,
   ARENA_ITEMS_COLUMNS,
   ARENA_MATCHES_COLUMNS,
+  ARENA_VARIANTS_FILENAME,
   type ArenaItem,
   type ArenaMatch,
   type ArenaOutcome,
@@ -21,6 +22,7 @@ import {
   outcomeValue,
   PHASH_GROUP_MAX_BITS,
   recomputeArenaRatings,
+  type VariantPair,
 } from "./arena-storage.ts";
 import { type ArenaDeps, type ChallengerScores, phashDistance, registerArena, selectPairs } from "./arena.ts";
 import { HttpError, Router } from "./http.ts";
@@ -274,6 +276,31 @@ Deno.test("BT-MAP separates played pHash siblings with opposite results", () => 
   assertRatings(items, [1513.6371749853697, 1486.3628250146303, 1500]);
   assert.equal(items[0].wins, 1);
   assert.equal(items[1].losses, 1);
+});
+
+Deno.test("BT-MAP transfers evidence to one-hop embedding variants only, unless group priors are disabled", () => {
+  const items = [item(1), item(2), item(3), item(4)];
+  const [a, b, c] = items.map((row) => row.md5);
+  const variants: VariantPair[] = [[a, b, 0.95], [b, c, 0.99]];
+  const matches = [match(1, 4)];
+  const result = recomputeArenaRatings(items, matches, "bt-map", BT_PRIOR_STD, BT_GROUP_PRIOR_STD, variants);
+  assert.equal(result.activeItems, 2);
+  assert(items[1].elo > ELO_CENTER && items[1].elo < items[0].elo);
+  assert.equal(items[1].matches, 0);
+  assert.equal(items[2].elo, items[2].init_elo);
+  recomputeArenaRatings(items, matches, "bt-map", BT_PRIOR_STD, null, variants);
+  assert.equal(items[1].elo, items[1].init_elo);
+});
+
+Deno.test("BT-MAP reduces the Elo gap between played embedding variants with opposite results", () => {
+  const matches = [match(1, 3), match(2, 3, "right")];
+  const gap = (variants: VariantPair[]) => {
+    const items = [item(1), item(2), item(3)];
+    recomputeArenaRatings(items, matches, "bt-map", BT_PRIOR_STD, BT_GROUP_PRIOR_STD, variants);
+    return items[0].elo - items[1].elo;
+  };
+  const linked = gap([[item(1).md5, item(2).md5, 0.96]]);
+  assert(linked > 0 && linked < gap([]));
 });
 
 Deno.test("BT-MAP leaves entirely unplayed groups and invalid hashes at their exact priors", () => {
@@ -549,10 +576,107 @@ Deno.test("Arena pair selection handles small pools, filters and unordered exclu
   assert.deepEqual(selectPairs(rows, [], filters).map((row) => row.pair_id), [pair.pair_id]);
 });
 
+Deno.test("Arena excludes embedding pairs at or above 0.96 from normal matches and rematches", () => {
+  const pool = [item(1), item(2)];
+  const [a, b] = pool.map((row) => row.md5);
+  for (const mode of MATCH_MODES) {
+    if (mode === "variants") continue;
+    const options = { mode, rng: () => 0.5, challengerScores: comparison([0, 1], [1, 0]) };
+    for (const sim of [0.96, 0.99]) {
+      const variantPairs: VariantPair[] = [[b, a, sim]];
+      assert.deepEqual(selectPairs(pool, [], { ...options, variantPairs }), [], mode);
+      assert.deepEqual(selectPairs(pool, [match(1, 2)], { ...options, variantPairs }), [], mode);
+    }
+    for (const sim of [0.93, 0.9599]) {
+      const pairs = selectPairs(pool, [], { ...options, variantPairs: [[a, b, sim]] });
+      assert.equal(pairs.length, 1, mode);
+      assert(!("similarity" in pairs[0]) && !("phash_bits" in pairs[0]));
+    }
+  }
+});
+
+Deno.test("Arena variants merge duplicate sources even inside a four-bit pHash ball", () => {
+  const pool = ["0000000000000000", "000000000000000f", "00000000000000f0"]
+    .map((phash, i) => ({ ...item(i + 1), phash }));
+  const [a, b, c] = pool.map((row) => row.md5);
+  const pairs = selectPairs(pool, [], { mode: "variants", variantPairs: [[b, a, 0.93], [a, b, 0.95]] });
+  assert.equal(pairs.length, 3);
+  assert(pairs.every((pair) => pair.mode === "variants"));
+  const byId = new Map(pairs.map((pair) => [pair.pair_id, pair]));
+  assert.equal(byId.get(`${a}:${b}`)?.similarity, 0.95);
+  assert.equal(byId.get(`${a}:${b}`)?.phash_bits, 4);
+  assert.equal(byId.get(`${a}:${c}`)?.phash_bits, 4);
+  assert.equal(byId.get(`${b}:${c}`)?.phash_bits, 8);
+  assert.equal(byId.get(`${b}:${c}`)?.similarity, undefined);
+  // The endpoints of a transitive component are not necessarily duplicates.
+  const direct = selectPairs([clone(1), clone(2), clone(3)], [], { mode: "variants" });
+  assert.deepEqual(direct.map((pair) => pair.pair_id).sort(), [`${a}:${b}`, `${b}:${c}`]);
+});
+
+Deno.test("Arena variants only serve in-pool embedding edges at or above 0.93", () => {
+  const pool = [item(1), item(2), item(3)];
+  const [a, b, c] = pool.map((row) => row.md5);
+  const variantPairs: VariantPair[] = [[a, a, 1], [b, item(4).md5, 0.99], [a, c, 0.9299]];
+  assert.deepEqual(selectPairs(pool, [match(1, 2)], { mode: "variants", variantPairs }), []);
+  variantPairs.push([b, a, 0.93]);
+  const pairs = selectPairs(pool, [], { mode: "variants", variantPairs });
+  assert.deepEqual(pairs.map((pair) => pair.pair_id), [`${a}:${b}`]);
+  assert.equal(pairs[0].similarity, 0.93);
+  assert.equal(pairs[0].phash_bits, undefined);
+});
+
+Deno.test("Arena variants keep embedding edges beyond the scan limit of a large duplicate group", () => {
+  const pool = Array.from({ length: 257 }, (_, i) => ({ ...item(i + 1), phash: chain[0] }));
+  const first = pool[0], last = pool.at(-1)!;
+  first.elo = 1800;
+  last.elo = 1200;
+  const [pair] = selectPairs(pool, [], {
+    mode: "variants", count: 1, variantPairs: [[last.md5, first.md5, 0.97]],
+  });
+  assert.equal(pair.pair_id, `${first.md5}:${last.md5}`);
+  assert.equal(pair.similarity, 0.97);
+  assert.equal(pair.phash_bits, 0);
+});
+
+Deno.test("Arena variants prioritize unseen pairs, then Elo drift, even beyond the cooldown window", () => {
+  const pool = [item(1, 2100), item(2), item(3, 1700), item(4), item(5), item(6)];
+  const [a, b, c, d, e, f] = pool.map((row) => row.md5);
+  const variantPairs: VariantPair[] = [[a, b, 0.99], [e, f, 0.98], [c, d, 0.94]];
+  const history = [match(2, 1), ...Array.from({ length: 200 }, () => match(1, 5)), match(3, 4, "draw", true)];
+  const pairs = selectPairs(pool, history, { mode: "variants", variantPairs, rng: () => 0.5 });
+  assert.deepEqual(pairs.map((pair) => pair.pair_id), [`${c}:${d}`, `${e}:${f}`, `${a}:${b}`]);
+});
+
+Deno.test("Arena variants defer a third appearance until other eligible pairs run out", () => {
+  const pool = [item(1, 1900), item(2), item(3, 1550), item(4, 1600), item(5), item(6)];
+  const [a, b, c, d, e, f] = pool.map((row) => row.md5);
+  const variantPairs: VariantPair[] = [[a, b, 0.95], [a, c, 0.95], [a, d, 0.95], [e, f, 0.95]];
+  const ids = (count: number) =>
+    selectPairs(pool, [], { mode: "variants", variantPairs, count }).map((row) => row.pair_id);
+  assert.deepEqual(ids(3), [`${a}:${b}`, `${a}:${c}`, `${e}:${f}`]);
+  assert.deepEqual(ids(6), [`${a}:${b}`, `${a}:${c}`, `${e}:${f}`, `${a}:${d}`]);
+});
+
+Deno.test("Arena variants enforce query_one_side, SFW and explicit exclusions on fresh and recent pairs", () => {
+  const pool = [item(1), item(2), item(3), item(4), { ...item(5), rating: "explicit" as const }];
+  const [a, b, c, d, e] = pool.map((row) => row.md5);
+  const variantPairs: VariantPair[] = [
+    [a, b, 0.95], [c, d, 0.95], [a, c, 0.95], [b, d, 0.95], [a, e, 0.99],
+  ];
+  const options = { mode: "variants", rating: "general", anchorMd5s: new Set([a, b]), variantPairs } as const;
+  for (const history of [[], [match(1, 2), match(3, 4), match(5, 1), match(4, 2), match(3, 1)]]) {
+    const pairs = selectPairs(pool, history, { ...options, exclude: [[d, b]] });
+    assert.deepEqual(pairs.map((pair) => pair.pair_id), [`${a}:${c}`]);
+    assert.deepEqual(selectPairs(pool, history, { ...options, anchorMd5s: new Set([e]) }), []);
+    assert.equal(selectPairs(pool.slice(0, 2), history, options).length, 1);
+  }
+});
+
 Deno.test("Arena flips each mode at the 50% boundary without changing the selected pair", () => {
   const pool = [{ ...item(1), source: "inbox" as const }, item(2), item(3)];
+  const variantPairs: VariantPair[] = [[pool[0].md5, pool[1].md5, 0.95]];
   for (const mode of MATCH_MODES) {
-    const options = { mode, count: 1, challengerScores: comparison([0, 2], [1, 1], [2, 0]) };
+    const options = { mode, count: 1, variantPairs, challengerScores: comparison([0, 2], [1, 1], [2, 0]) };
     let draws = 0;
     const [first] = selectPairs(pool, [], { ...options, rng: () => {
       draws++;
@@ -571,11 +695,12 @@ Deno.test("Arena relaxes cooldown oldest first after exhausting fresh pairs and 
   const pool = [item(1), item(2), item(3), item(4)];
   const [a, b, c, d] = pool.map((row) => row.md5);
   const recent = [match(2, 1), match(1, 3), match(1, 2), match(3, 2), match(3, 1, "draw", true)];
+  const variantPairs: VariantPair[] = [[a, b, 0.95], [a, c, 0.95], [b, c, 0.95], [a, d, 0.95]];
   for (const mode of MATCH_MODES) {
-    const options = { mode, challengerScores: comparison([1, 3], [2, 2], [3, 1]) };
+    const options = { mode, variantPairs, challengerScores: comparison([1, 3], [2, 2], [3, 1]) };
     const pairs = selectPairs(pool, recent, { ...options, exclude_md5: d, exclude: [[b, c]] });
     assert.deepEqual(pairs.map((pair) => pair.pair_id), mode === "challenger" ? [] : [`${a}:${c}`, `${a}:${b}`]);
-    assert.deepEqual(selectPairs([clone(1), clone(2)], recent, options), []);
+    assert.equal(selectPairs([clone(1), clone(2)], recent, options).length, Number(mode === "variants"));
     assert.deepEqual(
       selectPairs(pool.slice(0, 3), recent.slice(0, 2), { ...options, count: 1 })
         .map((pair) => pair.pair_id),
@@ -958,6 +1083,29 @@ function api(temp: ReturnType<typeof temporaryStore>, overrides: Partial<ArenaDe
   };
 }
 
+Deno.test("Arena HTTP loads arena-variants.json for both modes and isolates SFW pairs", async () => {
+  using temp = temporaryStore();
+  const pool = [item(1), item(2), { ...item(3), rating: "explicit" as const }];
+  temp.store.upsertItems(pool);
+  const [a, b, c] = pool.map((row) => row.md5);
+  Deno.writeTextFileSync(join(temp.dir, ARENA_VARIANTS_FILENAME), JSON.stringify({
+    version: 1, pairs: [[a, b, 0.96], [b, c, 0.99]],
+  }));
+  let sfw = false;
+  await using client = api(temp, { isSfw: () => sfw });
+  const path = "pairs?mode=variants";
+  assert.equal((await client.request(path)).pairs.length, 2);
+  sfw = true;
+  const { pairs } = await client.request(path + "&rating=explicit");
+  assert.equal(pairs.length, 1);
+  assert.equal(pairs[0].mode, "variants");
+  assert.equal(pairs[0].pair_id, `${a}:${b}`);
+  assert.equal(pairs[0].similarity, 0.96);
+  assert.equal(pairs[0].left.rating, "general");
+  assert.equal(pairs[0].right.rating, "general");
+  assert.deepEqual((await client.request("pairs?mode=random")).pairs, []);
+});
+
 Deno.test("Arena serves both orientations and keeps a retried vote tied to its displayed sides", async () => {
   using temp = temporaryStore();
   temp.store.upsertItems([item(1), item(2)]);
@@ -1118,6 +1266,10 @@ Deno.test("Arena excludes validation MD5s and pHash groups unless opted in and k
     }),
   );
   const onlyPair = `${item(5).md5}:${item(6).md5}`;
+  Deno.writeTextFileSync(join(temp.dir, ARENA_VARIANTS_FILENAME), JSON.stringify({
+    version: 1,
+    pairs: [[item(5).md5, item(6).md5, 0.95], [item(4).md5, item(6).md5, 0.95]],
+  }));
   for (const mode of MATCH_MODES) {
     const { pairs } = await client.request(`pairs?mode=${mode}`);
     assert.equal(pairs.length, 1);
@@ -1884,11 +2036,13 @@ Deno.test("pHash cutoff and failed-preview exclusions apply in every pairing mod
       const phash = ((1n << BigInt(distance)) - 1n).toString(16).padStart(16, "0");
       const b = { ...item(2), phash };
       assert.equal(phashDistance(a.phash, phash), distance);
-      assert.equal(selectPairs([a, b], [], options).length, Number(distance === 10));
+      const close = distance <= PHASH_GROUP_MAX_BITS;
+      assert.equal(selectPairs([a, b], [], options).length, Number(mode === "variants" ? close : !close));
     }
     const b = { ...item(2), phash: "0000000000000001" }, c = item(3);
-    assert.equal(selectPairs([a, b, c], [], options).length, 2);
-    assert.deepEqual(selectPairs([a, b, c], [], { ...options, exclude_md5: new Set([c.md5]) }), []);
+    assert.equal(selectPairs([a, b, c], [], options).length, mode === "variants" ? 1 : 2);
+    const failed = mode === "variants" ? a : c;
+    assert.deepEqual(selectPairs([a, b, c], [], { ...options, exclude_md5: new Set([failed.md5]) }), []);
   }
 });
 

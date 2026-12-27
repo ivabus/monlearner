@@ -14,6 +14,8 @@ from torch import nn
 from torch.nn import functional as F
 
 import arena_data
+import arena_variants
+import monembeddb
 from import_evaluation import _signed_score_metrics, ranking_metrics
 from import_model import (
     KIND,
@@ -1281,6 +1283,26 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
         coordinates = torch.cat((coordinates, validation_xy))
     release_backbones(encoder)
     all_rows = [*rows, *validation_rows]
+    if (
+        getattr(args, "recompute_arena", "none") != "none"
+        and inputs.shape[1] - 2 == monembeddb.FUSION_DIM
+        and len(all_rows) >= 2
+        and len(all_rows) == len(by_md5)
+        and paths.items.is_file()
+    ):
+        try:
+            variant_pairs = arena_variants.compute_variant_pairs(
+                [row.md5 for row in all_rows],
+                inputs[:, :-2],
+                device=encoder.device,
+            )
+            arena_variants.write_arena_variants(
+                paths.items.parent / arena_variants.ARENA_VARIANTS_FILENAME,
+                variant_pairs,
+                embedding_count=len(all_rows),
+            )
+        except OSError:
+            pass
     available = [by_md5[row.md5] for row in all_rows]
     # Full-arena ratings are evaluation and report data only.
     targets = torch.tensor([item.score for item in available], dtype=torch.float32)

@@ -41,7 +41,9 @@ def deno_ratings(graphs, mode, **options):
     # Batch graphs over stdin to avoid both per-graph startup and argv size limits.
     return deno_eval("""
         console.log(JSON.stringify(input.graphs.map(({ items, matches }) => {
-            const result = recomputeArenaRatings(items, matches, input.mode, undefined, input.group_prior_std);
+            const result = recomputeArenaRatings(
+                items, matches, input.mode, input.prior_std, input.group_prior_std, input.variant_pairs,
+            );
             return { items, ...result };
         })));
     """, {"mode": mode, "graphs": [snapshot(*graph) for graph in graphs], **options})
@@ -155,6 +157,35 @@ class CrossParityTest(unittest.TestCase):
                             self.assertEqual(row.elo, row.init_elo)
                         elif row.phash and not row.matches:
                             self.assertNotEqual(row.elo, row.init_elo)
+
+    def test_bt_map_mixed_phash_and_variant_springs_match_deno(self):
+        rng = random.Random(20261227)
+        hashes = ["0" * 16, "0" * 15 + "1", "f" * 16, "f" * 15 + "e"] + [""] * 6
+        items = [replace(item(i, rng.uniform(1200, 1800), rng.uniform(-200, 200)), phash=h)
+                 for i, h in enumerate(hashes, 1)]
+        a, clone_a, b, clone_b, c, d, x, y, z, idle = items
+        matches = [
+            match(1, a, c, "left"), match(2, c, a, "draw"), match(3, d, b, "right"),
+            match(4, b, d, "draw"), match(5, a, c, "right"), match(6, x, idle, "left", undone=True),
+        ]
+        # A clique joins the two match components. Only played items can expand it.
+        pairs = [
+            (a.md5, b.md5, .95), (a.md5, x.md5, .96), (a.md5, y.md5, .93),
+            (b.md5, x.md5, .942), (b.md5, y.md5, .981), (x.md5, y.md5, .938),
+            (x.md5, a.md5, .94), (a.md5, clone_a.md5, .99), (clone_b.md5, x.md5, .953),
+            (z.md5, c.md5, .954), (z.md5, idle.md5, .97),
+        ]
+        rng.shuffle(items)
+        rng.shuffle(matches)
+        rng.shuffle(pairs)
+        options = dict(prior_std=175., group_prior_std=65., variant_pairs=pairs)
+        result, = deno_ratings([(items, matches)], "bt-map", **options)
+        rows = self.assert_ratings(items, matches, result, "bt-map", 1e-4, score_delta=1e-5, **options)
+        by_md5 = {row.md5: row for row in rows}
+        for sibling in (clone_a, clone_b, x, y, z):
+            self.assertEqual(by_md5[sibling.md5].matches, 0)
+            self.assertNotEqual(by_md5[sibling.md5].elo, sibling.init_elo)
+        self.assertEqual(by_md5[idle.md5].elo, idle.init_elo)
 
     def test_normalization_compresses_both_tails_smoothly(self):
         items = [item(1, 500), item(2, 2500), item(3, 3200)] + [item(i) for i in range(4, 24)]

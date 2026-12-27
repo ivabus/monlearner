@@ -24,6 +24,9 @@ import {
   SORT_FIELDS,
   SOURCES,
   validatePrior,
+  VARIANT_HARD_SIMILARITY,
+  VARIANT_MIN_SIMILARITY,
+  type VariantPair,
 } from "./arena-storage.ts";
 import {
   boundedText,
@@ -92,6 +95,7 @@ interface PairOptions extends ArenaFilters {
   priorStd?: number;
   validationMd5s?: ReadonlySet<string>;
   anchorMd5s?: ReadonlySet<string>;
+  variantPairs?: readonly VariantPair[];
   modelScores?: ReadonlyMap<string, number>;
   getArenaSignals?: () => Promise<{
     uncertaintyByMd5?: ReadonlyMap<string, number>;
@@ -400,6 +404,7 @@ function challengerSummary(store: ArenaStore, scores: ChallengerScores, sfw: boo
   };
   if (!available) return summary;
   const { items, matches, validationMd5s } = store.readSnapshot({ withValidation: true });
+  const variantPairs = store.readVariants();
   const pool = items.filter(item => (!sfw || item.rating === "general") && !validationMd5s?.has(item.md5));
   const rows = challengerRows(pool, scores);
   const byMd5 = new Map(rows.map(row => [pool[row.i].md5, row]));
@@ -422,6 +427,18 @@ function challengerSummary(store: ArenaStore, scores: ChallengerScores, sfw: boo
       }
     }
   }
+  if (summary.reversals > 0 && variantPairs.length) {
+    for (const [md5A, md5B, sim] of variantPairs) {
+      if (sim < VARIANT_HARD_SIMILARITY) continue;
+      const a = byMd5.get(md5A), b = byMd5.get(md5B);
+      if (!a || !b) continue;
+      if (Math.sign(a.active - b.active) === Math.sign(a.candidate - b.candidate)) continue;
+      const dist = phashDistance(pool[a.i].phash, pool[b.i].phash);
+      if (dist !== null && dist <= PHASH_GROUP_MAX_BITS) continue;
+      summary.reversals--;
+    }
+    if (summary.reversals < 0) summary.reversals = 0;
+  }
   for (const match of matches) {
     if (match.undone || match.mode !== "challenger") continue;
     const left = byMd5.get(match.left_md5), right = byMd5.get(match.right_md5);
@@ -439,6 +456,138 @@ function challengerSummary(store: ArenaStore, scores: ChallengerScores, sfw: boo
   return summary;
 }
 
+interface PairMetadata {
+  similarity?: number | null;
+  phash_bits?: number | null;
+}
+
+function anchorFilter(anchorSet: ReadonlySet<string> | undefined, nonAnchorExists: boolean) {
+  return function anchorOk(left: ArenaItem, right: ArenaItem) {
+    if (!anchorSet) return true;
+    const a = anchorSet.has(left.md5), b = anchorSet.has(right.md5);
+    return nonAnchorExists ? a !== b : a || b;
+  };
+}
+
+function variantBatch(
+  pool: ArenaItem[],
+  phashBits: (bigint | null)[],
+  matches: ArenaMatch[],
+  opts: PairOptions,
+  blocked: Map<string, Set<string>>,
+  recent: ArenaMatch[],
+  count: number,
+) {
+  const rng = opts.rng ?? Math.random;
+  const anchorSet = opts.anchorMd5s;
+  if (anchorSet && !pool.some((item) => anchorSet.has(item.md5))) return [];
+  const anchorOk = anchorFilter(anchorSet, !!anchorSet && pool.some((item) => !anchorSet.has(item.md5)));
+  const poolByMd5 = new Map(pool.map((item, i) => [item.md5, i]));
+  type Candidate = PairMetadata & { i: number; j: number; matched: boolean; priority: number };
+  const candidates = new Map<number, Candidate>();
+  // Use pool indices to avoid storing two MD5 strings per edge in dense groups.
+  const keyOf = (a: number, b: number) => Math.min(a, b) * pool.length + Math.max(a, b);
+  function candidate(a: number, b: number) {
+    const key = keyOf(a, b);
+    let row = candidates.get(key);
+    if (!row) {
+      row = { i: Math.min(a, b), j: Math.max(a, b), matched: false, priority: 0 };
+      candidates.set(key, row);
+    }
+    return row;
+  }
+  for (const [a, b, sim] of opts.variantPairs ?? []) {
+    if (!Number.isFinite(sim) || sim < VARIANT_MIN_SIMILARITY) continue;
+    const i = poolByMd5.get(a), j = poolByMd5.get(b);
+    if (i === undefined || j === undefined || i === j || !anchorOk(pool[i], pool[j])) continue;
+    const row = candidate(i, j);
+    row.similarity = Math.max(row.similarity ?? 0, sim);
+    // An embedding edge can lie outside the bounded scan of a large component.
+    const left = phashBits[i], right = phashBits[j];
+    if (left !== null && right !== null) {
+      const bits = bitCount(left ^ right);
+      if (bits <= PHASH_GROUP_MAX_BITS) row.phash_bits = bits;
+    }
+  }
+  for (const group of activePhashGroups(pool, pool.keys())) {
+    // Components are transitive. Verify direct distances and bound work for large series.
+    if (group.length <= 256) {
+      for (let u = 0; u < group.length; u++) {
+        const i = group[u];
+        for (let v = u + 1; v < group.length; v++) {
+          const j = group[v];
+          if (!anchorOk(pool[i], pool[j])) continue;
+          const bits = bitCount(phashBits[i]! ^ phashBits[j]!);
+          if (bits <= PHASH_GROUP_MAX_BITS) candidate(i, j).phash_bits = bits;
+        }
+      }
+    } else {
+      const anchors = anchorSet ? group.filter((i) => anchorSet.has(pool[i].md5)) : [];
+      if (anchors.length) {
+        for (const i of anchors) {
+          let found = 0;
+          for (const j of group) {
+            if (i === j || !anchorOk(pool[i], pool[j])) continue;
+            const bits = bitCount(phashBits[i]! ^ phashBits[j]!);
+            if (bits <= PHASH_GROUP_MAX_BITS) {
+              candidate(i, j).phash_bits = bits;
+              if (++found >= 64) break;
+            }
+          }
+        }
+      } else {
+        for (let u = 0; u < group.length; u++) {
+          const i = group[u], end = Math.min(group.length, u + 65);
+          for (let v = u + 1; v < end; v++) {
+            const j = group[v];
+            if (!anchorOk(pool[i], pool[j])) continue;
+            const bits = bitCount(phashBits[i]! ^ phashBits[j]!);
+            if (bits <= PHASH_GROUP_MAX_BITS) candidate(i, j).phash_bits = bits;
+          }
+        }
+      }
+    }
+  }
+  if (!candidates.size) return [];
+  const everMatched = new Set<string>();
+  for (const match of matches) {
+    if (!match.undone) everMatched.add(pairKey(match.left_md5, match.right_md5));
+  }
+  const ranked: Candidate[] = [];
+  for (const row of candidates.values()) {
+    const left = pool[row.i], right = pool[row.j];
+    if (!anchorOk(left, right) || blocked.get(left.md5)?.has(right.md5)) continue;
+    const drift = Math.abs(left.elo - right.elo);
+    const hasPlayed = left.matches > 0 || right.matches > 0;
+    row.matched = everMatched.size > 0 && everMatched.has(pairKey(left.md5, right.md5));
+    row.priority = drift + (row.similarity ?? 0.99) * 100 + (hasPlayed ? 40 : 0) + rng() * 15;
+    ranked.push(row);
+  }
+  ranked.sort((a, b) => Number(a.matched) - Number(b.matched) || b.priority - a.priority);
+  const uses = new Uint8Array(pool.length);
+  const selected: Candidate[] = [], deferred: Candidate[] = [];
+  for (const row of ranked) {
+    if (uses[row.i] >= 2 || uses[row.j] >= 2) {
+      if (deferred.length < count) deferred.push(row);
+      continue;
+    }
+    uses[row.i]++;
+    uses[row.j]++;
+    selected.push(row);
+    if (selected.length === count) return selected;
+  }
+  selected.push(...deferred.slice(0, count - selected.length));
+  // The cooldown list already omits explicit exclusions and repeated occurrences.
+  while (selected.length < count && recent.length) {
+    const match = recent.pop()!;
+    const a = poolByMd5.get(match.left_md5), b = poolByMd5.get(match.right_md5);
+    if (a === undefined || b === undefined || !anchorOk(pool[a], pool[b])) continue;
+    const row = candidates.get(keyOf(a, b));
+    if (row) selected.push(row);
+  }
+  return selected;
+}
+
 export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: PairOptions = {}) {
   const rng = opts.rng ?? Math.random;
   const omitted = new Set(opts.validationMd5s);
@@ -448,16 +597,16 @@ export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: Pai
   }
   const filtered = filterItems(items, opts);
   const pool = omitted.size ? filtered.filter((item) => !omitted.has(item.md5)) : filtered;
-  const pairs: { pair_id: string; mode: ArenaMatchMode; left: ArenaItem; right: ArenaItem }[] = [];
-  function present(left: ArenaItem, right: ArenaItem, mode: ArenaMatchMode) {
+  const pairs: (PairMetadata & { pair_id: string; mode: ArenaMatchMode; left: ArenaItem; right: ArenaItem })[] = [];
+  function present(left: ArenaItem, right: ArenaItem, mode: ArenaMatchMode, meta?: PairMetadata) {
     // One independent flip per presentation, including rematches. The key stays unordered.
     if (rng() < 0.5) [left, right] = [right, left];
-    pairs.push({ pair_id: pairKey(left.md5, right.md5), mode, left, right });
+    pairs.push({ pair_id: pairKey(left.md5, right.md5), mode, left, right, ...meta });
   }
   const blocked = new Map<string, Set<string>>();
-  function block(a: string, b: string) {
-    if (!blocked.has(a)) blocked.set(a, new Set());
-    blocked.get(a)!.add(b);
+  function block(a: string, b: string, lookup = blocked) {
+    if (!lookup.has(a)) lookup.set(a, new Set());
+    lookup.get(a)!.add(b);
   }
   function exclude(a: string, b: string) {
     block(a, b);
@@ -494,6 +643,15 @@ export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: Pai
     groups.set(phash, bits);
     return bits;
   });
+  const requestedMode = opts.mode ?? "mixed";
+  const count = Math.min(12, Math.max(1, Math.trunc(opts.count ?? 6)));
+  if (requestedMode === "variants") {
+    const batch = variantBatch(pool, phashBits, matches, opts, blocked, recent, count);
+    for (const { i, j, similarity, phash_bits } of batch) {
+      present(pool[i], pool[j], "variants", { similarity, phash_bits });
+    }
+    return pairs;
+  }
   const samples = groups.size <= groupLimit ? [...groups.values()] : phashBits;
   const isolated = new Set<bigint | null>();
   if (samples.every((bits) => bits !== null)) {
@@ -515,11 +673,22 @@ export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: Pai
   const opponents: number[] = [];
   let byElo: number[] | undefined;
   const weight = (i: number) => 1 / Math.sqrt(1 + pool[i].matches);
-  const requestedMode = opts.mode ?? "mixed";
+  let hardVariants: Map<string, Set<string>> | undefined;
+  if (opts.variantPairs?.length) {
+    const inPool = new Set(pool.map((item) => item.md5));
+    hardVariants = new Map();
+    for (const [a, b, sim] of opts.variantPairs) {
+      if (sim >= VARIANT_HARD_SIMILARITY && inPool.has(a) && inPool.has(b)) {
+        block(a, b, hardVariants);
+        block(b, a, hardVariants);
+      }
+    }
+  }
   const smart = requestedMode === "smart" || requestedMode === "mixed"
     ? smartBatch(items, matches, pool, indices, opts)
     : undefined;
   function distinct(a: number, b: number) {
+    if (hardVariants?.get(pool[a].md5)?.has(pool[b].md5)) return false;
     const left = phashBits[a], right = phashBits[b];
     return left === null || right === null || bitCount(left ^ right) > PHASH_GROUP_MAX_BITS;
   }
@@ -528,18 +697,13 @@ export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: Pai
   const anchorIndices = anchorSet ? indices.filter((i) => anchorSet.has(pool[i].md5)) : undefined;
   if (anchorIndices && !anchorIndices.length) return pairs;
   const nonAnchorIndices = anchorSet ? indices.filter((i) => !anchorSet.has(pool[i].md5)) : undefined;
-  function anchorOk(left: ArenaItem, right: ArenaItem) {
-    if (!anchorSet) return true;
-    const a = anchorSet.has(left.md5), b = anchorSet.has(right.md5);
-    return nonAnchorIndices!.length ? a !== b : a || b;
-  }
+  const anchorOk = anchorFilter(anchorSet, !!nonAnchorIndices?.length);
 
   function eligible(a: number, b: number) {
     const left = pool[a], right = pool[b];
     return left.md5 !== right.md5 && !blocked.get(left.md5)?.has(right.md5) && distinct(a, b) && anchorOk(left, right);
   }
 
-  const count = Math.min(12, Math.max(1, Math.trunc(opts.count ?? 6)));
   if (opts.mode === "challenger") {
     if (!opts.challengerScores?.available) return pairs;
     const rows = challengerRows(pool, opts.challengerScores);
@@ -1260,14 +1424,19 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
     const needsSignals = mode === "smart" || mode === "mixed";
     const signals = needsSignals ? await deps.getArenaSignals?.() : undefined;
     const modelScores = mode === "top" ? await getModelScores() : undefined;
+    const sfwNow = sfw();
+    const effectiveFilter = sfwNow ? { ...filter, rating: "general" as const } : filter;
+    const safeExtraItems = sfwNow ? extraItems.filter((item) => item.rating === "general") : extraItems;
     const { items, matches, validationMd5s, centerElo, priorStd } = store.readSnapshot({
       withValidation: mode === "challenger" || includeValidation === "0",
     });
-    const pool = extraItems.length ? [...items, ...extraItems] : items;
+    const variantPairs = store.readVariants();
+    const pool = safeExtraItems.length ? [...items, ...safeExtraItems] : items;
     const pairs = selectPairs(pool, matches, {
-      ...filter,
+      ...effectiveFilter,
       allowedMd5s: queryOneSide && allowedMd5s ? undefined : allowedMd5s,
       anchorMd5s: queryOneSide && allowedMd5s ? allowedMd5s : undefined,
+      variantPairs,
       modelScores,
       rng: deps.rng,
       validationMd5s,

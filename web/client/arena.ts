@@ -27,7 +27,9 @@ interface Item extends ImageKey {
 
 interface Pair {
   pair_id: string;
-  mode: "mixed" | "balanced" | "random" | "explore" | "inbox" | "smart" | "bridge" | "top" | "challenger";
+  mode: "mixed" | "balanced" | "random" | "explore" | "inbox" | "smart" | "bridge" | "top" | "variants" | "challenger";
+  similarity?: number | null;
+  phash_bits?: number | null;
   left: Item;
   right: Item;
 }
@@ -525,6 +527,15 @@ function renderScores() {
 
 function renderPairBadge() {
   find("[data-smart-pair]").hidden = stage.hidden || current?.mode !== "smart";
+  const badge = find("[data-variant-pair]");
+  badge.hidden = stage.hidden || current?.mode !== "variants";
+  if (badge.hidden || !current) return;
+  const { similarity, phash_bits } = current;
+  if (typeof similarity === "number" && Number.isFinite(similarity)) {
+    badge.textContent = `Варианты · ${Math.round(similarity * 100)}%`;
+  } else if (typeof phash_bits === "number" && Number.isFinite(phash_bits)) {
+    badge.textContent = `Варианты · pHash ${phash_bits}b`;
+  } else badge.textContent = "Варианты";
 }
 
 function display(pair?: Prepared) {

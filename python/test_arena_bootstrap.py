@@ -37,6 +37,7 @@ from arena_data import (
     ARENA_MATCHES_FILENAME,
     ARENA_META_FILENAME,
     ARENA_VALIDATION_FILENAME,
+    ARENA_VARIANTS_FILENAME,
     BT_GROUP_PRIOR_STD,
     BT_PRIOR_STD,
     ELO_BOOTSTRAP_SCALE,
@@ -58,6 +59,7 @@ from arena_data import (
     read_arena_meta,
     read_arena_snapshot,
     read_arena_validation,
+    read_arena_variants,
     recompute_arena_ratings,
     write_arena_checkpoint,
     write_arena_items,
@@ -65,6 +67,7 @@ from arena_data import (
     write_arena_meta,
 )
 from import_model import RATINGS, ImportImage, build_image_rating, import_features, validation_metrics
+from import_training import recompute_arena_files
 from similar import close_phash_pairs, embedding_pair_page
 
 
@@ -86,6 +89,66 @@ def strong_spring_case():
 
 
 class ArenaStorageTest(unittest.TestCase):
+    def test_variant_sidecar_canonicalizes_pairs_and_rejects_invalid_entries(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / ARENA_VARIANTS_FILENAME
+        self.assertEqual(read_arena_variants(path), [])
+        a, b, c = (item(i).md5 for i in (10, 11, 12))
+        pairs = [
+            [c, b, 1.000001], [b.upper(), a, .95321], [a, b, .93],
+            [a, a, .95], [a, c, .9299],
+        ]
+        path.write_text(json.dumps({"version": 1, "pairs": pairs}))
+        self.assertEqual(read_arena_variants(path), [(a, b, .95321), (b, c, 1.)])
+        for raw in ("{", "[]", '{"version":2,"pairs":[]}', '{"version":1,"pairs":{}}'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                path.write_text(raw)
+                read_arena_variants(path)
+        for pair in ([a, b], [None, b, .95], [a, "z" * 32, .95],
+                     [a, b, True], [a, b, "0.95"], [a, b, math.nan], [a, b, 1.00002]):
+            with self.subTest(pair=pair), self.assertRaises(ValueError):
+                path.write_text(json.dumps({"version": 1, "pairs": [*pairs, pair]}))
+                read_arena_variants(path)
+
+    def test_compute_variant_pairs_masks_diagonal_and_roundtrips(self):
+        import arena_variants
+
+        md5s = [item(i).md5 for i in (1, 2, 3, 4)]
+        # Three identical vectors + one orthogonal vector: diagonal masking must return top_k neighbors cleanly.
+        vecs = torch.tensor([
+            [1.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+        ])
+        pairs = arena_variants.compute_variant_pairs(md5s, vecs, min_similarity=0.93, top_k=2)
+        self.assertEqual([(a, b) for a, b, _ in pairs], [
+            (md5s[0], md5s[1]), (md5s[0], md5s[2]), (md5s[1], md5s[2]),
+        ])
+        with self.assertRaises(ValueError):
+            arena_variants.compute_variant_pairs([md5s[0], md5s[0]], vecs[:2])
+        with self.assertRaises(ValueError):
+            arena_variants.compute_variant_pairs(md5s, vecs, min_similarity=0.90)
+        path = Path(self.enterContext(TemporaryDirectory())) / ARENA_VARIANTS_FILENAME
+        written = arena_variants.write_arena_variants(path, pairs, embedding_count=4)
+        self.assertEqual(read_arena_variants(path), written)
+
+    def test_variant_sidecar_used_for_snapshot_recovery_bootstrap_and_recompute(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        items_path, matches_path = root / ARENA_ITEMS_FILENAME, root / ARENA_MATCHES_FILENAME
+        a, b, opponent = items = [item(1), item(2), item(3)]
+        matches = [replace(match(1, a, opponent), mode="variants")]
+        pairs = [(a.md5, b.md5, .96)]
+        (root / ARENA_VARIANTS_FILENAME).write_text(json.dumps({"version": 1, "pairs": pairs}))
+        write_arena_items(items_path, items)
+        write_arena_matches(matches_path, matches)
+        expected, scale = recompute_arena_ratings(items, matches, variant_pairs=pairs)
+        self.assertEqual(read_arena_snapshot(items_path, matches_path), (expected, matches))
+        self.assertEqual(arena_data.merge_bootstrap_files(items_path, matches_path, []), (expected, scale))
+        write_arena_items(items_path, items)
+        with redirect_stdout(StringIO()):
+            self.assertEqual(recompute_arena_files(root, "bt-map"), scale)
+        self.assertEqual(read_arena_items(items_path), expected)
+
     def test_items_and_matches_roundtrip_under_sidecar_locks(self):
         left = replace(item(1), gallery="streaming", source="inbox", rating="general", updated_at='вчера, "тест"')
         right = replace(item(2), label=0, phash="f" * 16, elo=1520.5, score=1.23, matches=1, wins=1)
@@ -451,6 +514,101 @@ class SimilarityTest(unittest.TestCase):
 
 
 class ArenaRatingsTest(unittest.TestCase):
+    def test_unplayed_variant_follows_winner_more_closely_at_higher_similarity(self):
+        a, b, opponent = items = [item(1), item(2), item(3)]
+        matches = [match(1, a, opponent)]
+        gaps = []
+        for sim, std in ((.93, 110.), (.96, 60.), (1., 60.)):
+            with self.subTest(sim=sim):
+                (winner, sibling, loser), _ = recompute_arena_ratings(
+                    items, matches, variant_pairs=[(a.md5, b.md5, sim)], tol=1e-12,
+                )
+                self.assertGreater(sibling.elo, b.init_elo)
+                self.assertEqual((sibling.matches, sibling.wins, sibling.losses, sibling.draws), (0, 0, 0, 0))
+                ratio = (sibling.elo - ELO_CENTER) / (winner.elo - ELO_CENTER)
+                self.assertAlmostEqual(ratio, BT_PRIOR_STD ** 2 / (BT_PRIOR_STD ** 2 + std ** 2))
+                self.assertAlmostEqual(winner.elo + sibling.elo + loser.elo, 3 * ELO_CENTER)
+                gaps.append(winner.elo - sibling.elo)
+        self.assertLess(gaps[1], gaps[0])
+        self.assertEqual(gaps[1], gaps[2])
+
+    def test_variant_spring_reduces_drift_between_played_siblings(self):
+        a, b, opponent = items = [item(1), item(2), item(3)]
+        matches = [match(i, a, opponent) for i in range(20)] + [match(i + 20, opponent, b) for i in range(20)]
+        baseline, _ = recompute_arena_ratings(items, matches)
+        rows, _ = recompute_arena_ratings(items, matches, variant_pairs=[(a.md5, b.md5, .95)])
+        self.assertGreater(baseline[0].elo - baseline[1].elo, 400.)
+        self.assertLess(rows[0].elo - rows[1].elo, baseline[0].elo - baseline[1].elo)
+        self.assertGreater(rows[0].elo, rows[1].elo)
+        self.assertEqual((rows[0].wins, rows[1].losses), (20, 20))
+
+    def test_only_played_items_recruit_one_hop_variants(self):
+        a, b, c, opponent = item(1), item(2), replace(item(3, 1333.), elo=1700.), item(4)
+        clone = replace(item(5), phash="f" * 16)
+        a = replace(a, phash=clone.phash)
+        items = [a, b, c, opponent, clone]
+        matches = [match(1, a, opponent), match(2, b, c, undone=True)]
+        pairs = [(a.md5, b.md5, .96), (b.md5, c.md5, .96), (clone.md5, c.md5, .96)]
+        rows, scale = recompute_arena_ratings(items, matches, variant_pairs=pairs)
+        self.assertGreater(rows[1].elo, b.init_elo)
+        self.assertEqual(rows[2].elo, c.init_elo)
+        self.assertEqual((rows, scale), recompute_arena_ratings(items, matches, variant_pairs=pairs[:1]))
+
+    def test_variant_first_step_uses_mean_endpoint_degree_and_twice_the_precision(self):
+        a, b, c, opponent = items = [item(i) for i in range(1, 5)]
+        pairs = [(a.md5, sibling.md5, .945) for sibling in (b, c)]
+        rows, _ = recompute_arena_ratings(items, [match(1, a, opponent)], variant_pairs=pairs, max_iter=1)
+        # All priors coincide, so only the match contributes to the initial gradient.
+        # Recentering cancels in the difference between the winner and an idle sibling.
+        weight = (ELO_LOGIT_SCALE / 85.) ** 2 / 1.5
+        curvature = (ELO_LOGIT_SCALE / BT_PRIOR_STD) ** 2 + .5 + 2 * (2 * weight)
+        self.assertAlmostEqual(rows[0].elo - rows[1].elo, .5 * ELO_LOGIT_SCALE / curvature)
+
+    def test_variant_clique_normalizes_by_active_degree(self):
+        clique = [item(i) for i in range(1, 25)]
+        opponent = item(25)
+        pairs = [(a.md5, b.md5, .96) for a, b in combinations(clique, 2)]
+        rows, _ = recompute_arena_ratings(
+            [*clique, opponent], [match(1, clique[0], opponent)], variant_pairs=pairs, tol=1e-12,
+        )
+        # By symmetry the idle siblings exert no force on each other. Each winner edge
+        # has 1/(n-1) of the precision of an isolated pair.
+        degree = len(clique) - 1
+        ratio = BT_PRIOR_STD ** 2 / (BT_PRIOR_STD ** 2 + degree * 60. ** 2)
+        for row in rows[1:-1]:
+            self.assertAlmostEqual((row.elo - ELO_CENTER) / (rows[0].elo - ELO_CENTER), ratio)
+
+    def test_phash_group_skips_internal_variant_edge_before_degree_normalization(self):
+        items, matches = strong_spring_case()
+        a, b, opponent = items
+        pairs = [(a.md5, opponent.md5, .94)]
+        expected = recompute_arena_ratings(items, matches, variant_pairs=pairs)
+        pairs.append((a.md5, b.md5, .96))
+        self.assertEqual(recompute_arena_ratings(items, matches, variant_pairs=pairs), expected)
+
+    def test_variant_solver_canonicalizes_edges_and_is_permutation_invariant(self):
+        a, b, c, d, e = items = [item(i, 1250. + 80 * i) for i in range(1, 6)]
+        matches = [match(1, a, d), match(2, c, a, "draw"), match(3, d, c), match(4, a, d, "right")]
+        pairs = [(a.md5, b.md5, .95), (b.md5, c.md5, .94), (c.md5, e.md5, .96), (b.md5, e.md5, .93)]
+        rows, scale = recompute_arena_ratings(items, matches, variant_pairs=pairs)
+        pairs.extend([(b.md5, a.md5, .93), (a.md5, e.md5, .92), (c.md5, c.md5, .96),
+                      (d.md5, b.md5, math.inf), (d.md5, item(6).md5, .97)])
+        permuted, other_scale = recompute_arena_ratings([e, c, a, b, d], matches[::-1], variant_pairs=pairs[::-1])
+        self.assertEqual({r.md5: r for r in rows}, {r.md5: r for r in permuted})
+        self.assertEqual(scale, other_scale)
+
+    def test_variant_springs_disabled_without_group_prior_or_in_replay(self):
+        a, b, opponent = items = [item(1, 1400.), item(2, 1700.), item(3)]
+        matches = [match(1, a, opponent)]
+        pairs = [(a.md5, b.md5, .96)]
+        for options in ({"group_prior_std": None}, {"group_prior_std": 0}, {"mode": "elo-replay"}):
+            with self.subTest(options=options):
+                self.assertEqual(recompute_arena_ratings(items, matches, variant_pairs=pairs, **options),
+                                 recompute_arena_ratings(items, matches, **options))
+        self.assertEqual(recompute_arena_ratings(items, [], variant_pairs=pairs), recompute_arena_ratings(items, []))
+        self.assertEqual(recompute_arena_ratings(items, matches, variant_pairs=[]),
+                         recompute_arena_ratings(items, matches))
+
     def test_unplayed_phash_clone_follows_winner_at_nine_bits(self):
         a, b, opponent = replace(item(1), phash="0" * 16), replace(item(2), phash="00000000000001FF"), item(3)
         (winner, clone, loser), _ = recompute_arena_ratings([a, b, opponent], [match(1, a, opponent)])

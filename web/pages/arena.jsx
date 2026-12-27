@@ -59,6 +59,7 @@ function ArenaControls() {
           <option value="smart">Умный (мосты, порог и сомнения модели)</option>
           <option value="bridge">Сшивание цепей (связать оторванные)</option>
           <option value="top">Топы / Грандмастера (верхний эшелон)</option>
+          <option value="variants">Разбор вариантов (близкие и дубли)</option>
           <option value="balanced">Близкий Elo</option>
           <option value="random">Случайный</option>
           <option value="challenger">Турнир моделей (Active vs .trained/)</option>
@@ -218,6 +219,7 @@ export default function Page() {
           <span data-counts="">Загружаю статистику…</span>
           <span className="arena-badge" data-mode-badge="" hidden></span>
           <span className="arena-badge" data-smart-pair="" hidden>Умная пара</span>
+          <span className="arena-badge" data-variant-pair="" hidden>Варианты</span>
           <span className="arena-badge arena-daily" data-daily="" hidden></span>
         </p>
       }>
