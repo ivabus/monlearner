@@ -1286,3 +1286,29 @@ class ArenaTrainingTest(unittest.TestCase):
         p1 = _direct_validation_metric(u, None, pairs, 0.5, s, b)
         p10 = _direct_validation_metric(u * 10.0 - 4.0, None, pairs, 0.5, s, b)
         self.assertAlmostEqual(p1, p10, places=7)
+
+    def test_direct_input_dropout_auto_pos_weight_and_bias_bake(self):
+        from import_regressor import _auto_pos_weight, _drop_visual_features
+
+        self.assertAlmostEqual(_auto_pos_weight(torch.tensor([1, 1, 1, 0])), 1 / 3)
+        self.assertEqual(_auto_pos_weight(torch.tensor([1] * 100 + [0])), 0.25)
+        self.assertEqual(_auto_pos_weight(torch.tensor([1, -1, -1])), 1.0)
+        xb = torch.ones(4, 10)
+        dropped = _drop_visual_features(xb, 8, 0.5)
+        # X/Y tail columns (last 2) must never be dropped.
+        torch.testing.assert_close(dropped[:, 8:], torch.ones(4, 2))
+
+        rng = torch.Generator().manual_seed(99)
+        inputs = torch.randn(160, 10, generator=rng)
+        ratings = torch.zeros(160, dtype=torch.long)
+        # Imbalanced 80% positive dataset to verify class-balanced pos_weight + bias baking centers predictions.
+        labels = (inputs[:, 0] > -0.85).long()
+        model, _ = fit_regressor_ensemble(
+            inputs, ratings, torch.zeros(160), 8, (32, 16), 25, 42, "cpu", 0.005,
+            member_count=1, dropout=0.1, batch_size=32, pairwise_weight=0.0,
+            binary_labels=labels, objective="direct", input_dropout=0.25,
+        )
+        with torch.no_grad():
+            scores = model(inputs, ratings).squeeze(1)
+        thr, _ = choose_regression_threshold(scores, labels)
+        self.assertTrue(-4.0 < thr < 4.0, f"expected centered threshold after bias bake, got {thr}")

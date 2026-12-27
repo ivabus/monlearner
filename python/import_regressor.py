@@ -44,6 +44,7 @@ IMPORT_REGRESSOR_ARCH = "xy-style-import-regressor-v1"
 DEFAULT_REGRESSOR_WIDTHS = (256, 256)
 DEFAULT_REGRESSOR_ENSEMBLE = 1
 DEFAULT_REGRESSOR_DROPOUT = 0.30
+DEFAULT_REGRESSOR_INPUT_DROPOUT = 0.25
 DEFAULT_REGRESSOR_LR = 3e-4
 DEFAULT_REGRESSOR_WEIGHT_DECAY = 1e-2
 DEFAULT_REGRESSOR_BINARY_AUX_WEIGHT = 0.15
@@ -433,14 +434,34 @@ def _binary_targets(binary_labels, weight, n, device):
     return labels.to(device=device, dtype=torch.float32).masked_fill(~known.to(device), -1)
 
 
-def _binary_aux_loss(logits, labels, label_smoothing: float = 0.0):
+def _binary_aux_loss(logits, labels, label_smoothing: float = 0.0, pos_weight: float = 1.0):
     # Mask before BCE so missing labels cannot produce NaNs, even in an entirely unlabelled batch.
     known = labels >= 0
     targets = labels.clamp_min(0).expand_as(logits)
     if label_smoothing > 0:
         targets = targets * (1.0 - label_smoothing) + 0.5 * label_smoothing
     losses = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")
+    if pos_weight != 1.0:
+        sample_w = torch.where(labels > 0.5, torch.full_like(losses, pos_weight), torch.ones_like(losses)) * known
+        denom = sample_w.sum(dim=-1)
+        return (losses * sample_w).sum(dim=-1) / denom.masked_fill(denom == 0, 1.0)
     return (losses * known).sum(dim=-1) / known.sum().clamp_min(1)
+
+
+def _auto_pos_weight(labels) -> float:
+    if labels is None:
+        return 1.0
+    pos = float((labels == 1).sum().item())
+    neg = float((labels == 0).sum().item())
+    if pos <= 0 or neg <= 0:
+        return 1.0
+    return min(4.0, max(0.25, neg / pos))
+
+
+def _drop_visual_features(xb, feature_dim: int, p: float):
+    if p <= 0 or feature_dim <= 0:
+        return xb
+    return torch.cat((F.dropout(xb[:, :feature_dim], p=p, training=True), xb[:, feature_dim:]), dim=1)
 
 
 def _direct_validation_metric(u_val, val_labels, val_pairs, pairwise_weight, scale_param, bias_param):
@@ -462,8 +483,9 @@ def _direct_validation_metric(u_val, val_labels, val_pairs, pairwise_weight, sca
                 sorted_scores = scores[order]
                 sorted_targets = targets[order]
                 _, counts = torch.unique_consecutive(sorted_scores, return_counts=True)
-                ends = counts.cumsum(0)
-                avg_ranks = (ends - (counts - 1) / 2.0).repeat_interleave(counts)
+                counts_f = counts.double()
+                ends = counts_f.cumsum(0)
+                avg_ranks = (ends - (counts_f - 1.0) / 2.0).repeat_interleave(counts)
                 auc = float((avg_ranks[sorted_targets == 1].sum().item() - pos * (pos + 1) / 2.0) / (pos * neg))
                 bin_err = 1.0 - auc
     pair_err = None
@@ -490,7 +512,7 @@ def _direct_validation_metric(u_val, val_labels, val_pairs, pairwise_weight, sca
     if pair_err is not None:
         vl, vr, vo = val_pairs
         u_std = u_cpu.std(unbiased=False)
-        if u_std > 1e-6:
+        if u_std > 0:
             u_norm = (u_cpu - u_cpu.mean()) / u_std
             smooth_bt = float(F.binary_cross_entropy_with_logits(
                 u_norm[vl.cpu()] - u_norm[vr.cpu()], vo.detach().cpu().double(),
@@ -517,13 +539,16 @@ def fit_regressor_member(
     pair_indices=None, pairwise_weight=DEFAULT_PAIRWISE_WEIGHT, elo_half_span=400.0,
     binary_labels=None, binary_aux_weight: float = 0.0, weight_decay: float = DEFAULT_REGRESSOR_WEIGHT_DECAY,
     objective: str = "smooth_l1", label_smoothing: float = DEFAULT_REGRESSOR_LABEL_SMOOTHING,
-    logit_l2: float = DEFAULT_REGRESSOR_LOGIT_L2, valid_binary_labels=None, valid_pairs=None,
+    logit_l2: float = DEFAULT_REGRESSOR_LOGIT_L2, input_dropout: float = DEFAULT_REGRESSOR_INPUT_DROPOUT,
+    valid_binary_labels=None, valid_pairs=None,
 ):
     """Fit on signed Arena scores or directly on binary labels + pairwise Arena matches."""
     if objective not in ("smooth_l1", "direct"):
         raise ValueError(f"Неизвестный режим функции потерь регрессора: {objective}.")
     _validate_label_smoothing(label_smoothing)
     _validate_logit_l2(logit_l2)
+    if not math.isfinite(input_dropout) or not 0 <= input_dropout < 1:
+        raise ValueError("Input dropout должен быть в диапазоне [0, 1).")
     inputs, ratings, targets = data
     direct = objective == "direct"
     labels = _binary_targets(binary_labels, 1.0 if direct else binary_aux_weight, len(inputs), device)
@@ -590,8 +615,9 @@ def fit_regressor_member(
         if not adaptive and planned_epochs > 1 else None
     )
     swa_window = 0 if adaptive else _swa_window(planned_epochs)
-    swa_sum, swa_count = None, 0
-    best_metric, best_epoch, best_state = math.inf, 0, None
+    swa_sum, swa_count, swa_bias_sum = None, 0, 0.0
+    best_metric, best_epoch, best_state, best_bias = math.inf, 0, None, None
+    pos_weight = _auto_pos_weight(labels) if direct else 1.0
     loss_label = ("BCE + BT" if use_pairs else "BCE") if direct else "Smooth L1"
     for epoch in range(1, planned_epochs + 1):
         member.train()
@@ -605,12 +631,14 @@ def fit_regressor_member(
             indices = batch if selected is None else torch.cat((batch, left[selected], right[selected]))
             b_len = len(batch)
             if direct:
-                raw_u = logits_net(member.features(inputs[indices], ratings[indices])).squeeze(1)
+                xb = _drop_visual_features(inputs[indices], feature_dim, input_dropout)
+                raw_u = logits_net(member.features(xb, ratings[indices])).squeeze(1)
                 loss = raw_u.new_zeros(())
                 if labels is not None:
                     k_scale = F.softplus(scale_param) + 0.2
                     loss = loss + _binary_aux_loss(
-                        k_scale * (raw_u[:b_len] - bias_param), labels[batch], label_smoothing=label_smoothing,
+                        k_scale * (raw_u[:b_len] - bias_param), labels[batch],
+                        label_smoothing=label_smoothing, pos_weight=pos_weight,
                     )
                 if selected is not None:
                     count = len(selected)
@@ -660,6 +688,7 @@ def fit_regressor_member(
             if metric < best_metric:
                 best_metric, best_epoch = metric, epoch
                 best_state = {key: value.detach().clone() for key, value in member.state_dict().items()}
+                best_bias = float(bias_param.detach().item()) if direct else None
             elif epoch - best_epoch >= REGRESSOR_PATIENCE:
                 break
         elif swa_window > 0 and epoch > planned_epochs - swa_window:
@@ -669,11 +698,20 @@ def fit_regressor_member(
             else:
                 for key in swa_sum:
                     swa_sum[key].add_(current[key])
+            if direct:
+                swa_bias_sum += float(bias_param.detach().item())
             swa_count += 1
     if best_state is not None:
         member.load_state_dict(best_state)
+        baked_bias = best_bias
     elif swa_sum is not None and swa_count > 0:
         member.load_state_dict({key: value / swa_count for key, value in swa_sum.items()})
+        baked_bias = swa_bias_sum / swa_count if direct else None
+    else:
+        baked_bias = float(bias_param.detach().item()) if direct else None
+    if direct and labels is not None and baked_bias is not None and math.isfinite(baked_bias):
+        with torch.no_grad():
+            member.head[-2].bias.sub_(baked_bias)
     if not (ratings == len(RATINGS) - 1).any():
         with torch.no_grad():
             member.rating.weight[-1].zero_()
@@ -697,13 +735,16 @@ def _fit_regressor_ensemble_batched(
     pairwise_weight=DEFAULT_PAIRWISE_WEIGHT, elo_half_span=400.0,
     binary_labels=None, binary_aux_weight: float = 0.0, weight_decay: float = DEFAULT_REGRESSOR_WEIGHT_DECAY,
     objective: str = "smooth_l1", label_smoothing: float = DEFAULT_REGRESSOR_LABEL_SMOOTHING,
-    logit_l2: float = DEFAULT_REGRESSOR_LOGIT_L2, valid_binary_labels=None, valid_pairs=None,
+    logit_l2: float = DEFAULT_REGRESSOR_LOGIT_L2, input_dropout: float = DEFAULT_REGRESSOR_INPUT_DROPOUT,
+    valid_binary_labels=None, valid_pairs=None,
 ):
     """Train all ensemble members simultaneously with batched matrix multiplications."""
     if objective not in ("smooth_l1", "direct"):
         raise ValueError(f"Неизвестный режим функции потерь регрессора: {objective}.")
     _validate_label_smoothing(label_smoothing)
     _validate_logit_l2(logit_l2)
+    if not math.isfinite(input_dropout) or not 0 <= input_dropout < 1:
+        raise ValueError("Input dropout должен быть в диапазоне [0, 1).")
     inputs, ratings, targets = data
     direct = objective == "direct"
     labels = _binary_targets(binary_labels, 1.0 if direct else binary_aux_weight, len(inputs), device)
@@ -819,6 +860,9 @@ def _fit_regressor_ensemble_batched(
     swa_windows = [0 if adaptive else _swa_window(target) for target in target_epochs]
     swa_sums = [None] * member_count
     swa_counts = [0] * member_count
+    swa_bias_sums = [0.0] * member_count
+    best_biases = [None] * member_count
+    pos_weight = _auto_pos_weight(labels) if direct else 1.0
     loss_label = ("BCE + BT" if use_pairs else "BCE") if direct else "Smooth L1"
     for epoch in range(1, planned_epochs + 1):
         loss_sum = torch.zeros((), device=device) if REPORT_TRAINING_LOSS and series is not None else None
@@ -829,14 +873,16 @@ def _fit_regressor_ensemble_batched(
                 continue
             optimizer.zero_grad(set_to_none=True)
             indices = batch if selected is None else torch.cat((batch, left[selected], right[selected]))
-            predictions, raw_u, h = forward_batch(inputs[indices], ratings[indices], training=True)
+            xb = _drop_visual_features(inputs[indices], feature_dim, input_dropout) if direct else inputs[indices]
+            predictions, raw_u, h = forward_batch(xb, ratings[indices], training=True)
             b_len = len(batch)
             if direct:
                 member_losses = raw_u.new_zeros((member_count,))
                 if labels is not None:
                     k_s = F.softplus(scale_p) + 0.2
                     member_losses = member_losses + _binary_aux_loss(
-                        k_s * (raw_u[:, :b_len] - bias_p), labels[batch], label_smoothing=label_smoothing,
+                        k_s * (raw_u[:, :b_len] - bias_p), labels[batch],
+                        label_smoothing=label_smoothing, pos_weight=pos_weight,
                     )
                 if selected is not None:
                     count = len(selected)
@@ -893,6 +939,7 @@ def _fit_regressor_ensemble_batched(
                     if metric < best_metric[m]:
                         best_metric[m], best_epoch[m] = metric, epoch
                         best_states[m] = snapshot_member(m)
+                        best_biases[m] = float(bias_p.detach()[m, 0].item()) if direct else None
                 if all(epoch - best_epoch[m] >= REGRESSOR_PATIENCE for m in range(member_count)):
                     break
         else:
@@ -908,13 +955,17 @@ def _fit_regressor_ensemble_batched(
                             a_w.add_(w)
                         for a_b, b in zip(acc_bs, bs, strict=True):
                             a_b.add_(b)
+                    if direct:
+                        swa_bias_sums[m] += float(bias_p.detach()[m, 0].item())
                     swa_counts[m] += 1
                     if epoch == target_epochs[m]:
                         acc_rw, acc_ws, acc_bs = swa_sums[m]
                         c = swa_counts[m]
                         best_states[m] = (acc_rw / c, [w / c for w in acc_ws], [b / c for b in acc_bs])
+                        best_biases[m] = swa_bias_sums[m] / c if direct else None
                 elif epoch == target_epochs[m]:
                     best_states[m] = snapshot_member(m)
+                    best_biases[m] = float(bias_p.detach()[m, 0].item()) if direct else None
 
     unknown_missing = not (ratings == len(RATINGS) - 1).any()
     with torch.no_grad():
@@ -925,6 +976,8 @@ def _fit_regressor_ensemble_batched(
             for i, linear in enumerate(linears[m]):
                 linear.weight.copy_(ws[i].transpose(0, 1))
                 linear.bias.copy_(bs[i].squeeze(0))
+            if direct and labels is not None and best_biases[m] is not None and math.isfinite(best_biases[m]):
+                member.head[-2].bias.sub_(best_biases[m])
             if unknown_missing:
                 member.rating.weight[-1].zero_()
             member.eval()
@@ -939,6 +992,7 @@ def fit_regressor_ensemble(
     elo_half_span=400.0, groups=None, tuning_partition=None, on_holdout=None,
     binary_labels=None, binary_aux_weight: float = 0.0, objective: str = "smooth_l1",
     label_smoothing: float = DEFAULT_REGRESSOR_LABEL_SMOOTHING, logit_l2: float = DEFAULT_REGRESSOR_LOGIT_L2,
+    input_dropout: float = DEFAULT_REGRESSOR_INPUT_DROPOUT,
 ):
     """Choose epochs on an inner pHash split, then refit each member on the complete outer training set."""
     model = ImportRegressorEnsemble(feature_dim, widths, member_count, dropout)
@@ -947,7 +1001,8 @@ def fit_regressor_ensemble(
     def fit_members(rows, counts, series, **options):
         options.update(feature_dim=feature_dim, widths=widths, device=device, lr=lr, dropout=dropout,
                        batch_size=batch_size, pairwise_weight=pairwise_weight, binary_aux_weight=binary_aux_weight,
-                       objective=objective, label_smoothing=label_smoothing, logit_l2=logit_l2)
+                       objective=objective, label_smoothing=label_smoothing, logit_l2=logit_l2,
+                       input_dropout=input_dropout)
         if fit_regressor_member is _DEFAULT_FIT_REGRESSOR_MEMBER and member_count > 1:
             members, epochs_used = _fit_regressor_ensemble_batched(
                 rows, epochs=counts, series=series, seed=seed, member_count=member_count, **options,
@@ -983,6 +1038,10 @@ def fit_regressor_ensemble(
             (train_labels is not None and bool(((train_labels == 0) | (train_labels == 1)).any())) or
             (pairwise_weight > 0 and train_pairs is not None and len(train_pairs[0]) > 0)
         )
+        has_valid_direct = (
+            (valid_labels is not None and bool(((valid_labels == 0) | (valid_labels == 1)).any())) or
+            (pairwise_weight > 0 and valid_pairs is not None and len(valid_pairs[0]) > 0)
+        )
         if objective == "direct" and not has_train_direct:
             epochs = [min(DEFAULT_REGRESSOR_EPOCHS, DEFAULT_REGRESSOR_DIRECT_FALLBACK_EPOCHS)] * member_count
         else:
@@ -991,13 +1050,15 @@ def fit_regressor_ensemble(
                 pair_indices=train_pairs, elo_half_span=train_half_span, binary_labels=train_labels,
                 valid_binary_labels=valid_labels, valid_pairs=valid_pairs,
             )
-            if on_holdout is not None:
+            train_has_binary = train_labels is not None and bool(((train_labels == 0) | (train_labels == 1)).any())
+            full_has_binary = binary_labels is not None and bool(((binary_labels == 0) | (binary_labels == 1)).any())
+            if on_holdout is not None and not (objective == "direct" and full_has_binary and not train_has_binary):
                 # Score the untouched groups before replacing the tuning members with the full refit.
                 on_holdout(model.eval(), valid)
             # Final refit in direct mode uses CosineAnnealingLR (mean LR ~0.525x) + SWA; scale epochs modestly for step budget.
             epochs = (
                 [min(DEFAULT_REGRESSOR_EPOCHS, max(1, round(count * 1.25))) for count in tuned_epochs]
-                if objective == "direct" and lr > 0 else tuned_epochs
+                if objective == "direct" and lr > 0 and has_valid_direct else tuned_epochs
             )
     member_epochs = fit_members(
         data, epochs, stage, weights=weights, pair_indices=pair_indices, elo_half_span=elo_half_span,
@@ -1377,6 +1438,7 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
         "ensemble_epochs": member_epochs,
         "ensemble_seeds": list(range(args.seed, args.seed + member_count)),
         "dropout": dropout,
+        "input_dropout": DEFAULT_REGRESSOR_INPUT_DROPOUT if objective == "direct" else 0.0,
         "learning_rate": lr,
         "weight_decay": DEFAULT_REGRESSOR_WEIGHT_DECAY,
         "binary_aux_weight": binary_aux_weight,
