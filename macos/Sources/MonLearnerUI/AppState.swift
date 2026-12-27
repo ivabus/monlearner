@@ -9,6 +9,7 @@ import Observation
 import SwiftUI
 
 public enum AppSection: String, CaseIterable, Identifiable, Sendable {
+    case dashboard = "dashboard"
     case arena = "arena"
     case importReview = "import-review"
     case viewer = "viewer"
@@ -25,6 +26,7 @@ public enum AppSection: String, CaseIterable, Identifiable, Sendable {
 
     public var title: String {
         switch self {
+        case .dashboard: return "Обзор"
         case .arena: return "Арена"
         case .importReview: return "Лента рекомендаций"
         case .viewer: return "Просмотр"
@@ -41,6 +43,7 @@ public enum AppSection: String, CaseIterable, Identifiable, Sendable {
 
     public var symbol: String {
         switch self {
+        case .dashboard: return "chart.bar.xaxis.ascending"
         case .arena: return "trophy"
         case .importReview: return "checklist"
         case .viewer: return "photo.stack"
@@ -57,6 +60,7 @@ public enum AppSection: String, CaseIterable, Identifiable, Sendable {
 
     public var shortcutDigit: KeyEquivalent? {
         switch self {
+        case .dashboard: return nil
         case .arena: return "1"
         case .importReview: return "2"
         case .viewer: return nil
@@ -72,7 +76,7 @@ public enum AppSection: String, CaseIterable, Identifiable, Sendable {
     }
 
     public static let primarySections: [AppSection] = [
-        .arena, .importReview, .viewer, .annotation, .map, .axisView,
+        .dashboard, .arena, .importReview, .viewer, .annotation, .map, .axisView,
     ]
 
     public static let analysisSections: [AppSection] = [
@@ -485,6 +489,28 @@ public final class AppState {
     public func openInViewer(query: String) {
         pendingViewerQuery = query
         selectedSection = .viewer
+    }
+
+    public func openDashboardAction(_ action: String?) {
+        switch action {
+        case "arena":
+            selectedSection = .arena
+            arenaTab = .battle
+        case "arena-variants":
+            selectedSection = .arena
+            arenaTab = .variants
+        case "arena-chains":
+            selectedSection = .arena
+            arenaTab = .chains
+        case "import-review":
+            selectedSection = .importReview
+        case "training":
+            selectedSection = .training
+        case "annotation":
+            selectedSection = .annotation
+        default:
+            break
+        }
     }
 
     public func loadExplain(for md5: String) {

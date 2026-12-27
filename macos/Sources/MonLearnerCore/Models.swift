@@ -302,3 +302,216 @@ public struct InspectedImage: Sendable, Equatable, Identifiable {
         )
     }
 }
+
+// MARK: - System & Coverage Dashboard (/api/dashboard)
+
+public struct DashboardAlertDTO: Decodable, Sendable, Identifiable {
+    public var id: String { "\(level)|\(title)" }
+    public let level: String
+    public let title: String
+    public let detail: String
+    public let action_label: String?
+    public let action_href: String?
+    public let action_section: String?
+}
+
+public struct DashboardDTO: Decodable, Sendable {
+    public struct MatchDepthBucket: Decodable, Sendable, Identifiable {
+        public var id: String { bucket }
+        public let bucket: String
+        public let count: Int
+    }
+
+    public struct ArenaGraph: Decodable, Sendable {
+        public let components: Int
+        public let giant_size: Int
+        public let giant_pct: Double
+        public let isolated_pairs: Int
+        public let cycles: Int
+        public let chains_with_cycles: Int
+    }
+
+    public struct ArenaVariants: Decodable, Sendable {
+        public let confirmed_groups: Int
+        public let grouped_items: Int
+        public let pending_candidates: Int
+        public let dismissed: Int
+    }
+
+    public struct RatingCoverage: Decodable, Sendable, Identifiable {
+        public var id: String { rating }
+        public let rating: String
+        public let total: Int
+        public let compared: Int
+        public let pct: Double
+        public let avg_elo: Double?
+        public let avg_score: Double?
+    }
+
+    public struct SourceCoverage: Decodable, Sendable, Identifiable {
+        public var id: String { source }
+        public let source: String
+        public let total: Int
+        public let compared: Int
+    }
+
+    public struct LabelCounts: Decodable, Sendable {
+        public let `import`: Int
+        public let no_import: Int
+        public let unlabelled: Int
+    }
+
+    public struct ArenaOverview: Decodable, Sendable {
+        public let pool: Int
+        public let compared: Int
+        public let compared_pct: Double
+        public let spring_linked: Int
+        public let effective_covered: Int
+        public let effective_pct: Double
+        public let unplayed: Int
+        public let active_matches: Int
+        public let draws: Int
+        public let today_matches: Int
+        public let daily_goal: Int
+        public let rating_mode: String
+        public let pending_bt_matches: Int
+        public let elo_median: Double?
+        public let elo_std: Double?
+        public let elo_max: Double?
+        public let match_depth: [MatchDepthBucket]
+        public let graph: ArenaGraph
+        public let variants: ArenaVariants
+        public let by_rating: [RatingCoverage]
+        public let by_source: [SourceCoverage]
+        public let by_label: LabelCounts
+    }
+
+    public struct Quadrants: Decodable, Sendable {
+        public let pp: Int
+        public let pn: Int
+        public let np: Int
+        public let nn: Int
+    }
+
+    public struct AuditSummary: Decodable, Sendable {
+        public let sampled: Int
+        public let reviewed: Int
+        public let mae_x: Double?
+        public let mae_y: Double?
+        public let drift_x: Double?
+        public let drift_y: Double?
+    }
+
+    public struct AnnotationsOverview: Decodable, Sendable {
+        public let total: Int
+        public let with_phash: Int
+        public let phash_pct: Double
+        public let mean_x: Double?
+        public let mean_y: Double?
+        public let quadrants: Quadrants
+        public let audit: AuditSummary
+    }
+
+    public struct ReviewOverview: Decodable, Sendable {
+        public let pending_ops: Int
+        public let failed_ops: Int
+        public let saved_total: Int
+        public let saved_24h: Int
+        public let accepted_total: Int
+        public let rejected_total: Int
+    }
+
+    public struct ImportModelOverview: Decodable, Sendable {
+        public let loaded: Bool
+        public let mode: String?
+        public let architecture: String?
+        public let revision: String?
+        public let trained_at: String?
+        public let activated_at: String?
+        public let threshold: Double?
+        public let uncertainty: [Double]?
+        public let candidate_ready: Bool
+        public let validation_auc: Double?
+        public let validation_bal_acc: Double?
+        public let validation_spearman: Double?
+        public let validation_mae: Double?
+        public let validation_auto_prec: Double?
+        public let validation_p50: Double?
+        public let train_pairwise_acc: Double?
+        public let train_spearman: Double?
+        public let train_auc: Double?
+    }
+
+    public struct XYModelOverview: Decodable, Sendable {
+        public let loaded: Bool
+        public let encoder_name: String?
+        public let image_size: Int?
+        public let revision: String?
+        public let trained_at: String?
+        public let activated_at: String?
+        public let candidate_ready: Bool
+        public let oof_mae_x: Double?
+        public let oof_mae_y: Double?
+        public let train_mae_x: Double?
+        public let train_mae_y: Double?
+    }
+
+    public struct ModelsOverview: Decodable, Sendable {
+        public let import_model: ImportModelOverview
+        public let xy_model: XYModelOverview
+    }
+
+    public struct ActivityDay: Decodable, Sendable, Identifiable {
+        public var id: String { date }
+        public let date: String
+        public let arena_matches: Int
+        public let ratings: Int
+        public let review_decisions: Int
+    }
+
+    public struct GalleryCount: Decodable, Sendable, Identifiable {
+        public var id: String { name }
+        public let name: String
+        public let total: Int?
+    }
+
+    public struct MonbooruService: Decodable, Sendable {
+        public let configured: Bool
+        public let reachable: Bool
+        public let url: String
+        public let galleries: [GalleryCount]
+    }
+
+    public struct WorkerService: Decodable, Sendable {
+        public let interactive_queued: Int
+        public let background_queued: Int
+        public let device: String
+    }
+
+    public struct ScorerService: Decodable, Sendable {
+        public let configured: Bool
+    }
+
+    public struct MonEmbedDBService: Decodable, Sendable {
+        public let mode: String
+        public let target: String?
+    }
+
+    public struct ServicesOverview: Decodable, Sendable {
+        public let monbooru: MonbooruService
+        public let worker: WorkerService
+        public let scorer: ScorerService
+        public let monembeddb: MonEmbedDBService
+    }
+
+    public let generated_at: String
+    public let sfw: Bool
+    public let axes: Axes
+    public let alerts: [DashboardAlertDTO]
+    public let arena: ArenaOverview
+    public let annotations: AnnotationsOverview
+    public let review: ReviewOverview
+    public let models: ModelsOverview
+    public let activity_14d: [ActivityDay]
+    public let services: ServicesOverview
+}

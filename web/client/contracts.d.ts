@@ -612,3 +612,142 @@ export interface PatchHeatmapResult {
   /** Normalized content crop box inside the padded square [x0, y0, x1, y1] in [0, 1] */
   content_box: [number, number, number, number];
 }
+
+export interface DashboardAlert {
+  level: "warning" | "info" | "ok";
+  title: string;
+  detail: string;
+  action_label?: string;
+  action_href?: string;
+  action_section?: "arena" | "arena-variants" | "arena-chains" | "import-review" | "training" | "annotation";
+}
+
+export interface DashboardResponse {
+  generated_at: string;
+  sfw: boolean;
+  axes: Axes;
+  alerts: DashboardAlert[];
+  arena: {
+    pool: number;
+    compared: number;
+    compared_pct: number;
+    spring_linked: number;
+    effective_covered: number;
+    effective_pct: number;
+    unplayed: number;
+    active_matches: number;
+    draws: number;
+    today_matches: number;
+    daily_goal: number;
+    rating_mode: string;
+    pending_bt_matches: number;
+    elo_median: number | null;
+    elo_std: number | null;
+    elo_max: number | null;
+    match_depth: Array<{ bucket: string; count: number }>;
+    graph: {
+      components: number;
+      giant_size: number;
+      giant_pct: number;
+      isolated_pairs: number;
+      cycles: number;
+      chains_with_cycles: number;
+    };
+    variants: {
+      confirmed_groups: number;
+      grouped_items: number;
+      pending_candidates: number;
+      dismissed: number;
+    };
+    by_rating: Array<{
+      rating: string;
+      total: number;
+      compared: number;
+      pct: number;
+      avg_elo: number | null;
+      avg_score: number | null;
+    }>;
+    by_source: Array<{ source: string; total: number; compared: number }>;
+    by_label: { import: number; no_import: number; unlabelled: number };
+  };
+  annotations: {
+    total: number;
+    with_phash: number;
+    phash_pct: number;
+    mean_x: number | null;
+    mean_y: number | null;
+    quadrants: { pp: number; pn: number; np: number; nn: number };
+    audit: {
+      sampled: number;
+      reviewed: number;
+      mae_x: number | null;
+      mae_y: number | null;
+      drift_x: number | null;
+      drift_y: number | null;
+    };
+  };
+  review: {
+    pending_ops: number;
+    failed_ops: number;
+    saved_total: number;
+    saved_24h: number;
+    accepted_total: number;
+    rejected_total: number;
+  };
+  models: {
+    import_model: {
+      loaded: boolean;
+      mode: string | null;
+      architecture: string | null;
+      revision: string | null;
+      trained_at: string | null;
+      activated_at: string | null;
+      threshold: number | null;
+      uncertainty: [number, number] | null;
+      candidate_ready: boolean;
+      validation_auc: number | null;
+      validation_bal_acc: number | null;
+      validation_spearman: number | null;
+      validation_mae: number | null;
+      validation_auto_prec: number | null;
+      validation_p50: number | null;
+      train_pairwise_acc: number | null;
+      train_spearman: number | null;
+      train_auc: number | null;
+    };
+    xy_model: {
+      loaded: boolean;
+      encoder_name: string | null;
+      image_size: number | null;
+      revision: string | null;
+      trained_at: string | null;
+      activated_at: string | null;
+      candidate_ready: boolean;
+      oof_mae_x: number | null;
+      oof_mae_y: number | null;
+      train_mae_x: number | null;
+      train_mae_y: number | null;
+    };
+  };
+  activity_14d: Array<{
+    date: string;
+    arena_matches: number;
+    ratings: number;
+    review_decisions: number;
+  }>;
+  services: {
+    monbooru: {
+      configured: boolean;
+      reachable: boolean;
+      url: string;
+      galleries: Array<{ name: string; total: number | null }>;
+    };
+    worker: {
+      interactive_queued: number;
+      background_queued: number;
+      device: string;
+    };
+    scorer: { configured: boolean };
+    monembeddb: { mode: "url" | "ssh" | "off"; target: string | null };
+  };
+}

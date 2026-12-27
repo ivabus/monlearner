@@ -5,6 +5,7 @@ import { extname, join } from "node:path";
 import { Annotation } from "./annotation.ts";
 import { ArenaStore } from "./arena-storage.ts";
 import { type ChallengerScores, registerArena } from "./arena.ts";
+import { registerDashboard } from "./dashboard.ts";
 import { HttpError, json, readJson, Router } from "./http.ts";
 import { base64, Inference } from "./inference.ts";
 import { registerMaps } from "./maps.ts";
@@ -21,6 +22,7 @@ import { registerViewer } from "./viewer.ts";
 
 const PAGES = [
   "index",
+  "dashboard",
   "similar",
   "outliers",
   "import-outliers",
@@ -259,6 +261,20 @@ export function createApp(settings: Options) {
   registerMaps(router, annotation, recommendations, predictions, isSfw);
   registerSimilar(router, annotation, recommendations, worker, isSfw);
   registerViewer(router, getMonbooru, isSfw);
+  registerDashboard(router, {
+    arenaStore,
+    ratings: store,
+    reviews,
+    worker,
+    getMonbooru,
+    getSource: () => annotation.source().config,
+    galleries: settings.galleries,
+    device: settings.device,
+    scorerConfigured: Boolean(settings.scorerUrl && settings.scorerTokenFile),
+    monembeddb: () => resolveMonEmbedDB(settings, source().url, envMonEmbedDB),
+    candidates: { xy: trainingOutput(settings.checkpoint), import: importCandidate },
+    isSfw,
+  });
   registerModels(router, worker, getMonbooru, () => annotation.source(), sfw, {
     xy: trainingOutput(settings.checkpoint),
     import: importCandidate,

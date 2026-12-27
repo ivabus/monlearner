@@ -148,7 +148,7 @@ public struct AppShellView: View {
     }
 
     private static let moreSections: [AppSection] = [
-        .annotation, .axisView, .similar, .outliers, .importOutliers, .inference, .training,
+        .map, .annotation, .axisView, .similar, .outliers, .importOutliers, .inference, .training,
     ]
 
     // Keep programmatic navigation and size-class changes in sync with the sidebar selection.
@@ -230,8 +230,8 @@ public struct AppShellView: View {
             Tab("Просмотр", systemImage: "photo.stack", value: CompactTab.main(.viewer)) {
                 compactScreen(.viewer, title: "Просмотр", hideBarInLandscape: hideBarInLandscape)
             }
-            Tab("Карта", systemImage: "chart.xyaxis.line", value: CompactTab.main(.map)) {
-                compactScreen(.map, title: "Карта", hideBarInLandscape: false)
+            Tab("Обзор", systemImage: "chart.bar.xaxis.ascending", value: CompactTab.main(.dashboard)) {
+                compactScreen(.dashboard, title: "Обзор", hideBarInLandscape: false)
             }
             Tab("Ещё", systemImage: "ellipsis.circle", value: CompactTab.more) {
                 moreNavigation
@@ -416,6 +416,8 @@ public struct AppShellView: View {
     @ViewBuilder
     private func sectionView(_ section: AppSection) -> some View {
         switch section {
+        case .dashboard:
+            DashboardView()
         case .arena:
             switch appState.arenaTab {
             case .battle:

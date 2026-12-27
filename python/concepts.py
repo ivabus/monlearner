@@ -412,7 +412,7 @@ def _kmeans(points, k):
     distance = torch.full((len(points),), torch.inf)
     for _ in range(k - 1):
         distance = torch.minimum(distance, (points - centers[-1]).square().sum(1))
-        if not distance.sum():
+        if distance.max().item() <= 1e-10:
             break
         centers.append(points[torch.multinomial(distance, 1, generator=generator).item()])
     centers = torch.stack(centers)

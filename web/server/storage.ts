@@ -875,4 +875,35 @@ export class ImportReviews {
       FROM rating_audit WHERE source=?
     `).get(source);
   }
+
+  dashboardSummary(source: string, since14dIso: string, since24hIso: string) {
+    const ops = this.db.prepare(`
+      SELECT
+        sum(CASE WHEN status='pending' THEN 1 ELSE 0 END) AS pending_ops,
+        sum(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed_ops,
+        sum(CASE WHEN status='saved' THEN 1 ELSE 0 END) AS saved_total,
+        sum(CASE WHEN status='saved' AND decision IN ('import','import_train') THEN 1 ELSE 0 END) AS accepted_total,
+        sum(CASE WHEN status='saved' AND decision IN ('reject','reject_train') THEN 1 ELSE 0 END) AS rejected_total
+      FROM import_operations WHERE source=?
+    `).get(source) as Record<string, unknown> | undefined;
+    const recent24h = this.db.prepare(`
+      SELECT count(*) AS n FROM import_review_events
+      WHERE event='decision_saved' AND at>=?
+    `).get(since24hIso) as Record<string, unknown> | undefined;
+    const daily = this.db.prepare(`
+      SELECT substr(at, 1, 10) AS day, count(*) AS n
+      FROM import_review_events
+      WHERE event='decision_saved' AND at>=?
+      GROUP BY substr(at, 1, 10)
+    `).all(since14dIso) as Array<{ day: string; n: number }>;
+    return {
+      pending_ops: Number(ops?.pending_ops ?? 0),
+      failed_ops: Number(ops?.failed_ops ?? 0),
+      saved_total: Number(ops?.saved_total ?? 0),
+      saved_24h: Number(recent24h?.n ?? 0),
+      accepted_total: Number(ops?.accepted_total ?? 0),
+      rejected_total: Number(ops?.rejected_total ?? 0),
+      daily_decisions: Object.fromEntries(daily.map((row) => [String(row.day), Number(row.n)])),
+    };
+  }
 }
