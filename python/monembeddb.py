@@ -201,11 +201,25 @@ def parse_json_batch(raw, rows, *, with_sha=False, models=MODELS):
     return features
 
 
+class _SearchMiss(OSError):
+    """A missing query digest permits local fallback without retry or backoff."""
+
+
 def _post(conn, path, payload, accept="application/json"):
     body = json.dumps(payload, allow_nan=False).encode()
     conn.request("POST", path, body, {"Content-Type": "application/json", "Accept": accept})
     with conn.getresponse() as response:
         if response.status != 200:
+            if response.status == 404 and path == "/v1/search/similar" and "md5" in payload:
+                # Only reuse the socket if the bounded read consumed the entire body.
+                try:
+                    response.read(4096)
+                    complete = response.isclosed() and not response.length
+                except (OSError, http.client.HTTPException):
+                    complete = False
+                if not complete:
+                    conn.close()
+                raise _SearchMiss("MonEmbedDB ответил HTTP 404.")
             response.read(4096)
             raise OSError(f"MonEmbedDB ответил HTTP {response.status}.")
         content_type = (response.getheader("Content-Type") or "").split(";", 1)[0].strip().lower()
@@ -229,6 +243,8 @@ def _post_session(target, ssh=None):
             raise OSError("MonEmbedDB временно недоступна.")
         try:
             yield partial(target._read_with_retry, _post)
+        except _SearchMiss:
+            raise
         except (OSError, ValueError, http.client.HTTPException):
             target._backoff()
             raise
@@ -364,6 +380,8 @@ class MonEmbedDBClient:
         reused = self._conn is not None
         try:
             return read(self._connection(), *args, **kwargs)
+        except _SearchMiss:
+            raise
         except (OSError, http.client.HTTPException):
             self.close()
             if not reused:

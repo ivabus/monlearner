@@ -126,14 +126,17 @@ export function requireJson(request: Request) {
   }
 }
 
-export async function readJson(request: Request) {
+export async function readJson(request: Request, limit = 1024 * 1024) {
   requireJson(request);
   try {
-    return object(
-      JSON.parse(
-        new TextDecoder().decode(await readBytes(request, 1024 * 1024)),
-      ),
-    );
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(await readBytes(request, limit));
+    return object(JSON.parse(text, (key, value: unknown) => {
+      // JSON escapes can introduce lone surrogates even in valid UTF-8.
+      if (!key.isWellFormed() || (typeof value === "string" && !value.isWellFormed())) {
+        throw new HttpError(400, "Некорректный Unicode в JSON.");
+      }
+      return value;
+    }));
   } catch (error) {
     if (error instanceof HttpError) throw error;
     throw new HttpError(400, "Некорректный JSON.");

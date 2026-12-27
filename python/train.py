@@ -37,6 +37,7 @@ from model import (
     SeparateMLPHead,
     SharedTrunkMLPHead,
     atomic_save,
+    checked_head_state,
     denormalize,
     fuse_features,
     linear_head,
@@ -120,7 +121,7 @@ def read_ratings(path):
             if phash and (md5 not in latest_phashes or (stamp, phash) > latest_phashes[md5]):
                 latest_phashes[md5] = (stamp, phash)
     for md5, (_, phash) in latest_phashes.items():
-        if ratings[md5].phash != phash:
+        if not ratings[md5].phash:
             ratings[md5] = replace(ratings[md5], phash=phash)
     return list(ratings.values())
 
@@ -432,7 +433,31 @@ def grouped_folds(groups, seed, fold_count=OOF_FOLD_COUNT):
     return folds
 
 
+def validate_distinct_paths(*paths):
+    seen = set()
+    for path in paths:
+        path = path.resolve()
+        try:
+            stat = path.stat()
+            key = stat.st_dev, stat.st_ino
+        except FileNotFoundError:
+            key = path
+        if key in seen:
+            raise ValueError(f"Укажите разные пути для входных и выходных файлов: {path}.")
+        seen.add(key)
+
+
+def release_backbones(encoder):
+    # Read only cached properties. A cache-only run must never load the weights.
+    dino = getattr(encoder, "dino", encoder)
+    loaded = getattr(dino, "__dict__", {}).pop("model", None) is not None
+    loaded |= vars(encoder).pop("siglip", None) is not None
+    if loaded and torch.device(encoder.device).type == "mps":
+        torch.mps.empty_cache()
+
+
 def fit(args, encoder, source, axes):
+    validate_distinct_paths(args.csv, args.output)
     ratings = read_ratings(args.csv)
     if len(ratings) < 2:
         raise ValueError("В наборе оценок нужны как минимум две разные картинки.")
@@ -443,6 +468,7 @@ def fit(args, encoder, source, axes):
         )
     else:
         features = collect_embeddings(ratings, encoder, *resources, args.layers)
+    release_backbones(encoder)
     available = [row for row in ratings if row.md5 in features]
     evaluate_on_train = args.val_fraction == 0
     if len(available) < 2 or (evaluate_on_train and len(available) != len(ratings)):
@@ -958,6 +984,7 @@ def fit_evaluated_head(args, encoder, axes, data, groups, md5s, *, phashes=None)
             (number, _fold_predictions(model, (normalized, targets), folds[number], partitions[number][2], normalized=True))
             for number, (model, _) in enumerate(models)
         )
+        del models, bank, labels
     else:
         workers = training_workers(device, len(folds))
         jobs = [(folds, number, args, device) for number in range(len(folds))]
@@ -982,7 +1009,7 @@ def fit_evaluated_head(args, encoder, axes, data, groups, md5s, *, phashes=None)
         oof_mae = axis_mae(oof_predictions, targets) if folds else None
     atomic_save(
         {
-            "head": head.state_dict(),
+            "head": checked_head_state(head.state_dict()),
             "trained_at": datetime.now(UTC).isoformat(),
             "encoder": encoder.signature,
             "backbone": encoder.backbone,
@@ -1073,6 +1100,7 @@ def fit_mlp(args, encoder, axes, train_data, valid_data, evaluation):
 
     if best is None:
         raise RuntimeError("Во время обучения не удалось получить конечную оценку на валидации.")
+    checked_head_state(best["head"])
     best["trained_at"] = datetime.now(UTC).isoformat()
     atomic_save(best, args.output)
     metrics = best["metrics"]

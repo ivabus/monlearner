@@ -3,9 +3,11 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { digest, HttpError, Router } from "./http.ts";
 import { Inference, type ModelInfo } from "./inference.ts";
+import { registerModels } from "./model-routes.ts";
 import { type ImageRow, Monbooru } from "./monbooru.ts";
 import { Predictions } from "./predict.ts";
 import { Recommendations } from "./recommendations.ts";
+import { SfwState } from "./sfw.ts";
 import { DEFAULT_SOURCE, ImportReviews } from "./storage.ts";
 
 Deno.test("Arena's Elo threshold follows active import model reloads and rejects invalid scales", async () => {
@@ -72,7 +74,7 @@ Deno.test("review feed keeps tagged examples separate and paginates both tagged 
       : options.sort === "filesize"
       ? query.includes("size:>100") ? [] : Array.from({ length: 8 }, (_, i) => row(String(i + 1), false))
       : sample ? query.includes("id:<") ? [] : Array.from({ length: 8 }, (_, i) => row(String(firstId - i), true))
-      : [row("80", false)];
+      : [{ ...row("81", false), md5: "" }, row("80", false)];
     return Promise.resolve({ results: results.map(item => ({ ...item, gallery })), total: results.length });
   };
   const worker = new Inference(dir, []);
@@ -170,10 +172,11 @@ Deno.test("explicit review deletion checks the original and uses a gallery-scope
   const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
   const source = new Monbooru({ ...DEFAULT_SOURCE, token: "test" }, ["streaming", "default"]);
   const md5 = "a".repeat(32), sha256 = "b".repeat(64);
-  let deleted = 0, approvedMeanwhile = false;
+  let deleted = 0, approvedMeanwhile = false, version = 0, flipAt = "";
   source.open = (path, gallery, _params, options) => {
     assert.equal(gallery, "default");
     if (path === "images/1" && !options?.method) {
+      if (flipAt === "read") version += 2;
       return Promise.resolve(Response.json({ id: "1", md5, sha256, tags: [{ category: "meta", name: "train_import" }] }));
     }
     assert.equal(path, "images/1/guarded");
@@ -181,13 +184,17 @@ Deno.test("explicit review deletion checks the original and uses a gallery-scope
     assert.deepEqual(JSON.parse(options?.body as string), { sha256, tag_category: "meta", tag_name: "import" });
     if (approvedMeanwhile) throw new HttpError(412, "image protected", "image_protected");
     deleted++;
+    if (flipAt === "delete") {
+      version += 2;
+      return Promise.resolve(Response.json({ kept_changed_files: 1 }));
+    }
     return Promise.resolve(new Response(null, { status: 204 }));
   };
   const worker = new Inference(dir, []);
   const recommendations = new Recommendations(() => source, new Predictions(worker, () => source, () => source),
     reviews, join(dir, "report.csv"), join(dir, "import.pt"), false);
   const router = new Router();
-  recommendations.register(router);
+  recommendations.register(router, () => version);
   try {
     const call = (hash: string) => router.respond(new Request(`http://localhost/api/import-review/delete/1/${md5}`, {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ gallery: "default", sha256: hash }),
@@ -197,8 +204,14 @@ Deno.test("explicit review deletion checks the original and uses a gallery-scope
     await assert.rejects(call(sha256), { status: 409, message: /одобрено к импорту/ });
     assert.equal(deleted, 0);
     approvedMeanwhile = false;
+    flipAt = "read";
+    await assert.rejects(call(sha256), { status: 403 });
+    assert.equal(deleted, 0);
+    flipAt = "delete";
+    assert.deepEqual(await (await call(sha256)).json(), { deleted: true, kept_changed_files: true });
+    flipAt = "";
     assert.deepEqual(await (await call(sha256)).json(), { deleted: true, kept_changed_files: false });
-    assert.equal(deleted, 1);
+    assert.equal(deleted, 2);
   } finally {
     await recommendations.close();
     reviews.close();
@@ -544,8 +557,24 @@ Deno.test("feed previews follow verified originals; a hinted SHA never substitut
     await (await get("image")).arrayBuffer();
     assert.deepEqual([files, renders], [2, 2]);
     assert.deepEqual(await (await get("decision", `&sha256=${sha256}`)).json(), await (await get("decision")).json());
+    source.open = () => Promise.resolve(Response.json({ id: 1, md5: "d".repeat(32), sha256 }));
+    await assert.rejects(get("decision"), { status: 409 });
+    attach();
+    await (await get("image")).arrayBuffer();
+    assert.deepEqual([files, renders], [3, 3]);
     await assert.rejects(get("decision", `&sha256=${"c".repeat(64)}`), { status: 409 });
+    await (await get("image")).arrayBuffer();
+    assert.deepEqual([files, renders], [4, 4]);
     await assert.rejects(get("decision", "&sha256=invalid"), { status: 400 });
+    const read = source.open;
+    source.open = (path, ...args) => path === "images/1/guarded"
+      ? Promise.resolve(new Response(null, { status: 204 }))
+      : read(path, ...args);
+    await router.respond(new Request(`http://localhost/api/import-review/delete/1/${md5}`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ gallery: "streaming", sha256 }),
+    }));
+    source.original = () => Promise.reject(new HttpError(404, "deleted"));
+    await assert.rejects(get("image"), { status: 404 });
   } finally { reviews.close(); await Deno.remove(dir, { recursive: true }); }
 });
 
@@ -994,7 +1023,44 @@ Deno.test("review uses saved numeric import scores across galleries, ties and pa
   }
 });
 
-Deno.test("import-outliers decide() verifies default copy and performs guarded DELETE from streaming", async () => {
+Deno.test("SFW changes stop the second tag write and legacy upload after reading the original", async () => {
+  const dir = await Deno.makeTempDir();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  try {
+    const source = new Monbooru({ ...DEFAULT_SOURCE, token: "test" }, ["streaming", "default"]);
+    const bytes = new Uint8Array([1, 2, 3]), md5 = digest(bytes), sha256 = digest(bytes, "sha256");
+    const image = { id: 1, md5, sha256, tags: [{ category: "meta", name: "no_import" }] };
+    const writes: string[] = [];
+    let version = 0;
+    source.open = (path, _gallery, _params, options) => {
+      if (!options?.method) return Promise.resolve(Response.json(image));
+      writes.push(options.method + " " + path);
+      version += 2;
+      return Promise.resolve(Response.json([{ category: "meta", name: "import" }]));
+    };
+    source.search = () => Promise.resolve({ results: [] });
+    source.supportsVerifiedTransfer = () => Promise.resolve(false);
+    source.original = () => {
+      version += 2;
+      return Promise.resolve({ bytes, row: image, page: "", mime: "image/png" });
+    };
+    const router = new Router(), predictions = new Predictions(new Inference(dir, []), () => source, () => source);
+    new Recommendations(() => source, predictions, reviews, join(dir, "report.csv"), join(dir, "import.pt"), false)
+      .register(router, () => version);
+    const decide = () => router.respond(new Request(`http://localhost/api/import-outliers/decision/1/${md5}`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ gallery: "streaming", decision: "import" }),
+    }));
+    await assert.rejects(decide(), { status: 403 });
+    assert.deepEqual(writes, ["POST images/1/tags"]);
+    image.tags[0].name = "import";
+    await assert.rejects(decide(), { status: 403 });
+    assert.equal(version, 4);
+    assert.deepEqual(writes, ["POST images/1/tags"]);
+  } finally { reviews.close(); await Deno.remove(dir, { recursive: true }); }
+});
+
+Deno.test("import-outliers rechecks SFW at each write and verifies the copy before streaming DELETE", async () => {
   const dir = await Deno.makeTempDir();
   const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
   const source = new Monbooru({ ...DEFAULT_SOURCE, token: "test" }, ["streaming", "default"]);
@@ -1005,9 +1071,12 @@ Deno.test("import-outliers decide() verifies default copy and performs guarded D
     tags: [{ category: "meta", name: "streaming" }],
   };
   let copy: (ImageRow & { canonical_path: string }) | undefined;
-  let verified = false, deleted = 0;
+  let verified = false, deleted = 0, version = 0, flipAt = "";
+  const writes: string[] = [];
   source.search = () => Promise.resolve({ results: copy ? [{ ...copy, gallery: "default" }] : [], total: copy ? 1 : 0 });
   source.open = (endpoint, gallery, _params, options) => {
+    if (options?.method) writes.push(endpoint);
+    if (endpoint === flipAt) version += 2;
     if (endpoint === "openapi.json") {
       return Promise.resolve(Response.json({
         paths: {
@@ -1017,7 +1086,7 @@ Deno.test("import-outliers decide() verifies default copy and performs guarded D
       }));
     }
     if (endpoint === "images/1/transfer-copy") {
-      copy = { id: "9", md5, sha256, canonical_path: "/default/9.png", tags: [...original.tags] };
+      copy = { id: "9", md5, sha256, canonical_path: "/default/9.png", tags: [] };
       return Promise.resolve(Response.json(copy));
     }
     if (endpoint === "images/9/tags" && gallery === "default") {
@@ -1051,23 +1120,40 @@ Deno.test("import-outliers decide() verifies default copy and performs guarded D
     }
     return Promise.reject(new Error(`Unexpected Monbooru request ${endpoint}`));
   };
+  source.original = () => deleted ? Promise.reject(new HttpError(404, "deleted"))
+    : Promise.resolve({ bytes, row: original, page: "", mime: "image/png" });
   const worker = new Inference(dir, []);
   worker.info = () => Promise.resolve({ xy: null, import: null });
   const predictions = new Predictions(worker, () => source, () => source);
   const app = new Recommendations(() => source, predictions, reviews, join(dir, "report.csv"), join(dir, "import.pt"), false);
   const router = new Router();
-  app.register(router);
+  app.register(router, () => version);
   try {
-    const response = await router.respond(
+    await app.file(source, "streaming", "1", md5);
+    const decide = () => router.respond(
       new Request(`http://localhost/api/import-outliers/decision/1/${md5}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ gallery: "streaming", decision: "import" }),
       }),
     );
+    for (const [stage, expected] of [
+      ["openapi.json", "images/1/tags"],
+      ["images/1/transfer-copy", "images/1/transfer-copy"],
+      ["images/9/tags", "images/9/tags"],
+      ["images/9/verify-file", "images/1"],
+    ]) {
+      flipAt = stage;
+      await assert.rejects(decide(), { status: 403 });
+      assert.deepEqual(writes.splice(0), [expected]);
+    }
+    flipAt = "";
+    const response = await decide();
+    assert.deepEqual(writes, ["images/1/guarded"]);
     assert.equal(response.status, 200);
     assert.equal(verified, true);
     assert.equal(deleted, 1);
+    await assert.rejects(app.file(source, "streaming", "1", md5), { status: 404 });
   } finally {
     await app.close();
     reviews.close();
@@ -1345,5 +1431,86 @@ Deno.test("a successful journal write supersedes a temporary report override", a
     assert.equal(report.sources.final.errors[0].label, 0);
     label = "import";
     assert.deepEqual((await decide("import")).report.sources.final.errors, []);
+  } finally { reviews.close(); await Deno.remove(dir, { recursive: true }); }
+});
+
+Deno.test("review JSON and recommendation streams reject SFW changes during searches and scoring", async () => {
+  const dir = await Deno.makeTempDir();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  try {
+    const sfw = new SfwState(dir), router = new Router();
+    const source = new Monbooru({ ...DEFAULT_SOURCE, token: "test" }, ["streaming"]);
+    const worker = new Inference(dir, []);
+    const row = { id: 1, gallery: "streaming", is_inbox: true, md5: "a".repeat(32), sha256: "b".repeat(64) };
+    const predictions = new Predictions(worker, () => source, () => source);
+    new Recommendations(() => source, predictions, reviews, "", "", false, () => sfw.enabled()).register(router);
+    registerModels(router, worker, () => source, () => source, sfw);
+    let flipDuringSearch = true;
+    const searchGate = Promise.withResolvers<void>();
+    let delay = false;
+    source.search = async (_gallery, query) => {
+      if (delay) await searchGate.promise;
+      if (flipDuringSearch && (query.includes("recommended:true") || query.includes("inbox:true"))) {
+        sfw.set(true);
+        sfw.set(false);
+      }
+      const results = query.includes("recommended:true") || query.includes("inbox:true") ? [row] : [];
+      return Promise.resolve({ results, total: results.length });
+    };
+    worker.info = () => Promise.resolve({ xy: null, import: {
+      revision: "r", encoder_name: "test", image_size: 384, fusion: true, backbone: "test",
+      axes: { x: "x", y: "y" }, oof_available: false, threshold: null, uncertainty: null, import_calibrated: true,
+    } });
+    worker.predictImport = () => {
+      sfw.set(true);
+      return Promise.resolve({ values: { [row.md5]: 0.9 }, problem: null });
+    };
+    const get = (path: string) => router.respond(new Request("http://localhost/api/import-review" + path));
+    const recs = "/recommendations?id=1&details=1";
+    await assert.rejects(get("?rating=all"), { status: 403 });
+    await assert.rejects(get(recs), { status: 403 });
+    delay = true;
+    const stream = await get(recs + "&stream=1");
+    searchGate.resolve();
+    await assert.rejects(stream.text(), { status: 403 });
+    flipDuringSearch = false;
+    await assert.rejects(get(recs), { status: 403 });
+    sfw.set(false);
+    const reader = (await get(recs + "&stream=1")).body!.getReader();
+    assert.deepEqual(JSON.parse(new TextDecoder().decode((await reader.read()).value)), { 1: { category: "recommended" } });
+    await assert.rejects(reader.read(), { status: 403 });
+  } finally { reviews.close(); await Deno.remove(dir, { recursive: true }); }
+});
+
+Deno.test("recommender pair edits recheck SFW, rating and availability at the last image lookup", async () => {
+  const dir = await Deno.makeTempDir();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  try {
+    let version = 0, reads = 0, writes = 0, change = "";
+    const source = new Monbooru({ ...DEFAULT_SOURCE, token: "test" }, ["default"]);
+    const worker = new Inference(dir, []), router = new Router();
+    const entries = [1, 2].map(i => ({ image_id: String(i), md5: String(i).repeat(32), gallery: "default" as const, label: i % 2 }));
+    const app = new Recommendations(() => source, new Predictions(worker, () => source, () => source),
+      reviews, join(dir, "report.csv"), join(dir, "import.pt"), false, () => true);
+    app.trainingImages = () => Promise.resolve(entries);
+    app.register(router, () => version);
+    source.open = (path, _gallery, _params, options) => {
+      if (options?.method) writes++;
+      const commit = ++reads === 3;
+      if (commit && change === "version") version += 2;
+      const row = entries[Number(path.split("/")[1]) - 1];
+      return Promise.resolve(Response.json({
+        ...row, id: row.image_id, tags: [], is_missing: commit && change === "missing",
+        rating: commit && change === "rating" ? "explicit" : "general",
+      }));
+    };
+    for (change of ["version", "rating", "missing"]) {
+      reads = 0;
+      await assert.rejects(router.respond(new Request("http://localhost/api/similar/recommendation-labels", {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ entries, action: "reject" }),
+      })), { status: 403 });
+      assert.equal(reads, 3);
+      assert.equal(writes, 0);
+    }
   } finally { reviews.close(); await Deno.remove(dir, { recursive: true }); }
 });

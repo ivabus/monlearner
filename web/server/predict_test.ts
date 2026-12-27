@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { HttpError } from "./http.ts";
 import { Inference, type ModelInfo } from "./inference.ts";
 import { Monbooru } from "./monbooru.ts";
-import { importCategory, importFrame, Predictions } from "./predict.ts";
+import { guardedNdjson, importCategory, importFrame, Predictions } from "./predict.ts";
 import { DEFAULT_SOURCE } from "./storage.ts";
 
 Deno.test("import frames use model-specific defaults and preserve custom bounds and uncertainty", () => {
@@ -142,4 +142,50 @@ Deno.test("scorer pins revisions, honors batch limits and falls back per MD5 wit
     globalThis.fetch = originalFetch;
     await Deno.remove(tokenFile);
   }
+});
+
+Deno.test("guarded NDJSON never prefetches a restricted frame between reads", async () => {
+  let stale = false, produced = 0, closed = false;
+  const response = guardedNdjson(async function* () {
+    try {
+      yield { frame: ++produced };
+      yield { frame: ++produced };
+    } finally {
+      closed = true;
+    }
+  }, new AbortController().signal, () => {
+    if (stale) throw new HttpError(403, "SFW changed");
+  });
+  const reader = response.body!.getReader();
+  assert.equal(new TextDecoder().decode((await reader.read()).value), '{"frame":1}\n');
+  await new Promise(resolve => setTimeout(resolve, 0));
+  stale = true;
+  await assert.rejects(reader.read(), { status: 403 });
+  assert.equal(produced, 1);
+  assert(closed);
+});
+
+Deno.test("a stale SFW guard stops the prediction batch before fallback downloads or publication", async () => {
+  const source = new Monbooru({ ...DEFAULT_SOURCE, token: "test" }, ["default"]);
+  const predictions = new Predictions(new Inference(".", []), () => source, () => source);
+  const md5 = "a".repeat(32), rows = [{ md5, image_id: "1", gallery: "default" }];
+  let stale = false, originals = 0;
+  const guard = () => { if (stale) throw new HttpError(403, "SFW changed"); };
+  source.matches = () => {
+    stale = true;
+    return Promise.resolve([]);
+  };
+  source.original = () => {
+    originals++;
+    return Promise.reject(new HttpError(404, "missing"));
+  };
+  const miss = () => Promise.resolve({ values: {}, problem: null });
+  await assert.rejects(predictions.batches(rows, miss, 1, undefined, guard).next(), { status: 403 });
+  assert.equal(originals, 0);
+  stale = false;
+  const hit = () => {
+    stale = true;
+    return Promise.resolve({ values: { [md5]: 0.9 }, problem: null });
+  };
+  await assert.rejects(predictions.batches(rows, hit, 1, undefined, guard).next(), { status: 403 });
 });

@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
-import { digest, HttpError, Router } from "./http.ts";
+import { digest, HttpError, readJson, Router } from "./http.ts";
 import { Inference, type ModelInfo } from "./inference.ts";
 import { resolveMonEmbedDB } from "./main.ts";
 import { registerModels } from "./model-routes.ts";
 import { Monbooru } from "./monbooru.ts";
 import { options, ROOT } from "./options.ts";
-import { importTrainingArgs, registerRuntime, scorerBinary, trainingHyperparameters, TrainingJob, trainingOutput } from "./runtime.ts";
+import {
+  importTrainingArgs, registerRuntime, scorerBinary, stageImportCandidate, trainingHyperparameters, TrainingJob, trainingOutput,
+} from "./runtime.ts";
 import { SfwState } from "./sfw.ts";
 import { DEFAULT_SOURCE, Ratings } from "./storage.ts";
 
@@ -14,6 +16,27 @@ const xy: ModelInfo = {
   revision: "xy", encoder_name: "test", image_size: 384, fusion: true, backbone: "fusion-v03",
   axes: { x: "X", y: "Y" }, oof_available: false, threshold: null, uncertainty: null,
 };
+
+function postJson(path: string, body: unknown) {
+  return new Request("http://localhost/api/" + path, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+}
+
+Deno.test("JSON ingress rejects unpaired surrogates in nested keys and values, including heatmaps", async () => {
+  const router = new Router();
+  const source = () => new Monbooru(DEFAULT_SOURCE, []);
+  registerModels(router, new Inference(".", []), source, source);
+  for (const bad of ["\ud800", "a\udfff", "\ud800\ud800\udc00", "\ud800\udc00\udfff"]) {
+    await assert.rejects(readJson(postJson("test", { rows: [{ value: bad }] })), { status: 400 });
+    await assert.rejects(readJson(postJson("test", { rows: [{ [bad]: 1 }] })), { status: 400 });
+    await assert.rejects(router.respond(postJson("inference/heatmap", {
+      expected_revision: bad, data: "YWJj",
+    })), { status: 400 });
+  }
+  const valid = { "🎨": ["😀", "\\ud800"] };
+  assert.deepEqual(await readJson(postJson("test", valid)), valid);
+});
 
 async function expectTrainingError(label: string, run: () => void | Promise<void>) {
   const log = console.error, errors: unknown[][] = [];
@@ -105,6 +128,33 @@ Deno.test("training output is separate from the checkpoint loaded at startup", (
   }
 });
 
+Deno.test("failed CSV publication restores the previous import pair and leaves no first-time checkpoint", () => {
+  const dir = Deno.makeTempDirSync();
+  try {
+    const target = join(dir, "import.pt"), report = join(dir, "import-validation.csv");
+    const candidate = join(dir, ".candidate");
+    const missingCsv = () => {
+      Deno.writeTextFileSync(candidate, "new");
+      assert.throws(() => stageImportCandidate(candidate, target), Deno.errors.NotFound);
+    };
+    missingCsv();
+    assert.throws(() => Deno.statSync(target), Deno.errors.NotFound);
+    Deno.writeTextFileSync(target, "old");
+    Deno.writeTextFileSync(report, "old CSV");
+    const inode = Deno.statSync(target).ino;
+    missingCsv();
+    assert.equal(Deno.statSync(target).ino, inode);
+    assert.equal(Deno.readTextFileSync(target), "old");
+    assert.equal(Deno.readTextFileSync(report), "old CSV");
+    Deno.writeTextFileSync(candidate, "new");
+    Deno.writeTextFileSync(candidate + ".csv", "new CSV");
+    stageImportCandidate(candidate, target);
+    assert.equal(Deno.readTextFileSync(target), "new");
+    assert.equal(Deno.readTextFileSync(report), "new CSV");
+    assert.equal(Array.from(Deno.readDirSync(dir)).length, 2);
+  } finally { Deno.removeSync(dir, { recursive: true }); }
+});
+
 Deno.test("X/Y and Arena accept their own optimizer controls", () => {
   const xy = trainingHyperparameters({ epochs_x: 1, epochs_y: 30, learning_rate: 2e-4 }, "xy");
   if (xy.epochsX !== 1 || xy.epochsY !== 30 || xy.learningRate !== 2e-4) throw new Error("invalid X/Y options");
@@ -180,7 +230,10 @@ Deno.test("only explicit no_oof on import training skips OOF in train-import", (
 Deno.test("import training advertises Arena settings and the active regressor", async () => {
   const dir = Deno.makeTempDirSync();
   try {
-    const settings = options(["--arena-dir", dir, "--reviews-db", join(dir, "state.sqlite")]);
+    const settings = options([
+      "--arena-dir", dir, "--reviews-db", join(dir, "state.sqlite"),
+      "--checkpoint", join(dir, "head.pt"), "--import-checkpoint", join(dir, "import.pt"),
+    ]);
     const worker = new Inference(dir, []);
     const metrics = {
       train: { images: 250, mae: 0.8, precision_at_k: { "20": 0.95 } }, oof: null,
@@ -228,12 +281,14 @@ Deno.test("import activation stages the versioned report before reload and keeps
   try {
     const settings = options(["--import-checkpoint", join(dir, "import.pt"), "--reviews-db", join(dir, "state.sqlite")]);
     const trained = trainingOutput(settings.importCheckpoint);
+    const validation = join(dir, ".trained", "import-validation.csv");
     const report = "gallery,image_id,md5,label,import_score\n";
     const sha256 = digest(report, "sha256");
     const source = join(dir, ".trained", ".import-reports", `${sha256}.csv`);
     const target = join(dir, ".import-reports", `${sha256}.csv`);
     await Deno.mkdir(join(dir, ".trained", ".import-reports"), { recursive: true });
     await Deno.writeTextFile(trained, "candidate");
+    await Deno.writeTextFile(settings.report, "old report");
     // Only the checkpoint metadata lookup needs an external command.
     Deno.Command.prototype.output = () => Promise.resolve({
       success: true, code: 0, signal: null,
@@ -250,8 +305,12 @@ Deno.test("import activation stages the versioned report before reload and keeps
       assert.equal(Deno.readTextFileSync(target), report);
       assert.equal(Deno.readTextFileSync(source), report);
       assert.equal(Deno.readTextFileSync(trained), "candidate");
+      assert.equal(Deno.readTextFileSync(settings.report), "old report");
       if (attempts === 1) return Promise.reject(new HttpError(422, "smoke failed"));
-      if (attempts === 3) model = { ...xy, revision: "new", validation_report_sha256: sha256 };
+      if (attempts >= 3) {
+        Deno.renameSync(join(dir, candidate!), settings.importCheckpoint);
+        model = { ...xy, revision: "new", validation_report_sha256: sha256 };
+      }
       return Promise.resolve({ xy: "current", import: "loaded" });
     };
     const router = new Router();
@@ -261,17 +320,118 @@ Deno.test("import activation stages the versioned report before reload and keeps
     }));
     await assert.rejects(activate(), { status: 422 });
     assert.equal(attempts, 0);
+    await Deno.writeTextFile(source, "bad artifact");
+    await assert.rejects(activate(), { status: 422 });
     await Deno.writeTextFile(source, report);
+    await Deno.writeTextFile(validation, "stale report");
+    await assert.rejects(activate(), { status: 422 });
+    assert.equal(attempts, 0);
+    assert.equal(await Deno.readTextFile(settings.report), "old report");
+    await Deno.writeTextFile(validation, report);
     await assert.rejects(activate(), { status: 422, message: "smoke failed" });
     await assert.rejects(activate(), { status: 422, message: /старой ревизии/ });
+    // Make the checkpoint rename fail after the versioned report was staged.
+    await Deno.mkdir(settings.importCheckpoint);
+    await assert.rejects(activate(), Deno.errors.IsADirectory);
+    assert.equal(await Deno.readTextFile(settings.report), "old report");
+    assert.equal(await Deno.readTextFile(validation), report);
+    await Deno.remove(settings.importCheckpoint);
     assert.equal((await (await activate()).json()).import_revision, "new");
     assert.equal(await Deno.readTextFile(target), report);
-    for (const path of [source, trained]) await assert.rejects(Deno.stat(path), Deno.errors.NotFound);
+    assert.equal(await Deno.readTextFile(settings.report), report);
+    for (const path of [source, trained, validation]) await assert.rejects(Deno.stat(path), Deno.errors.NotFound);
     await stop();
   } finally {
     Deno.Command.prototype.output = output;
     await Deno.remove(dir, { recursive: true });
   }
+});
+
+Deno.test("training exposes both candidate revisions without active models or a comparison", {
+  ignore: Deno.permissions.querySync({ name: "run" }).state !== "granted",
+}, async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const settings = options([
+      "--checkpoint", join(dir, "head.pt"), "--import-checkpoint", join(dir, "import.pt"),
+      "--reviews-db", join(dir, "state.sqlite"),
+    ]);
+    const router = new Router(), worker = new Inference(dir, []);
+    let active = false;
+    worker.info = () => Promise.resolve({ xy: active ? { ...xy } : null, import: null });
+    worker.reload = (_kinds, candidate) => {
+      assert.equal(Deno.readTextFileSync(join(dir, candidate!)), "first XY");
+      active = true;
+      return Promise.resolve({ xy: "loaded", import: "missing" });
+    };
+    const stop = registerRuntime(router, settings, new Ratings(dir), worker, () => DEFAULT_SOURCE);
+    const info = async (suffix = "") =>
+      (await (await router.respond(new Request("http://localhost/api/training" + suffix))).json()).info;
+    assert.equal((await info()).candidate_revision, null);
+    await Deno.mkdir(join(dir, ".trained"));
+    await Deno.writeTextFile(trainingOutput(settings.checkpoint), "first XY");
+    await Deno.writeTextFile(trainingOutput(settings.importCheckpoint), "first import");
+    const rating = await info(), importer = await info("/import");
+    for (const model of [rating, importer]) {
+      assert.equal(model.revision, null);
+      assert.equal(model.trained_available, true);
+      assert.match(model.candidate_revision, /^[a-f0-9]{24}$/);
+    }
+    assert.notEqual(rating.candidate_revision, importer.candidate_revision);
+    const result = await router.respond(postJson("training/activate", {
+      kind: "xy", expected_revision: rating.candidate_revision,
+    }));
+    assert.equal((await result.json()).model_revision, xy.revision);
+    assert.equal((await info()).candidate_revision, null);
+    await stop();
+  } finally { await Deno.remove(dir, { recursive: true }); }
+});
+
+Deno.test("activation binds both routes to the staged Python revision under the runtime lock", {
+  ignore: Deno.permissions.querySync({ name: "run" }).state !== "granted",
+}, async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const settings = options(["--checkpoint", join(dir, "head.pt"), "--reviews-db", join(dir, "state.sqlite")]);
+    const trained = trainingOutput(settings.checkpoint);
+    await Deno.mkdir(join(dir, ".trained"));
+    await Deno.writeTextFile(trained, "first");
+    const revision = async () => {
+      const { success, stdout } = await new Deno.Command(join(ROOT, ".venv/bin/python"), {
+        args: ["-B", "-c", "import os,sys; s=os.stat(sys.argv[1]); print(s.st_dev,s.st_ino,s.st_mtime_ns,s.st_size,sep=':')", trained],
+      }).output();
+      assert(success);
+      return digest(new TextDecoder().decode(stdout).trim(), "sha256").slice(0, 24);
+    };
+    const seen = await revision();
+    await Deno.writeTextFile(join(dir, "next"), "second");
+    await Deno.rename(join(dir, "next"), trained);
+    const worker = new Inference(dir, []);
+    let loaded = false;
+    worker.info = () => Promise.resolve({ xy: loaded ? { ...xy, revision: "active" } : xy, import: null });
+    worker.reload = (_kinds, candidate) => {
+      assert.equal(Deno.readTextFileSync(join(dir, candidate!)), "second");
+      loaded = true;
+      return Promise.resolve({ xy: "loaded", import: "missing" });
+    };
+    const router = new Router();
+    const stop = registerRuntime(router, settings, new Ratings(dir), worker, () => DEFAULT_SOURCE);
+    const activate = (expected_revision: unknown, path = "training/activate") =>
+      router.respond(postJson(path, { kind: "xy", expected_revision }));
+    await assert.rejects(activate(null), { status: 400 });
+    for (const path of ["training/activate", "models/activate"]) {
+      const conflict = await activate(seen, path);
+      assert.equal(conflict.status, 409);
+      assert.deepEqual(await conflict.json(), { error: "Кандидат обновился — обновите страницу перед активацией" });
+      assert.equal(loaded, false);
+      assert.equal(await Deno.readTextFile(trained), "second");
+    }
+    const current = await revision();
+    const [first] = await Promise.all([activate(current), assert.rejects(activate(current), { status: 409 })]);
+    assert.equal((await first.json()).model_revision, "active");
+    assert.equal((await activate(current)).status, 409);
+    await stop();
+  } finally { await Deno.remove(dir, { recursive: true }); }
 });
 
 Deno.test("activation verifies the worker before consuming the trained checkpoint", async () => {
@@ -347,6 +507,28 @@ Deno.test("loaded revisions require a positive smoke result when provided and cu
   reply = { outcomes: { xy: "loaded" }, info: info() };
   await worker.reload(["xy"]);
   assert.equal((await worker.info()).xy?.revision, "new");
+});
+
+Deno.test("joint reload failure retains surviving heads with a cold or populated metadata cache", async () => {
+  const worker = new Inference(".", []);
+  const previous = { ...xy, revision: "previous", activated_at: "2026-01-01T00:00:00Z" };
+  let reply = {
+    outcomes: { xy: "failed", import: "failed" },
+    smoke: { xy: { ok: false, error: "cancelled" }, import: { ok: false, error: "failed" } },
+    info: { xy: previous as ModelInfo | null, import: null as ModelInfo | null },
+  };
+  Object.assign(worker, { call: () => Promise.resolve(reply) });
+  await assert.rejects(worker.reload(["xy", "import"]), { status: 422 });
+  assert.equal((await worker.info()).xy?.revision, "previous");
+  reply = {
+    outcomes: { xy: "failed", import: "loaded" },
+    smoke: { xy: { ok: false, error: "failed" }, import: { ok: true, error: "" } },
+    info: { xy: null, import: { ...xy, revision: "new" } },
+  };
+  await assert.rejects(worker.reload(["xy", "import"]), { status: 422 });
+  assert.equal(worker.cachedInfo()?.xy?.activated_at, previous.activated_at);
+  assert.equal(worker.cachedInfo()?.import?.revision, "new");
+  assert.equal(worker.cachedInfo()?.import?.smoke_ok, true);
 });
 
 Deno.test("config and predictions keep the activation time across a current reload without smoke data", async () => {
@@ -449,6 +631,91 @@ Deno.test("scorer options accept HTTP endpoints and resolve token files", () => 
   }
 });
 
+Deno.test("deployment verifies both reports and smoke-tests the pair before remote or live changes", async () => {
+  const dir = await Deno.makeTempDir();
+  const output = Deno.Command.prototype.output, reload = Inference.prototype.reload;
+  try {
+    const settings = options([
+      "--checkpoint", join(dir, "head.pt"), "--import-checkpoint", join(dir, "import.pt"),
+      "--reviews-db", join(dir, "reviews"),
+    ]);
+    const report = "validation", sha = digest(report, "sha256");
+    const validation = join(dir, ".trained", "import-validation.csv");
+    const artifact = join(dir, ".trained", ".import-reports", sha + ".csv");
+    await Deno.mkdir(join(dir, ".trained", ".import-reports"), { recursive: true });
+    await Deno.writeTextFile(trainingOutput(settings.checkpoint), "new xy");
+    await Deno.writeTextFile(trainingOutput(settings.importCheckpoint), "new import");
+    const worker = new Inference(dir, []), router = new Router();
+    const events: string[] = [];
+    let smokeOk = false, promote = ["xy", "import"];
+    Deno.Command.prototype.output = () => {
+      const resolve = events.length === 0;
+      events.push(resolve ? "resolve" : "deploy");
+      const result = resolve ? JSON.stringify({ promote, import_report_sha256: sha }) : "deployed";
+      return Promise.resolve({
+        success: true, code: 0, signal: null, stdout: new TextEncoder().encode(result), stderr: new Uint8Array(),
+      });
+    };
+    Inference.prototype.reload = function (kinds, candidate) {
+      assert.notEqual(this, worker);
+      assert.deepEqual(kinds, ["xy", "import"]);
+      assert.equal(candidate, undefined);
+      events.push("smoke");
+      this.cachedInfo = () => ({
+        xy: { ...xy, smoke_ok: true }, import: { ...xy, smoke_ok: smokeOk, validation_report_sha256: sha },
+      });
+      return Promise.resolve({ xy: "loaded", import: smokeOk ? "loaded" : "failed" });
+    };
+    const models = { xy: { ...xy }, import: { ...xy } };
+    worker.info = () => Promise.resolve(models);
+    worker.reload = ([kind], candidate) => {
+      events.push(kind);
+      const path = join(dir, candidate!);
+      assert.equal(Deno.readTextFileSync(path), "new " + kind);
+      Deno.renameSync(path, kind === "xy" ? settings.checkpoint : settings.importCheckpoint);
+      models[kind] = { ...xy, revision: "new " + kind };
+      return Promise.resolve({ xy: "loaded", import: "loaded" });
+    };
+    const stop = registerRuntime(router, settings, new Ratings(dir), worker, () => DEFAULT_SOURCE);
+    const deploy = () => {
+      events.length = 0;
+      return router.respond(postJson("runtime/deploy-models", {}));
+    };
+    await Deno.writeTextFile(artifact, "corrupt");
+    await assert.rejects(deploy(), { status: 422 });
+    assert.deepEqual(events, ["resolve"]);
+    await Deno.writeTextFile(artifact, report);
+    await Deno.writeTextFile(validation, "stale");
+    await assert.rejects(deploy(), { status: 422 });
+    assert.deepEqual(events, ["resolve"]);
+    await Deno.writeTextFile(validation, report);
+    for (const blocked of [settings.importCheckpoint, settings.report]) {
+      await Deno.mkdir(blocked);
+      await assert.rejects(deploy(), { status: 422 });
+      assert.deepEqual(events, ["resolve"]);
+      await Deno.remove(blocked);
+    }
+    await assert.rejects(deploy(), { status: 422 });
+    assert.deepEqual(events, ["resolve", "smoke"]);
+    assert.equal(Array.from(Deno.readDirSync(dir)).some(file => file.name.includes("-candidate-")), false);
+    assert.equal(await Deno.readTextFile(trainingOutput(settings.checkpoint)), "new xy");
+    assert.equal(await Deno.readTextFile(trainingOutput(settings.importCheckpoint)), "new import");
+    smokeOk = true;
+    assert.deepEqual((await (await deploy()).json()).promoted, promote);
+    assert.deepEqual(events, ["resolve", "smoke", "deploy", "xy", "import"]);
+    assert.equal(await Deno.readTextFile(settings.report), report);
+    promote = [];
+    await Deno.writeTextFile(join(dir, ".import-reports", sha + ".csv"), "corrupt");
+    await assert.rejects(deploy(), { status: 422 });
+    assert.deepEqual(events, ["resolve", "smoke"]);
+    await stop();
+  } finally {
+    Deno.Command.prototype.output = output;
+    Inference.prototype.reload = reload;
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
 Deno.test("deployment cannot start while a checkpoint reload is in flight", async () => {
   const dir = await Deno.makeTempDir();
   const worker = new Inference(dir, []);
@@ -475,7 +742,49 @@ Deno.test("deployment cannot start while a checkpoint reload is in flight", asyn
   }
 });
 
-Deno.test("model comparison requires a staged candidate and verifies movers against live SFW", async () => {
+Deno.test("gallery prediction checks live gallery, id and hash before cached or original inference", async () => {
+  const bytes = new Uint8Array([1, 2, 3]), md5 = digest(bytes);
+  const identity = { gallery: "default", image_id: "7", md5 };
+  const row = { gallery: "default", id: 7, md5, rating: "general" };
+  let sfw = false, warm = false, downloads = 0, calls = 0;
+  const source = new Monbooru({ ...DEFAULT_SOURCE, token: "test" }, ["default", "streaming"], undefined, () => sfw);
+  source.matches = () => Promise.resolve([
+    { ...row, gallery: "streaming", rating: "explicit" }, { ...row, id: 8, is_missing: true }, row,
+  ]);
+  source.file = selected => {
+    downloads++;
+    assert.equal(selected, row);
+    return Promise.resolve({ bytes, mime: "image/png" });
+  };
+  const worker = new Inference(".", []);
+  worker.info = () => Promise.resolve({ xy, import: null });
+  worker.predictXY = ([input]) => {
+    calls++;
+    return Promise.resolve({ values: warm || input.data ? { [md5]: { x: 1, y: 2 } } : {}, problem: null });
+  };
+  const router = new Router();
+  registerModels(router, worker, () => new Monbooru(DEFAULT_SOURCE, []), () => source);
+  const predict = (changes = {}) => router.respond(postJson("predict/gallery", { ...identity, ...changes }));
+  for (sfw of [false, true]) {
+    for (warm of [false, true]) {
+      calls = downloads = 0;
+      for (const mismatch of [{ gallery: "other" }, { image_id: "8" }, { md5: "a".repeat(32) }]) {
+        await assert.rejects(predict(mismatch), { status: sfw ? 403 : 404 });
+      }
+      if (sfw) await assert.rejects(predict({ gallery: "streaming" }), { status: 403 });
+      else await assert.rejects(predict({ gallery: undefined }), { status: 409 });
+      assert.equal(calls, 0);
+      assert.equal((await (await predict()).json()).md5, md5);
+      assert.equal(downloads, warm ? 0 : 1);
+      assert.equal(calls, warm ? 1 : 2);
+    }
+  }
+  warm = false;
+  source.file = () => Promise.resolve({ bytes: new Uint8Array([4]), mime: "image/png" });
+  await assert.rejects(predict(), { status: 409 });
+});
+
+Deno.test("model comparison verifies the union of movers and flips against live SFW", async () => {
   const dir = await Deno.makeTempDir();
   try {
     const sfw = new SfwState(dir);
@@ -488,26 +797,47 @@ Deno.test("model comparison requires a staged candidate and verifies movers agai
     await assert.rejects(compare("invalid"), { status: 400 });
     assert.equal((await (await compare("xy")).json()).available, false);
     await Deno.writeTextFile(paths.import, "staged");
-    const rows = ["general", "explicit", null].map((rating, i) => ({
+    const rows = ["general", "explicit", null, "general"].map((rating, i) => ({
       rating, md5: String(i + 1).repeat(32), id: i + 1, gallery: "default",
     }));
-    source.matches = (_ids, _field, query) => {
+    let lookups = 0;
+    source.matches = (ids, _field, query) => {
+      lookups++;
+      assert.deepEqual(ids, rows.map(row => row.md5));
       assert.match(query!, /rating:general/);
       return Promise.resolve(rows);
     };
+    const movers = rows.slice(0, 3).map(({ md5 }) => ({ md5, active_score: 1, candidate_score: 2, delta: 1, flip: 0 as const }));
+    const flip = { ...movers[0], md5: rows[3].md5, gallery: "default", image_id: "4", flip: -1 as const };
+    const flips = [{ ...movers[0], flip: 1 as const }, { ...movers[1], flip: 1 as const },
+      { ...movers[2], flip: -1 as const }, flip, { ...flip, image_id: "5" }, { ...flip, gallery: "streaming" }];
+    let changes = [true];
     worker.compareModels = (kind, path, limit) => {
       assert.equal(path, paths.import);
       assert.equal(limit, 20);
-      sfw.set(true);
+      for (const enabled of changes) sfw.set(enabled);
       return Promise.resolve({
-        kind, available: true, active_revision: "a", candidate_revision: "b", compared: 3,
+        kind, available: true, active_revision: "a", candidate_revision: "b", compared: 4,
         active_metrics: {}, candidate_metrics: {}, delta_metrics: {},
-        top_movers: rows.map(({ md5 }) => ({ md5, active_score: 1, candidate_score: 2, delta: 1 })),
+        top_movers: movers, top_flips: flips,
       });
     };
     const result = await (await compare("import")).json();
-    assert.equal(result.compared, 3);
-    assert.deepEqual(result.top_movers.map((row: { md5: string }) => row.md5), [rows[0].md5]);
+    assert.equal(result.compared, 4);
+    assert.deepEqual(result.top_movers, [movers[0]]);
+    assert.deepEqual(result.top_flips, [flips[0], flip]);
+    assert.equal(lookups, 1);
+    movers.length = 0;
+    assert.deepEqual((await (await compare("import")).json()).top_flips, [flips[0], flip]);
+    source.config.token = "";
+    assert.deepEqual((await (await compare("import")).json()).top_flips, []);
+    assert.equal(lookups, 2);
+    changes = [false];
+    await assert.rejects(compare("import"), { status: 403 });
+    changes = [true, false];
+    await assert.rejects(compare("import"), { status: 403 });
+    changes = [];
+    assert.deepEqual((await (await compare("import")).json()).top_flips, flips);
   } finally { await Deno.remove(dir, { recursive: true }); }
 });
 

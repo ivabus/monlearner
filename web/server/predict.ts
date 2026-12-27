@@ -1,6 +1,71 @@
-import { HttpError, type Point } from "./http.ts";
+import { type Context, HttpError, type Point, type Router } from "./http.ts";
 import { base64, type Inference, type ModelInfo, type ModelInput, type Prediction } from "./inference.ts";
 import type { ImageRow, Monbooru } from "./monbooru.ts";
+import type { SfwState } from "./sfw.ts";
+
+// registerModels receives the global state. Resolve it at request time because
+// the map routes can be registered first on the same router.
+export const routerSfw = new WeakMap<Router, SfwState>();
+
+type SfwHandler = (context: Context, sfw: boolean, checkSfw: () => void) => Promise<Response>;
+
+export function captureSfw(isSfw: () => boolean, sfwVersion: () => number) {
+  const sfw = isSfw(), version = sfwVersion();
+  function checkSfw() {
+    if (isSfw() !== sfw || sfwVersion() !== version) {
+      throw new HttpError(403, "Режим SFW изменился во время запроса — повторите запрос");
+    }
+  }
+  return { sfw, checkSfw };
+}
+
+export function guardSfwRoutes(isSfw: () => boolean, sfwVersion: () => number) {
+  return (handler: SfwHandler) => async (context: Context) => {
+    const { sfw, checkSfw } = captureSfw(isSfw, sfwVersion);
+    try {
+      return await handler(context, sfw, checkSfw);
+    } finally {
+      checkSfw();
+    }
+  };
+}
+
+// The route guard finishes when the Response is created. Check each lazy pull
+// outside the generators' recoverable prediction and gallery error handlers.
+export function guardedNdjson(
+  frames: (signal: AbortSignal) => AsyncIterable<unknown>,
+  requestSignal: AbortSignal,
+  checkSfw: () => void,
+) {
+  const abort = new AbortController();
+  const signal = AbortSignal.any([requestSignal, abort.signal]);
+  const iterator = frames(signal)[Symbol.asyncIterator]();
+  const encoder = new TextEncoder();
+  // Never queue a checked frame for a future read under a different SFW mode.
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        checkSfw();
+        const { done, value } = await iterator.next();
+        if (abort.signal.aborted) return;
+        checkSfw();
+        if (done) controller.close();
+        else controller.enqueue(encoder.encode(JSON.stringify(value) + "\n"));
+      } catch (error) {
+        if (!abort.signal.aborted) {
+          controller.error(error);
+          abort.abort();
+          await iterator.return?.();
+        }
+      }
+    },
+    async cancel() {
+      abort.abort();
+      await iterator.return?.();
+    },
+  }, { highWaterMark: 0 });
+  return new Response(body, { headers: { "content-type": "application/x-ndjson" } });
+}
 
 export interface Candidate {
   image_id: string;
@@ -26,13 +91,14 @@ export class Predictions {
     private annotation: () => Monbooru,
   ) {}
 
-  run(kind: "xy", rows: Candidate[], signal?: AbortSignal, model?: ModelInfo): Promise<Prediction<Point>>;
-  run(kind: "import", rows: Candidate[], signal?: AbortSignal, model?: ModelInfo): Promise<Prediction<number>>;
+  run(kind: "xy", rows: Candidate[], signal?: AbortSignal, model?: ModelInfo, checkSfw?: () => void): Promise<Prediction<Point>>;
+  run(kind: "import", rows: Candidate[], signal?: AbortSignal, model?: ModelInfo, checkSfw?: () => void): Promise<Prediction<number>>;
   async run(
     kind: "xy" | "import",
     rows: Candidate[],
     signal?: AbortSignal,
     model?: ModelInfo,
+    checkSfw?: () => void,
   ): Promise<Prediction<Point | number>> {
     const values: Record<string, Point | number> = Object.create(null);
     let std: Record<string, number> | undefined;
@@ -48,6 +114,7 @@ export class Predictions {
         (inputs) => run(inputs, revision, { background: true, signal }),
         4,
         signal,
+        checkSfw,
       )
     ) {
       Object.assign(values, batch.values);
@@ -62,6 +129,7 @@ export class Predictions {
     predict: (inputs: ModelInput[]) => Promise<Prediction<T>>,
     batchSize = 4,
     signal?: AbortSignal,
+    checkSfw?: () => void,
   ): AsyncGenerator<Batch<T>> {
     signal?.throwIfAborted();
     if (!rows.length) return;
@@ -76,8 +144,10 @@ export class Predictions {
     let problem: string | null = null;
     for (let start = 0; start < inputs.length; start += 1024) {
       signal?.throwIfAborted();
+      checkSfw?.();
       const group = inputs.slice(start, start + 1024);
       const cached = await predict(group);
+      checkSfw?.();
       problem ??= cached.problem;
       const misses = group.filter(({ md5 }) => !(md5 in cached.values));
       const unresolved = misses.filter(({ sha256 }) => !sha256);
@@ -90,6 +160,7 @@ export class Predictions {
         } catch (error) {
           if (!(error instanceof HttpError)) throw error;
         }
+        checkSfw?.();
         const hashes = new Map(matches.filter(row => !row.is_missing && row.sha256)
           .map(row => [row.md5?.toLowerCase(), row.sha256]));
         const retry: ModelInput[] = [];
@@ -102,6 +173,7 @@ export class Predictions {
         }
         if (retry.length) {
           const runtime = await predict(retry);
+          checkSfw?.();
           Object.assign(cached.values, runtime.values);
           if (runtime.std) Object.assign(cached.std ??= {}, runtime.std);
           problem ??= runtime.problem;
@@ -112,11 +184,13 @@ export class Predictions {
     }
     for (let start = 0; start < pending.length; start += batchSize) {
       signal?.throwIfAborted();
+      checkSfw?.();
       const remaining = pending.slice(start, start + batchSize);
       const batch = await Promise.all(
         remaining.map(async (input): Promise<ModelInput | null> => {
           let failure: string | undefined;
           for (const row of groups.get(input.md5)!) {
+            checkSfw?.();
             try {
               const file = await source.original(
                 input.md5,
@@ -134,8 +208,10 @@ export class Predictions {
           return null;
         }),
       );
+      checkSfw?.();
       const available = batch.filter((row): row is ModelInput => row !== null);
       const result = available.length ? await predict(available) : { values: {}, problem };
+      checkSfw?.();
       problem ??= result.problem;
       yield {
         ...result,
@@ -199,7 +275,9 @@ export async function* recommendationUpdates(
   rows: Candidate[],
   batchSize = 4,
   signal?: AbortSignal,
+  checkSfw?: () => void,
 ) {
+  checkSfw?.();
   if (!model) {
     yield importFrame(null);
     return;
@@ -212,8 +290,10 @@ export async function* recommendationUpdates(
       (inputs) => predictions.worker.predictImport(inputs, model.revision, { background: true, signal }),
       batchSize,
       signal,
+      checkSfw,
     )
   ) {
+    checkSfw?.();
     yield {
       ...importFrame(model, batch.values, batch.problem, batch.std),
       pending: batch.pending,

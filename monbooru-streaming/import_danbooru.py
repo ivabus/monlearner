@@ -14,7 +14,6 @@ import hashlib
 from http.client import BadStatusLine, IncompleteRead, RemoteDisconnected
 import json
 import logging
-from math import isfinite
 from pathlib import Path
 import re
 import shutil
@@ -148,22 +147,29 @@ class RetryPost(Exception):
     """A per-post failure that can be retried in a later cycle."""
 
 
+def parse_response(data):
+    try:
+        return json.loads(data)
+    except (ValueError, RecursionError) as error:
+        raise RetryPost("invalid JSON response") from error
+
+
 def get_json(request, *, timeout=30, opener=HTTP):
     try:
         with opener.open(request, timeout=timeout) as response:
             data = response.read(16 * 1024 * 1024 + 1)
             if len(data) > 16 * 1024 * 1024:
-                raise ValueError("JSON response exceeds 16 MiB")
+                raise RetryPost("JSON response exceeds 16 MiB")
             if response.status == 204:
                 return response.status, None
-            return response.status, json.loads(data)
+            return response.status, parse_response(data)
     except HTTPError as error:
         code = None
         with error:
             try:
                 payload = json.loads(error.read(4096))
                 message, code = payload.get("error", error.reason), payload.get("code")
-            except (ValueError, AttributeError, OSError, IncompleteRead):
+            except (ValueError, AttributeError, RecursionError, OSError, IncompleteRead):
                 message = error.reason
         failure = HTTPError(error.url, error.code, message, error.headers, None)
         failure.api_code = code
@@ -189,13 +195,13 @@ def danbooru_posts(cursor, limit, headers):
     if cursor:
         params["tags"] = f"id:>{cursor} order:id_asc"
     _, posts = retry_read(get_json, Request(f"{DANBOORU}/posts.json?{urlencode(params)}", headers=headers))
-    if not isinstance(posts, list) or len(posts) > limit:
-        raise ValueError("unexpected Danbooru posts.json response")
-    ids = [post["id"] for post in posts]
+    if not isinstance(posts, list) or len(posts) > limit or not all(isinstance(post, dict) for post in posts):
+        raise RetryPost("unexpected Danbooru posts.json response")
+    ids = [post.get("id") for post in posts]
     if any(type(post_id) is not int or post_id <= cursor for post_id in ids):
-        raise ValueError("Danbooru returned a post outside the requested ID range")
+        raise RetryPost("Danbooru returned a post outside the requested ID range")
     if len(set(ids)) != len(ids) or (cursor and ids != sorted(ids)):
-        raise ValueError("Danbooru did not return unique IDs in ascending order")
+        raise RetryPost("Danbooru did not return unique IDs in ascending order")
     return sorted(posts, key=lambda post: post["id"])
 
 
@@ -413,6 +419,9 @@ def model_revision(args, state):
     if not args.scorer_url:
         return local_model_revision(args, state)
     service = scorer_request(args, "/health")
+    if not isinstance(service, dict) or not all(isinstance(service.get(key), str) and service[key]
+                                                for key in ("architecture", "device", "revision")):
+        raise RetryPost("invalid Rust HTTP scorer health response")
     architecture = service["architecture"]
     if architecture not in SCORER_MODES or service["device"] != args.device:
         raise ValueError("Rust HTTP scorer architecture or device does not match monstream")
@@ -460,6 +469,9 @@ def state_db(path):
 
 def danbooru_tags(post):
     tags, categorized = [], set()
+    fields = ("tag_string", "rating", *(f"tag_string_{category}" for category in CATEGORIES))
+    if any(not isinstance(post.get(key, ""), str) for key in fields):
+        raise RetryPost("invalid Danbooru tags or rating")
     for category in CATEGORIES:
         for name in post.get(f"tag_string_{category}", "").split():
             tags.append(f"{category}:{name}")
@@ -480,6 +492,63 @@ def score_value(value):
 
 def model_tags(scores):
     return [f"{category}:{score_value(value)}" for category, value in zip(MODEL_CATEGORIES, scores, strict=True)]
+
+
+def source_fields(job):
+    post = job.post
+    fields = {"source": "danbooru", "url": f"{DANBOORU}/posts/{job.id}", "post_id": str(job.id)}
+    for key, target in (("file_ext", "post_ext"), ("file_size", "post_size"),
+                        ("image_width", "post_width"), ("image_height", "post_height")):
+        if value := post.get(key):
+            fields[target] = value
+    if original := post.get("source"):
+        if not isinstance(original, str):
+            raise RetryPost("invalid Danbooru source")
+        fields["original"] = original[:2048]
+    if parent := post.get("parent_id"):
+        fields["parent_url"] = f"{DANBOORU}/posts/{parent}"
+    return fields
+
+
+def has_streaming_scores(tags):
+    if not isinstance(tags, list) or not all(isinstance(tag, dict) for tag in tags):
+        return False
+    if not any(tag.get("category") == "meta" and tag.get("name") == "streaming" for tag in tags):
+        return False
+    for category in MODEL_CATEGORIES:
+        values = [tag.get("name") for tag in tags if tag.get("category") == category]
+        if len(values) != 1 or not isinstance(values[0], str):
+            return False
+        try:
+            if not -10 <= float(values[0]) <= 10:
+                return False
+        except ValueError:
+            return False
+    return True
+
+
+def normalized_file_type(extension):
+    extension = extension.lower() if isinstance(extension, str) else ""
+    return "jpeg" if extension == "jpg" else extension
+
+
+def original_size(record):
+    size = record.get("file_size")
+    if size is not None:
+        if type(size) is not int or size <= 0:
+            raise RetryPost("invalid original file_size")
+        if size > MAX_FILE:
+            raise SkipPost("original exceeds 64 MiB")
+    return size
+
+
+def original_md5(record):
+    md5 = record.get("md5")
+    if md5 is None:
+        return None
+    if not isinstance(md5, str) or not re.fullmatch(r"[a-fA-F0-9]{32}", md5):
+        raise RetryPost("invalid original MD5")
+    return md5.lower()
 
 
 def multipart(fields, path):
@@ -527,10 +596,17 @@ class Monbooru:
     def search_images(self, **params):
         params["include_total"] = "false"
         _, response = self.request(f"images/search?{urlencode(params)}")
-        return response["results"]
+        results = response.get("results") if isinstance(response, dict) else None
+        if not isinstance(results, list) or not all(isinstance(image, dict) for image in results):
+            raise RetryPost("invalid monbooru search response")
+        return results
 
     def ensure_categories(self):
         _, categories = self.request("categories")
+        if not isinstance(categories, list) or not all(
+            isinstance(category, dict) and isinstance(category.get("name"), str) for category in categories
+        ):
+            raise RetryPost("invalid monbooru categories response")
         names = {category["name"] for category in categories}
         for name in (*MODEL_CATEGORIES, "meta"):
             if name not in names:
@@ -572,7 +648,10 @@ class Monbooru:
             return "deleted"
         if status != 200 or not isinstance(body, dict):
             raise RetryPost("unexpected guarded deletion response")
-        if body.get("kept_changed_files", 0) > 0:
+        kept = body.get("kept_changed_files", 0)
+        if type(kept) is not int or kept < 0:
+            raise RetryPost("unexpected guarded deletion response")
+        if kept:
             LOG.warning("Streaming cleanup removed image %s but kept %d changed files",
                         image_id, body["kept_changed_files"])
             return "kept_changed_files"
@@ -580,20 +659,25 @@ class Monbooru:
 
     def check_retention_api(self):
         _, spec = self.request("openapi.json")
-        operation = spec.get("paths", {}).get("/images/{id}/guarded", {}).get("delete", {})
-        schema = operation.get("requestBody", {}).get("content", {}).get("application/json", {}).get("schema", {})
+        properties = spec
+        for key in ("paths", "/images/{id}/guarded", "delete", "requestBody", "content",
+                    "application/json", "schema", "properties"):
+            properties = properties.get(key) if isinstance(properties, dict) else None
         required = {"protected_tag_names", "retention_rejected_before", "retention_recommended_before"}
-        if not required <= schema.get("properties", {}).keys():
+        if not isinstance(properties, dict) or not required <= properties.keys():
             raise RetryPost("retention skipped: Monbooru cannot atomically guard tags, age and recommendation")
 
     def rescore_original(self, job):
         try:
             _, image = self.request(f"images/{job.id}")
+            if not isinstance(image, dict) or not isinstance(image.get("file_type"), str):
+                raise RetryPost("invalid monbooru image response")
             extension = image["file_type"]
             if image.get("is_missing") or extension not in IMAGE_EXTENSIONS | VIDEO_EXTENSIONS:
                 raise SkipPost("original unavailable or unsupported format")
-            if image["file_size"] > MAX_FILE:
-                raise SkipPost("original exceeds 64 MiB")
+            original_size(image)
+            if not isinstance(image.get("sha256"), str) or not re.fullmatch(r"[a-f0-9]{64}", image["sha256"]):
+                raise RetryPost("invalid monbooru image SHA-256")
         except HTTPError as error:
             if error.code == 404:
                 error.close()
@@ -601,7 +685,7 @@ class Monbooru:
             raise
         job.path = job.path.with_suffix(f".{extension}")
         job.sha256 = image["sha256"]
-        job.md5 = image.get("md5")
+        job.md5 = original_md5(image)
 
     def download_for_rescore(self, job):
         if job.sha256 is None:
@@ -626,12 +710,12 @@ class Monbooru:
             if error.code == 404:
                 return "gone"
             raise
-        if current.get("sha256") != job.sha256:
+        if not isinstance(current, dict) or current.get("sha256") != job.sha256:
             raise RetryPost("image changed since inference")
 
         # X/Y rescoring only updates tags; the import decision governs TTL.
         wanted = set(model_tags(job.scores))
-        existing = score_forms(current["tags"])
+        existing = score_forms(current)
         if wanted - existing:
             _, tags = self.write_json(f"{endpoint}/tags", {"tags": sorted(wanted), "via": VIA})
             existing = score_forms(tags)
@@ -643,24 +727,47 @@ class Monbooru:
                 raise RetryPost("monbooru did not replace the previous scores")
         return "rescored"
 
+    def known_original(self, job):
+        post = job.post
+        md5, size = original_md5(post), post.get("file_size")
+        extension = normalized_file_type(post.get("file_ext"))
+        if (job.rescore or post.get("is_deleted") or not md5 or type(size) is not int or not 0 < size <= MAX_FILE
+                or extension not in IMAGE_EXTENSIONS | VIDEO_EXTENSIONS):
+            return False
+        matches = self.search_images(q=f"md5:{md5}", limit=2)
+        if not isinstance(matches, list) or len(matches) != 1 or not isinstance(matches[0], dict):
+            return False
+        image = matches[0]
+        image_id = image.get("id")
+        if (type(image_id) is not int or image_id <= 0 or image.get("is_missing") is not False
+                or not isinstance(image.get("md5"), str) or image["md5"].lower() != md5
+                or type(image.get("file_size")) is not int or image["file_size"] != size
+                or normalized_file_type(image.get("file_type")) != extension
+                or not has_streaming_scores(image.get("tags"))):
+            return False
+        try:
+            status, response = self.write_json(f"images/{image_id}/enrich", {
+                **source_fields(job), "tags": danbooru_tags(post), "source_md5": md5, "verify": True,
+            })
+        except HTTPError as error:
+            if error.code not in (404, 409):
+                raise
+            error.close()
+            return False
+        if not isinstance(response, dict) or type(response.get("verified")) is not bool:
+            raise RetryPost("invalid monbooru enrichment response")
+        return status == 200 and response["verified"]
+
     def upload(self, job):
         post = job.post
         fields = {
-            "source": "danbooru",
-            "url": f"{DANBOORU}/posts/{job.id}",
-            "post_id": job.id,
+            **source_fields(job),
             "via": VIA,
             "tags": json.dumps(danbooru_tags(post)),
             "client_tags": json.dumps([*model_tags(job.scores), STREAMING_TAG]),
         }
-        for key, target in (("md5", "md5"), ("file_ext", "post_ext"), ("file_size", "post_size"),
-                            ("image_width", "post_width"), ("image_height", "post_height")):
-            if value := post.get(key):
-                fields[target] = value
-        if original := post.get("source"):
-            fields["original"] = original[:2048]
-        if parent := post.get("parent_id"):
-            fields["parent_url"] = f"{DANBOORU}/posts/{parent}"
+        if md5 := original_md5(post):
+            fields["md5"] = md5
         body, headers = multipart(fields, job.path)
         try:
             status, response = self.request("images", data=body, headers=headers, timeout=120)
@@ -668,22 +775,20 @@ class Monbooru:
             if error.code in (413, 415):
                 raise SkipPost(f"monbooru HTTP {error.code}: {error.reason}") from error
             raise
-        image = response.get("image", response)
-        image_id = image.get("id")
-        if status not in (200, 201) or not image_id:
+        image = response.get("image", response) if isinstance(response, dict) else None
+        image_id = image.get("id") if isinstance(image, dict) else None
+        if status not in (200, 201) or type(image_id) is not int or image_id <= 0:
             raise RetryPost("monbooru did not confirm the image ID")
         if warnings := response.get("tag_warnings"):
             LOG.warning("Post %s, monbooru image %s, tag warnings %s", job.id, image_id, warnings)
         if rejected := response.get("rejected_tags"):
             LOG.warning("Post %s, monbooru image %s, rejected tags %s", job.id, image_id, rejected)
-        if not any(
-            tag.get("category") == "meta" and tag.get("name") == "streaming"
-            for tag in image.get("tags", ())
-        ):
+        tags = response_tags(image)
+        if not any(tag["category"] == "meta" and tag["name"] == "streaming" for tag in tags):
             raise RetryPost(f"monbooru did not confirm {STREAMING_TAG} for image {image_id}")
         if status == 200:
             wanted = set(model_tags(job.scores))
-            existing = score_forms(image.get("tags", ()))
+            existing = score_forms(tags)
             if wanted - existing:
                 raise RetryPost("monbooru did not accept both new scores")
             if obsolete := existing - wanted:
@@ -710,10 +815,19 @@ class Job:
         return self.path.suffix[1:] in VIDEO_EXTENSIONS
 
 
-def score_forms(tags):
+def response_tags(tags):
     if isinstance(tags, dict):
-        tags = tags["tags"]
-    return {f"{tag['category']}:{tag['name']}" for tag in tags if tag["category"] in MODEL_CATEGORIES}
+        tags = tags.get("tags")
+    if not isinstance(tags, list) or not all(
+        isinstance(tag, dict) and isinstance(tag.get("category"), str) and isinstance(tag.get("name"), str)
+        for tag in tags
+    ):
+        raise RetryPost("invalid monbooru tags response")
+    return tags
+
+
+def score_forms(tags):
+    return {f"{tag['category']}:{tag['name']}" for tag in response_tags(tags) if tag["category"] in MODEL_CATEGORIES}
 
 
 def download_file(request, path, digest, *, terminal_statuses=TERMINAL_CDN_STATUSES):
@@ -741,20 +855,25 @@ def download(job, user_agent):
     if post.get("is_deleted") or not (url := post.get("file_url")):
         raise SkipPost("original unavailable")
     extension = post.get("file_ext")
+    if not isinstance(url, str) or not isinstance(extension, str):
+        raise RetryPost("invalid Danbooru original metadata")
     if extension not in IMAGE_EXTENSIONS | VIDEO_EXTENSIONS:
         raise SkipPost(f"unsupported original format {extension!r}")
-    if post.get("file_size", 0) > MAX_FILE:
-        raise SkipPost("original exceeds 64 MiB")
-    host = urlsplit(url)
+    expected_size = original_size(post)
+    md5 = original_md5(post)
+    try:
+        host = urlsplit(url)
+    except ValueError as error:
+        raise RetryPost("invalid Danbooru original URL") from error
     if host.scheme != "https" or not (host.hostname or "").endswith((".donmai.us", ".donmai.moe")):
         raise RetryPost("unexpected Danbooru original URL")
 
     job.path = job.path.with_suffix(f".{extension}")
     request = Request(url, headers={"User-Agent": user_agent, "Referer": f"{DANBOORU}/posts/{job.id}"})
     size, digest = download_file(request, job.path, hashlib.md5(usedforsecurity=False))
-    if not size or (post.get("file_size") and size != post["file_size"]):
+    if not size or (expected_size is not None and size != expected_size):
         raise RetryPost("original size mismatch")
-    if post.get("md5") and digest != post["md5"]:
+    if md5 and digest != md5:
         raise RetryPost("original MD5 mismatch")
 
 
@@ -767,15 +886,17 @@ async def video_frame(job, ffmpeg):
         "-frames:v", "1", str(output), stderr=asyncio.subprocess.PIPE,
     )
     try:
-        _, error = await asyncio.wait_for(process.communicate(), 60)
-    except TimeoutError:
-        if job.attempts >= 2:
-            raise SkipPost("ffmpeg timed out repeatedly") from None
-        raise RetryPost("ffmpeg timed out") from None
-    finally:
-        await stop_process(process)
-    if process.returncode or not output.is_file():
-        raise SkipPost(f"could not decode the first video frame: {error.decode(errors='replace').strip()}")
+        try:
+            _, error = await asyncio.wait_for(process.communicate(), 60)
+        except TimeoutError:
+            raise RetryPost("ffmpeg timed out") from None
+        finally:
+            await stop_process(process)
+        if process.returncode or not output.is_file():
+            raise SkipPost(f"could not decode the first video frame: {error.decode(errors='replace').strip()}")
+    except BaseException:
+        output.unlink(missing_ok=True)
+        raise
     return output
 
 
@@ -839,6 +960,8 @@ class Predictor:
                 raise RetryPost(f"Rust HTTP scorer returned {error.code}") from error
             except (OSError, IncompleteRead) as error:
                 raise RetryPost("Rust HTTP scorer unavailable") from error
+            if not isinstance(answer, dict):
+                raise RetryPost("invalid Rust HTTP scorer response")
             if self.revision and answer.get("revision") != self.revision.scorer_revision:
                 raise RetryPost("Rust HTTP scorer model changed during the cycle")
             if digest is not None and answer.get("sha256") != digest:
@@ -865,7 +988,7 @@ class Predictor:
             raise RuntimeError(f"Rust inference process exited with status {await self.process.wait()}")
         if starting and self.revision:
             self.revision.check()
-        return self.read_scores(json.loads(line), path, self.import_score_mode)
+        return self.read_scores(parse_response(line), path, self.import_score_mode)
 
     async def request_batch(self, payloads):
         try:
@@ -874,6 +997,8 @@ class Predictor:
             raise RetryPost(f"Rust HTTP scorer returned {error.code}") from error
         except (OSError, IncompleteRead) as error:
             raise RetryPost("Rust HTTP scorer unavailable") from error
+        if not isinstance(response, dict):
+            raise RetryPost("Rust HTTP scorer returned an invalid batch")
         if self.revision and response.get("revision") != self.revision.scorer_revision:
             raise RetryPost("Rust HTTP scorer model changed during the cycle")
         results = response.get("results")
@@ -994,14 +1119,16 @@ class Predictor:
 
     @staticmethod
     def read_scores(answer, path, expected_mode=None):
+        if not isinstance(answer, dict):
+            raise RetryPost("invalid Rust inference response")
         if answer.get("file") != (str(path) if path is not None else None):
-            raise RuntimeError("Rust inference returned a result for a different file")
+            raise RetryPost("Rust inference returned a result for a different file")
         if error := answer.get("error"):
             failure = SkipPost if answer.get("code") == "invalid_image" else RetryPost
             raise failure(f"Rust inference: {error}")
-        scores = float(answer["x"]), float(answer["y"])
-        if any(not isfinite(value) or not -10 <= value <= 10 for value in scores):
-            raise RuntimeError("Rust inference returned an invalid score")
+        scores = answer.get("x"), answer.get("y")
+        if any(type(value) not in (int, float) or not -10 <= value <= 10 for value in scores):
+            raise RetryPost("Rust inference returned an invalid score")
         if "import_score" in answer or expected_mode == "regression":
             mode = answer.get("import_score_mode", expected_mode or "classification")
             if mode not in ("classification", "regression") or (expected_mode and mode != expected_mode):
@@ -1010,7 +1137,7 @@ class Predictor:
             value = answer.get("import_score")
             if type(value) not in (int, float) or not low <= value <= high:
                 raise RetryPost("Rust inference returned an invalid import_score")
-        return scores
+        return float(scores[0]), float(scores[1])
 
     async def close(self):
         if self.process:
@@ -1066,10 +1193,17 @@ async def pipeline(args, monbooru, state, pending, directory, user_agent, predic
         for item, attempts, rescore in pending:
             prefix = "monbooru" if rescore else "danbooru"
             job = Job(item, attempts, directory / f"{prefix}-{item['id']}", rescore=rescore)
-            queue = videos if not rescore and item.get("file_ext") in VIDEO_EXTENSIONS else downloads
+            queue = videos if not rescore and normalized_file_type(item.get("file_ext")) in VIDEO_EXTENSIONS else downloads
             await queue.put(job)
         for _ in range(downloader_count):
             await downloads.put(None)
+
+    async def fetch_original(job):
+        if not args.dry_run and job.post.get("md5") and await asyncio.to_thread(monbooru.known_original, job):
+            finish(job, "dedup_md5")
+            return False
+        await asyncio.to_thread(retry_read, download, job, user_agent)
+        return True
 
     async def fetch(job):
         if job.rescore:
@@ -1079,8 +1213,8 @@ async def pipeline(args, monbooru, state, pending, directory, user_agent, predic
                 return
             if predictor.batch_limit == 1:
                 await asyncio.to_thread(retry_read, monbooru.download_for_rescore, job)
-        else:
-            await asyncio.to_thread(retry_read, download, job, user_agent)
+        elif not await fetch_original(job):
+            return
         await predictions.put(job)
 
     async def fetch_all():
@@ -1106,8 +1240,8 @@ async def pipeline(args, monbooru, state, pending, directory, user_agent, predic
                 await handle_job("predict", job, lambda current: scored(current, result))
 
     async def prepare_video(job):
-        if not job.rescore:
-            await asyncio.to_thread(retry_read, download, job, user_agent)
+        if not job.rescore and not await fetch_original(job):
+            return
         if predictor.batch_limit > 1:
             # The batch path fetches rescore originals after checking cache eligibility.
             await score_group([job])
@@ -1229,17 +1363,19 @@ def retention_pass(monbooru, now, *, after=0, budget=None):
     counts = Counter()
     deadline = None if budget is None else time.monotonic() + budget
     while images := monbooru.search_images(q=query(after), sort="id", order="asc", limit=50):
-        ids = [image["id"] for image in images]
-        if len(ids) > 50 or ids != sorted(set(ids)) or ids[0] <= after:
-            raise ValueError("unexpected image IDs from monbooru")
+        ids = [image.get("id") for image in images]
+        if len(ids) > 50 or any(type(i) is not int for i in ids) or ids != sorted(set(ids)) or ids[0] <= after:
+            raise RetryPost("unexpected image IDs from monbooru")
         candidates = [
             image for image in images
             if ("recommended" not in image or image["recommended"] is not None)
-            and not any(tag["category"] == "meta" and tag["name"] in RETENTION_TAGS for tag in image["tags"])
+            and not any(tag["category"] == "meta" and tag["name"] in RETENTION_TAGS for tag in response_tags(image))
         ]
         for image in candidates:
             if deadline is not None and time.monotonic() >= deadline:
                 return counts, after
+            if not isinstance(image.get("ingested_at"), str):
+                raise RetryPost("invalid monbooru ingestion time")
             added = datetime.fromisoformat(image["ingested_at"])
             if added.tzinfo is None:
                 raise ValueError("streaming ingestion time needs a timezone")
@@ -1288,7 +1424,7 @@ async def import_batch(args, monbooru, state, headers, predictor):
     if remaining := fresh_limit - len(fresh):
         try:
             posts = await asyncio.to_thread(danbooru_posts, state.last_id, remaining, headers)
-        except (OSError, IncompleteRead, ValueError) as error:
+        except (OSError, IncompleteRead, RetryPost, ValueError) as error:
             LOG.error("Danbooru posts.json failed: %s", error)
             failed = True
         else:
@@ -1301,7 +1437,7 @@ async def import_batch(args, monbooru, state, headers, predictor):
     if monbooru:
         try:
             await asyncio.to_thread(monbooru.ensure_categories)
-        except (OSError, IncompleteRead, ValueError, KeyError) as error:
+        except (OSError, IncompleteRead, RetryPost, ValueError, KeyError) as error:
             LOG.error("Import setup failed: %s", error)
             return Counter(), True
     jobs = [(post, attempts, False) for post, attempts in due]

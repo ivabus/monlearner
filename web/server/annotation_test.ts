@@ -60,6 +60,32 @@ Deno.test("X/Y queue skips rated MD5s across IDs and keeps the newest rating", a
   }
 });
 
+Deno.test("Two first ratings for the same MD5 across image IDs commit only once", async () => {
+  const dir = Deno.makeTempDirSync();
+  try {
+    const md5 = "a".repeat(32);
+    const save = (image_id: string, expected_unrated: unknown) => {
+      const store = new Ratings(dir), router = new Router();
+      new Annotation(store, [], async () => {}).register(router);
+      return router.respond(new Request("http://localhost/api/rating", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ image_id, md5, x: Number(image_id), y: 1, expected_unrated }),
+      }));
+    };
+    const results = await Promise.allSettled([save("1", true), save("2", true)]);
+    const winner = results.findIndex(r => r.status === "fulfilled");
+    assert.notEqual(winner, -1);
+    const conflict = results[1 - winner];
+    assert(conflict.status === "rejected" && conflict.reason.status === 409);
+    assert.equal(new Ratings(dir).getByMd5(md5)?.x, winner + 1);
+    await assert.rejects(save("3", "true"), { status: 400 });
+    assert.equal((await save("3", false)).status, 200);
+    assert.equal(new Ratings(dir).getByMd5(md5)?.x, 3);
+  } finally {
+    Deno.removeSync(dir, { recursive: true });
+  }
+});
+
 Deno.test("blind review serves saved identities without scores and updates an existing rating", async () => {
   const directory = Deno.makeTempDirSync();
   try {
@@ -225,6 +251,120 @@ Deno.test("startup connection is used for queue validation and previous image hi
     assert.equal((await state()).can_go_back, false);
     await assert.rejects(previous(queued), { status: 409, code: "queue_scope" });
     assert.equal(store.config.token, "");
+  } finally {
+    Deno.removeSync(dir, { recursive: true });
+  }
+});
+
+Deno.test("Prefetched images require the same SFW version and server epoch on queue handoff", async () => {
+  const dir = Deno.makeTempDirSync();
+  try {
+    const store = new Ratings(dir);
+    store.configure({ token: "test", gallery: "default" });
+    const bytes = new Uint8Array([5]), md5 = digest(bytes);
+    let sfw = new SfwState(dir);
+    const start = () => {
+      const router = new Router();
+      const annotation = new Annotation(
+        store, ["default"], async () => {}, undefined, undefined, undefined, undefined, () => sfw.enabled(),
+      );
+      const source = annotation.source();
+      annotation.source = () => source;
+      source.search = () => Promise.resolve({ results: [{ id: "2", md5, gallery: "default", rating: "general" }] });
+      source.file = () => Promise.resolve({ bytes, mime: "image/png" });
+      annotation.register(router);
+      registerModels(router, new Inference(dir, []), () => source, () => source, sfw);
+      return router;
+    };
+    let router = start();
+    const get = (path: string) => router.respond(new Request("http://localhost/api/" + path));
+    const previous = (scope: object) => router.respond(new Request("http://localhost/api/previous", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        image_id: "1", md5: "b".repeat(32),
+        queued: { image_id: "2", md5, query: "", url: store.config.url, source_gallery: "default", ...scope },
+      }),
+    }));
+    const stale = { status: 409, code: "queue_scope" };
+    const { sfw_epoch, sfw_version } = await (await get("state")).json();
+    const image = await get("random");
+    assert.equal(image.headers.get("X-SFW-Epoch"), sfw.epoch());
+    assert.equal(image.headers.get("X-SFW-Version"), "0");
+    await assert.rejects(previous({}), stale);
+    const pending = get("queue");
+    sfw.set(true);
+    sfw.set(false);
+    await assert.rejects(pending, stale);
+    await assert.rejects(previous({ sfw_epoch, sfw_version }), stale);
+    await assert.rejects(get(`queue?sfw_epoch=${sfw_epoch}&sfw_version=0`), stale);
+    const version = sfw.version();
+    sfw = new SfwState(dir);
+    router = start();
+    await assert.rejects(previous({ sfw_epoch, sfw_version: version }), stale);
+    assert.equal(store.previous(), null);
+    assert.equal((await previous({ sfw_epoch: sfw.epoch(), sfw_version: version })).status, 200);
+    assert.equal(store.previous()?.image_id, "1");
+  } finally {
+    Deno.removeSync(dir, { recursive: true });
+  }
+});
+
+Deno.test("An empty prefetch still validates the original scope before writing history", async () => {
+  const dir = Deno.makeTempDirSync();
+  try {
+    const store = new Ratings(dir), sfw = new SfwState(dir), router = new Router();
+    store.configure({ token: "test" });
+    const annotation = new Annotation(store, [], async () => {});
+    annotation.register(router);
+    const source = () => annotation.source();
+    registerModels(router, new Inference(dir, []), source, source, sfw);
+    const state = async () => (await router.respond(new Request("http://localhost/api/state"))).json();
+    const previous = (scope: object) => router.respond(new Request("http://localhost/api/previous", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ image_id: "1", md5: "a".repeat(32), ...scope }),
+    }));
+    const { sfw_epoch, sfw_version, sfw: initial } = await state();
+    assert.equal(initial, false);
+    sfw.set(true);
+    const stale = { status: 409, code: "queue_scope" };
+    await assert.rejects(previous({}), stale);
+    await assert.rejects(previous({ sfw_epoch, sfw_version }), stale);
+    await assert.rejects(previous({ sfw_epoch: "old", sfw_version: sfw.version() }), stale);
+    const current = { sfw: true, sfw_epoch: sfw.epoch(), sfw_version: sfw.version() };
+    await assert.rejects(previous({ sfw_epoch, sfw_version, queued: {
+      image_id: "2", md5: "b".repeat(32), query: "", url: store.config.url, source_gallery: "", ...current,
+    } }), stale);
+    assert.equal(store.previous(), null);
+    const recovered = await state();
+    for (const [field, value] of Object.entries(current)) assert.equal(recovered[field], value);
+    assert.deepEqual(await (await previous(current)).json(), { can_go_back: true, ...current });
+    assert.equal(store.previous()?.image_id, "1");
+  } finally {
+    Deno.removeSync(dir, { recursive: true });
+  }
+});
+
+Deno.test("Failed random and queue fetches report scope changes before exhaustion or upstream errors", async () => {
+  const dir = Deno.makeTempDirSync();
+  try {
+    const store = new Ratings(dir), sfw = new SfwState(dir), router = new Router();
+    store.configure({ token: "test" });
+    const annotation = new Annotation(store, [], async () => {});
+    const source = annotation.source();
+    annotation.source = () => source;
+    annotation.register(router);
+    registerModels(router, new Inference(dir, []), () => source, () => source, sfw);
+    const get = (path: string) => router.respond(new Request("http://localhost/api/" + path));
+    for (const path of ["random", "queue"]) {
+      source.search = () => {
+        sfw.set(true);
+        sfw.set(false);
+        return path === "random" ? Promise.resolve({ results: [] }) : Promise.reject(new Error("offline"));
+      };
+      await assert.rejects(get(path), { status: 409, code: "queue_scope" });
+    }
+    source.search = () => Promise.resolve({ results: [] });
+    await assert.rejects(get("queue"), { status: 404, code: "empty_query" });
   } finally {
     Deno.removeSync(dir, { recursive: true });
   }
@@ -398,7 +538,8 @@ Deno.test("annotation refuses non-general bytes when SFW is enabled during the d
       sfw.set(true);
       assert.equal(source.sfw, true);
       download.resolve({ bytes, mime: "image/png" });
-      await assert.rejects(pending, { status: 403 });
+      await assert.rejects(pending, path === "random" || path === "queue"
+        ? { status: 409, code: "queue_scope" } : { status: 403 });
     }
   } finally {
     Deno.removeSync(dir, { recursive: true });

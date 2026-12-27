@@ -374,10 +374,13 @@ export class Inference {
     for (const kind of kinds) {
       const outcome = result.outcomes[kind];
       const smoke = result.smoke?.[kind];
+      // Failed or cancelled staging leaves the worker's previous head active.
+      // Its info may be our first snapshot, even when the candidate failed smoke.
+      if (outcome !== "loaded") result.info[kind] ??= this.metadata?.[kind] ?? null;
       const model = result.info[kind];
       if (smoke?.ok === false || (outcome === "loaded" && result.smoke !== undefined && smoke?.ok !== true)) {
         // Never publish a new revision that failed its smoke test.
-        if (model?.revision !== this.metadata?.[kind]?.revision) result.info[kind] = null;
+        if (outcome === "loaded" && model?.revision !== this.metadata?.[kind]?.revision) result.info[kind] = null;
         failure ??= new HttpError(422, smoke?.error || "Активированный чекпойнт не прошёл проверку инференса.");
         continue;
       }

@@ -28,7 +28,7 @@ from arena_data import (
     ArenaItem, ArenaMatch, active_phash_groups, normalize_elo_scores, read_arena_items, read_arena_matches,
     recompute_arena_ratings, write_arena_items, write_arena_matches,
 )
-from images import md5_bytes
+from images import ImageError, decode_image, md5_bytes
 from import_evaluation import SAMPLE_FIELDS, evaluate_import, ranking_metrics
 from import_model import (
     KERNEL_RIDGE_IMPORT, KIND, RATINGS, ImportImage, build_image_rating, build_import_regressor,
@@ -183,6 +183,45 @@ class ArenaIntegrationTest(unittest.TestCase):
         self.assertEqual(torch.load(self.bootstrap, weights_only=True)["train_images"], 4)
         self.assertCountEqual([item.md5 for item in read_arena_items(self.items)], self.vectors)
 
+    def test_init_arena_checks_journal_before_training_and_again_at_publication(self):
+        items, matches = self.write_arena()
+        played, _ = recompute_arena_ratings(items, matches)
+        write_arena_items(self.items, played)
+        self.bootstrap.write_bytes(b"previous")
+        before = self.items.read_bytes()
+        self.matches.unlink()
+        with redirect_stderr(StringIO()) as error, self.assertRaises(SystemExit):
+            self.run_cli("init-arena", *self.common)
+        self.assertIn("arena-matches.csv", error.getvalue())
+        self.make_encoder.assert_not_called()
+
+        def lose_journal(_source):
+            write_arena_matches(self.matches, [])
+            return self.rows
+
+        write_arena_matches(self.matches, matches)
+        with (patch("arena_bootstrap.training_images", side_effect=lose_journal),
+              patch("arena_bootstrap.tagged_validation_images", return_value=[]),
+              redirect_stderr(StringIO()) as error, self.assertRaises(SystemExit)):
+            self.run_cli("init-arena", *self.common, "--epochs", 1)
+        self.assertIn("arena-matches.csv", error.getvalue())
+        self.assertEqual(self.items.read_bytes(), before)
+        self.assertEqual(self.bootstrap.read_bytes(), b"previous")
+        for name in ("arena-meta.json", "arena-validation.json"):
+            self.assertFalse((self.root / name).exists())
+
+    def test_init_arena_checks_metadata_with_unplayed_items(self):
+        self.write_arena()
+        self.matches.write_bytes(b"")
+        meta = self.root / "arena-meta.json"
+        for state in ({"pending_bt_matches": 1}, {"last_recomputed_match_id": "vote"}):
+            meta.write_text(json.dumps(state))
+            with self.subTest(state=state), redirect_stderr(StringIO()) as error, self.assertRaises(SystemExit):
+                self.run_cli("init-arena", *self.common)
+            self.assertIn("arena-matches.csv", error.getvalue())
+            self.assertEqual(json.loads(meta.read_text()), state)
+        self.make_encoder.assert_not_called()
+
     def test_recompute_modes_ignore_undone_matches_and_preserve_log(self):
         for mode in ("bt-map", "elo-replay"):
             with self.subTest(mode=mode):
@@ -214,11 +253,28 @@ class ArenaIntegrationTest(unittest.TestCase):
                     self.assertAlmostEqual(row.score, (row.elo - 1450.) / 20.)
 
     def test_large_finite_elo_spread_does_not_saturate_scores(self):
-        items = [ArenaItem(str(i), i, "default", elo=elo) for i, elo in enumerate((-4e307, 4e307), 1)]
-        rows, scale = normalize_elo_scores(items)
-        self.assertEqual(scale["std"], 4e307)
-        self.assertAlmostEqual(rows[0].score, -10 / 3)
-        self.assertAlmostEqual(rows[1].score, 10 / 3)
+        for spread in (4e307, sys.float_info.max):
+            items = [ArenaItem(str(i), i, "default", elo=elo) for i, elo in enumerate((-spread, spread), 1)]
+            rows, scale = normalize_elo_scores(items)
+            self.assertEqual(scale["std"], spread)
+            self.assertAlmostEqual(rows[0].score, -10 / 3)
+            self.assertAlmostEqual(rows[1].score, 10 / 3)
+        rows, scale = normalize_elo_scores([items[0], items[1], items[1], items[1]])
+        self.assertEqual(scale["center"], sys.float_info.max)
+        self.assertAlmostEqual(scale["std"] / sys.float_info.max, 3 ** .5 / 2)
+        self.assertAlmostEqual(rows[0].score, -40 / (3 * 3 ** .5))
+        self.assertEqual(rows[1].score, 0.)
+
+    def test_image_axis_limit_applies_to_width_and_height(self):
+        for size in ((32768, 1), (1, 32768), (32769, 1), (1, 32769)):
+            with self.subTest(size=size):
+                data = BytesIO()
+                Image.new("RGB", size).save(data, format="PNG")
+                if max(size) == 32768:
+                    self.assertEqual(decode_image(data.getvalue()).size, size)
+                else:
+                    with self.assertRaisesRegex(ImageError, "32768"):
+                        decode_image(data.getvalue())
 
     def test_cached_phash_groups_follow_active_seeds_and_keep_unplayed_bridges(self):
         items = [ArenaItem(str(i), i, "default", phash=f"{h:016x}")
@@ -340,6 +396,39 @@ class ArenaIntegrationTest(unittest.TestCase):
             for prediction in csv.DictReader(stream):
                 self.assertEqual(float(prediction["import_std"]), 0.)
                 self.assertEqual(float(prediction["train_import_std"]), 0.)
+
+    def test_offline_regressor_does_not_rediscover_dataset_after_path_checks(self):
+        self.write_arena()
+        with patch("import_model.default_import_dataset", wraps=default_import_dataset) as select:
+            self.run_cli(*self.train, "--architecture", "regressor", "--offline", "--no-oof",
+                         "--epochs", 1, "--hidden-widths", 5, "--ensemble-size", 1)
+        select.assert_called_once_with(self.root / "import-validation.csv", self.root / "import-training.csv",
+                                       require_binary_labels=False)
+
+    def test_failed_checkpoint_replacement_preserves_explicit_report(self):
+        self.write_arena()
+        dataset, calibration = self.root / "train.csv", self.root / "calibration.csv"
+        for path, rows in ((dataset, self.rows[:2]), (calibration, self.rows[2:])):
+            path.write_text("gallery,image_id,md5,sha256,phash,label,rating\n" + "".join(
+                f"default,{r.image_id},{r.md5},{r.sha256},,{r.label},{RATINGS[r.rating]}\n" for r in rows
+            ))
+        replace_file = os.replace
+
+        def fail_checkpoint(src, dst):
+            if Path(dst) == self.output:
+                raise OSError("checkpoint replacement failed")
+            return replace_file(src, dst)
+
+        self.output.write_bytes(b"previous model")
+        self.report.write_bytes(b"previous report")
+        for architecture in ("mlp", "regressor"):
+            with (self.subTest(architecture=architecture), patch("model.os.replace", side_effect=fail_checkpoint),
+                  redirect_stderr(StringIO()) as error, self.assertRaises(SystemExit)):
+                self.run_cli(*self.train, "--architecture", architecture, "--offline", "--dataset", dataset,
+                             "--calibration-dataset", calibration, "--epochs", 1, "--hidden-widths", 5)
+            self.assertIn("checkpoint replacement failed", error.getvalue())
+            self.assertEqual(self.output.read_bytes(), b"previous model")
+            self.assertEqual(self.report.read_bytes(), b"previous report")
 
     def test_no_oof_cli_fixed_epochs_train_only_threshold_and_report(self):
         items, _ = self.write_arena()

@@ -5,6 +5,7 @@ import json
 import math
 import sys
 import unittest
+import weakref
 from contextlib import redirect_stdout
 from io import StringIO
 from itertools import combinations
@@ -12,7 +13,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -23,7 +24,9 @@ if __package__:
 import arena_data
 import cli
 from arena_data import ArenaItem, ArenaMatch, recompute_arena_ratings, write_arena_items, write_arena_matches
-from import_model import KIND, RATINGS, ImportImage, build_image_rating, image_rating_model, import_scores
+from import_model import (
+    KIND, RATINGS, ImportImage, build_image_rating, image_rating_model, import_inputs, import_scores, write_report,
+)
 from import_regressor import (
     ELO_LOGIT_SCALE,
     IMPORT_REGRESSOR_ARCH,
@@ -44,8 +47,9 @@ from import_regressor import (
     suppress_unplayed_group_clones,
     train_import_regressor,
     training_pairs,
+    write_regression_report,
 )
-from import_training import train_import
+from import_training import recompute_arena_files, train_import
 from model import denormalize
 
 
@@ -465,6 +469,175 @@ class ArenaTrainingTest(unittest.TestCase):
         self.assertTrue(use_oof_xy)
         return rows, self.features[[row.image_id for row in rows]], torch.zeros(len(rows), 2)
 
+    def test_played_arena_requires_journal_before_recompute_or_training(self):
+        items = self.root / "arena-items.csv"
+        journal = self.root / "arena-matches.csv"
+        meta = self.root / "arena-meta.json"
+        write_arena_items(items, [ArenaItem("a" * 32, 1, "default", matches=1, wins=1, elo=1524),
+                                  ArenaItem("b" * 32, 2, "default", matches=1, losses=1, elo=1476)])
+        meta.write_text('{"rating_mode":"bt-map"}')
+        before = items.read_bytes(), meta.read_bytes()
+        self.args.architecture = "regressor"
+        for kind in ("missing", "empty", "header"):
+            if kind == "empty":
+                journal.write_bytes(b"")
+            elif kind == "header":
+                write_arena_matches(journal, [])
+            with self.subTest(kind=kind):
+                with self.assertRaisesRegex(ValueError, "arena-matches.csv"):
+                    recompute_arena_files(self.root, "elo-replay")
+                with self.assertRaisesRegex(ValueError, "arena-matches.csv"), redirect_stdout(StringIO()):
+                    train_import_regressor(self.args, self.encoder, {}, None)
+                for mode in ("none", "bt-map"):
+                    self.args.recompute_arena = mode
+                    with self.assertRaisesRegex(ValueError, "arena-matches.csv"):
+                        train_import(self.args, self.encoder, {}, None)
+                self.assertEqual((items.read_bytes(), meta.read_bytes()), before)
+
+    def test_metadata_requires_journal_even_before_item_counters_are_flushed(self):
+        items = self.root / "arena-items.csv"
+        meta = self.root / "arena-meta.json"
+        write_arena_items(items, [ArenaItem("a" * 32, 1, "default")])
+        self.args.architecture = "regressor"
+        for state in ({"pending_bt_matches": 1}, {"last_recomputed_match_id": "vote"}):
+            meta.write_text(json.dumps(state))
+            before = items.read_bytes(), meta.read_bytes()
+            with self.subTest(state=state), redirect_stdout(StringIO()):
+                with self.assertRaisesRegex(ValueError, "arena-matches.csv"):
+                    recompute_arena_files(self.root, "bt-map")
+                for train in (train_import, train_import_regressor):
+                    with self.assertRaisesRegex(ValueError, "arena-matches.csv"):
+                        train(self.args, self.encoder, {}, None)
+                self.assertEqual((items.read_bytes(), meta.read_bytes()), before)
+
+    def test_cli_rejects_arena_sidecar_and_custom_dataset_collisions(self):
+        dataset = self.root / "custom.csv"
+        dataset.write_text("original")
+        parser = cli.make_parser()
+        for path in (self.root / "arena-meta.json", self.root / "arena-validation.json", dataset,
+                     self.root / "arena.lock", self.root / "arena-items.csv.lock",
+                     self.root / "arena-matches.csv.lock", self.root / "sfw.json"):
+            for flag in ("--output", "--report"):
+                with self.subTest(flag=flag, path=path):
+                    args = parser.parse_args(["train-import", "--architecture", "regressor", "--offline",
+                                              "--arena-dir", str(self.root), "--dataset", str(dataset),
+                                              "--checkpoint", str(self.root / "missing.pt"), flag, str(path)])
+                    with self.assertRaisesRegex(ValueError, "разные пути"):
+                        cli.run_import_command(args, {}, "")
+            with self.subTest(bootstrap=path):
+                args = parser.parse_args(["init-arena", "--offline", "--arena-dir", str(self.root),
+                                          "--dataset", str(dataset), "--bootstrap-output", str(path)])
+                with self.assertRaisesRegex(ValueError, "разные пути"):
+                    cli.run_import_command(args, {}, "")
+        self.assertEqual(dataset.read_text(), "original")
+
+    def test_custom_arena_paths_and_implicit_dataset_checked_before_recompute(self):
+        directory = self.root / "custom"
+        self.args.arena_items = directory / "items.csv"
+        self.args.arena_matches = directory / "votes.csv"
+        self.args.architecture = "regressor"
+        self.args.recompute_arena = "bt-map"
+        items = [ArenaItem(f"{i:032x}", i, "default") for i in (1, 2)]
+        write_arena_items(self.args.arena_items, items)
+        write_arena_matches(self.args.arena_matches, [
+            ArenaMatch("vote", "", items[0].md5, items[1].md5, 1, 2, "default", "default", "left"),
+        ])
+        dataset = directory / "import-training.csv"
+        dataset.write_text("gallery,image_id,md5,sha256,phash,label,rating,meta_validation\n")
+        for path in (dataset, directory / "items.csv.lock", directory / "votes.csv.lock"):
+            for train in (train_import, train_import_regressor):
+                with (self.subTest(path=path, train=train), patch.object(self.args, "report", path),
+                      self.assertRaisesRegex(ValueError, "разные пути")):
+                    train(self.args, self.encoder, {}, None)
+        self.assertFalse((directory / "arena-meta.json").exists())
+        with patch("import_regressor.train_import_regressor") as train:
+            train_import(self.args, self.encoder, {}, None)
+        self.assertEqual(train.call_args.kwargs["matches"][0].match_id, "vote")
+        self.assertEqual(arena_data.read_arena_items(self.args.arena_items)[0].wins, 1)
+
+    def test_offline_regressor_can_refresh_its_standard_report(self):
+        self.args.report = self.root / "import-validation.csv"
+        self.args.report.write_text("image_id,gallery,md5,sha256,phash,label,rating,meta_validation\n")
+        self.args.dataset = self.args.report
+        self.args.no_oof = True
+        items = [ArenaItem(f"{i:032x}", i, "default") for i in (1, 2)]
+        with patch("import_regressor.import_inputs", side_effect=self.inputs), redirect_stdout(StringIO()):
+            train_import_regressor(self.args, self.encoder, {}, None, items=items, matches=[])
+        with self.args.report.open() as stream:
+            self.assertEqual({row["md5"] for row in csv.DictReader(stream)}, {item.md5 for item in items})
+
+    def test_nonfinite_xy_predictions_rejected_before_and_after_oof_substitution(self):
+        row = ImportImage(1, "default", "a" * 32, "", "", None)
+        self.args.cache, self.args.embed_batch_size, self.args.workers = self.root, 1, 1
+        with (patch("import_model.runtime_embeddings", return_value={}),
+              patch("import_model.collect_fusion_embeddings", return_value={row.md5: torch.zeros(6)}),
+              redirect_stdout(StringIO())):
+            for prediction, oof in ((torch.nan, 0.), (0., torch.inf)):
+                head = Mock(return_value=torch.full((1, 2), prediction))
+                score = {"oof_predictions": {row.md5: [oof, 0.]}}
+                with (self.subTest(prediction=prediction), patch("import_model.load_head", return_value=(head, {}, ())),
+                      self.assertRaisesRegex(ValueError, "X/Y")):
+                    import_inputs(self.args, [row], self.encoder, score, None, use_oof_xy=True)
+
+    def test_nonfinite_visual_logits_fail_before_argmax_in_training_and_prediction(self):
+        items = [ArenaItem(f"{i:032x}", i, "default") for i in (1, 2)]
+        head = torch.nn.Linear(6, 4)
+        with torch.no_grad():
+            head.weight.fill_(torch.finfo(torch.float32).max)
+        self.features.fill_(2.)
+        model = ImportRegressorEnsemble(6, (4,), 1)
+        model.image_rating = head
+        with (patch("import_regressor.import_inputs", side_effect=self.inputs),
+              patch("import_regressor.image_rating_model", return_value=head), redirect_stdout(StringIO()),
+              self.assertRaisesRegex(ValueError, "логитах")):
+            train_import_regressor(self.args, self.encoder, {}, None, items=items, matches=[])
+        with self.assertRaisesRegex(ValueError, "логитах"):
+            import_scores(model, self.features, "cpu")
+        self.assertFalse(self.args.report.exists())
+        self.assertFalse(self.args.output.exists())
+
+    def test_unused_nan_parameter_cannot_publish_report_or_checkpoint(self):
+        items = [ArenaItem(f"{i:032x}", i, "default", rating="general") for i in (1, 2)]
+        self.args.no_oof = True
+        self.args.rating_checkpoint = None
+        model = ImportRegressorEnsemble(6, (4,), 1).eval()
+        with torch.no_grad():
+            model.members[0].rating.weight[-1, 0] = torch.nan
+        for path in (self.args.report, self.args.output):
+            path.write_bytes(b"previous")
+        with (patch("import_regressor.import_inputs", side_effect=self.inputs),
+              patch("import_regressor.fit_regressor_ensemble", return_value=(model, [1])),
+              redirect_stdout(StringIO()), self.assertRaisesRegex(ValueError, "NaN")):
+            train_import_regressor(self.args, self.encoder, {}, None, items=items, matches=[])
+        for path in (self.args.report, self.args.output):
+            self.assertEqual(path.read_bytes(), b"previous")
+        self.assertFalse((self.root / ".import-reports").exists())
+
+    def test_reports_reject_nonfinite_predictions_before_replacement(self):
+        self.args.report.write_text("previous")
+        rows = [ImportImage(1, "default", "a" * 32, "", "", None)]
+        for write in (write_report, write_regression_report):
+            for field in ("scores", "coordinates", "train_scores", "tag_scores"):
+                values = dict(scores=torch.zeros(1), coordinates=torch.zeros(1, 2),
+                              train_scores=torch.zeros(1), tag_scores=torch.zeros(1))
+                values[field].fill_(torch.nan)
+                with self.subTest(write=write, field=field), self.assertRaisesRegex(ValueError, "NaN"):
+                    write(self.args.report, rows, threshold=.5, **values)
+                self.assertEqual(self.args.report.read_text(), "previous")
+
+    def test_regression_report_validates_only_effective_target_and_elo(self):
+        for field, column in (("score", "target_score"), ("elo", "elo")):
+            row = ArenaItem("a" * 32, 1, "default", **{field: math.inf})
+            data = self.args.report, [row], torch.zeros(1), torch.zeros(1, 2), 0.
+            self.args.report.write_text("previous")
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "Inf"):
+                write_regression_report(*data)
+            self.assertEqual(self.args.report.read_text(), "previous")
+            with redirect_stdout(StringIO()):
+                write_regression_report(*data, **{column + "s": [1.]})
+            with self.args.report.open() as stream:
+                self.assertEqual(float(next(csv.DictReader(stream))[column]), 1.)
+
     def test_no_oof_rejects_options_requiring_oof(self):
         parser = cli.make_parser()
         for flag in ("--tune-threshold", "--full-validation"):
@@ -575,14 +748,26 @@ class ArenaTrainingTest(unittest.TestCase):
         self.args.rating_checkpoint = None
         choices = [[11, 40], [16, 20], [15, 25], [13, 30], [12, 19]]
         expected_std = []
+        models = []
+        self.encoder.dino = SimpleNamespace(model=object())
+        self.encoder.siglip = object()
+
+        def extract(*args, **kwargs):
+            self.assertIn("model", vars(self.encoder.dino))
+            self.assertIn("siglip", vars(self.encoder))
+            return self.inputs(*args, **kwargs)
 
         def fit(inputs, ratings, targets, dim, widths, epochs, *args, **kwargs):
+            self.assertNotIn("model", vars(self.encoder.dino))
+            self.assertNotIn("siglip", vars(self.encoder))
+            self.assertTrue(all(ref() is None for ref in models))
             index = len(expected_std)
             self.assertEqual(epochs, None if index < 5 else [13, 25])
             self.assertEqual(kwargs["binary_aux_weight"], .15)
             torch.testing.assert_close(kwargs["binary_labels"], inputs[:, 0].long() % 2)
             self.assertNotIn(11, inputs[:, 0].tolist())
             model = ImportRegressorEnsemble(dim, widths, 2).eval()
+            models.append(weakref.ref(model))
             with torch.no_grad():
                 for i, member in enumerate(model.members):
                     member.head[-2].weight.zero_()
@@ -590,7 +775,7 @@ class ArenaTrainingTest(unittest.TestCase):
                 expected_std.append(model.member_std(inputs[:1], ratings[:1]).item())
             return model, choices[index] if index < 5 else epochs
 
-        with (patch("import_regressor.import_inputs", side_effect=self.inputs),
+        with (patch("import_regressor.import_inputs", side_effect=extract),
               patch("import_regressor.regression_metrics", wraps=regression_metrics) as metrics,
               patch("import_regressor.fit_regressor_ensemble", side_effect=fit), redirect_stdout(StringIO())):
             train_import_regressor(self.args, self.encoder, {}, None, items=items, matches=[],

@@ -144,10 +144,14 @@ def encode_texts(texts: list[str], *, local_files_only: bool = False):
     """Return CPU float32 unit vectors, one per prompt in input order."""
     if not texts:
         return torch.empty(0, TEXT_DIM)
-    if any(not isinstance(text, str) or not text.strip() for text in texts):
-        raise ValueError("Expected non-empty text prompts.")
+    for text in texts:
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("Expected non-empty text prompts.")
+        text.encode("utf-8")  # JSON can contain unpaired surrogates.
+    encoder = None
     try:
-        tokenize, weights = _load_encoder(local_files_only)
+        encoder = _load_encoder(local_files_only)
+        tokenize, weights = encoder
         batches = []
         for start in range(0, len(texts), 16):
             ids = tokenize([text.strip().lower() for text in texts[start:start + 16]])
@@ -156,13 +160,16 @@ def encode_texts(texts: list[str], *, local_files_only: bool = False):
             if vectors.shape != (len(ids), TEXT_DIM) or not (torch.isfinite(lengths) & (lengths > 0)).all():
                 raise ValueError("Invalid SigLIP 2 text embeddings.")
             batches.append(vectors / lengths[:, None])
-        return torch.cat(batches)
     except Exception as error:
+        # A partial archive can pass the shape check and fail only during forward.
+        if encoder is not None:
+            _load_encoder.cache_clear()
         # Hub, safetensors and optional tokenizer backends use different exception hierarchies.
         raise SemanticSearchUnavailable(
             f"SigLIP 2 text encoder unavailable. Cache tokenizer.json and model.safetensors from "
             f"{REPOSITORY} in {TEXT_DIR} or the Hugging Face cache. {error}"
         ) from error
+    return torch.cat(batches)
 
 
 def _rows(md5s, matrix):

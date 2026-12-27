@@ -51,6 +51,91 @@ Deno.test("deduplication keeps an older pHash across ID changes and CSV rewrites
   }
 });
 
+Deno.test("Duplicate pHashes use their own UTC timestamp then hash, independent of physical order", () => {
+  const dir = Deno.makeTempDirSync();
+  try {
+    const store = new Ratings(dir);
+    const hashes = [
+      `1,${MD5},1,1,2026-01-03T11:00:00+03:00,aaaaaaaaaaaaaaaa`,
+      `2,${MD5},2,2,2026-01-03T08:00:00Z,bbbbbbbbbbbbbbbb`,
+      `3,${MD5},3,3,2026-01-02,ffffffffffffffff`,
+    ];
+    const blank = `4,${MD5},4,4,2026-01-04,`;
+    for (const rows of [hashes, hashes.toReversed(), [blank, ...hashes], [...hashes.toReversed(), blank]]) {
+      Deno.writeTextFileSync(store.csvPath, ["image_id,md5,x,y,timestamp,phash", ...rows, ""].join("\n"));
+      assert.equal(store.getByMd5(MD5)?.phash, "bbbbbbbbbbbbbbbb");
+      assert.equal(store.snapshotAliases.get(MD5)?.length, rows.length - 1);
+    }
+  } finally {
+    Deno.removeSync(dir, { recursive: true });
+  }
+});
+
+Deno.test("Single saves and batch edits preserve unrelated repeated IDs and alias history", () => {
+  const dir = Deno.makeTempDirSync();
+  try {
+    const store = new Ratings(dir);
+    const history = [
+      `1,${MD5},1,1,2026-01-01,aaaaaaaaaaaaaaaa`,
+      `1,${MD5},2,2,2026-01-02,bbbbbbbbbbbbbbbb`,
+      `2,${MD5},3,3,2026-01-03,`,
+    ];
+    Deno.writeTextFileSync(store.csvPath, ["image_id,md5,x,y,timestamp,phash", ...history, ""].join("\n"));
+    const other = { image_id: "9", md5: "b".repeat(32), timestamp: "2026-01-04", x: 1, y: 1, phash: "" };
+    const checkHistory = () => {
+      assert.deepEqual(store.export().split(/\r?\n/).filter(line => line.includes(MD5)), history);
+      assert.equal(new Ratings(dir).size, 2);
+      assert.equal(store.getByMd5(MD5)?.phash, "bbbbbbbbbbbbbbbb");
+    };
+    store.saveOne(other, undefined, true);
+    checkHistory();
+    store.saveOne(other);
+    checkHistory();
+    const before = store.export();
+    assert.throws(() => store.saveOne({ ...other, md5: MD5 }, undefined, true), { status: 409 });
+    assert.equal(store.export(), before);
+    store.saveOne({ ...other, x: 5 });
+    checkHistory();
+    store.update(rows => store.change(rows, [{ ...other, x: 2, previous: { x: 5, y: 1 } }]));
+    checkHistory();
+  } finally {
+    Deno.removeSync(dir, { recursive: true });
+  }
+});
+
+Deno.test("No-op map edits skip writes and unrelated edits preserve physical duplicate rows", () => {
+  const dir = Deno.makeTempDirSync();
+  try {
+    const store = new Ratings(dir);
+    const other = { image_id: "9", md5: "b".repeat(32), x: 1, y: 1 };
+    const history = [
+      `2,${MD5},3.0,3,2026-01-03,`,
+      `1,${MD5},1,1,2026-01-01,AAAAAAAAAAAAAAAA`,
+      `1,${MD5},2,2,2026-01-02,bbbbbbbbbbbbbbbb`,
+    ];
+    const original = ["image_id,md5,x,y,timestamp,phash", ...history, `9,${other.md5},1,1,2026-01-04,`, ""].join("\n");
+    Deno.writeTextFileSync(store.csvPath, original);
+    const edit = (x: number) => store.update(rows => store.change(rows, [{ ...other, x, previous: other }]));
+    assert.equal(edit(1), false);
+    assert.equal(store.export(), original);
+    assert.equal(edit(2), true);
+    const check = () => {
+      assert.deepEqual(store.export().split(/\r?\n/).filter(line => line.includes(MD5)), history);
+      assert.equal(store.getByMd5(MD5)?.phash, "bbbbbbbbbbbbbbbb");
+    };
+    check();
+    const before = store.snapshotRevision;
+    assert.equal(edit(2), false);
+    assert.equal(store.size, 2);
+    assert.equal(store.snapshotRevision, before);
+    store.updateWithAliases(rows => rows.get(`9:${other.md5}`)!.x = 3);
+    check();
+    assert.equal(store.getByMd5(other.md5)?.x, 3);
+  } finally {
+    Deno.removeSync(dir, { recursive: true });
+  }
+});
+
 Deno.test("audit drift averages signed differences over reviewed rows only", () => {
   const reviews = new ImportReviews(":memory:");
   try {

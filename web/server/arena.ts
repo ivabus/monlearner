@@ -39,6 +39,7 @@ import {
 import { base64 } from "./inference.ts";
 import { type ImageRow, type Monbooru, monbooruEndpoint } from "./monbooru.ts";
 import { ROOT } from "./options.ts";
+import { routerSfw } from "./predict.ts";
 import { assertSfwAllowed, isGeneralRating, withSfwQuery } from "./sfw.ts";
 import { exists } from "./storage.ts";
 
@@ -52,6 +53,7 @@ export interface ChallengerScores {
 }
 
 export interface ArenaDeps {
+  rng?: () => number;
   isSfw?: () => boolean;
   getChallengerScores?: (signal?: AbortSignal) => Promise<ChallengerScores>;
   uncertaintyByMd5?: ReadonlyMap<string, number>;
@@ -75,6 +77,7 @@ export interface ArenaDeps {
 }
 
 interface PairOptions extends ArenaFilters {
+  rng?: () => number;
   mode?: ArenaMatchMode;
   challengerScores?: ChallengerScores;
   count?: number;
@@ -110,18 +113,18 @@ function pairKey(a: string, b: string) {
   return a < b ? `${a}:${b}` : `${b}:${a}`;
 }
 
-function weighted(items: number[], weight: (item: number) => number) {
+function weighted(items: number[], weight: (item: number) => number, rng: () => number) {
   let total = 0, selected: number | undefined;
   for (const item of items) {
     const w = weight(item);
     total += w;
-    if (w > 0 && Math.random() * total < w) selected = item;
+    if (w > 0 && rng() * total < w) selected = item;
   }
   return selected;
 }
 
-function randomItem(items: number[]) {
-  return items[Math.floor(Math.random() * items.length)];
+function randomItem(items: number[], rng: () => number) {
+  return items[Math.floor(rng() * items.length)];
 }
 
 function fisherWeight(left: ArenaItem, right: ArenaItem) {
@@ -136,6 +139,7 @@ function smartBatch(
   indices: number[],
   opts: PairOptions,
 ) {
+  const rng = opts.rng ?? Math.random;
   const priorStd = opts.priorStd ?? BT_PRIOR_STD;
   validatePrior(priorStd);
   const precision = new Float64Array(items.length).fill((ELO_LOGIT_SCALE / priorStd) ** 2);
@@ -162,7 +166,7 @@ function smartBatch(
     const distance = Math.abs(elo - threshold) * Math.sqrt(precision[node]) / ELO_LOGIT_SCALE / boost;
     if (shortlist.length === limit && distance > shortlist[limit - 1].distance) continue;
     // Weighted random tie-breaking also covers galleries initialized at a single Elo.
-    const tie = -Math.log1p(-Math.random()) / boost;
+    const tie = -Math.log1p(-rng()) / boost;
     let lo = 0, hi = shortlist.length;
     while (lo < hi) {
       const mid = (lo + hi) >>> 1, other = shortlist[mid];
@@ -175,7 +179,7 @@ function smartBatch(
   }
 
   function choose(eligible: (a: number, b: number) => boolean) {
-    const preferAnchor = Math.random() < 0.25;
+    const preferAnchor = rng() < 0.25;
     let best, bestGain = -1, anchored = false;
     for (let i = 0; i < shortlist.length; i++) {
       const a = shortlist[i], left = pool[a.i], variance = 1 / precision[a.node];
@@ -301,6 +305,7 @@ function challengerSummary(store: ArenaStore, scores: ChallengerScores, sfw: boo
 }
 
 export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: PairOptions = {}) {
+  const rng = opts.rng ?? Math.random;
   const omitted = new Set(opts.validationMd5s);
   const failed = typeof opts.exclude_md5 === "string" ? [opts.exclude_md5] : opts.exclude_md5 ?? [];
   for (const entry of failed) {
@@ -309,6 +314,11 @@ export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: Pai
   const filtered = filterItems(items, opts);
   const pool = omitted.size ? filtered.filter((item) => !omitted.has(item.md5)) : filtered;
   const pairs: { pair_id: string; mode: ArenaMatchMode; left: ArenaItem; right: ArenaItem }[] = [];
+  function present(left: ArenaItem, right: ArenaItem, mode: ArenaMatchMode) {
+    // One independent flip per presentation, including rematches. The key stays unordered.
+    if (rng() < 0.5) [left, right] = [right, left];
+    pairs.push({ pair_id: pairKey(left.md5, right.md5), mode, left, right });
+  }
   const blocked = new Map<string, Set<string>>();
   function block(a: string, b: string) {
     if (!blocked.has(a)) blocked.set(a, new Set());
@@ -386,8 +396,7 @@ export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: Pai
     if (!opts.challengerScores?.available) return pairs;
     const rows = challengerRows(pool, opts.challengerScores);
     for (const { a, b } of reversals(rows, { count, eligible }).best) {
-      const [left, right] = Math.random() < 0.5 ? [pool[a], pool[b]] : [pool[b], pool[a]];
-      pairs.push({ pair_id: pairKey(left.md5, right.md5), mode: "challenger", left, right });
+      present(pool[b], pool[a], "challenger");
     }
     return pairs;
   }
@@ -396,21 +405,21 @@ export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: Pai
     if (!candidates.length) return;
     if (mode === "random") {
       for (let i = 0; i < 32; i++) {
-        const a = randomItem(indices), b = randomItem(indices);
+        const a = randomItem(indices, rng), b = randomItem(indices, rng);
         if (eligible(a, b)) return { left: pool[a], right: pool[b] };
       }
     }
     const ordered = mode === "explore" || mode === "inbox"
       ? (byElo ??= indices.toSorted((a, b) => pool[a].elo - pool[b].elo))
       : indices;
-    const first = mode === "balanced" ? weighted(candidates, weight)! : randomItem(candidates);
+    const first = mode === "balanced" ? weighted(candidates, weight, rng)! : randomItem(candidates, rng);
     const start = candidates.indexOf(first);
     function draw(left: ArenaItem) {
       if (mode === "balanced") {
-        return weighted(opponents, (j) => weight(j) / (1 + Math.abs(left.elo - pool[j].elo) / 50))!;
+        return weighted(opponents, (j) => weight(j) / (1 + Math.abs(left.elo - pool[j].elo) / 50), rng)!;
       }
-      if (mode === "random") return randomItem(opponents);
-      const quantile = (Math.floor(Math.random() * 5) + Math.random()) / 5;
+      if (mode === "random") return randomItem(opponents, rng);
+      const quantile = (Math.floor(rng() * 5) + rng()) / 5;
       return opponents[Math.floor(quantile * opponents.length)];
     }
     // Exhaust small pools. Bound both anchor probes and work per mode on large pools.
@@ -457,7 +466,7 @@ export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: Pai
   for (let i = 0; i < count; i++) {
     let mode = opts.mode ?? "mixed";
     if (mode === "mixed") {
-      const draw = Math.random();
+      const draw = rng();
       mode = draw < 0.5 ? "balanced" : draw < 0.85 ? "random" : "explore";
     }
     let selected;
@@ -475,16 +484,15 @@ export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: Pai
     }
     if (mode === "random") selected = choose(indices, mode);
     if (mode === "smart") {
-      if (Math.random() >= 0.15) selected = smart!.choose(eligible);
+      if (rng() >= 0.15) selected = smart!.choose(eligible);
       selected ??= choose(indices, "random");
     }
     selected ??= rematch(mode);
     if (!selected) break;
-    let { left, right } = selected;
+    const { left, right } = selected;
     smart?.observe(left.md5, right.md5);
-    if (Math.random() < 0.5) [left, right] = [right, left];
     exclude(left.md5, right.md5);
-    pairs.push({ pair_id: pairKey(left.md5, right.md5), mode, left, right });
+    present(left, right, mode);
   }
   return pairs;
 }
@@ -605,10 +613,7 @@ type Metadata = ReturnType<typeof arenaMetadata>;
 
 function metadata(input: unknown) {
   const row = object(input);
-  const rating = Array.isArray(row.tags)
-    ? row.tags.find((tag) => tag?.category === "rating")?.name
-    : undefined;
-  return arenaMetadata({ ...row, image_id: row.image_id ?? row.id, rating: row.rating ?? rating });
+  return arenaMetadata({ ...row, image_id: row.image_id ?? row.id });
 }
 
 async function inbox(deps: ArenaDeps, limit: number, signal: AbortSignal, sfw: boolean) {
@@ -806,7 +811,8 @@ class BootstrapJob {
 
 export function registerArena(router: Router, deps: ArenaDeps): () => Promise<void> {
   const { store } = deps;
-  const sfw = () => Boolean(deps.isSfw?.());
+  const sfw = () => deps.isSfw?.() ?? routerSfw.get(router)?.enabled() ?? false;
+  const sfwVersion = () => routerSfw.get(router)?.version();
   const job = new BootstrapJob(() => store.flush());
 
   async function challengerScores(signal: AbortSignal): Promise<ChallengerScores> {
@@ -819,8 +825,7 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
 
   router.get("/api/arena/state", () =>
     json({
-      ...store.stats(),
-      sfw: sfw(),
+      ...store.stats(sfw()),
       bootstrap_job: job.state,
     }));
   router.get("/api/arena/challenger-summary", async ({ request }) => {
@@ -841,6 +846,7 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
     });
     const pairs = selectPairs(items, matches, {
       ...filters(params, sfw()),
+      rng: deps.rng,
       validationMd5s,
       priorStd,
       thresholdElo: deps.thresholdElo ?? centerElo,
@@ -868,14 +874,11 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
     const body = await readJson(request);
     const options = ratingOptions(body, true);
     const mode = choice(body.mode ?? "mixed", MATCH_MODES, "mode");
-    const leftMd5 = checksum(body.left_md5), rightMd5 = checksum(body.right_md5);
-    if (mode === "challenger" && sfw()) {
-      assertSfwAllowed(store.ratingByMd5(leftMd5) === "general" && store.ratingByMd5(rightMd5) === "general", true);
-    }
     const result = store.recordVote({
       matchId: optionalId(body.match_id),
-      leftMd5,
-      rightMd5,
+      leftMd5: checksum(body.left_md5),
+      rightMd5: checksum(body.right_md5),
+      sfw: sfw(),
       outcome: choice(body.outcome, OUTCOMES, "outcome"),
       mode,
       ...options,
@@ -885,11 +888,11 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
   router.post("/api/arena/undo", async ({ request }) => {
     const body = await readJson(request);
     const { ratingMode, priorStd, groupPriorStd } = ratingOptions(body);
-    return json(store.undoLastVote(ratingMode, priorStd, optionalId(body.expected_match_id), groupPriorStd));
+    return json(store.undoLastVote(ratingMode, priorStd, optionalId(body.expected_match_id), groupPriorStd, sfw()));
   });
   router.post("/api/arena/recompute", async ({ request }) => {
     const { ratingMode, priorStd, groupPriorStd } = ratingOptions(await readJson(request));
-    return json(store.recompute(ratingMode, priorStd, groupPriorStd));
+    return json(store.recompute(ratingMode, priorStd, groupPriorStd, sfw()));
   });
   router.get("/api/arena/leaderboard", ({ url }) => {
     const params = url.searchParams;
@@ -916,13 +919,24 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
     if (body.overwrite !== undefined && typeof body.overwrite !== "boolean") {
       throw new HttpError(400, "Проверьте поле overwrite.");
     }
+    const enabled = sfw(), version = sfwVersion();
     let rows: Metadata[];
     if (body.from === "inbox" && body.items === undefined) {
-      rows = await inbox(deps, Math.min(50, Math.max(1, integer(body.limit, 20))), request.signal, sfw());
+      rows = await inbox(deps, Math.min(50, Math.max(1, integer(body.limit, 20))), request.signal, enabled);
     } else if (body.from === undefined && Array.isArray(body.items)) {
       rows = body.items.map(metadata);
+      const ratings = new Map<string, Metadata["rating"]>();
+      for (const { md5, rating } of rows) {
+        if (ratings.has(md5) && ratings.get(md5) !== rating) {
+          throw new HttpError(400, "Противоречивые рейтинги изображения.");
+        }
+        ratings.set(md5, rating);
+      }
     } else throw new HttpError(400, "Укажите изображения или выберите загрузку из ленты.");
     const scored = await initialRatings(deps, rows, request.signal);
+    if (body.from === "inbox" && (sfw() !== enabled || sfwVersion() !== version)) {
+      throw new HttpError(403, "Режим SFW изменился во время запроса — повторите запрос");
+    }
     return json(store.upsertItems(scored, ratingMode, {
       insertOnly: body.from === "inbox",
       overwrite: body.overwrite === true,

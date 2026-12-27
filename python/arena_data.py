@@ -12,7 +12,6 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
-from statistics import median
 
 import numpy as np
 
@@ -93,11 +92,15 @@ class ArenaMatch:
 _locks = threading.local()
 
 
+def arena_lock_path(path):
+    return path.with_name(path.name + ".lock")
+
+
 @contextmanager
 def arena_lock(path, *, shared=False):
     # The sidecar keeps its inode when the CSV is replaced. Closing releases the lock.
     path.parent.mkdir(parents=True, exist_ok=True)
-    sidecar = path.with_name(path.name + ".lock")
+    sidecar = arena_lock_path(path)
     key = (os.getpid(), sidecar.resolve())
     exclusive = getattr(_locks, "exclusive", ())
     # A recompute can already own arena.lock when reading or publishing a checkpoint.
@@ -324,13 +327,26 @@ def _last_active_id(matches):
     return next((match.match_id for match in reversed(matches) if not match.undone), None)
 
 
-def read_arena_snapshot(items_path, matches_path) -> tuple[list[ArenaItem], list[ArenaMatch]]:
+def _read_arena_records_locked(items_path, matches_path):
+    items = _read_csv(items_path, ITEM_FIELDS, _item_from_row)
+    matches = _read_csv(matches_path, MATCH_FIELDS, _match_from_row)
+    # Preserve a missing group setting so we can identify pre-spring checkpoints.
+    meta = _read_arena_meta(items_path.parent / ARENA_META_FILENAME)
+    # Check before replay can reset played counters. Metadata may be ahead of the items CSV.
+    recorded = meta and (meta.get("pending_bt_matches", 0) > 0 or meta.get("last_recomputed_match_id") is not None)
+    if not matches and (recorded or any(item.matches for item in items)):
+        raise ValueError(f"В Арене есть сыгранные матчи, но журнал {matches_path} отсутствует или пуст.")
+    return items, matches, meta
+
+
+def read_arena_records(items_path, matches_path):
     with (arena_lock(items_path.parent / "arena", shared=True), arena_lock(items_path, shared=True),
           arena_lock(matches_path, shared=True)):
-        items = _read_csv(items_path, ITEM_FIELDS, _item_from_row)
-        matches = _read_csv(matches_path, MATCH_FIELDS, _match_from_row)
-        # Preserve a missing group setting so we can identify pre-spring checkpoints.
-        meta = _read_arena_meta(items_path.parent / ARENA_META_FILENAME)
+        return _read_arena_records_locked(items_path, matches_path)
+
+
+def read_arena_snapshot(items_path, matches_path) -> tuple[list[ArenaItem], list[ArenaMatch]]:
+    items, matches, meta = read_arena_records(items_path, matches_path)
     # A vote reaches the journal before the sidecar and can precede the next CSV flush.
     settings = meta or {}
     active_count = sum(not m.undone for m in matches)
@@ -402,6 +418,8 @@ def normalize_elo_scores(
 
 
 def _normalized_elo_scores(elos, sigma_span, anchor_scale):
+    if any(not math.isfinite(elo) for elo in elos):
+        raise ValueError("Некорректный рейтинг Elo.")
     if anchor_scale is not None:
         keys = ("center", "std", "sigma_span")
         if not isinstance(anchor_scale, dict) or any(
@@ -414,19 +432,32 @@ def _normalized_elo_scores(elos, sigma_span, anchor_scale):
     else:
         if not math.isfinite(sigma_span) or sigma_span <= 0:
             raise ValueError("Для нормализации Elo нужен положительный конечный диапазон.")
-        center = median(elos) if elos else ELO_CENTER
-        mean = math.fsum(elos) / len(elos) if elos else ELO_CENTER
-        centered = [elo - mean for elo in elos]
-        scale = max(map(abs, centered), default=0.0)
-        std = scale * math.sqrt(math.fsum((x / scale) ** 2 for x in centered) / len(elos)) if scale else 0.0
+        ordered = sorted(elos)
+        n = len(ordered)
+        center = ordered[(n - 1) // 2] / 2 + ordered[n // 2] / 2 if n else ELO_CENTER
+        std = 0.0
+        if n:
+            magnitude = max(abs(ordered[0]), abs(ordered[-1]))
+            # Bound both the sum and squared deviations, as in ArenaStore.
+            scale = magnitude if magnitude > math.sqrt(sys.float_info.max / n) / 2 else 1.0
+            mean = math.fsum(elo / scale for elo in ordered) / n
+            deviation = math.sqrt(math.fsum((elo / scale - mean) ** 2 for elo in ordered) / n)
+            std = min(magnitude, deviation * scale)
         if std < MIN_ELO_STD:
             return [0.0] * len(elos), {
                 "center": center, "std": ELO_BOOTSTRAP_SCALE, "sigma_span": sigma_span,
             }
     half_span = sigma_span * std
-    if not math.isfinite(half_span) or half_span <= 0:
+    if half_span <= 0 or (anchor_scale is not None and not math.isfinite(half_span)):
         raise ValueError("Для нормализации Elo нужен положительный конечный диапазон.")
-    scores = [max(-10.0, min(10.0, (elo - center) / half_span * 10.0)) for elo in elos]
+    scores = []
+    for elo in elos:
+        numerator = 10.0 * (elo - center)
+        if math.isfinite(numerator) and math.isfinite(half_span):
+            score = numerator / half_span
+        else:
+            score = 10.0 * (elo / std - center / std) / sigma_span
+        scores.append(max(-10.0, min(10.0, score)))
     return scores, {"center": center, "std": std, "sigma_span": sigma_span}
 
 
@@ -693,9 +724,8 @@ def merge_bootstrap_items(existing_items, new_items, matches, *, mode="bt-map", 
 def bootstrap_publication(items_path, matches_path, new_items, *, mode=None, prior_std=None):
     # The web store holds arena.lock across votes and undo. Take it before the CSV sidecars.
     with arena_lock(items_path.parent / "arena"), arena_lock(items_path), arena_lock(matches_path, shared=True):
-        existing = _read_csv(items_path, ITEM_FIELDS, _item_from_row)
-        matches = _read_csv(matches_path, MATCH_FIELDS, _match_from_row)
-        meta = read_arena_meta(items_path.parent / ARENA_META_FILENAME) or {}
+        existing, matches, meta = _read_arena_records_locked(items_path, matches_path)
+        meta = meta or {}
         if mode is None:
             mode = meta.get("rating_mode", "bt-map")
         if prior_std is None:

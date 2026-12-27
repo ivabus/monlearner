@@ -7,6 +7,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from PIL import Image
@@ -110,6 +111,22 @@ class ConceptTests(unittest.TestCase):
                     json.dumps(report, allow_nan=False)
             self.assertTrue(torch.equal(state, torch.random.get_rng_state()))
 
+    def test_identical_branches_have_no_contrast_axes(self):
+        head = signal_head()
+        head.y.load_state_dict(head.x.state_dict())
+        z = signal(64)
+        with patch("torch.linalg.eigvalsh", side_effect=AssertionError("zero gradients need no eigensolve")):
+            report, steering = concepts.discover_concepts(head, z, keys(len(z)), axis="x-y")
+        self.assertEqual((report["axes"], steering), ([], {}))
+        self.assertIsNone(report["effective_rank"])
+        self.assertIsNone(report["mean_grad_cosine"])
+        self.assertEqual(report["encoder_share"], {"dino": 0., "siglip": 0.})
+
+    def test_gradient_statistics_reject_overflow_from_finite_inputs(self):
+        z = features(4)
+        with self.assertRaisesRegex(ValueError, "Non-finite"):
+            concepts._gradient_stats(z, torch.full_like(z, 1e20), torch.arange(len(z)))
+
     def test_centered_ridge_matches_direct_solution_and_unseen_cosine_recall(self):
         z = signal(384)
         head = signal_head()
@@ -173,6 +190,8 @@ class ConceptTests(unittest.TestCase):
         result, _ = concepts.discover_concepts(head, z, ids, **options)
         repeated, _ = concepts.discover_concepts(head, z, ids, **options)
         self.assertEqual(result, repeated)
+        unstacked, _ = concepts.discover_concepts(head, dict(zip(ids, z)), ids, **options)
+        self.assertEqual(result, unstacked)
         self.assertEqual(result["analyzed"], 60)
         first = result["axes"][0]
         self.assertGreater(first["score_corr"], .999)
@@ -235,6 +254,11 @@ class ConceptTests(unittest.TestCase):
         positive, negative = concepts._tag_evidence(list(range(180)), artists, tags, split)
         self.assertEqual([row["tag"] for row in positive], ["verified"])
         self.assertEqual(negative, [])
+        for cutoff in (12, 108, 126, 174):
+            with self.subTest(cutoff=cutoff):
+                values = list(range(180))
+                values[cutoff] = values[cutoff - 1]
+                self.assertEqual(concepts._tag_evidence(values, artists, tags, split), ([], []))
 
     def test_coartists_stay_together_across_transitive_and_unsampled_bridges(self):
         artists = ["a", ["b", "a"], "c, b", "d c", ["d"], "solo", None, []]
@@ -266,6 +290,31 @@ class ConceptTests(unittest.TestCase):
 
 
 class BlindSpotTests(unittest.TestCase):
+    def test_finite_inputs_cannot_return_overflowed_residuals_or_means(self):
+        n = 32
+        z = features(n)
+        for target in (-1e308, 0.):
+            with self.subTest(target=target), self.assertRaisesRegex(ValueError, "Non-finite"):
+                concepts.discover_blind_spots(z, keys(n), [target] * n, [1e308] * n)
+
+    def test_near_zero_bias_does_not_establish_directional_agreement(self):
+        n = 320
+        z = torch.eye(8, DIM)[torch.arange(n) // 40]
+        train, test = split_groups([[i] for i in range(n)], .35, concepts.SEED)
+        for train_bias, test_bias in ((5e-8, .25), (.25, 5e-8), (.25, .25)):
+            with self.subTest(train=train_bias, test=test_bias):
+                preds = [.2] * n
+                for rows, bias in ((train, train_bias), (test, test_bias)):
+                    affected = [i for i in rows if i < 40]
+                    for j, i in enumerate(affected):
+                        preds[i] = bias + (4. if j % 2 else -4.)
+                    if len(affected) % 2:
+                        preds[affected[-1]] = bias
+                cluster = concepts.discover_blind_spots(z, keys(n), [0.] * n, preds)[0]
+                self.assertAlmostEqual(cluster["signed_bias"], train_bias, places=12)
+                self.assertAlmostEqual(cluster["eval_bias"], test_bias, places=12)
+                self.assertEqual(cluster["replicated"], min(train_bias, test_bias) > 1e-6)
+
     def test_large_evaluation_error_alone_does_not_replicate(self):
         n = 320
         group = torch.arange(n) // 40

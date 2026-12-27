@@ -80,7 +80,7 @@ interface VoteResult {
   match?: { match_id: string; outcome: Outcome; undone: boolean };
   left: Change;
   right: Change;
-  state: Stats & { sfw?: boolean };
+  state: Stats & { sfw: boolean };
 }
 type RankedItem = Item & { rank: number };
 interface Leaderboard {
@@ -141,6 +141,7 @@ let running = false;
 let current: Prepared | undefined;
 const pendingVotes = new Map<string, PendingVote>();
 const pendingVote = () => current && pendingVotes.get(current.pair_id);
+let savingVote: Outcome | undefined;
 let lastVote: Prepared | undefined;
 let lastMatchId: string | undefined;
 let savedRatingFilter: string | null = null;
@@ -201,8 +202,10 @@ function controls() {
   for (const vote of voteButtons) vote.disabled = disabled || zoomed;
   for (const frame of frames) frame.disabled = disabled;
   loupe.disabled = disabled;
-  find("[data-pending-vote]").hidden = busy || !pending;
-  if (pending) find("[data-pending-text]").textContent =
+  find("[data-pending-vote]").hidden = !savingVote && (busy || !pending);
+  retryVote.hidden = !!savingVote;
+  if (savingVote) find("[data-pending-text]").textContent = `Сохраняю голос «${outcomeText[savingVote]}»…`;
+  else if (pending) find("[data-pending-text]").textContent =
     `Нет подтверждения голоса «${outcomeText[pending.outcome]}». Повторите отправку того же голоса.`;
   retryVote.disabled = busy || !pending;
   skip.disabled = locked || !current;
@@ -340,6 +343,7 @@ async function pollJob() {
   }
 }
 
+const MAX_QUEUE_SIZE = 6;
 const MAX_ORIGINAL_PRELOADS = 2;
 let activeOriginalPreloads = 0;
 
@@ -428,6 +432,7 @@ function prepare(pair: Pair): Prepared {
       slot.onUpdate?.();
     };
     thumb.src = item.preview_url;
+    void thumb.decode?.().catch(() => {}); // The load/error handlers also cover decode failures.
     return slot;
   }
   // Pair IDs are unordered. Keep the retry prompt aligned with the original vote.
@@ -499,7 +504,7 @@ async function fillQueue() {
   const controller = pendingPairs = new AbortController();
   const params = parameters();
   params.set("mode", matchMode.value);
-  params.set("count", "6");
+  params.set("count", String(MAX_QUEUE_SIZE));
   const reserved = (current ? [current, ...queue] : queue).map(pair => pair.pair_id);
   params.set("exclude", reserved.join(","));
   if (failedMd5s.size) params.set("exclude_md5", [...failedMd5s].join(","));
@@ -508,8 +513,8 @@ async function fillQueue() {
     const { pairs }: { pairs: Pair[] } = await response.json();
     if (controller.signal.aborted) return;
     for (const pair of pairs) {
+      if (queue.length >= MAX_QUEUE_SIZE) break;
       queue.push(prepare(pair));
-      if (queue.length === 6) break;
     }
     if (!current) {
       if (queue.length) display(queue.shift());
@@ -622,12 +627,14 @@ function vote(outcome: Outcome, retry = false) {
       outcome, mode: pair.mode, rating_mode: ratingMode.value as RatingMode,
     };
     pendingVotes.set(pair.pair_id, payload);
-    cancelPrefetch();
+    savingVote = outcome;
+    if (scoresVisible()) cancelPrefetch();
     // In blind mode the next image pair can paint while the journal syncs.
     // Keep this pair (including its retry ID) until the server confirms.
     const next = !scoresVisible() ? queue.shift() : undefined;
     if (next) display(next);
     else {
+      controls();
       for (const side of sides) {
         if (outcome === side || outcome === "draw") cards[side].classList.add("arena-voted");
       }
@@ -643,18 +650,21 @@ function vote(outcome: Outcome, retry = false) {
         pendingVotes.delete(pair.pair_id);
         await loadState();
       } else if (next && revision === sfwRevision) {
-        if (!sides.some(side => failedMd5s.has(next[side].md5))) queue.unshift(next);
+        if (!sides.some(side => failedMd5s.has(next[side].md5))) {
+          queue.unshift(next);
+          if (queue.length > MAX_QUEUE_SIZE) queue.pop();
+        }
         display(pair);
       }
       throw error;
     } finally {
+      savingVote = undefined;
       for (const side of sides) cards[side].classList.remove("arena-voted");
     }
     pendingVotes.delete(pair.pair_id);
     renderStats(data.state);
     enforceArenaSfw(data.sfw || data.state.sfw);
     if (revision !== sfwRevision) return;
-    cancelPrefetch();
     if (data.match?.undone) {
       await loadState();
       message("Этот бой уже отменён.", true);
@@ -771,6 +781,7 @@ async function loadBoard(start = 0) {
   boardRequest?.abort();
   if (board.hidden) return;
   const controller = boardRequest = new AbortController();
+  offset = start;
   const params = parameters();
   params.set("sort", sort.value);
   params.set("query", query.value.trim());
@@ -786,7 +797,6 @@ async function loadBoard(start = 0) {
     const response = await request(`${endpoint}/leaderboard?${params}`, { signal: controller.signal });
     const { items, total }: Leaderboard = await response.json();
     if (controller.signal.aborted) return;
-    offset = start;
     entries.replaceChildren(...items.map(entry));
     output.textContent = total ? `Изображений · ${numbers.format(total)}` : "Ничего не найдено.";
     find("[data-pagination]").hidden = total <= pageSize;
@@ -849,12 +859,14 @@ sort.addEventListener("change", () => loadBoard());
 query.addEventListener("input", () => {
   boardRequest?.abort();
   clearTimeout(searchTimer);
+  offset = 0;
+  button("retry-board").hidden = true;
   previous.disabled = next.disabled = true;
   searchTimer = window.setTimeout(() => loadBoard(), 250);
 });
 previous.addEventListener("click", () => loadBoard(Math.max(0, offset - pageSize)));
 next.addEventListener("click", () => loadBoard(offset + pageSize));
-button("retry-board").addEventListener("click", () => loadBoard());
+button("retry-board").addEventListener("click", () => loadBoard(offset));
 button("retry-pairs").addEventListener("click", retryPairs);
 reload.addEventListener("click", refresh);
 skip.addEventListener("click", advance);

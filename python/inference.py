@@ -7,18 +7,20 @@ from collections import OrderedDict
 from copy import copy
 import csv
 import hashlib
+import heapq
 import http.client
 import io
 import json
 import math
 import os
+import random
 import re
 import signal
 import sys
 from contextlib import redirect_stdout
 from datetime import UTC, datetime
 from functools import cached_property
-from itertools import chain
+from itertools import chain, islice
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -51,6 +53,8 @@ from train import (
 EMBEDDING_CACHE_LIMIT = 30_000
 MAX_PREDICTION_CACHE = 25_000
 MAX_CONCEPT_AXES = 64
+MAX_BLIND_SPOT_SAMPLES = 8192
+CONCEPT_SEARCH_BATCH = 1024
 MD5 = re.compile(r"[a-f0-9]{32}")
 SHA256 = re.compile(r"[a-fA-F0-9]{64}")
 
@@ -601,6 +605,10 @@ class Inference:
                     store_embeddings(model.feature_dir(self.cache), hashes, cpu_features, model.encoder.spec.token_dim)
                 except OSError as error:
                     print(f"Не удалось сохранить кеш эмбеддингов: {error}", file=sys.stderr)
+        for prediction in values.values():
+            fields = prediction.values() if isinstance(prediction, dict) else (prediction,)
+            if not all(map(math.isfinite, fields)):
+                raise ValueError("Неконечная оценка модели.")
         if use_predictions:
             model.predictions.update(values)
             model.prediction_shas.update(verified_shas)
@@ -609,9 +617,7 @@ class Inference:
                 model.prediction_shas.pop(md5, None)
         return {"values": values, "problem": problem}
 
-    def _local_vectors(self, candidates, *, siglip=False, signature=None, dim=monembeddb.FUSION_DIM):
-        """Read the embedding cache without loading either vision tower."""
-        signature = signature or monembeddb.compatible_signature()
+    def _local_sources(self, signature, *, siglip=False, dim=monembeddb.FUSION_DIM):
         fusion_sources = {signature: (fusion_cache_dir(self.cache, signature), dim)}
         sources = []
         active = None
@@ -638,15 +644,25 @@ class Inference:
                 # Cold checkpoints identify both training caches without loading either tower.
                 if match := re.fullmatch(r"fusion-v1-\w[\w.-]*-(\w+)", signature):
                     sources = sorted(self.cache.glob(f"siglip2-attention-v1-*-{match[1]}"))
+        return fusion_sources, sources, active
+
+    def _local_keys(self, fusion_sources, sources, *, siglip=False):
+        candidates = set()
+        for encoder, (directory, _) in fusion_sources.items():
+            candidates.update(self.embeddings.keys(encoder))
+            candidates.update(_cached_keys(directory))
+        if siglip:
+            candidates.update(self.embeddings.keys(monembeddb.SIGLIP_MODEL))
+        for source in sources:
+            candidates.update(_cached_keys(source))
+        return candidates
+
+    def _local_vectors(self, candidates, *, siglip=False, signature=None, dim=monembeddb.FUSION_DIM):
+        """Read the embedding cache without loading either vision tower."""
+        signature = signature or monembeddb.compatible_signature()
+        fusion_sources, sources, active = self._local_sources(signature, siglip=siglip, dim=dim)
         if candidates is None:
-            candidates = set()
-            for encoder, (directory, _) in fusion_sources.items():
-                candidates.update(self.embeddings.keys(encoder))
-                candidates.update(_cached_keys(directory))
-            if siglip:
-                candidates.update(self.embeddings.keys(monembeddb.SIGLIP_MODEL))
-            for source in sources:
-                candidates.update(_cached_keys(source))
+            candidates = self._local_keys(fusion_sources, sources, siglip=siglip)
         if active:
             rows = [{"md5": key} for key in candidates]
             validate_rows(rows)
@@ -825,6 +841,8 @@ class Inference:
         keys = sorted(vectors.keys() & predictions.keys() & targets.keys())
         if len(keys) < 2:
             return []
+        if len(keys) > MAX_BLIND_SPOT_SAMPLES:
+            keys = random.Random(concepts.SEED).sample(keys, MAX_BLIND_SPOT_SAMPLES)
         return concepts.discover_blind_spots(
             torch.stack([vectors[key] for key in keys]), keys, [targets[key] for key in keys],
             [predictions[key] for key in keys], phashes=phashes, artists_by_md5=artists,
@@ -889,7 +907,7 @@ class Inference:
                 if ratings:
                     options["ratings"] = self._concept_ratings(head, vectors, keys, ratings)
             report, steering = concepts.discover_concepts(
-                head, torch.stack([vectors[key] for key in keys]), keys, axis=axis, n_axes=n_axes,
+                head, vectors, keys, axis=axis, n_axes=n_axes,
                 artists_by_md5=artists, tags_by_md5=tags, phashes=phashes, device=self.device, revision=model.id,
                 **options,
             )
@@ -897,8 +915,8 @@ class Inference:
                 report["blind_spots"] = self._concept_blind_spots(
                     model, axis, vectors, phashes, artists, ratings, request.get("ratings_path"),
                 )
-            except (OSError, ValueError, csv.Error) as error:
-                # Optional evidence may be missing or stale. Never use a mismatched report.
+            except (MemoryError, OSError, RuntimeError, ValueError, csv.Error) as error:
+                # Optional OOF analysis must not discard the axes already computed.
                 print(f"Не удалось проверить ошибки OOF: {error}", file=sys.stderr)
                 report["blind_spots"] = []
             self._cache_concept_axes(model, axis, report["axes"], steering)
@@ -937,6 +955,18 @@ class Inference:
                     "grid_rows": 0, "grid_cols": 0,
                     "combined": [], "dino_share": 0., "siglip_share": 0., "content_box": [0., 0., 1., 1.]}
 
+    def _local_concept_hits(self, target, signature, candidates, top_k):
+        if candidates is None:
+            fusion_sources, sources, _ = self._local_sources(signature)
+            candidates = self._local_keys(fusion_sources, sources)
+        # Score memory-only hits before loading disk batches can evict them from the LRU.
+        resident = candidates & self.embeddings.keys(signature)
+        for keys in (resident, candidates - resident):
+            remaining = iter(keys)
+            while batch := set(islice(remaining, CONCEPT_SEARCH_BATCH)):
+                vectors = self._local_vectors(batch, signature=signature)
+                yield from self._cosine_results(target, vectors, top_k)
+
     def search_concept_axis(self, request):
         axis_id = request["axis_id"]
         direction = request.get("direction", 1)
@@ -964,11 +994,12 @@ class Inference:
                     {"md5": row["md5"], "similarity": row["similarity"]} for row in response["results"]
                     if candidates is None or row["md5"] in candidates
                 ][:top_k]
-                return result
+                if result["results"]:
+                    return result
             except (OSError, ValueError, http.client.HTTPException) as error:
                 print(f"MonEmbedDB · {error}", file=sys.stderr)
-        vectors = self._local_vectors(candidates, signature=signature)
-        result["results"] = self._cosine_results(target, vectors, top_k)
+        hits = self._local_concept_hits(target, signature, candidates, top_k)
+        result["results"] = heapq.nsmallest(top_k, hits, key=lambda row: (-row["similarity"], row["md5"]))
         return result
 
     def _siglip_vectors(self, candidates):
@@ -1065,7 +1096,7 @@ class Inference:
         active = self.models[kind]
         result = {"kind": kind, "available": False, "problem": None, "active_revision": active.id if active else None,
                   "candidate_revision": None, "compared": 0, "active_metrics": {}, "candidate_metrics": {},
-                  "delta_metrics": {}, "threshold_flips": None, "top_movers": []}
+                  "delta_metrics": {}, "threshold_flips": None, "top_movers": [], "top_flips": []}
         try:
             if active is None or not request.get("candidate_path"):
                 raise ValueError("Для сравнения нужны активная модель и кандидат.")
@@ -1090,20 +1121,24 @@ class Inference:
             movers = []
             for key in keys:
                 old, new = before[key], after[key]
+                flip = 0
                 if kind == "xy":
                     if not all(math.isfinite(value) for value in (*old, *new)):
                         raise ValueError("Неконечная оценка модели.")
                     # The mover contract has one signed score. Show the largest axis change.
                     axis = max((0, 1), key=lambda i: abs(new[i] - old[i]))
                     old, new = old[axis], new[axis]
-                elif (old >= old_threshold) != (new >= new_threshold):
-                    flips["total"] += 1
-                    flips["to_recommended" if new >= new_threshold else "to_rejected"] += 1
+                else:
+                    flip = int(new >= new_threshold) - int(old >= old_threshold)
+                    if flip:
+                        flips["total"] += 1
+                        flips["to_recommended" if flip > 0 else "to_rejected"] += 1
                 if not math.isfinite(old) or not math.isfinite(new):
                     raise ValueError("Неконечная оценка модели.")
                 movers.append({"md5": key, "active_score": old, "candidate_score": new, "delta": new - old,
-                               **details.get(key, extra.get(key, {}))})
+                               "flip": flip, **details.get(key, extra.get(key, {}))})
             movers.sort(key=lambda row: -abs(row["delta"]))
+            top_flips = [row for row in movers if row["flip"]][:20]
             left = _comparison_metrics(active, [before[key] for key in keys])
             right = _comparison_metrics(candidate, [after[key] for key in keys])
             old_scale, new_scale = ((m.saved.get("evaluation") or {}).get("oof_metrics_scale")
@@ -1117,7 +1152,7 @@ class Inference:
                     delta[key] = right[key] - left[key]
             limit = max(0, int(request.get("limit", 20)))
             result.update(available=True, compared=len(keys), active_metrics=left, candidate_metrics=right,
-                          delta_metrics=delta, threshold_flips=flips, top_movers=movers[:limit])
+                          delta_metrics=delta, threshold_flips=flips, top_movers=movers[:limit], top_flips=top_flips)
         except Exception as error:
             result["problem"] = str(error)
         return result
@@ -1181,8 +1216,12 @@ class Inference:
                 outcomes[kind] = "failed"
                 smoke[kind] = {"ok": False, "error": str(error)}
             else:
+                replaced = {old.id for kind, old in self.models.items()
+                            if kind in staged and old is not None and old.id != staged[kind].id}
                 self.models.update(staged)
-                self.concept_axes.clear()
+                for axis_id in list(self.concept_axes):
+                    if axis_id.partition(":")[0] in replaced:
+                        del self.concept_axes[axis_id]
                 self.validated_revisions.update({k: model.id for k, model in staged.items()})
                 outcomes.update(dict.fromkeys(staged, "loaded"))
                 if release_cache:
@@ -1315,14 +1354,14 @@ def main():
                     if worker is None:
                         worker = Inference(args)
                     result = {"result": worker.execute(json.loads(line))}
-                reply = json.dumps(result, ensure_ascii=False, allow_nan=False)
+                reply = json.dumps(result, ensure_ascii=True, allow_nan=False)
             except ModelRevisionChanged as error:
-                reply = json.dumps({"error": str(error), "status": 409}, ensure_ascii=False)
+                reply = json.dumps({"error": str(error), "status": 409}, ensure_ascii=True)
             except ImageError as error:
-                reply = json.dumps({"error": str(error), "status": 422}, ensure_ascii=False)
+                reply = json.dumps({"error": str(error), "status": 422}, ensure_ascii=True)
             except Exception as error:
                 print(f"Ошибка локального инференса: {error}", file=sys.stderr)
-                reply = json.dumps({"error": str(error) or "Локальный инференс недоступен.", "status": 503}, ensure_ascii=False)
+                reply = json.dumps({"error": str(error) or "Локальный инференс недоступен.", "status": 503}, ensure_ascii=True)
             proto_out.write(reply + "\n")
             proto_out.flush()
     finally:

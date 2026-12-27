@@ -27,6 +27,7 @@ import { HttpError, Router } from "./http.ts";
 import { Inference } from "./inference.ts";
 import { challengerScorer } from "./main.ts";
 import { Monbooru } from "./monbooru.ts";
+import { routerSfw } from "./predict.ts";
 import { isGeneralRating, SfwState } from "./sfw.ts";
 import { DEFAULT_SOURCE } from "./storage.ts";
 
@@ -531,6 +532,24 @@ Deno.test("Arena pair selection handles small pools, filters and unordered exclu
   assert.deepEqual(selectPairs(rows, [], filters).map((row) => row.pair_id), [pair.pair_id]);
 });
 
+Deno.test("Arena flips each mode at the 50% boundary without changing the selected pair", () => {
+  const pool = [{ ...item(1), source: "inbox" as const }, item(2), item(3)];
+  for (const mode of MATCH_MODES) {
+    const options = { mode, count: 1, challengerScores: comparison([0, 2], [1, 1], [2, 0]) };
+    let draws = 0;
+    const [first] = selectPairs(pool, [], { ...options, rng: () => {
+      draws++;
+      return 0.5;
+    } });
+    // Replay the same selection, changing only the final presentation draw.
+    const [second] = selectPairs(pool, [], { ...options, rng: () => --draws ? 0.5 : 0.499999 });
+    assert.equal(draws, 0);
+    assert.equal(first.pair_id, second.pair_id);
+    assert.equal(first.left, second.right);
+    assert.equal(first.right, second.left);
+  }
+});
+
 Deno.test("Arena relaxes cooldown oldest first after exhausting fresh pairs and preserves hard exclusions", () => {
   const pool = [item(1), item(2), item(3), item(4)];
   const [a, b, c, d] = pool.map((row) => row.md5);
@@ -660,6 +679,7 @@ function api(temp: ReturnType<typeof temporaryStore>, overrides: Partial<ArenaDe
     );
   }
   return {
+    router,
     respond,
     async request(path: string, body?: object) {
       const response = await respond(path, body);
@@ -669,6 +689,29 @@ function api(temp: ReturnType<typeof temporaryStore>, overrides: Partial<ArenaDe
     [Symbol.asyncDispose]: close,
   };
 }
+
+Deno.test("Arena serves both orientations and keeps a retried vote tied to its displayed sides", async () => {
+  using temp = temporaryStore();
+  temp.store.upsertItems([item(1), item(2)]);
+  const draws = [0.25, 0.75];
+  await using client = api(temp, {
+    rng: () => draws.shift()!,
+    getChallengerScores: () => Promise.resolve(comparison([1, 2], [2, 1])),
+  });
+  const get = async () => (await client.request("pairs?mode=challenger")).pairs[0];
+  const first = await get(), next = await get();
+  assert.equal(first.pair_id, next.pair_id);
+  assert.equal(first.left.md5, next.right.md5);
+  const payload = {
+    match_id: "displayed", mode: "challenger", outcome: "left",
+    left_md5: next.left.md5, right_md5: next.right.md5,
+  };
+  const result = await client.request("vote", payload);
+  assert.equal(result.match.match_id, payload.match_id);
+  assert.equal(result.match.left_md5, next.left.md5);
+  assert.deepEqual(await client.request("vote", payload), result);
+  assert.equal(temp.store.stats().total_matches, 1);
+});
 
 Deno.test("Challenger ranks only reversals, randomizes sides and never falls back to regular pairs", async () => {
   using _random = seededRandom();
@@ -881,6 +924,7 @@ Deno.test("Arena HTTP ingests explicit items, serves pairs and leaderboard, vote
     mode: "balanced",
   });
   assert.equal(vote.state.active_matches, 1);
+  assert.equal(vote.state.sfw, false);
   assert(vote.left.elo_after > 1540);
   assert.equal(vote.right.matches, 1);
   assert.equal(vote.match.mode, "balanced");
@@ -900,6 +944,7 @@ Deno.test("Arena HTTP ingests explicit items, serves pairs and leaderboard, vote
   assert.equal(undo.undone_match_id, vote.match.match_id);
   assert.equal(undo.left.elo_after, 1540);
   assert.equal(undo.state.can_undo, false);
+  assert.equal(undo.state.sfw, false);
   assert.equal((await request("state")).total_matches, 1);
   assert.equal((await request("pairs")).pairs.length, 1);
 });
@@ -1150,6 +1195,79 @@ Deno.test("Elo replay preserves CSV order for equal ratingTime values", () => {
 
 const vote = { leftMd5: item(1).md5, rightMd5: item(2).md5, outcome: "left", mode: "random" } as const;
 const httpVote = { left_md5: vote.leftMd5, right_md5: vote.rightMd5, outcome: vote.outcome };
+
+Deno.test("Unsafe combined BT precision and derivatives never mutate the journal or checkpoint", async () => {
+  using temp = temporaryStore();
+  const { dir, store } = temp;
+  store.upsertItems([clone(1, 1200), clone(2, 1800)]);
+  store.recordVote(vote);
+  store.flush();
+  await using client = api(temp);
+  const files = () => ["arena-items.csv", "arena-matches.csv", "arena-meta.json"]
+    .map(name => Deno.readTextFileSync(join(dir, name)));
+  const before = files();
+  for (const options of [
+    { prior_std: 1.5e-152, group_prior_std: 1.5e-152 },
+    { prior_std: 1.5e-152 },
+    { group_prior_std: 1.5e-152 },
+  ]) {
+    await assert.rejects(client.request("vote", { ...httpVote, ...options }), { status: 400 });
+    await assert.rejects(client.request("undo", options), { status: 400 });
+    await assert.rejects(client.request("recompute", options), { status: 400 });
+    assert.deepEqual(files(), before);
+    assert.equal(store.stats().active_matches, 1);
+  }
+  store.upsertItems([clone(1, -1e200), clone(2, 1e200)]);
+  assert.throws(() => store.recordVote({ ...vote, groupPriorStd: 1e-100 }), { status: 400 });
+  assert.equal(new ArenaStore(dir).stats().total_matches, 1);
+});
+
+Deno.test("Arena rejects ineffective BT precisions and persists finite scores for extreme Elo", async () => {
+  using temp = temporaryStore();
+  const { dir, store } = temp;
+  store.upsertItems([item(1, -1e200), item(2, 1e200)]);
+  await using client = api(temp);
+  for (const value of [1e300, 1e-300]) {
+    for (const field of ["prior_std", "group_prior_std"]) {
+      await assert.rejects(client.request("vote", { ...httpVote, [field]: value }), { status: 400 });
+      await assert.rejects(client.request("recompute", { [field]: value }), { status: 400 });
+    }
+  }
+  assert.equal(store.stats().total_matches, 0);
+  assert.equal(store.stats().elo_stats.std, 1e200);
+  for (const mode of ["elo-replay", "bt-map"] as const) {
+    store.recordVote(vote);
+    store.recompute(mode);
+    const [left, right] = new ArenaStore(dir).readItems();
+    assert(Math.abs(left.score + 10 / 3) < 1e-12);
+    assert(Math.abs(right.score - 10 / 3) < 1e-12);
+  }
+  const extremes = [item(1, -Number.MAX_VALUE), item(2, Number.MAX_VALUE)];
+  assert.equal(normalizeEloScores(extremes).std, Number.MAX_VALUE);
+  assert.deepEqual(extremes.map(row => row.score), [-10 / 3, 10 / 3]);
+});
+
+Deno.test("Orphan matches stay in the journal without blocking undo or forcing repeated checkpoints", () => {
+  using temp = temporaryStore();
+  const { dir, store } = temp;
+  store.upsertItems([item(1), item(2), item(3)]);
+  store.recordVote({ ...vote, matchId: "valid" });
+  store.recordVote({ ...vote, matchId: "orphan", rightMd5: item(3).md5 });
+  store.flush();
+  const path = join(dir, "arena-items.csv");
+  const rows = Deno.readTextFileSync(path).split("\r\n").filter(line => !line.startsWith(item(3).md5));
+  Deno.writeTextFileSync(path, rows.join("\r\n"));
+  const observer = new ArenaStore(dir);
+  assert.equal(observer.stats().last_match?.match_id, "valid");
+  assert.equal(observer.stats().active_matches, 1);
+  assert.equal(observer.stats().total_matches, 2);
+  const checkpoint = Deno.statSync(path).ino;
+  assert.equal(new ArenaStore(dir).stats().active_matches, 1);
+  assert.equal(Deno.statSync(path).ino, checkpoint);
+  assert.equal(store.undoLastVote(undefined, undefined, "valid").state.can_undo, false);
+  assert.deepEqual(store.readMatches().map(m => m.undone), [true, false]);
+  assert.equal(new ArenaStore(dir).stats().active_matches, 0);
+});
 
 Deno.test("ArenaStore repairs empty, truncated and invalid metadata even with a current journal", () => {
   using temp = temporaryStore();
@@ -1632,6 +1750,107 @@ Deno.test("Arena counts active matches by server-local day and repairs a missing
   assert.equal(restarted.recordVote(vote).state.today_matches, 1);
   assert.equal(new ArenaStore(dir).readMatches().length, 2);
   assert.equal(restarted.undoLastVote().state.today_matches, 0);
+});
+
+Deno.test("Arena SFW guards every vote mode, retries, undo and nested state after a rating changes", async () => {
+  using temp = temporaryStore();
+  const { store, dir } = temp;
+  store.upsertItems([item(1), item(2), item(3), { ...item(4), rating: "unknown" }]);
+  const visible = { ...httpVote, match_id: "visible" };
+  const hidden = { ...httpVote, right_md5: item(3).md5, match_id: "hidden" };
+  await using client = api(temp, { isSfw: () => true });
+  await client.request("vote", visible);
+  await client.request("vote", hidden);
+  new ArenaStore(dir).upsertItems([{ ...item(3), rating: "explicit" }]);
+  const journal = join(dir, "arena-matches.csv"), before = Deno.readTextFileSync(journal);
+  await assert.rejects(client.request("undo", { expected_match_id: "hidden" }), { status: 403 });
+  for (const mode of MATCH_MODES) {
+    await assert.rejects(client.request("vote", { ...hidden, mode }), { status: 403 });
+    await assert.rejects(client.request("vote", { ...hidden, mode, match_id: "visible" }), { status: 403 });
+    await assert.rejects(client.request("vote", { ...httpVote, mode, left_md5: item(4).md5 }), { status: 403 });
+  }
+  await assert.rejects(client.request("undo", {}), { status: 403 });
+  assert.equal(Deno.readTextFileSync(journal), before);
+  const checkHidden = (state: { last_match: ArenaMatch | null; can_undo: boolean; sfw: boolean }) => {
+    assert.equal(state.sfw, true);
+    assert.equal(state.last_match, null);
+    assert.equal(state.can_undo, false);
+  };
+  checkHidden(await client.request("state"));
+  checkHidden((await client.request("vote", visible)).state);
+  checkHidden((await client.request("recompute", {})).state);
+  const next = await client.request("vote", httpVote);
+  assert.equal(next.state.last_match.match_id, next.match.match_id);
+  checkHidden((await client.request("undo", { expected_match_id: next.match.match_id })).state);
+  assert.equal(store.stats().last_match?.match_id, "hidden");
+});
+
+Deno.test("Arena ingestion rejects contradictory ratings before scoring or persisting any item", async () => {
+  using temp = temporaryStore();
+  let scored = false;
+  await using client = api(temp, { scoreBootstrap: () => {
+    scored = true;
+    return Promise.resolve({});
+  } });
+  const general = { category: "rating", name: "general" }, explicit = { ...general, name: "explicit" };
+  for (const evidence of [
+    { rating: "general", tags: [explicit] },
+    { rating: "explicit", tags: [general] },
+    { rating: null, tags: [general, explicit] },
+    { rating: null, tags: [explicit, general] },
+  ]) {
+    await assert.rejects(client.request("ingest", { items: [item(1), { ...item(2), ...evidence }] }), { status: 400 });
+  }
+  await assert.rejects(client.request("ingest", { items: [{ ...item(2), rating: "explicit" }, item(2)] }), { status: 400 });
+  assert.equal(scored, false);
+  assert.equal(temp.store.stats().items_count, 0);
+});
+
+Deno.test("Arena normalizes rating evidence and rejects conflicting stored MD5s in either order", async () => {
+  using temp = temporaryStore();
+  await using client = api(temp);
+  const row = { ...item(10), rating: " GENERAL ", tags: [{ category: "rating", name: " General " }] };
+  await client.request("ingest", { items: [row] });
+  assert.equal(temp.store.ratingByMd5(row.md5), "general");
+  const path = join(temp.dir, "arena-items.csv");
+  const [header, line] = Deno.readTextFileSync(path).trimEnd().split(/\r?\n/);
+  const general = line.replace(",general,", ", GENERAL ,");
+  const explicit = line.replace(row.md5, row.md5.toUpperCase()).replace(",general,", ", EXPLICIT ,");
+  Deno.writeTextFileSync(path, [header, general, ""].join("\n"));
+  assert.equal(temp.store.ratingByMd5(row.md5), "general");
+  for (const rows of [[general, explicit], [explicit, general]]) {
+    const contents = [header, ...rows, ""].join("\n");
+    Deno.writeTextFileSync(path, contents);
+    assert.throws(() => temp.store.ratingByMd5(row.md5), { status: 500 });
+    assert.throws(() => new ArenaStore(temp.dir), { status: 500 });
+    assert.equal(Deno.readTextFileSync(path), contents);
+  }
+  Deno.writeTextFileSync(path, [header, general, ""].join("\n"));
+});
+
+Deno.test("Inbox ingestion rechecks SFW after scanning and scoring, including a round trip", async () => {
+  using temp = temporaryStore();
+  const source = new Monbooru(DEFAULT_SOURCE, ["streaming"]);
+  const sfw = new SfwState(temp.dir);
+  let roundTrip = false;
+  source.scan = async function* (gallery) {
+    yield { id: 1, gallery, md5: item(1).md5, rating: "explicit" };
+    sfw.set(true);
+  };
+  await using client = api(temp, {
+    getMonbooru: () => source,
+    isSfw: () => sfw.enabled(),
+    scoreBootstrap: () => {
+      if (roundTrip) sfw.set(false);
+      return Promise.resolve({});
+    },
+  });
+  routerSfw.set(client.router, sfw);
+  for (roundTrip of [false, true]) {
+    sfw.set(false);
+    await assert.rejects(client.request("ingest", { from: "inbox" }), { status: 403 });
+    assert.equal(temp.store.stats().items_count, 0);
+  }
 });
 
 Deno.test("SFW rechecks the indexed rating after an Arena image download without scanning items", async () => {

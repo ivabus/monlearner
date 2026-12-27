@@ -15,12 +15,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{StreamExt, stream};
 use reqwest::Url;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{
-    collections::{HashMap, HashSet},
-    env, fs,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashMap, env, fs, sync::Arc, time::Duration};
 use tokio::{
     sync::{Semaphore, SemaphorePermit},
     task::spawn_blocking,
@@ -235,7 +230,7 @@ struct SimilarRequest {
     exclude_md5s: Option<Vec<String>>,
 }
 
-fn search_keys(values: Vec<String>) -> ApiResult<HashSet<Key>> {
+fn search_keys(values: Vec<String>) -> ApiResult<Vec<Key>> {
     values
         .into_iter()
         .map(|value| md5_key(&value).map_err(Failure::bad))

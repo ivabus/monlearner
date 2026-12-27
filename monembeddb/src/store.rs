@@ -149,8 +149,8 @@ pub struct Search {
     pub query: SearchQuery,
     pub top_k: usize,
     pub min_similarity: f32,
-    pub candidates: Option<HashSet<Key>>,
-    pub exclude: HashSet<Key>,
+    pub candidates: Option<Vec<Key>>,
+    pub exclude: Vec<Key>,
 }
 
 #[derive(Serialize)]
@@ -243,12 +243,60 @@ struct SimilarityIndex {
 }
 
 impl SimilarityIndex {
+    fn visit_rows(&self, search: &Search, mut visit: impl FnMut(usize)) {
+        let n = self.keys.len();
+        let resolve = |key: &Key| self.positions.get(key).copied();
+        let mut bits = match &search.candidates {
+            None if search.exclude.is_empty() => return (0..n).for_each(visit),
+            None => vec![u64::MAX; n.div_ceil(64)],
+            Some(keys) if keys.len() < n / 64 => {
+                let mut rows: Vec<_> = keys.iter().filter_map(resolve).collect();
+                if rows.is_empty() {
+                    return;
+                }
+                rows.sort_unstable();
+                rows.dedup();
+                let mut excluded: Vec<_> = search.exclude.iter().filter_map(resolve).collect();
+                excluded.sort_unstable();
+                for i in rows {
+                    if excluded.binary_search(&i).is_err() {
+                        visit(i);
+                    }
+                }
+                return;
+            }
+            Some(keys) => {
+                let mut bits = vec![0u64; n.div_ceil(64)];
+                for i in keys.iter().filter_map(resolve) {
+                    bits[i / 64] |= 1 << (i % 64);
+                }
+                bits
+            }
+        };
+        for i in search.exclude.iter().filter_map(resolve) {
+            bits[i / 64] &= !(1 << (i % 64));
+        }
+        for (word, mut mask) in bits.into_iter().enumerate() {
+            while mask != 0 {
+                let i = word * 64 + mask.trailing_zeros() as usize;
+                if i >= n {
+                    return;
+                }
+                visit(i);
+                mask &= mask - 1;
+            }
+        }
+    }
+
     fn search(&self, search: &Search) -> Option<SearchResults> {
         const BLOCK: usize = 1024;
         let dim = search.model.dim();
         let row = |i: usize| &self.data[i * dim..(i + 1) * dim];
         let (query, source) = match &search.query {
-            SearchQuery::Md5(key) => (row(*self.positions.get(key)?), Some(*key)),
+            SearchQuery::Md5(key) => {
+                let i = *self.positions.get(key)?;
+                (row(i), Some(i))
+            }
             SearchQuery::Vector(values) => (values.as_slice(), None),
         };
         let order =
@@ -261,12 +309,11 @@ impl SimilarityIndex {
         };
         let mut scores = Vec::with_capacity(BLOCK + search.top_k);
         let mut block_len = 0;
-        let mut visit = |i: usize| {
-            let key = self.keys[i];
-            if source != Some(key) && !search.exclude.contains(&key) {
+        self.visit_rows(search, |i| {
+            if source != Some(i) {
                 let score = cosine(query, row(i));
                 if score >= search.min_similarity {
-                    scores.push((score, key));
+                    scores.push((score, self.keys[i]));
                 }
             }
             block_len += 1;
@@ -274,18 +321,7 @@ impl SimilarityIndex {
                 truncate(&mut scores);
                 block_len = 0;
             }
-        };
-        if let Some(keys) = &search.candidates {
-            for key in keys {
-                if let Some(&i) = self.positions.get(key) {
-                    visit(i);
-                }
-            }
-        } else {
-            for i in 0..self.keys.len() {
-                visit(i);
-            }
-        }
+        });
         truncate(&mut scores);
         scores.sort_unstable_by(order);
         let results = scores
@@ -333,6 +369,7 @@ type BinaryDb = Database<'static, Bytes, Bytes>;
 const DINO_PRESENT: u8 = 1;
 const SIGLIP_PRESENT: u8 = 2;
 const BOTH: u8 = DINO_PRESENT | SIGLIP_PRESENT;
+const FIRST_PUBLICATION: &[u8] = b"first_publication_pending";
 
 #[derive(Clone)]
 struct VectorStore {
@@ -373,17 +410,38 @@ impl VectorStore {
         Ok(self.db.is_empty(&txn)?)
     }
 
+    fn generation(&self) -> usize {
+        self.env.info().last_txn_id
+    }
+
+    // Advance the LMDB generation after publication so even a snapshot of the
+    // last pending intent cannot authorize recovery of already published rows.
+    fn finish_first_publication(&self) -> Result<()> {
+        let mut txn = self.env.write_txn()?;
+        if let Some((key, bytes)) = self.db.first(&txn)? {
+            let (key, bytes) = (key.to_vec(), bytes.to_vec());
+            self.db.put(&mut txn, &key, &bytes)?;
+            txn.commit()?;
+        }
+        Ok(())
+    }
+
     fn put(&self, txn: &mut RwTxn, key: Key, vector: Vec<f32>) -> Result<()> {
         let bytes: Vec<_> = vector.into_iter().flat_map(f32::to_le_bytes).collect();
         Ok(self.db.put(txn, &key, &bytes)?)
     }
 
-    fn raw<'a>(&self, txn: &'a RoTxn, key: Key) -> Result<&'a [u8]> {
+    fn bytes<'a>(&self, txn: &'a RoTxn, key: Key) -> Result<&'a [u8]> {
         let bytes = self
             .db
             .get(txn, &key)?
             .context("published embedding is missing")?;
         ensure!(bytes.len() == self.dim * 4, "invalid stored vector length");
+        Ok(bytes)
+    }
+
+    fn raw<'a>(&self, txn: &'a RoTxn, key: Key) -> Result<&'a [u8]> {
+        let bytes = self.bytes(txn, key)?;
         ensure!(
             floats(bytes).all(f32::is_finite),
             "non-finite stored vector"
@@ -391,14 +449,27 @@ impl VectorStore {
         Ok(bytes)
     }
 
+    fn decode_into(&self, txn: &RoTxn, key: Key, out: &mut Vec<f32>) -> Result<()> {
+        let bytes = self.bytes(txn, key)?;
+        out.reserve(self.dim);
+        for value in floats(bytes) {
+            ensure!(value.is_finite(), "non-finite stored vector");
+            out.push(value);
+        }
+        Ok(())
+    }
+
     fn get(&self, txn: &RoTxn, key: Key) -> Result<Vec<f32>> {
-        Ok(decode(self.raw(txn, key)?))
+        let mut values = Vec::new();
+        self.decode_into(txn, key, &mut values)?;
+        Ok(values)
     }
 }
 
 #[derive(Clone)]
 pub struct Store {
     meta_env: Env<WithoutTls>,
+    catalog: BinaryDb,
     dino: VectorStore,
     siglip: VectorStore,
     metadata: Database<'static, Bytes, SerdeJson<Metadata>>,
@@ -436,24 +507,52 @@ impl Store {
         let dino = VectorStore::open(&path.join(DINO), dino_size, DINO_DIM)?;
         let siglip = VectorStore::open(&path.join(SIGLIP), siglip_size, SIGLIP_DIM)?;
         let meta_env = environment(&path.join("metadata"), meta_size, 2)?;
-        let (metadata, published) = meta_env
+        let (catalog, metadata, published) = meta_env
             .create_databases_and_commit(meta_env.write_txn()?, |opener, txn| {
                 let catalog = opener.create_database::<Bytes, Bytes>(txn, None)?;
                 ensure!(catalog.get(txn, b"legacy_pending")?.is_none(),
                     "legacy SHA-keyed table present; migrate metadata offline as described in README.md");
+                let marker = catalog.get(txn, FIRST_PUBLICATION)?;
+                let pending = marker.is_some();
+                if let Some(marker) = marker {
+                    ensure!(
+                        catalog.get(txn, b"metadata")?.is_some()
+                            && catalog.get(txn, b"published")?.is_some(),
+                        "invalid first publication metadata"
+                    );
+                    if marker == b"v1" {
+                        // The old marker had no generation and cannot vouch for any rows.
+                        ensure!(
+                            dino.is_empty()? && siglip.is_empty()?,
+                            "unbound first publication marker"
+                        );
+                    } else {
+                        let generations: [usize; 2] = serde_json::from_slice(marker)
+                            .context("invalid first publication metadata")?;
+                        // A stopped attempt can have committed at most once per model.
+                        for (store, start) in [&dino, &siglip].into_iter().zip(generations) {
+                            ensure!(
+                                matches!(store.generation().checked_sub(start), Some(0 | 1)),
+                                "first publication marker does not match vector store generation"
+                            );
+                        }
+                    }
+                }
                 let metadata = opener.create_database(txn, Some("metadata"))?;
                 let published = opener.create_database(txn, Some("published"))?;
-                // SHA-256 records are optional, but every published vector needs a model mask.
+                let empty = published.is_empty(txn)?;
+                ensure!(empty || !pending, "unexpected first publication marker");
                 ensure!(
-                    !published.is_empty(txn)?
+                    !empty || pending
                         || (dino.is_empty()? && siglip.is_empty()?),
                     "empty or truncated metadata for existing vectors"
                 );
-                Ok::<_, anyhow::Error>(CommitOrAbort::<_, ()>::Commit((metadata, published)))
+                Ok::<_, anyhow::Error>(CommitOrAbort::<_, ()>::Commit((catalog, metadata, published)))
             })?
             .unwrap_commit();
         Ok(Self {
             meta_env,
+            catalog,
             dino,
             siglip,
             metadata,
@@ -513,10 +612,10 @@ impl Store {
             }
             let start = index.data.len();
             if let Some(txn) = &dino {
-                index.data.extend(floats(self.dino.raw(txn, key)?));
+                self.dino.decode_into(txn, key, &mut index.data)?;
             }
             if let Some(txn) = &siglip {
-                index.data.extend(floats(self.siglip.raw(txn, key)?));
+                self.siglip.decode_into(txn, key, &mut index.data)?;
             }
             // Fusion normalizes the entire concatenation, including the original model scales.
             if normalize(&mut index.data[start..]) {
@@ -612,7 +711,8 @@ impl Store {
             .collect::<heed::Result<_>>()?)
     }
 
-    fn save_metadata(&self, txn: &mut RwTxn, key: Key, mut meta: Metadata) -> Result<()> {
+    // Only the first SHA-256 attachment changes an existing search result.
+    fn save_metadata(&self, txn: &mut RwTxn, key: Key, mut meta: Metadata) -> Result<bool> {
         let existing = self.metadata.get(txn, &key)?;
         if let Some(existing) = &existing {
             if existing.sha256 != meta.sha256 {
@@ -625,10 +725,13 @@ impl Store {
                 meta.file_size = Some(size);
             }
         }
-        if existing.is_none_or(|old| old.file_size != meta.file_size) {
+        if existing
+            .as_ref()
+            .is_none_or(|old| old.file_size != meta.file_size)
+        {
             self.metadata.put(txn, &key, &meta)?;
         }
-        Ok(())
+        Ok(existing.is_none())
     }
 
     pub fn write(&self, rows: Vec<Write>) -> Result<usize> {
@@ -648,22 +751,42 @@ impl Store {
             return Ok(0);
         }
         let mut txn = self.meta_env.write_txn()?;
+        // Refresh the intent after a partial commit, before either store can advance again.
+        let mut first = false;
+        while self.published.is_empty(&txn)?
+            && rows
+                .iter()
+                .any(|row| row.vectors.dino.is_some() || row.vectors.siglip.is_some())
+        {
+            let marker = serde_json::to_vec(&[self.dino.generation(), self.siglip.generation()])?;
+            if self.catalog.get(&txn, FIRST_PUBLICATION)? == Some(&marker) {
+                first = true;
+                break;
+            }
+            self.catalog.put(&mut txn, FIRST_PUBLICATION, &marker)?;
+            txn.commit()?;
+            // Another writer may have published or partially committed while we released the lock.
+            txn = self.meta_env.write_txn()?;
+        }
         let mut dino = None;
         let mut siglip = None;
         let mut inserted = HashSet::new();
         let mut changed = HashMap::new();
         for row in rows {
             let key = row.key;
-            let has_metadata = row.metadata.is_some();
+            let mut new_sha = false;
             if let Some(meta) = row.metadata {
                 ensure!(
                     md5_key(&meta.md5)? == key,
                     "metadata key differs from the embedding key"
                 );
                 // Conflicts are detected before any part of this row is written.
-                if let Err(error) = self.save_metadata(&mut txn, key, meta) {
-                    on_conflict(key, error.downcast::<Conflict>()?)?;
-                    continue;
+                match self.save_metadata(&mut txn, key, meta) {
+                    Ok(added) => new_sha = added,
+                    Err(error) => {
+                        on_conflict(key, error.downcast::<Conflict>()?)?;
+                        continue;
+                    }
                 }
             }
             let published = self.published.get(&txn, &key)?.unwrap_or_default();
@@ -692,9 +815,13 @@ impl Store {
                 self.published.put(&mut txn, &key, &models)?;
                 inserted.insert(key);
             }
-            if models != 0 && (models != published || has_metadata) {
+            if models != 0 && (models != published || new_sha) {
                 changed.insert(key, models);
             }
+        }
+        let published_first = first && !inserted.is_empty();
+        if published_first {
+            self.catalog.delete(&mut txn, FIRST_PUBLICATION)?;
         }
         // Readers use the metadata snapshot as the publication point for immutable vectors.
         // A retry can replace unpublished bytes left by a failed cross-environment write.
@@ -721,6 +848,10 @@ impl Store {
                 }
                 true
             });
+        }
+        if published_first {
+            self.dino.finish_first_publication()?;
+            self.siglip.finish_first_publication()?;
         }
         Ok(inserted.len())
     }
@@ -760,6 +891,58 @@ mod tests {
                 assert!((neon_dot(&a, other) - portable_dot(&a, other)).abs() < 1e-6);
             }
         }
+    }
+
+    #[test]
+    fn corrupt_first_publication_marker_cannot_authorize_recovery() {
+        let dir = tempdir().unwrap();
+        let size = 32 * 1024 * 1024;
+        {
+            let store = Store::open(dir.path(), size).unwrap();
+            let mut txn = store.meta_env.write_txn().unwrap();
+            store
+                .catalog
+                .put(&mut txn, FIRST_PUBLICATION, b"v")
+                .unwrap();
+            txn.commit().unwrap();
+            let mut txn = store.dino.env.write_txn().unwrap();
+            store
+                .dino
+                .put(&mut txn, [1; 16], vec![1.; DINO_DIM])
+                .unwrap();
+            txn.commit().unwrap();
+        }
+        let error = Store::open(dir.path(), size).err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("invalid first publication metadata")
+        );
+    }
+
+    #[test]
+    fn identical_retry_can_finish_while_search_holds_index_lock() {
+        use std::{sync::mpsc, time::Duration};
+
+        let dir = tempdir().unwrap();
+        let store = Store::open(dir.path(), 32 * 1024 * 1024).unwrap();
+        let row = || Write {
+            key: Md5::digest(b"test").into(),
+            metadata: Some(Metadata::from_image(b"test")),
+            vectors: Vectors {
+                dino: Some(vec![1.; DINO_DIM]),
+                siglip: Some(vec![2.; SIGLIP_DIM]),
+            },
+        };
+        assert_eq!(store.write(vec![row()]).unwrap(), 1);
+        let reader = store.indexes.read().unwrap();
+        let writer = store.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || tx.send(writer.write(vec![row()])).unwrap());
+        let retry = rx.recv_timeout(Duration::from_secs(5));
+        drop(reader);
+        handle.join().unwrap();
+        assert_eq!(retry.unwrap().unwrap(), 0);
     }
 
     #[test]

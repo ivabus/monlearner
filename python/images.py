@@ -17,6 +17,7 @@ from PIL import Image, ImageOps
 
 MAX_BYTES = 64 * 1024 * 1024
 MAX_PIXELS = 50_000_000
+MAX_AXIS = 32_768
 IMAGE_SUFFIXES = {".jpeg", ".jpg", ".png", ".webp", ".avif", ".jxl", ".gif", ".bmp", ".tiff", ".tif"}
 IMAGE_QUERY = "mime:jpeg,png,webp,avif,jxl,gif"
 LOCAL_MONBOORU = "http://effundam-x.local:8455"
@@ -46,6 +47,8 @@ def read_bytes(stream):
 def decode_image(data):
     try:
         with Image.open(io.BytesIO(data)) as original:
+            if max(original.size) > MAX_AXIS:
+                raise ImageError(f"Ширина или высота изображения больше {MAX_AXIS} пикселей.")
             if original.width * original.height > MAX_PIXELS:
                 raise ImageError("Изображение больше 50 мегапикселей.")
             image = ImageOps.exif_transpose(original)
@@ -55,7 +58,9 @@ def decode_image(data):
                 background.paste(rgba, mask=rgba.getchannel("A"))
                 return background
             return image.convert("RGB")
-    except (OSError, SyntaxError, Image.DecompressionBombError) as error:
+    except ImageError:
+        raise
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as error:
         raise ImageError("Не удалось декодировать изображение.") from error
 
 

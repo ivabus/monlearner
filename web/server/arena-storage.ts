@@ -1,6 +1,7 @@
 import { statSync } from "node:fs";
 import { basename, join } from "node:path";
 import { checksum, HttpError, identity, PHASH } from "./http.ts";
+import { assertSfwAllowed } from "./sfw.ts";
 import { csv, overwrite, ratingTime } from "./storage.ts";
 
 export const ELO_CENTER = 1500;
@@ -10,6 +11,7 @@ export const ELO_LOGIT_SCALE = 400 / Math.LN10;
 export const BT_AUTO_FLUSH_INTERVAL = 25;
 export const BT_PRIOR_STD = 200;
 export const BT_GROUP_PRIOR_STD = 75;
+const BT_MAX_ITERATIONS = 1000;
 export const PHASH_GROUP_MAX_BITS = 9;
 export const NORM_SIGMA_SPAN = 3;
 export const ARENA_ITEMS_COLUMNS =
@@ -98,20 +100,30 @@ function distribution(values: number[]) {
   const n = values.length;
   if (!n) return { min: 0, max: 0, median: 0, mean: 0, std: 0 };
   values.sort((a, b) => a - b);
-  const mean = values.reduce((sum, v) => sum + v, 0) / n;
-  const std = Math.sqrt(values.reduce((sum, v) => sum + (v - mean) ** 2, 0) / n);
-  const median = (values[Math.floor((n - 1) / 2)] + values[Math.floor(n / 2)]) / 2;
+  const magnitude = Math.max(Math.abs(values[0]), Math.abs(values[n - 1]));
+  // Bound the sum of squared deviations even for extreme finite Elo priors.
+  const scale = magnitude > Math.sqrt(Number.MAX_VALUE / n) / 2 ? magnitude : 1;
+  const avg = values.reduce((sum, v) => sum + v / scale, 0) / n;
+  const mean = avg * scale;
+  const deviation = Math.sqrt(values.reduce((sum, v) => sum + (v / scale - avg) ** 2, 0) / n);
+  const std = Math.min(magnitude, deviation * scale);
+  const median = values[Math.floor((n - 1) / 2)] / 2 + values[Math.floor(n / 2)] / 2;
   return { min: values[0], max: values[n - 1], median, mean, std };
 }
 
 function scoreFor(elo: number, scale: EloScale) {
-  return Math.max(-10, Math.min(10, 10 * (elo - scale.center) / (scale.sigma_span * scale.std)));
+  const numerator = 10 * (elo - scale.center), denominator = scale.sigma_span * scale.std;
+  const score = Number.isFinite(numerator) && Number.isFinite(denominator)
+    ? numerator / denominator
+    : 10 * (elo / scale.std - scale.center / scale.std) / scale.sigma_span;
+  return Math.max(-10, Math.min(10, score));
 }
 
 function eloScale(items: ArenaItem[], sigmaSpan = NORM_SIGMA_SPAN) {
   if (!Number.isFinite(sigmaSpan) || sigmaSpan <= 0) {
     throw new HttpError(400, "Проверьте диапазон нормализации Elo.");
   }
+  if (items.some(item => !Number.isFinite(item.elo))) throw new HttpError(400, "Некорректный рейтинг Elo.");
   const stats = distribution(items.map((item) => item.elo));
   const center = items.length ? stats.median : ELO_CENTER;
   const flat = stats.std < MIN_ELO_STD;
@@ -301,7 +313,7 @@ function fitBradleyTerry(
     }
   }
 
-  for (let iteration = 0; iteration < 1000; iteration++) {
+  for (let iteration = 0; iteration < BT_MAX_ITERATIONS; iteration++) {
     baseDerivatives();
     for (const group of groups) {
       let mean = 0;
@@ -355,9 +367,10 @@ function countOutcome(left: ArenaItem, right: ArenaItem, value: number) {
 }
 
 export function validatePrior(priorStd: unknown): asserts priorStd is number {
+  const precision = typeof priorStd === "number" ? (ELO_LOGIT_SCALE / priorStd) ** 2 : NaN;
   if (
     typeof priorStd !== "number" || !Number.isFinite(priorStd) || priorStd <= 0 ||
-    !Number.isFinite((ELO_LOGIT_SCALE / priorStd) ** 2)
+    !Number.isFinite(precision) || precision === 0
   ) {
     throw new HttpError(400, "Укажите положительное стандартное отклонение априорного рейтинга.");
   }
@@ -365,6 +378,17 @@ export function validatePrior(priorStd: unknown): asserts priorStd is number {
 
 function validateGroupPrior(std: unknown) {
   if (std !== null && std !== 0) validatePrior(std);
+}
+
+function validateBtBounds(prior: number, group: number | null, count: number, maxElo: number) {
+  const precision = (ELO_LOGIT_SCALE / prior) ** 2 + (group ? (ELO_LOGIT_SCALE / group) ** 2 : 0);
+  // Recentering can triple the initial magnitude. Each iteration has two
+  // steps capped at 2, each followed by recentering. Bound differences and
+  // whole-group derivative sums before a vote can enter the journal.
+  const span = 6 * (maxElo / ELO_LOGIT_SCALE) + 16 * BT_MAX_ITERATIONS;
+  if (!Number.isFinite(Math.max(1, precision) * span * Math.max(1, count))) {
+    throw new HttpError(400, "Слишком большой диапазон значений для расчёта BT-MAP.");
+  }
 }
 
 export function recomputeArenaRatings(
@@ -376,6 +400,10 @@ export function recomputeArenaRatings(
 ) {
   validatePrior(priorStd);
   validateGroupPrior(groupPriorStd);
+  if (mode === "bt-map") {
+    const maxElo = items.reduce((max, row) => Math.max(max, Math.abs(row.init_elo), Math.abs(row.elo)), 0);
+    validateBtBounds(priorStd, groupPriorStd, items.length, maxElo);
+  }
   const byMd5 = new Map<string, number>();
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
@@ -454,6 +482,17 @@ export function choice<const T extends string>(value: unknown, allowed: readonly
 
 export function arenaMetadata(row: Record<string, unknown>): Omit<ArenaInput, "elo" | "init_elo"> {
   const sha256 = row.sha256 ?? "", phash = row.phash ?? "";
+  const normalize = (value: unknown) =>
+    choice(typeof value === "string" ? value.trim().toLowerCase() : value, RATINGS, "rating");
+  let rating = row.rating == null ? undefined : normalize(row.rating);
+  if (Array.isArray(row.tags)) {
+    for (const tag of row.tags) {
+      if (tag?.category !== "rating") continue;
+      const name = normalize(tag.name);
+      if (rating != null && rating !== name) throw new HttpError(400, "Противоречивые рейтинги изображения.");
+      rating = name;
+    }
+  }
   if (
     typeof sha256 !== "string" || (sha256 && !/^[a-f0-9]{64}$/i.test(sha256)) ||
     typeof phash !== "string" || (phash && !PHASH.test(phash))
@@ -469,7 +508,7 @@ export function arenaMetadata(row: Record<string, unknown>): Omit<ArenaInput, "e
     gallery: choice(row.gallery, GALLERIES, "gallery"),
     sha256: sha256.toLowerCase(),
     phash: phash.toLowerCase(),
-    rating: choice(row.rating ?? "unknown", RATINGS, "rating"),
+    rating: rating ?? "unknown",
     label,
     source: choice(row.source ?? "manual", SOURCES, "source"),
   };
@@ -688,6 +727,7 @@ function changes(item: ArenaItem) {
 }
 
 interface Vote {
+  sfw?: boolean;
   matchId?: string;
   leftMd5: string;
   rightMd5: string;
@@ -707,7 +747,7 @@ interface ArenaMeta {
   updated_at: string;
 }
 
-function readMeta(path: string) {
+function readMeta(path: string, count: number, maxElo: number) {
   const text = Deno.readTextFileSync(path);
   try {
     // Older Web checkpoints recorded the mode but omitted the prior.
@@ -722,6 +762,10 @@ function readMeta(path: string) {
     if (meta.prior_std !== undefined) validatePrior(meta.prior_std);
     else console.warn("В arena-meta.json нет prior_std. Пересчитываю рейтинги со стандартным значением.");
     if (meta.group_prior_std !== undefined) validateGroupPrior(meta.group_prior_std);
+    if (meta.rating_mode === "bt-map") {
+      const group = meta.group_prior_std === undefined ? BT_GROUP_PRIOR_STD : meta.group_prior_std;
+      validateBtBounds(meta.prior_std ?? BT_PRIOR_STD, group, count, maxElo);
+    }
     return meta;
   } catch {
     console.warn("Не удалось прочитать arena-meta.json. Восстанавливаю рейтинги из CSV.");
@@ -733,7 +777,16 @@ function localDay(date: Date) {
   return date.getFullYear() * 10000 + (date.getMonth() + 1) * 100 + date.getDate();
 }
 
-function checkUndo(match: ArenaMatch | undefined, expected?: string) {
+function activeMatch(match: ArenaMatch, items: Map<string, ArenaItem>) {
+  return !match.undone && items.has(match.left_md5) && items.has(match.right_md5);
+}
+
+function generalMatch(match: ArenaMatch, items: Map<string, ArenaItem>) {
+  return items.get(match.left_md5)?.rating === "general" && items.get(match.right_md5)?.rating === "general";
+}
+
+function checkUndo(match: ArenaMatch | undefined, items: Map<string, ArenaItem>, expected?: string, sfw = false) {
+  if (sfw && match) assertSfwAllowed(generalMatch(match, items), true);
   if (expected !== undefined && match?.match_id !== expected) {
     throw new HttpError(409, "Последний бой изменился в другой вкладке. Обновите состояние.");
   }
@@ -759,6 +812,7 @@ export class ArenaStore {
   private dirtyItems = false;
   private ratingMode: ArenaRatingMode = "bt-map";
   private priorStd = BT_PRIOR_STD;
+  private maxPriorElo = 0;
   private groupPriorStd: number | null = BT_GROUP_PRIOR_STD;
   private lastRecomputedMatchId: string | null = null;
   private lastMatch?: ArenaMatch;
@@ -789,13 +843,13 @@ export class ArenaStore {
 
   // Reads may have to repair a stale checkpoint. Hold one exclusive lock from
   // revision check through recovery and any subsequent mutation or snapshot.
-  private lock(expectedMatchId?: string) {
+  private lock(expectedMatchId?: string, sfwUndo = false) {
     const file = Deno.openSync(this.lockPath, { create: true, write: true, mode: 0o600 });
     try {
       file.lockSync(true);
       const rev = this.revisions();
-      if (this.cachedRevision?.key !== rev.key) this.reload(rev, expectedMatchId);
-      else checkUndo(this.lastMatch, expectedMatchId);
+      if (this.cachedRevision?.key !== rev.key) this.reload(rev, expectedMatchId, sfwUndo);
+      else checkUndo(this.lastMatch, this.byMd5, expectedMatchId, sfwUndo);
       return file;
     } catch (error) {
       file.close();
@@ -803,11 +857,21 @@ export class ArenaStore {
     }
   }
 
-  private reload(rev: ReturnType<ArenaStore["revisions"]>, expectedMatchId?: string) {
+  private reload(rev: ReturnType<ArenaStore["revisions"]>, expectedMatchId?: string, sfwUndo = false) {
     const matches = rev.matches.empty ? [] : this.matches.read(true);
-    checkUndo(matches.findLast((m) => !m.undone), expectedMatchId);
     const items = rev.items.key ? this.items.read() : [];
-    const meta = rev.meta.key ? readMeta(this.metaPath) : undefined;
+    const byMd5 = new Map<string, ArenaItem>();
+    let maxElo = 0;
+    for (const item of items) {
+      const previous = byMd5.get(item.md5);
+      if (previous && previous.rating !== item.rating) {
+        throw new HttpError(500, "Противоречивые рейтинги изображения в arena-items.csv.");
+      }
+      byMd5.set(item.md5, item);
+      maxElo = Math.max(maxElo, Math.abs(item.init_elo));
+    }
+    checkUndo(matches.findLast(m => activeMatch(m, byMd5)), byMd5, expectedMatchId, sfwUndo);
+    const meta = rev.meta.key ? readMeta(this.metaPath, items.length, maxElo) : undefined;
     const itemsChanged = this.cachedRevision && this.cachedRevision.items.key !== rev.items.key;
     this.cachedRevision = undefined;
     this.ratingMode = meta?.rating_mode ?? "bt-map";
@@ -816,12 +880,18 @@ export class ArenaStore {
     if (!rev.matches.empty) this.matches.repairTail(matches);
     this.itemsCache = items;
     this.matchesCache = matches;
-    this.byMd5 = new Map(items.map((item) => [item.md5, item]));
+    this.byMd5 = byMd5;
     this.byId = new Map(matches.map((match) => [match.match_id, { match }]));
     this.indexCounters();
     this.lastRecomputedMatchId = meta?.last_recomputed_match_id ?? null;
     this.pendingBtMatches = meta?.pending_bt_matches ?? 0;
     const recorded = items.reduce((n, item) => n + item.matches, 0) / 2;
+    if (matches.length === 0 && (recorded > 0 || this.pendingBtMatches > 0 || this.lastRecomputedMatchId !== null)) {
+      throw new HttpError(
+        500,
+        "Журнал матчей arena-matches.csv отсутствует или пуст, но в arena-items.csv / arena-meta.json есть сыгранные матчи.",
+      );
+    }
     // A Python checkpoint may replace the items while the journal has a newer
     // mtime. Still detect edits to the journal alone, even with unchanged IDs.
     const newerJournal = rev.matches.mtime > rev.items.mtime &&
@@ -836,7 +906,7 @@ export class ArenaStore {
       // The journal is durable before the sidecar. Its tail or counts
       // can reveal an interrupted vote even if the sidecar is still clean.
       for (const match of matches) {
-        if (match.undone) continue;
+        if (!activeMatch(match, this.byMd5)) continue;
         for (const md5 of [match.left_md5, match.right_md5]) {
           const item = this.byMd5.get(md5);
           if (item && ratingTime(match.timestamp) > ratingTime(item.updated_at)) {
@@ -877,24 +947,29 @@ export class ArenaStore {
     this.lastMatch = undefined;
     this.activeMatches = this.comparedItems = 0;
     this.bySource = { import_dataset: 0, inbox: 0, manual: 0 };
+    this.maxPriorElo = 0;
     this.daily.clear();
     for (const item of this.itemsCache) {
       this.bySource[item.source]++;
+      this.maxPriorElo = Math.max(this.maxPriorElo, Math.abs(item.init_elo));
       if (item.matches) this.comparedItems++;
     }
-    for (const match of this.matchesCache) if (!match.undone) this.countMatch(match);
+    for (const match of this.matchesCache) if (activeMatch(match, this.byMd5)) this.countMatch(match);
   }
 
-  private counters() {
+  private counters(sfw: boolean) {
+    const last = this.lastMatch;
+    const visible = last && (!sfw || generalMatch(last, this.byMd5));
     return {
+      sfw,
       items_count: this.itemsCache.length,
       active_matches: this.activeMatches,
       total_matches: this.matchesCache.length,
       compared_items: this.comparedItems,
       spring_linked_items: this.springLinkedItems,
       by_source: { ...this.bySource },
-      can_undo: !!this.lastMatch,
-      last_match: this.lastMatch ? { ...this.lastMatch } : null,
+      can_undo: !!visible,
+      last_match: visible ? { ...last } : null,
       rating_mode: this.ratingMode,
       prior_std: this.priorStd,
       group_prior_std: this.groupPriorStd,
@@ -977,7 +1052,7 @@ export class ArenaStore {
     return this.matchesCache.map((match) => ({ ...match }));
   }
 
-  private voteResult({ match, left, right }: Recorded) {
+  private voteResult({ match, left, right }: Recorded, sfw: boolean) {
     // Older CSV rows only store Elo. Project those historical endpoints onto
     // the current scale on a retry after a restart.
     const change = (md5: string, before: number, after: number) => {
@@ -997,14 +1072,24 @@ export class ArenaStore {
       match: { ...match },
       left: left ? { ...left } : change(match.left_md5, match.left_elo_before, match.left_elo_after),
       right: right ? { ...right } : change(match.right_md5, match.right_elo_before, match.right_elo_after),
-      state: this.counters(),
+      state: this.counters(sfw),
     };
   }
 
-  recordVote({ leftMd5, rightMd5, outcome, mode, ratingMode, priorStd, groupPriorStd, matchId }: Vote) {
+  private validateJournalPriors(mode = this.ratingMode, prior = this.priorStd, group = this.groupPriorStd) {
+    validatePrior(prior);
+    validateGroupPrior(group);
+    if (mode === "bt-map") validateBtBounds(prior, group, this.itemsCache.length, this.maxPriorElo);
+  }
+
+  recordVote({ leftMd5, rightMd5, outcome, mode, ratingMode, priorStd, groupPriorStd, matchId, sfw = false }: Vote) {
     using _lock = this.lock();
     leftMd5 = checksum(leftMd5);
     rightMd5 = checksum(rightMd5);
+    const left = this.byMd5.get(leftMd5), right = this.byMd5.get(rightMd5);
+    assertSfwAllowed(left?.rating === "general" && right?.rating === "general", sfw);
+    if (leftMd5 === rightMd5) throw new HttpError(400, "Нельзя сравнивать изображение с самим собой.");
+    if (!left || !right) throw new HttpError(404, "Изображение не найдено в Арене.");
     if (matchId !== undefined) {
       if (!/^[a-zA-Z0-9_-]{1,64}$/.test(matchId)) throw new HttpError(400, "Проверьте поле match_id.");
       const existing = this.byId.get(matchId);
@@ -1016,16 +1101,12 @@ export class ArenaStore {
             "Конфликт идемпотентности: этот match_id уже использован для другого боя.",
           );
         }
-        return this.voteResult(existing);
+        return this.voteResult(existing, sfw);
       }
     }
     priorStd ??= this.priorStd;
-    validatePrior(priorStd);
     if (groupPriorStd === undefined) groupPriorStd = this.groupPriorStd;
-    validateGroupPrior(groupPriorStd);
-    if (leftMd5 === rightMd5) throw new HttpError(400, "Нельзя сравнивать изображение с самим собой.");
-    const left = this.byMd5.get(leftMd5), right = this.byMd5.get(rightMd5);
-    if (!left || !right) throw new HttpError(404, "Изображение не найдено в Арене.");
+    this.validateJournalPriors(ratingMode, priorStd, groupPriorStd);
     const leftChange = changes(left), rightChange = changes(right);
     const kLeft = adaptiveKFactor(left.matches), kRight = adaptiveKFactor(right.matches);
     const value = outcomeValue(outcome), delta = value - eloExpected(left.elo, right.elo);
@@ -1068,7 +1149,7 @@ export class ArenaStore {
     this.pendingBtMatches++;
     if (this.pendingBtMatches >= this.autoFlushInterval) this.rebuild();
     else this.saveMeta();
-    return this.voteResult(recorded);
+    return this.voteResult(recorded, sfw);
   }
 
   undoLastVote(
@@ -1076,12 +1157,12 @@ export class ArenaStore {
     priorStd?: number,
     expectedMatchId?: string,
     groupPriorStd?: number | null,
+    sfw = false,
   ) {
-    using _lock = this.lock(expectedMatchId);
+    using _lock = this.lock(expectedMatchId, sfw);
     const match = this.lastMatch;
     if (!match) throw new HttpError(409, "Нет сравнений для отмены.");
-    validatePrior(priorStd ?? this.priorStd);
-    if (groupPriorStd !== undefined) validateGroupPrior(groupPriorStd);
+    this.validateJournalPriors(ratingMode, priorStd, groupPriorStd);
     const left = this.byMd5.get(match.left_md5), right = this.byMd5.get(match.right_md5);
     if (!left || !right) throw new HttpError(409, "Изображение из сравнения отсутствует в Арене.");
     const leftChange = changes(left), rightChange = changes(right);
@@ -1094,11 +1175,11 @@ export class ArenaStore {
       undone_match_id: match.match_id,
       left: leftChange(),
       right: rightChange(),
-      state: this.counters(),
+      state: this.counters(sfw),
     };
   }
 
-  recompute(mode?: ArenaRatingMode, priorStd?: number, groupPriorStd?: number | null) {
+  recompute(mode?: ArenaRatingMode, priorStd?: number, groupPriorStd?: number | null, sfw = false) {
     using _lock = this.lock();
     const start = performance.now();
     const result = this.rebuild(mode, priorStd, groupPriorStd);
@@ -1106,7 +1187,7 @@ export class ArenaStore {
       ...result,
       mode: this.ratingMode,
       elapsed_ms: performance.now() - start,
-      state: this.counters(),
+      state: this.counters(sfw),
     };
   }
 
@@ -1162,10 +1243,10 @@ export class ArenaStore {
     return { added, updated, skipped, items: this.itemsCache.length };
   }
 
-  stats() {
+  stats(sfw = false) {
     using _lock = this.lock();
     return {
-      ...this.counters(),
+      ...this.counters(sfw),
       elo_stats: distribution(this.itemsCache.map((item) => item.elo)),
       score_stats: distribution(this.itemsCache.map((item) => item.score)),
     };

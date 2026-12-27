@@ -1,9 +1,9 @@
 import type {
   Axes, BlindSpotCluster, ConceptAxis, ConceptAxisSearchResult, ConceptDiscoveryResult, ConceptExemplar,
-  ModelCompareResult, ModelConfig, TasteConceptScore, TasteVocabularyResult, TrainingInfo, TrainingState,
+  MapData, ModelCompareResult, ModelConfig, TasteConceptScore, TasteVocabularyResult, TrainingInfo, TrainingState,
 } from "./contracts.js";
 import { errorMessage } from "./dom.js";
-import { json, request } from "./api.js";
+import { HttpError, json, request } from "./api.js";
 import { setupLossChart } from "./training-loss.js";
 import { checkpointChanged, checkpointDate, onSfwChange, setActionLabel, setupModelReload } from "./ui.js";
 
@@ -137,37 +137,43 @@ function conceptOverview(data: ConceptDiscoveryResult) {
 
 type ConceptImage = ConceptExemplar | ConceptAxisSearchResult["results"][number];
 
+function thumbnail(item: Pick<ConceptExemplar, "md5" | "image_id" | "gallery" | "preview_url" | "page">) {
+  const { image_id, gallery, md5 } = item;
+  const key = image_id && `${encodeURIComponent(image_id)}/${encodeURIComponent(md5)}`;
+  const inGallery = gallery === "default" || gallery === "streaming";
+  const path = inGallery ? "import-outliers" : "map";
+  const query = inGallery ? `?gallery=${gallery}` : "";
+  const preview = item.preview_url || (key && `/api/${path}/thumbnail/${key}${query}`);
+  const page = item.page || (key && `/api/${path}/image/${key}${query}`) || preview;
+  const label = image_id ? `#${image_id}` : md5.slice(0, 8);
+  const tile = element("a", "concept-tile", label);
+  tile.title = label;
+  if (page) {
+    tile.href = page;
+    if (!["http:", "https:"].includes(tile.protocol)) tile.removeAttribute("href");
+    tile.target = "_blank";
+    tile.rel = "noopener noreferrer";
+  }
+  if (preview) {
+    const image = new Image();
+    image.loading = "lazy";
+    image.alt = label;
+    image.addEventListener("error", () => tile.replaceChildren(label), { once: true });
+    image.src = preview;
+    tile.replaceChildren(image);
+  }
+  return tile;
+}
+
 function thumbnails(items: ConceptImage[], projectionLabel = "Проекция") {
   const strip = element("div", "concept-strip");
   for (const item of items) {
-    const { image_id, gallery, md5 } = item;
-    const key = image_id && `${encodeURIComponent(image_id)}/${encodeURIComponent(md5)}`;
-    const inGallery = gallery === "default" || gallery === "streaming";
-    const path = inGallery ? "import-outliers" : "map";
-    const query = inGallery ? `?gallery=${gallery}` : "";
-    const preview = item.preview_url || (key && `/api/${path}/thumbnail/${key}${query}`);
-    const page = item.page || (key && `/api/${path}/image/${key}${query}`) || preview;
-    const label = image_id ? `#${image_id}` : md5.slice(0, 8);
-    const tile = element("a", "concept-tile", label);
-    if (page) {
-      tile.href = page;
-      if (!["http:", "https:"].includes(tile.protocol)) tile.removeAttribute("href");
-      tile.target = "_blank";
-      tile.rel = "noopener noreferrer";
-    }
+    const tile = thumbnail(item);
     const detail = "similarity" in item
       ? `Сходство ${format(item.similarity)}`
       : [item.artist, `${projectionLabel} ${format(item.projection, correlation)}`, item.score != null && `Оценка ${format(item.score)}`]
         .filter(Boolean).join(" · ");
-    tile.title = `${label} · ${detail}`;
-    if (preview) {
-      const image = new Image();
-      image.loading = "lazy";
-      image.alt = label;
-      image.addEventListener("error", () => tile.replaceChildren(label), { once: true });
-      image.src = preview;
-      tile.replaceChildren(image);
-    }
+    tile.title = `${tile.title} · ${detail}`;
     strip.append(tile);
   }
   return strip;
@@ -302,6 +308,7 @@ function setupModelConcepts(panel: HTMLElement) {
     status.dataset.error = "false";
   }
   onSfwChange(clear);
+  window.addEventListener("pagehide", clear);
   axis.addEventListener("change", clear);
   discover.addEventListener("click", async () => {
     clear();
@@ -409,7 +416,49 @@ function setupTasteVocabulary(panel: HTMLElement) {
   return clear;
 }
 
-function renderComparison(output: HTMLElement, data: ModelCompareResult) {
+async function renderChanges(output: HTMLElement, data: ModelCompareResult, signal: AbortSignal) {
+  const grid = element("div", "comparison-grid");
+  const seen = new Set<string>();
+  const missing = new Map<string, HTMLAnchorElement>();
+  let flips = 0;
+  const crossings = data.top_flips?.filter(item => item.flip) ?? [];
+  for (const item of [...crossings, ...data.top_movers]) {
+    const md5 = item.md5.toLowerCase();
+    if (seen.has(md5) || (item.flip && flips >= 4)) continue;
+    seen.add(md5);
+    const card = element("figure", "comparison-card");
+    const caption = element("figcaption", "comparison-scores");
+    if (item.flip) {
+      flips++;
+      const badge = element("strong", "comparison-flip", item.flip === 1 ? "+импорт" : "−отклонить");
+      badge.dataset.flip = String(item.flip);
+      caption.append(badge);
+    }
+    caption.append(
+      element("span", "", `${format(item.active_score, number)} → ${format(item.candidate_score, number)}`),
+      element("strong", "", `Δ ${format(item.delta, signed)}`),
+    );
+    const tile = thumbnail(item);
+    if (!item.preview_url && !item.image_id) missing.set(md5, tile);
+    card.append(tile, caption);
+    grid.append(card);
+    if (seen.size === 8) break;
+  }
+  if (seen.size) output.prepend(element("p", "plot-hint", "Оценки · активная → кандидат"), grid);
+
+  // X/Y checkpoints store only hashes. Resolve them through the SFW-filtered ratings map.
+  if (!missing.size) return;
+  try {
+    const response = await request("/api/map", { signal, cache: "no-store" });
+    const { ratings }: MapData = await response.json();
+    if (signal.aborted) return;
+    for (const row of ratings) missing.get(row.md5.toLowerCase())?.replaceWith(thumbnail(row));
+  } catch {
+    // Keep the hash and scores when thumbnails are unavailable.
+  }
+}
+
+function renderComparison(output: HTMLElement, data: ModelCompareResult, signal: AbortSignal) {
   function table(title: string, label: string) {
     const table = document.createElement("table");
     table.style.cssText = "width:100%;border-spacing:0 6px;text-align:right";
@@ -452,6 +501,7 @@ function renderComparison(output: HTMLElement, data: ModelCompareResult) {
       add(label, item.active_score, item.candidate_score, item.delta).title = item.md5;
     }
   }
+  return renderChanges(output, data, signal);
 }
 
 const idle: Partial<Record<TrainingState["status"], string>> = { idle: "Можно запустить обучение.", unavailable: "Обучение недоступно для текущего запуска сервера." };
@@ -459,6 +509,7 @@ const idle: Partial<Record<TrainingState["status"], string>> = { idle: "Можн
 function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
   const action = card.querySelector<HTMLButtonElement>("button[data-start]")!;
   const activate = card.querySelector<HTMLButtonElement>("button[data-activate]")!;
+  const activationStatus = card.querySelector<HTMLElement>("[data-activation-status]")!;
   const compare = card.querySelector<HTMLButtonElement>("button[data-compare]")!;
   const comparison = card.querySelector<HTMLElement>("[data-comparison]")!;
   const comparisonStatus = card.querySelector<HTMLElement>("[data-comparison-status]")!;
@@ -486,13 +537,16 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
   let trainedAvailable = false;
   let capabilities: TrainingInfo = {};
   let timer: number | undefined;
+  let retryDelay = 0;
   let infoText = "";
   let comparisonRequest: AbortController | null = null;
+  let comparedRevision: string | null = null;
   let pairwiseRun: { id: string | null; enabled: boolean } | undefined;
 
   function hideComparison() {
     comparisonRequest?.abort();
     comparisonRequest = null;
+    comparedRevision = null;
     comparison.hidden = true;
     comparisonResults.replaceChildren();
     comparisonStatus.textContent = "";
@@ -500,7 +554,13 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
     setActionLabel(compare, "Сравнить с активной");
   }
 
+  async function loadComparison(signal: AbortSignal): Promise<ModelCompareResult> {
+    const response = await request(`/api/models/compare?kind=${kind}`, { signal, cache: "no-store" });
+    return response.json();
+  }
+
   onSfwChange(hideComparison);
+  window.addEventListener("pagehide", hideComparison);
   compare.addEventListener("click", async () => {
     if (!comparison.hidden) return hideComparison();
     if (busy || running || !trainedAvailable) return;
@@ -512,9 +572,9 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
     comparisonStatus.dataset.error = "false";
     comparisonStatus.textContent = "Сравниваю прогнозы моделей…";
     try {
-      const response = await request(`/api/models/compare?kind=${kind}`, { signal: controller.signal, cache: "no-store" });
-      const data: ModelCompareResult = await response.json();
+      const data = await loadComparison(controller.signal);
       if (controller.signal.aborted) return;
+      comparedRevision = data.candidate_revision;
       if (!data.available) {
         comparisonStatus.textContent = data.problem || "Сравнение пока недоступно.";
         return;
@@ -522,7 +582,7 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
       const active = data.active_revision?.slice(0, 12) ?? "—";
       const candidate = data.candidate_revision?.slice(0, 12) ?? "—";
       comparisonStatus.textContent = `Сравнено изображений — ${data.compared} · ${active} → ${candidate}`;
-      renderComparison(comparisonResults, data);
+      await renderComparison(comparisonResults, data, controller.signal);
     } catch (error) {
       if (controller.signal.aborted) return;
       comparisonStatus.dataset.error = "true";
@@ -583,7 +643,7 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
   }
 
   async function check(start = false) {
-    if (busy) return;
+    if (busy || (start && action.disabled)) return;
     const hyperparameters: Record<string, number> = {};
     if (start) {
       if (capabilities.supports_epochs) {
@@ -616,6 +676,7 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
     }
     clearTimeout(timer);
     hideComparison();
+    if (start) activationStatus.textContent = "";
     busy = true;
     disableControls(true);
     try {
@@ -647,38 +708,63 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
       }
       details.hidden = !data.log.length;
       if (data.status === "failed" && data.log.length) details.open = true;
+      retryDelay = 0;
     } catch (error) {
       status.dataset.error = "true";
       status.textContent = errorMessage(error);
-      disableControls(running);
+      // A lost Start response may hide a running job. Only retry the status GET.
+      const reconcile = !start || !(error instanceof HttpError) || error.status >= 500 ||
+        error.status === 408 || error.status === 409;
+      if (reconcile) retryDelay = Math.min(30_000, retryDelay * 2 || pollInterval);
+      disableControls(reconcile);
     } finally {
       busy = false;
-      if (start || running) timer = setTimeout(check, pollInterval);
+      if (running || retryDelay) timer = setTimeout(check, retryDelay || pollInterval);
     }
   }
 
   action.addEventListener("click", () => check(true));
   activate.addEventListener("click", async () => {
     if (busy || running || !trainedAvailable) return;
-    hideComparison();
     busy = true;
     disableControls(true);
-    status.dataset.error = "false";
-    status.textContent = "Активирую обученный чекпойнт…";
-    let activated = false;
+    activationStatus.dataset.error = "false";
+    activationStatus.textContent = "";
+    let lookup: AbortController | undefined;
+    let submitted = false;
     try {
-      await json("/api/models/activate", { kind });
-      trainedAvailable = false;
-      activated = true;
-      status.textContent = "Обученная модель активирована локально.";
+      let revision = capabilities.candidate_revision ?? comparedRevision;
+      if (!revision) {
+        hideComparison();
+        lookup = comparisonRequest = new AbortController();
+        activationStatus.textContent = "Проверяю ревизию кандидата…";
+        const data = await loadComparison(lookup.signal);
+        lookup.signal.throwIfAborted();
+        revision = data.candidate_revision;
+        if (!revision) throw new Error(data.problem || "Не удалось определить ревизию кандидата.");
+        activationStatus.textContent = "";
+      }
+      const name = kind === "xy" ? "модели X/Y" : "рекомендателя";
+      if (!window.confirm(`Заменить активный чекпойнт ${name} на кандидата ${revision.slice(0, 12)}?`)) return;
+      hideComparison();
+      activationStatus.textContent = "Активирую обученный чекпойнт…";
+      submitted = true;
+      await json("/api/training/activate", { kind, expected_revision: revision });
+      activationStatus.textContent = "Обученная модель активирована локально.";
     } catch (error) {
-      status.dataset.error = "true";
-      status.textContent = errorMessage(error);
+      if (!submitted && lookup?.signal.aborted) {
+        activationStatus.textContent = "";
+        return;
+      }
+      activationStatus.dataset.error = "true";
+      activationStatus.textContent = errorMessage(error);
     } finally {
+      if (comparisonRequest === lookup) comparisonRequest = null;
       busy = false;
-      disableControls(running);
+      // Promotion can update the worker before a later step fails.
+      if (submitted) await Promise.all([checkpointChanged(), onActivate()]);
+      else disableControls(false);
     }
-    await Promise.all([checkpointChanged(), activated && onActivate()]);
   });
   learningRate?.addEventListener("input", () => learningRate.setCustomValidity(""));
   for (const { input } of importFields) input?.addEventListener("input", () => input.setCustomValidity(""));
@@ -688,7 +774,7 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
   offline?.addEventListener("change", () => {
     external.disabled = busy || running || !capabilities.supports_external_embeddings || offline.checked;
   });
-  window.addEventListener("pageshow", () => check());
+  window.addEventListener("pageshow", event => { if (event.persisted) void check(); });
   check();
   return check;
 }

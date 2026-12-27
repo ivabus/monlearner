@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import { day, expiryTime } from "./expiry.ts";
 import {
+  applyGroupDecisions,
   compareScores,
+  explainScore,
   formatImportScore,
+  groupDecision,
   type Image,
   Monbooru,
   RankedFeed,
@@ -119,6 +122,163 @@ function galleryMock(
   );
 }
 
+Deno.test("Explain uses the card's scores, signed margin, band and ensemble spread", () => {
+  const image = fixture(1);
+  image.tags.push({ category: "style", name: "-5" });
+  const score = Object.freeze({
+    x: 0,
+    y: 1.25,
+    import_score: -0.5,
+    import_threshold: 0,
+    import_band: [-1, 1] as [number, number],
+    import_std: 0.125,
+  });
+  assert.equal(
+    explainScore(image, score),
+    [
+      "X 0 · Y +1,25",
+      "Импорт -0,5 · Порог 0",
+      "Отступ от порога -0,5",
+      "Зона неопределённости от -1 до 1",
+      "Разброс ансамбля (σ) 0,13",
+    ].join("\n"),
+  );
+  const positive = explainScore(image, {
+    import_score: 0.5,
+    import_threshold: -1,
+    import_std: 0,
+  });
+  assert.match(positive, /Отступ от порога \+1,5/);
+  assert.match(positive, /\(σ\) 0$/);
+});
+
+Deno.test("Explain falls back to stored axes without inventing missing predictions", () => {
+  const image = fixture(1);
+  image.tags.push(
+    { category: "style", name: "-2" },
+    { category: "quality", name: "3.5" },
+  );
+  assert.equal(
+    explainScore(image),
+    [
+      "X -2 · Y +3,5",
+      "Импорт — · Порог —",
+      "Отступ от порога —",
+      "Зона неопределённости —",
+      "Разброс ансамбля (σ) —",
+    ].join("\n"),
+  );
+  assert.match(
+    explainScore(image, { import_score: 1, import_std: -1 }),
+    /Импорт 1 · Порог —\nОтступ от порога —[\s\S]*\(σ\) —$/,
+  );
+});
+
+Deno.test("Explain preserves the sign of tiny margins and leaves exact ties unsigned", () => {
+  for (
+    const [value, expected] of [
+      [0.50001, "+0,00001"],
+      [0.49999, "-0,00001"],
+      [0.5 + Number.EPSILON, "+2,2E-16"],
+      [0.5, "0"],
+    ] as const
+  ) {
+    const text = explainScore(fixture(1), {
+      import_score: value,
+      import_threshold: 0.5,
+    });
+    assert.equal(text.split("\n")[2], `Отступ от порога ${expected}`);
+  }
+});
+
+Deno.test("rest rejects only variants and requeues the anchor before any retries", () => {
+  const cards = [fixture(3), fixture(1), fixture(2)];
+  const { decision, targets, individual } = groupDecision(cards, "rest");
+  assert.equal(decision, "reject");
+  assert.deepEqual(targets, [cards[1], cards[2]]);
+  individual.push(targets[1]);
+  assert.deepEqual(individual, [cards[0], cards[2]]);
+  assert.deepEqual(groupDecision(cards, "import_train"), {
+    decision: "import_train",
+    targets: cards,
+    individual: [],
+  });
+});
+
+Deno.test("pre-commit inbox or hash changes remain stale without writes", async () => {
+  const image = fixture(1);
+  for (const change of [{ is_inbox: false }, { sha256: fixture(2).sha256 }]) {
+    const gallery = galleryMock(({ pathname }, init) => {
+      assert.equal(pathname, "/api/v1/images/1");
+      assert.equal(init.method ?? "GET", "GET");
+      return Response.json({ ...image, ...change });
+    });
+    for (const action of ["import", "remove", "reject"] as const) {
+      assert.deepEqual(await gallery.decide(image, action), {
+        outcome: "stale",
+      });
+    }
+  }
+});
+
+Deno.test("rest and bulk rejection never relabel a retained source or its approved copy", async () => {
+  const image = fixture(1);
+  const copy = { ...image, id: 2, canonical_path: "/default/1.jpg" };
+  const approved = {
+    ...copy,
+    tags: ["import", "streaming"].map((name) => ({ category: "meta", name })),
+  };
+  for (const action of ["rest", "reject", "reject_train"] as const) {
+    const writes: string[] = [];
+    const gallery = galleryMock(({ pathname }, init, name) => {
+      if (init.method) writes.push(pathname);
+      if (name === "streaming") return Response.json(image);
+      if (pathname.endsWith("/search")) {
+        // The search result can predate an approval already visible in detail.
+        return Response.json({
+          results: [action === "rest" ? approved : copy],
+        });
+      }
+      return Response.json(approved);
+    });
+    const cards = action === "rest"
+      ? [{ image: fixture(3) }, { image }]
+      : [{ image }];
+    const plan = groupDecision(cards, action);
+    const results = await Array.fromAsync(applyGroupDecisions(gallery, plan));
+    assert.deepEqual(results.map((result) => result.outcome), ["stale"]);
+    assert.deepEqual(writes, []);
+  }
+});
+
+Deno.test("group recovery keeps anchor, destination 404s and untried cards across a log failure", async () => {
+  const cards = [5, 4, 3, 2, 1].map((id) => ({ image: fixture(id) }));
+  const plan = groupDecision(cards, "rest");
+  const gallery = galleryMock(({ pathname, searchParams }, init, name) => {
+    if (name === "default") {
+      if (searchParams.get("q") === `hash:${fixture(4).sha256}`) {
+        return new Response(null, { status: 404 });
+      }
+      return Response.json({ results: [] });
+    }
+    if (pathname.endsWith("/3")) return new Response(null, { status: 404 });
+    if (pathname.endsWith("/tags")) {
+      return Response.json([{ category: "meta", name: "no_import" }]);
+    }
+    if (init.method === "PATCH") return new Response(null, { status: 204 });
+    return Response.json(fixture(Number(pathname.split("/").at(-1))));
+  });
+  const outcomes: string[] = [];
+  await assert.rejects(async () => {
+    for await (const { outcome } of applyGroupDecisions(gallery, plan)) {
+      outcomes.push(outcome);
+      if (outcome === "applied") throw new Error("log full");
+    }
+  }, /log full/);
+  assert.deepEqual(outcomes, ["failed", "unavailable", "applied"]);
+  assert.deepEqual(plan.individual, [cards[0], cards[1], cards[4]]);
+});
+
 Deno.test("verified import copies, checks the proof, labels default, then guards streaming", async () => {
   const image = fixture(1);
   const copy = { ...image, id: 2, canonical_path: "/default/1.jpg" };
@@ -127,15 +287,22 @@ Deno.test("verified import copies, checks the proof, labels default, then guards
       "copy",
       "verify",
       "tags",
+      "missing_label",
+      "missing_copy",
+      "reversed",
+      "lost_after_conflict",
       "kept",
       "protected",
       "gone",
       "unsupported",
+      "cleanup_error",
       "none",
     ]
   ) {
     const steps: string[] = [];
-    const carried = failure === "none" ? ["validation"] : [];
+    const carried = ["none", "missing_label"].includes(failure)
+      ? ["validation"]
+      : [];
     const gallery = galleryMock(({ pathname, searchParams }, init, name) => {
       switch (pathname.slice("/api/v1/".length)) {
         case "images/1":
@@ -209,6 +376,25 @@ Deno.test("verified import copies, checks the proof, labels default, then guards
                 name,
               })),
           );
+        case "images/2": {
+          steps.push("labels");
+          assert.equal(name, "default");
+          assert.equal(init.method ?? "GET", "GET");
+          const after = steps.includes("delete");
+          if (
+            failure === "missing_copy" ||
+            (after && failure === "lost_after_conflict")
+          ) {
+            return new Response(null, { status: 404 });
+          }
+          const labels = ["import", "streaming", "train"];
+          if (failure !== "missing_label") labels.push(...carried);
+          if (after && failure === "reversed") labels.push("no_import");
+          return Response.json({
+            ...copy,
+            tags: labels.map((name) => ({ category: "meta", name })),
+          });
+        }
         case "images/1/guarded":
           steps.push("delete");
           assert.equal(name, "streaming");
@@ -221,11 +407,16 @@ Deno.test("verified import copies, checks the proof, labels default, then guards
               ? ["train", "train_import"]
               : ["train", "train_import", "validation"],
           });
-          if (failure === "protected") {
+          if (
+            ["protected", "reversed", "lost_after_conflict"].includes(failure)
+          ) {
             return new Response(null, { status: 412 });
           }
           if (failure === "gone" || failure === "unsupported") {
             return new Response(null, { status: 404 });
+          }
+          if (failure === "cleanup_error") {
+            return new Response(null, { status: 503 });
           }
           return failure === "kept"
             ? Response.json({ kept_changed_files: 1 })
@@ -235,19 +426,39 @@ Deno.test("verified import copies, checks the proof, labels default, then guards
       }
     });
     const decision = gallery.decide(image, "import_train");
-    const order = ["copy", "verify", "tags", "delete"];
-    if (failure === "gone" || failure === "unsupported") {
-      assert.equal(await decision, failure === "gone");
-      assert.deepEqual(steps, [...order, "confirm"]);
-    } else if (
-      failure === "kept" || failure === "protected" || failure === "none"
-    ) {
-      assert.equal(await decision, failure === "none");
-      assert.deepEqual(steps, order);
-    } else {
+    const order = ["copy", "verify", "tags", "labels", "delete"];
+    if (["copy", "verify", "tags"].includes(failure)) {
       await assert.rejects(decision, /HTTP 400|проверить копию|служебные теги/);
       assert.deepEqual(steps, order.slice(0, order.indexOf(failure) + 1));
+      continue;
     }
+    if (
+      ["missing_label", "missing_copy", "reversed", "lost_after_conflict"]
+        .includes(failure)
+    ) {
+      await assert.rejects(decision, /HTTP 404|подтвердить импорт/);
+      assert.deepEqual(
+        steps,
+        failure.startsWith("missing_")
+          ? order.slice(0, -1)
+          : [...order, "labels"],
+      );
+      continue;
+    }
+    const result = await decision;
+    assert.equal(result.outcome, "applied");
+    const warnings: Record<string, string> = {
+      kept: "files_retained",
+      protected: "source_retained",
+      unsupported: "source_retained",
+      cleanup_error: "cleanup_unconfirmed",
+    };
+    assert.equal(result.warning, warnings[failure]);
+    if (failure === "gone" || failure === "unsupported") order.push("confirm");
+    if (["protected", "unsupported", "cleanup_error"].includes(failure)) {
+      order.push("labels");
+    }
+    assert.deepEqual(steps, order);
   }
 });
 
@@ -274,7 +485,14 @@ Deno.test("Remove protects meta:import and checks for changed files", async () =
         ? Response.json({ kept_changed_files: 1 })
         : new Response(null, { status });
     });
-    assert.equal(await gallery.decide(image, "remove"), status === 204);
+    assert.deepEqual(
+      await gallery.decide(image, "remove"),
+      status === 412
+        ? { outcome: "stale" }
+        : status === 200
+        ? { outcome: "applied", warning: "files_retained" }
+        : { outcome: "applied" },
+    );
   }
 });
 

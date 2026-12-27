@@ -16,7 +16,7 @@ from arena_bootstrap import (
     DEFAULT_BOOTSTRAP_CLIP_Z, DEFAULT_BOOTSTRAP_DROPOUT, DEFAULT_BOOTSTRAP_EPOCHS, DEFAULT_BOOTSTRAP_LR,
     DEFAULT_BOOTSTRAP_WEIGHT_DECAY, DEFAULT_BOOTSTRAP_WIDTHS, train_arena_bootstrap,
 )
-from arena_data import ARENA_BOOTSTRAP_FILENAME, ARENA_ITEMS_FILENAME, ARENA_MATCHES_FILENAME, BT_PRIOR_STD
+from arena_data import BT_PRIOR_STD, read_arena_records
 from images import DEFAULT_GALLERIES, LOCAL_MONBOORU, Monbooru, MonbooruError
 from import_evaluation import evaluate_import, sample_import
 from import_model import DEFAULT_LEARNING_RATE as DEFAULT_IMPORT_LR
@@ -31,6 +31,7 @@ from import_regressor import (
 )
 from import_training import (
     IMPORT_ENSEMBLE_WIDTHS, IMPORT_EPOCHS, IMPORT_TRAIN_TAG_MULTIPLIER, recompute_arena_files, train_import,
+    validate_import_training_paths,
 )
 from model import (
     BACKBONES,
@@ -51,7 +52,7 @@ from model import (
     validate_blocks,
     validate_image_size,
 )
-from train import FINAL_MLP_EXTRA_EPOCHS, MIN_SEPARATE_MLP_EPOCHS, fit
+from train import FINAL_MLP_EXTRA_EPOCHS, MIN_SEPARATE_MLP_EPOCHS, fit, validate_distinct_paths
 
 def _safe_is_dir(path):
     try:
@@ -328,36 +329,24 @@ def run_import_command(args, config, token):
         raise ValueError("Требуется конечный --train-tag-multiplier > 0.")
     if uses_xy_checkpoint and args.dataset and not offline:
         raise ValueError("--dataset применяется с --offline.")
-    paths = [args.checkpoint]
-    if bootstrap:
-        paths.append(args.bootstrap_output or args.arena_dir / ARENA_BOOTSTRAP_FILENAME)
-    else:
-        paths.append(args.report)
-    if uses_xy_checkpoint:
-        paths.append(args.rating_checkpoint)
-    if bootstrap or regression:
-        paths.extend((args.arena_dir / ARENA_ITEMS_FILENAME, args.arena_dir / ARENA_MATCHES_FILENAME))
-    if training:
-        paths.append(args.output)
-        if not regression:
-            paths.append(args.calibration_dataset)
-    if args.command == "evaluate-import":
-        paths.append(args.sample)
-    if len({path.resolve() for path in paths}) != len(paths):
-        raise ValueError("Укажите разные пути для входных и выходных файлов.")
-    if offline and (args.dataset is None or (
+    if offline and not regression and (args.dataset is None or (
         offline_classifier and args.dataset.resolve() == DEFAULT_IMPORT_REPORT.resolve()
     )):
-        report, fallback = DEFAULT_IMPORT_REPORT, DEFAULT_IMPORT_DATASET
-        if regression:
-            report = args.arena_dir / "import-validation.csv"
-            fallback = args.arena_dir / "import-training.csv"
-        dataset = default_import_dataset(report, fallback, require_binary_labels=offline_classifier)
-        if not regression or dataset.is_file():
-            args.dataset = dataset
-    if offline and args.dataset is not None:
-        if args.dataset.resolve() in {path.resolve() for path in paths if path != getattr(args, "report", None)}:
-            raise ValueError("Укажите отдельный путь для входного CSV.")
+        args.dataset = default_import_dataset(
+            DEFAULT_IMPORT_REPORT, DEFAULT_IMPORT_DATASET, require_binary_labels=offline_classifier,
+        )
+    if uses_xy_checkpoint:
+        training_paths = validate_import_training_paths(args, regression=regression, bootstrap=bootstrap, offline=offline)
+        args.dataset = training_paths.dataset
+        if bootstrap:
+            # Fail before loading the encoder. Publication checks again under the write lock.
+            args.arena_items, args.arena_matches = training_paths.items, training_paths.matches
+            read_arena_records(args.arena_items, args.arena_matches)
+    else:
+        paths = [args.checkpoint, args.report]
+        if args.command == "evaluate-import":
+            paths.append(args.sample)
+        validate_distinct_paths(*paths)
     checkpoint = args.checkpoint.read_bytes()
     revision = hashlib.sha256(checkpoint).hexdigest()
     saved = torch.load(io.BytesIO(checkpoint), map_location="cpu", weights_only=True)
@@ -389,7 +378,8 @@ def run_import_command(args, config, token):
         train_arena_bootstrap(args, encoder, score_model, source)
     elif training:
         args.xy_checkpoint_sha256 = revision
-        train_import(args, encoder, score_model, source, rows=offline_rows, full_validation=args.full_validation)
+        train_import(args, encoder, score_model, source, rows=offline_rows, full_validation=args.full_validation,
+                     _paths=training_paths)
     elif args.command == "evaluate-import":
         evaluate_import(args, encoder, saved, source, revision)
     else:
@@ -427,6 +417,7 @@ def main():
                 training_fallback=True,
             )
         args.csv = args.csv or SCORER / "ratings.csv"
+        validate_distinct_paths(args.csv, args.output)
         if not args.csv.is_file():
             raise ValueError(f"CSV не найден: {args.csv}")
         backbone = args.backbone

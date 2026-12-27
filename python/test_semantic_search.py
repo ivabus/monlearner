@@ -88,6 +88,19 @@ class SemanticSearchTest(unittest.TestCase):
                 semantic.encode_texts(["warm lighting"], local_files_only=True)
             self.assertTrue(download.call_args.kwargs["local_files_only"])
 
+    def test_invalid_utf8_in_later_batch_never_touches_encoder(self):
+        with patch.object(semantic, "_load_encoder") as load:
+            with self.assertRaises(ValueError):
+                semantic.encode_texts(["warm"] * 16 + ["bad\ud800"], local_files_only=True)
+            load.assert_not_called()
+            load.cache_clear.assert_not_called()
+
+    def test_failed_load_does_not_clear_another_cached_encoder(self):
+        with patch.object(semantic, "_load_encoder", side_effect=OSError("offline")) as load:
+            with self.assertRaises(semantic.SemanticSearchUnavailable):
+                semantic.encode_texts(["warm"], local_files_only=True)
+            load.cache_clear.assert_not_called()
+
     def test_local_encoder_maps_only_text_tensors_and_caches_the_result(self):
         semantic._load_encoder.cache_clear()
         self.addCleanup(semantic._load_encoder.cache_clear)
@@ -109,6 +122,23 @@ class SemanticSearchTest(unittest.TestCase):
             tokenizer.return_value.assert_called_with(["warm"])
             archive.get_tensor.assert_called_once_with(position)
             self.assertEqual(set(forward.call_args.args[1]), {"embeddings.position_embedding.weight"})
+
+    def test_forward_failure_reopens_repaired_text_archive(self):
+        semantic._load_encoder.cache_clear()
+        self.addCleanup(semantic._load_encoder.cache_clear)
+        with (patch.object(Path, "is_file", return_value=True),
+              patch("safetensors.safe_open") as open_archive,
+              patch.object(semantic, "_tokenizer", return_value=lambda _: torch.zeros(1, 64, dtype=torch.long)),
+              patch.object(semantic, "_text_forward", side_effect=[KeyError("head.weight"), torch.ones(1, 1024)])):
+            archive = open_archive.return_value.__enter__.return_value
+            archive.keys.return_value = ["text_model.embeddings.position_embedding.weight"]
+            archive.get_tensor.return_value = torch.zeros(64, 1024)
+            with self.assertRaises(semantic.SemanticSearchUnavailable):
+                semantic.encode_texts(["warm"], local_files_only=True)
+            self.assertEqual(semantic._load_encoder.cache_info().currsize, 0)
+            result = semantic.encode_texts(["warm"], local_files_only=True)
+            self.assertEqual(open_archive.call_count, 2)
+            torch.testing.assert_close(result.norm(dim=1), torch.ones(1))
 
     def test_native_bpe_merges_padding_truncation_and_byte_fallback(self):
         vocab = ["<pad>", "<eos>", "a", "b", "▁", "▁b", "ab", "<0xC3>", "<0xA9>"]

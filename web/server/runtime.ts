@@ -1,6 +1,6 @@
 import { basename, dirname, join } from "node:path";
-import { type Context, HttpError, json, readJson, requireJson, type Router } from "./http.ts";
-import { type Inference, type ModelInfo, type ModelKind } from "./inference.ts";
+import { type Context, digest, HttpError, json, readJson, requireJson, type Router } from "./http.ts";
+import { Inference, type ModelKind } from "./inference.ts";
 import { resolveMonEmbedDB } from "./main.ts";
 import { monbooruEndpoint } from "./monbooru.ts";
 import { type Options, ROOT } from "./options.ts";
@@ -43,6 +43,31 @@ type TrainingOptions = {
 
 export function trainingOutput(active: string) {
   return join(dirname(active), ".trained", basename(active));
+}
+
+function validationPath(checkpoint: string) {
+  return checkpoint.replace(/\.pt$/, "") + "-validation.csv";
+}
+
+export function stageImportCandidate(candidate: string, target: string) {
+  // Keep the old inode (and revision) until both renames have succeeded.
+  const backup = candidate + ".previous";
+  const previous = exists(target);
+  if (previous) Deno.linkSync(target, backup);
+  try {
+    Deno.renameSync(candidate, target);
+  } catch (error) {
+    if (previous) Deno.removeSync(backup);
+    throw error;
+  }
+  try {
+    Deno.renameSync(candidate + ".csv", validationPath(target));
+  } catch (error) {
+    if (previous) Deno.renameSync(backup, target);
+    else Deno.removeSync(target);
+    throw error;
+  }
+  if (previous) Deno.removeSync(backup);
 }
 
 export function scorerBinary(architecture?: string | null) {
@@ -274,20 +299,55 @@ function pythonCommand(scriptArgs: string[]): [string, string[]] {
     : ["uv", ["run", "--locked", "--project", ROOT, "python", ...scriptArgs]];
 }
 
-async function copyFileAtomic(source: string, destination: string) {
+async function verifiedReport(path: string, sha: string) {
+  const bytes = await Deno.readFile(path);
+  if (digest(bytes, "sha256") !== sha) {
+    throw new HttpError(422, "Отчёт не соответствует чекпойнту кандидата.");
+  }
+  return bytes;
+}
+
+async function writeReportAtomic(bytes: Uint8Array, destination: string) {
   await Deno.mkdir(dirname(destination), { recursive: true });
   const temp = await Deno.makeTempFile({
     dir: dirname(destination),
     prefix: `.${basename(destination)}-`,
   });
   try {
-    await Deno.copyFile(source, temp);
+    await Deno.writeFile(temp, bytes);
     await Deno.rename(temp, destination);
   } finally {
     await Deno.remove(temp).catch((error) => {
       if (!(error instanceof Deno.errors.NotFound)) console.warn("Удаление временного файла", error);
     });
   }
+}
+
+// Match LoadedModel.id exactly. Deno's stat rounds mtime to milliseconds.
+// Check and copy the same open file so a replacement cannot slip into the copy.
+const CHECKPOINT_REVISION = String.raw`
+import hashlib, os, shutil, sys
+source = sys.argv[1]
+def revision(s):
+    stamp = f"{s.st_dev}:{s.st_ino}:{s.st_mtime_ns}:{s.st_size}"
+    return hashlib.sha256(stamp.encode()).hexdigest()[:24]
+try:
+    if len(sys.argv) == 2:
+        print(revision(os.stat(source)))
+    else:
+        target, expected = sys.argv[2:]
+        with open(source, "rb") as src:
+            if revision(os.fstat(src.fileno())) == expected:
+                with open(target, "xb") as dst:
+                    shutil.copyfileobj(src, dst)
+                print(revision(os.stat(source)))
+except FileNotFoundError:
+    pass
+`;
+
+async function candidateRevision(path: string, ...copy: [target: string, expected: string] | []) {
+  const [prog, args] = pythonCommand(["-B", "-c", CHECKPOINT_REVISION, path, ...copy]);
+  return await command(prog, args, "Не удалось проверить ревизию кандидата.", 60_000) || null;
 }
 
 async function command(
@@ -345,21 +405,36 @@ export function registerRuntime(
     }
   }
 
-  async function promoteTrained(kind: ModelKind, reportSha256?: string | null) {
+  async function prepareTrained(
+    cleanup: AsyncDisposableStack, kind: ModelKind, reportSha256?: string | null, expectedRevision?: string,
+  ) {
     const active = kind === "xy" ? settings.checkpoint : settings.importCheckpoint;
     const trained = trainingOutput(active);
-    if (!exists(trained)) {
+    if (expectedRevision === undefined && !exists(trained)) {
       throw new HttpError(404, "Нет нового обученного чекпойнта для активации.");
+    }
+    const candidateName = `.${kind}-candidate-${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    const candidatePath = join(dirname(active), candidateName);
+    cleanup.defer(() => Deno.remove(candidatePath).catch((error) => {
+      if (!(error instanceof Deno.errors.NotFound)) console.warn("Удаление кандидата", error);
+    }));
+    if (expectedRevision !== undefined) {
+      if (!/^[a-f0-9]{24}$/.test(expectedRevision) ||
+        await candidateRevision(trained, candidatePath, expectedRevision) !== expectedRevision) {
+        return null;
+      }
+    } else {
+      await Deno.copyFile(trained, candidatePath);
     }
     const previousRevision = (await inference.info())[kind]?.revision ?? null;
     const trainedAt = (await Deno.stat(trained)).mtime?.toISOString() ?? null;
-    const trainedValidation = trained.replace(/\.pt$/, "") + "-validation.csv";
+    const trainedValidation = validationPath(trained);
     let sha = reportSha256 ?? null;
     if (kind === "import" && !sha) {
       const [prog, args] = pythonCommand([
         "monbooru-streaming/deploy_model.py",
         "--checkpoint-report-sha256",
-        trained,
+        candidatePath,
       ]);
       const parsed = JSON.parse(
         await command(prog, args, "Не удалось прочитать метаданные обученного рекомендателя.", 60_000),
@@ -367,48 +442,75 @@ export function registerRuntime(
       sha = parsed.sha256 ?? null;
     }
     let sourceReport: string | undefined;
-    if (kind === "import" && sha) {
-      if (!/^[a-f0-9]{64}$/.test(sha)) {
+    let validation: Uint8Array | undefined;
+    if (kind === "import") {
+      if (!sha || !/^[a-f0-9]{64}$/.test(sha)) {
         throw new HttpError(422, "Некорректный SHA-256 отчёта обученного рекомендателя.");
+      }
+      if (!settings.importReportOverride && exists(trainedValidation)) {
+        validation = await verifiedReport(trainedValidation, sha);
       }
       sourceReport = join(dirname(trained), ".import-reports", `${sha}.csv`);
       const targetReport = join(dirname(active), ".import-reports", `${sha}.csv`);
       // The worker can expose the new revision as soon as reload starts.
-      if (exists(sourceReport)) await copyFileAtomic(sourceReport, targetReport);
+      if (exists(sourceReport)) await writeReportAtomic(await verifiedReport(sourceReport, sha), targetReport);
       else if (!exists(targetReport)) throw new HttpError(422, "Не найден отчёт обученного рекомендателя.");
+      else await verifiedReport(targetReport, sha);
     }
-    const candidateName = `.${kind}-candidate-${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
-    const candidatePath = join(dirname(active), candidateName);
-    await Deno.mkdir(dirname(active), { recursive: true });
-    let after: ModelInfo | null;
-    try {
-      await Deno.copyFile(trained, candidatePath);
-      const outcomes = await reload([kind], candidateName);
-      if (outcomes[kind] !== "loaded" && outcomes[kind] !== "current") {
-        throw new HttpError(422, "Не удалось активировать обученный чекпойнт.");
-      }
-      after = (await inference.info())[kind];
-      if (!after?.revision) {
-        throw new HttpError(422, "После активации чекпойнт не загрузился в воркер инференса.");
-      }
-      if (outcomes[kind] === "loaded" && previousRevision && after.revision === previousRevision) {
-        throw new HttpError(422, "Воркер инференса остался на старой ревизии чекпойнта — активация отменена.");
-      }
-      after.trained_at ??= trainedAt;
-    } finally {
-      await Deno.remove(candidatePath).catch((error) => {
-        if (!(error instanceof Deno.errors.NotFound)) console.warn("Удаление кандидата", error);
-      });
+    return { kind, active, candidatePath, previousRevision, trained, trainedAt, trainedValidation, sourceReport, validation, sha };
+  }
+
+  type Prepared = NonNullable<Awaited<ReturnType<typeof prepareTrained>>>;
+
+  async function promoteTrained(prepared: Prepared) {
+    const { kind, candidatePath, previousRevision, trained, trainedAt, trainedValidation, sourceReport, validation } = prepared;
+    const outcomes = await reload([kind], basename(candidatePath));
+    if (outcomes[kind] !== "loaded" && outcomes[kind] !== "current") {
+      throw new HttpError(422, "Не удалось активировать обученный чекпойнт.");
     }
-    if (kind === "import") {
-      if (exists(trainedValidation) && !settings.importReportOverride) {
-        await copyFileAtomic(trainedValidation, settings.report);
-      }
-      if (sourceReport) await Deno.remove(sourceReport).catch(() => {});
+    const after = (await inference.info())[kind];
+    if (!after?.revision) {
+      throw new HttpError(422, "После активации чекпойнт не загрузился в воркер инференса.");
     }
+    if (outcomes[kind] === "loaded" && previousRevision && after.revision === previousRevision) {
+      throw new HttpError(422, "Воркер инференса остался на старой ревизии чекпойнта — активация отменена.");
+    }
+    after.trained_at ??= trainedAt;
+    if (validation) await writeReportAtomic(validation, settings.report);
+    if (sourceReport) await Deno.remove(sourceReport).catch(() => {});
     await Deno.remove(trained).catch(() => {});
     if (kind === "import") await Deno.remove(trainedValidation).catch(() => {});
     return after;
+  }
+
+  async function preflightDeployment(checkpoint: string, importer: string, preparedSha?: string | null) {
+    // Smoke-test the selected pair together without publishing either head to the live worker.
+    const probe = new Inference(ROOT, [
+      "--checkpoint", checkpoint, "--import-checkpoint", importer,
+      "--cache", settings.cache, "--device", settings.device,
+      ...(settings.weights ? ["--weights", settings.weights] : []),
+    ]);
+    try {
+      const outcomes = await probe.reload(["xy", "import"]);
+      const info = probe.cachedInfo();
+      for (const kind of ["xy", "import"] as const) {
+        if (outcomes[kind] !== "loaded" || !info?.[kind]?.smoke_ok) {
+          throw new HttpError(422, "Чекпойнт не прошёл проверку перед развёртыванием.");
+        }
+      }
+      const sha = info?.import?.validation_report_sha256;
+      if (preparedSha) {
+        if (sha !== preparedSha) throw new HttpError(422, "Отчёт не соответствует чекпойнту кандидата.");
+      } else if (sha) {
+        const report = join(dirname(importer), ".import-reports", `${sha}.csv`);
+        if (!/^[a-f0-9]{64}$/.test(sha) || !exists(report)) {
+          throw new HttpError(422, "Не найден отчёт активного рекомендателя.");
+        }
+        await verifiedReport(report, sha);
+      }
+    } finally {
+      probe.close();
+    }
   }
 
   const jobs = Object.fromEntries(
@@ -530,10 +632,8 @@ export function registerRuntime(
           );
         }
         line(PROGRESS_PREFIX + "Сохранение обученного чекпойнта без активации");
-        if (!rating) {
-          await Deno.rename(candidate + ".csv", target.replace(/\.pt$/, "") + "-validation.csv");
-        }
-        await Deno.rename(candidate, target);
+        if (rating) await Deno.rename(candidate, target);
+        else stageImportCandidate(candidate, target);
         return "Обученный чекпойнт сохранён отдельно. Активная модель не менялась.";
       }),
     ]),
@@ -584,6 +684,8 @@ export function registerRuntime(
     const stack = model?.import_stack;
     const ensemble = model?.import_ensemble;
     const reg = model?.import_regressor;
+    const output = trainingOutput(kind === "xy" ? settings.checkpoint : settings.importCheckpoint);
+    const candidate = exists(output) ? await candidateRevision(output) : null;
     const info = {
       model_type: kind === "xy" ? "Регрессор X/Y [−10…+10]"
         : !model ? null : model.import_mode === "regression" ? "Регрессор [−10…+10]" : "Классификатор [0…1]",
@@ -628,8 +730,9 @@ export function registerRuntime(
       supports_no_oof: kind === "import",
       metrics: model?.metrics ?? null,
       data: kind === "xy" ? [store.csvPath] : [join(settings.arenaDir, "arena-items.csv"), "Галереи default и streaming"],
-      output: trainingOutput(kind === "xy" ? settings.checkpoint : settings.importCheckpoint),
-      trained_available: exists(trainingOutput(kind === "xy" ? settings.checkpoint : settings.importCheckpoint)),
+      output,
+      trained_available: candidate !== null,
+      candidate_revision: candidate,
       activates: false,
     };
     return json(
@@ -661,18 +764,23 @@ export function registerRuntime(
     });
   });
 
-  router.post("/api/models/activate", async ({ request }) => {
-    const body = await readJson(request);
-    const kind = body.kind;
+  async function activate({ request }: Context) {
+    const { kind, expected_revision } = await readJson(request);
     if (kind !== "xy" && kind !== "import") {
       throw new HttpError(400, "Укажите kind: xy или import.");
+    }
+    if (expected_revision !== undefined && typeof expected_revision !== "string") {
+      throw new HttpError(400, "Некорректная версия модели.");
     }
     if (runtimeBusy || trainingBusy || reloadBusy) {
       throw new HttpError(409, "Дождитесь завершения обучения или операции с рантаймом.");
     }
     runtimeBusy = true;
     try {
-      const active = await promoteTrained(kind);
+      await using cleanup = new AsyncDisposableStack();
+      const prepared = await prepareTrained(cleanup, kind, undefined, expected_revision);
+      if (!prepared) return json({ error: "Кандидат обновился — обновите страницу перед активацией" }, 409);
+      const active = await promoteTrained(prepared);
       const metadata = await inference.info();
       return json({
         ok: true,
@@ -686,7 +794,9 @@ export function registerRuntime(
     } finally {
       runtimeBusy = false;
     }
-  });
+  }
+  router.post("/api/training/activate", activate);
+  router.post("/api/models/activate", activate);
 
   router.post("/api/runtime/deploy-models", async ({ request }) => {
     requireJson(request);
@@ -726,11 +836,20 @@ export function registerRuntime(
       if (resolved.error) {
         throw new HttpError(409, resolved.error);
       }
-      const toPromote = resolved.promote ?? [];
-      const deployXy = toPromote.includes("xy") ? trainingOutput(settings.checkpoint) : settings.checkpoint;
-      const deployImp = toPromote.includes("import")
-        ? trainingOutput(settings.importCheckpoint)
-        : settings.importCheckpoint;
+      await using cleanup = new AsyncDisposableStack();
+      const prepared = new Map<ModelKind, Prepared>();
+      for (const kind of resolved.promote ?? []) {
+        const candidate = await prepareTrained(cleanup, kind, kind === "import" ? resolved.import_report_sha256 : null);
+        if (!candidate) throw new HttpError(409, "Чекпойнт кандидата изменился.");
+        const destinations = candidate.validation ? [candidate.active, settings.report] : [candidate.active];
+        if (destinations.some(path => exists(path) && !Deno.statSync(path).isFile)) {
+          throw new HttpError(422, "Не удалось подготовить путь для активации чекпойнта или отчёта.");
+        }
+        prepared.set(kind, candidate);
+      }
+      const deployXy = prepared.get("xy")?.candidatePath ?? settings.checkpoint;
+      const deployImp = prepared.get("import")?.candidatePath ?? settings.importCheckpoint;
+      await preflightDeployment(deployXy, deployImp, prepared.get("import")?.sha);
       const deployScriptArgs = [
         "monbooru-streaming/monctl.py",
         "deploy",
@@ -751,8 +870,8 @@ export function registerRuntime(
         10 * 60_000,
       );
       const promoted: ModelKind[] = [];
-      for (const kind of toPromote) {
-        await promoteTrained(kind, kind === "import" ? resolved.import_report_sha256 : null);
+      for (const [kind, candidate] of prepared) {
+        await promoteTrained(candidate);
         promoted.push(kind);
       }
       const unchanged = output.includes("Release unchanged");

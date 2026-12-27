@@ -34,6 +34,8 @@ export interface ScorerState extends ScorerSource, RatingCount {
   axes: Axes;
   annotation_prefetch: boolean;
   annotation_queue_by_image: boolean;
+  sfw_epoch?: string;
+  sfw_version?: number;
 }
 
 export interface ActiveCheckpoint {
@@ -344,6 +346,7 @@ export interface DeployModelsResult {
 export interface TrainingInfo {
   model_type?: string | null;
   revision?: string | null;
+  candidate_revision?: string | null;
   trained_at?: string | null;
   activated_at?: string | null;
   architecture?: string | null;
@@ -427,6 +430,7 @@ export interface ModelCompareMover {
   active_score: number;
   candidate_score: number;
   delta: number;
+  flip?: -1 | 0 | 1;
   label?: 0 | 1 | null;
   preview_url?: string | null;
   page?: string | null;
@@ -444,6 +448,7 @@ export interface ModelCompareResult {
   delta_metrics: Record<string, number | null>;
   threshold_flips?: { total: number; to_recommended: number; to_rejected: number } | null;
   top_movers: ModelCompareMover[];
+  top_flips?: ModelCompareMover[];
 }
 
 export interface SemanticSearchResult {

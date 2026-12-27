@@ -5,6 +5,8 @@ import hashlib
 from io import BytesIO, StringIO
 import json
 from pathlib import Path
+import random
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -83,6 +85,30 @@ class InferenceTest(unittest.TestCase):
         torch.save(saved, path)
         model = self.worker.models[kind] = LoadedModel(path, kind)
         return model
+
+    def test_json_lines_escape_unpaired_surrogates_and_keep_serving(self):
+        requests = [{"op": "semantic_search", "query": "\ud800", "candidate_md5s": []}, {"op": "info"}]
+        process = subprocess.run(
+            [sys.executable, "-B", str(Path(__file__).with_name("inference.py")), "--checkpoint", self.xy,
+             "--import-checkpoint", self.imp, "--cache", self.root, "--device", "cpu"],
+            input="".join(json.dumps(request) + "\n" for request in requests).encode(),
+            capture_output=True, check=True, timeout=60,
+        )
+        first, second = map(json.loads, process.stdout.decode("ascii").splitlines())
+        self.assertEqual(first["result"]["query"], "\ud800")
+        self.assertEqual(second["result"], {"xy": None, "import": None})
+
+    def test_reload_only_evicts_axes_for_the_replaced_revision(self):
+        xy = self.activate("xy", self.score)
+        imp = self.activate("import", {"kind": KIND, "score_model": self.score})
+        xy_axis, import_axis = f"{xy.id}:x-y:0:abc", f"{imp.id}:import:0:def"
+        self.worker.concept_axes.update({xy_axis: {}, import_axis: {}})
+        with patch.object(self.worker, "initialize", return_value={"ok": True}):
+            self.assertEqual(self.worker.reload(["xy"])["outcomes"], {"xy": "loaded"})
+            self.assertIn(xy_axis, self.worker.concept_axes)
+            torch.save(dict(self.score, trained_at="later"), self.xy)
+            self.assertEqual(self.worker.reload(["xy"])["outcomes"], {"xy": "loaded"})
+        self.assertEqual(list(self.worker.concept_axes), [import_axis])
 
     def test_multi_kind_reload_stages_both_and_rolls_back_on_failed_smoke(self):
         old_xy = self.activate("xy", self.score)
@@ -179,6 +205,10 @@ class InferenceTest(unittest.TestCase):
                                            top_k=100, candidate_md5s=request["candidate_md5s"])
             self.assertEqual(self.worker.execute(dict(request, candidate_md5s=[]))["results"], [])
             search.assert_called_once()
+        for hits in ([], remote[:1]):
+            with self.subTest(hits=hits), patch("monembeddb.search_similar", return_value={"results": hits}):
+                result = self.worker.execute(request)
+                self.assertEqual([row["md5"] for row in result["results"]], [first, second])
         with patch("monembeddb.search_similar", side_effect=OSError("offline")), redirect_stderr(StringIO()):
             result = self.worker.execute(request)
             self.assertTrue(result["available"], result["problem"])
@@ -186,6 +216,71 @@ class InferenceTest(unittest.TestCase):
             self.assertEqual(result["results"], [{"md5": first, "similarity": 1.}, {"md5": second, "similarity": -1.}])
             self.assertEqual(self.worker.execute(dict(request, top_k=0, direction=-1))["results"],
                              [{"md5": second, "similarity": 1.}])
+
+    def test_concept_search_scores_resident_vectors_before_bounded_disk_batches(self):
+        signature = self.encoder.signature
+        target, orthogonal = torch.eye(2, FUSION_DIM)
+        self.worker.concept_axes["axis"] = {"w": target, "signature": signature}
+        directory = fusion_cache_dir(self.root, signature)
+        directory.mkdir(parents=True)
+        keys = [f"{i:032x}" for i in range(7)]
+        for key in keys[:5]:
+            torch.save(orthogonal if key in keys[:2] else -target, directory / f"{key}.pt")
+        self.worker.embeddings.limit = 2
+        for restricted in (True, False):
+            self.worker.embeddings.put(signature, keys[5], orthogonal)
+            self.worker.embeddings.put(signature, keys[6], target)
+            request = {"op": "search_concept_axis", "axis_id": "axis", "top_k": 2}
+            if restricted:
+                request["candidate_md5s"] = keys[1:]
+            with (self.subTest(restricted=restricted), patch("inference.CONCEPT_SEARCH_BATCH", 2),
+                  patch.object(self.worker, "_local_vectors", wraps=self.worker._local_vectors) as read):
+                result = self.worker.execute(request)
+                self.assertEqual(result["results"], [{"md5": keys[6], "similarity": 1.},
+                                                     {"md5": keys[1 if restricted else 0], "similarity": 0.}])
+                batches = [call.args[0] for call in read.call_args_list]
+                self.assertEqual(batches[0], set(keys[5:]))
+                self.assertTrue(all(len(batch) <= 2 for batch in batches))
+                self.assertCountEqual([key for batch in batches for key in batch], request.get("candidate_md5s", keys))
+
+    def test_discovery_samples_sorted_gallery_before_stacking(self):
+        model = self.activate("xy", self.score)
+        model.initialize(self.encoder)
+        vectors = {f"{i:032x}": i for i in reversed(range(30_000))}
+        with (patch.object(self.worker, "_concept_vectors", return_value=vectors),
+              patch("concepts.torch.stack", side_effect=ValueError("stop before allocation")) as stack):
+            self.worker.execute({"op": "discover_concepts", "head": "xy", "axis": "x"})
+        stack.assert_called_once_with(random.Random(503).sample(range(30_000), 6144))
+
+    def test_blind_spots_sample_aligned_oof_rows_before_stacking(self):
+        vectors = {f"{i:032x}": i for i in reversed(range(10_000))}
+        predictions = {key: (i + 1, 0) for key, i in vectors.items()}
+        ratings = {key: (i - 1, 0) for key, i in vectors.items()}
+        model = SimpleNamespace(kind="xy", saved={"oof_predictions": predictions})
+        with (patch("inference.torch.stack") as stack, patch("concepts.discover_blind_spots") as blind):
+            self.worker._concept_blind_spots(model, "x", vectors, {}, {}, ratings)
+        sampled = random.Random(concepts.SEED).sample(range(10_000), 8192)
+        stack.assert_called_once_with(sampled)
+        self.assertEqual(blind.call_args.args[1:], ([f"{i:032x}" for i in sampled],
+                                                   [i - 1 for i in sampled], [i + 1 for i in sampled]))
+
+    def test_blind_spot_failure_preserves_discovered_axes(self):
+        self.score["head"]["1.bias"].fill_(.5)
+        weight = self.score["head"]["1.weight"]
+        weight.zero_()
+        weight[0, 0] = .005
+        self.activate("xy", self.score)
+        for key, row in zip(self.keys, torch.eye(3, FUSION_DIM)):
+            self.worker.embeddings.put(self.encoder.signature, key, row)
+        for error in (RuntimeError("SVD failed"), MemoryError()):
+            with (self.subTest(error=error), redirect_stderr(StringIO()),
+                  patch.object(self.worker, "_concept_blind_spots", side_effect=error) as blind):
+                self.worker.concept_axes.clear()
+                result = self.worker.execute({"op": "discover_concepts", "head": "xy", "axis": "x", "n_axes": 1})
+                blind.assert_called_once()
+                self.assertTrue(result["available"], result["problem"])
+                self.assertEqual(result["blind_spots"], [])
+                self.assertIn(result["axes"][0]["axis_id"], self.worker.concept_axes)
 
     def test_discovery_joins_allowed_vectors_and_xy_ratings_without_loading_towers(self):
         first, second, third, outside = self.keys[:4]
@@ -423,6 +518,20 @@ class InferenceTest(unittest.TestCase):
         torch.save(torch.zeros(FUSION_DIM), directory / f"{third}.pt")
         self.assertEqual(self.worker.predict(model, [{"md5": third, "sha256": "b" * 64}])["values"], {})
 
+    def test_nonfinite_predictions_leave_scores_and_verified_shas_untouched(self):
+        model = self.activate("xy", self.score)
+        model.initialize(self.encoder)
+        rows = [{"md5": key, "sha256": "a" * 64} for key in self.keys[:2]]
+        for row in rows:
+            self.worker.embeddings.put(self.encoder.signature, row["md5"], torch.ones(FUSION_DIM), row["sha256"])
+        for bad in (float("inf"), {"x": 0., "y": float("nan")}, {"score": 1., "std": -float("inf")}):
+            with self.subTest(bad=bad), patch.object(model, "predict_batch", return_value=[1., bad]):
+                with self.assertRaises(ValueError):
+                    self.worker.predict(model, rows)
+                self.assertFalse(model.predictions)
+                self.assertFalse(model.prediction_shas)
+        self.assertEqual(len(self.worker.predict(model, rows)["values"]), 2)
+
     def test_cold_md5_only_disk_hit_does_not_verify_requested_sha(self):
         model = self.activate("xy", self.score)
         model.initialize(self.encoder)
@@ -483,8 +592,24 @@ class InferenceTest(unittest.TestCase):
         self.assertEqual(result["delta_metrics"]["oof_accuracy"], .8)
         self.assertEqual([row["md5"] for row in result["top_movers"]], [third])
         self.assertEqual(result["top_movers"][0]["label"], 1)
+        self.assertEqual(result["top_movers"][0]["flip"], 1)
+        self.assertEqual([(row["md5"], row["flip"]) for row in result["top_flips"]], [(third, 1), (first, -1)])
         self.assertIs(self.worker.models["import"], active)
         self.assertEqual(path.read_bytes(), original)
+
+    def test_top_flips_rank_all_crossings_independently_of_mover_limit(self):
+        keys = [f"{i:032x}" for i in range(23)]
+        before = {key: .5 for key in keys}
+        after = {key: .5 - i / 100 for i, key in enumerate(keys)}
+        after[keys[0]] = 1.
+        saved = {"kind": KIND, "score_model": self.score, "threshold": .5, "oof_predictions": before}
+        self.activate("import", saved)
+        path = self.root / "candidate.pt"
+        torch.save(dict(saved, oof_predictions=after), path)
+        result = self.worker.compare_models({"kind": "import", "candidate_path": str(path), "limit": 1})
+        self.assertEqual(result["threshold_flips"], {"total": 22, "to_recommended": 0, "to_rejected": 22})
+        self.assertEqual([row["flip"] for row in result["top_movers"]], [0])
+        self.assertEqual([row["md5"] for row in result["top_flips"]], keys[::-1][:20])
 
     def test_compare_only_subtracts_oof_losses_on_the_same_scale(self):
         saved = {"kind": KIND, "score_model": self.score, "oof_predictions": {self.keys[0]: .5},
@@ -512,6 +637,8 @@ class InferenceTest(unittest.TestCase):
         result = self.worker.execute(request)
         self.assertEqual(result["compared"], 1)
         self.assertEqual(result["top_movers"][0]["delta"], -4.)
+        self.assertEqual(result["top_movers"][0]["flip"], 0)
+        self.assertEqual(result["top_flips"], [])
         self.assertIsNone(result["threshold_flips"])
         torch.save(self.score, path)
         self.worker.embeddings.put(self.encoder.signature, first, torch.ones(FUSION_DIM))

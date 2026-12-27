@@ -3,9 +3,11 @@ import hashlib
 import math
 import os
 import re
+import shutil
 import struct
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import chain, count, islice
@@ -16,13 +18,14 @@ from torch import nn
 
 from training_pool import tensor_loader
 
-from images import IMAGE_QUERY, MAX_BYTES, MAX_PIXELS, ImageError, MonbooruError, md5_bytes
-from model import denormalize, load_head, normalize
+from images import IMAGE_QUERY, MAX_AXIS, MAX_BYTES, MAX_PIXELS, ImageError, MonbooruError, md5_bytes
+from model import checked_head_state, denormalize, load_head, normalize
 from train import (
     REPORT_TRAINING_LOSS,
     collect_fusion_embeddings,
     report_training_loss,
     split_groups,
+    validate_distinct_paths,
 )
 
 KIND = "streaming-import-v1"
@@ -89,6 +92,8 @@ def original_limit(item):
     size, width, height = (item.get(key) for key in ("file_size", "width", "height"))
     if isinstance(size, int) and size > MAX_BYTES:
         return "Файл изображения больше 64 МиБ."
+    if any(isinstance(axis, int) and axis > MAX_AXIS for axis in (width, height)):
+        return f"Ширина или высота изображения больше {MAX_AXIS} пикселей."
     if isinstance(width, int) and isinstance(height, int) and width * height > MAX_PIXELS:
         return "Изображение больше 50 мегапикселей."
     return None
@@ -200,6 +205,13 @@ def default_import_dataset(report, fallback, *, require_binary_labels=True):
     return report
 
 
+def default_arena_dataset(directory):
+    candidate = default_import_dataset(
+        directory / "import-validation.csv", directory / "import-training.csv", require_binary_labels=False,
+    )
+    return candidate if candidate.is_file() else None
+
+
 def read_import_dataset(path):
     if not path.is_file():
         raise ValueError(f"CSV для офлайн-обучения не найден: {path}. Укажите отчёт через --dataset или запустите онлайн-обучение.")
@@ -293,7 +305,16 @@ def image_rating_model(saved, encoder_signature, feature_dim):
         raise ValueError("Классификатор rating несовместим с энкодером модели импорта.")
     model = build_image_rating(saved["widths"], feature_dim)
     model.load_state_dict(saved["model"])
+    checked_head_state(model.state_dict())
     return model.eval()
+
+
+@torch.inference_mode()
+def visual_ratings(head, inputs, device):
+    logits = torch.cat([head(batch[:, :-2].to(device)) for batch in inputs.split(256)]).cpu()
+    if not torch.isfinite(logits).all():
+        raise ValueError("В логитах визуального классификатора rating есть NaN или Inf.")
+    return logits.argmax(dim=1)
 
 
 class RatingMember(nn.Module):
@@ -640,6 +661,8 @@ def import_inputs(args, rows, encoder, score_model, source, *, use_oof_xy=False)
     features = torch.stack([embeddings[row.md5] for row in rows]).float()
     with torch.no_grad():
         scores = torch.cat([score_head(batch.to(encoder.device)).cpu() for batch in features.split(256)])
+    if not torch.isfinite(scores).all():
+        raise ValueError("В прогнозах X/Y есть NaN или Inf.")
     print(f"X/Y пересчитаны для {len(rows)} изображений.", flush=True)
     if use_oof_xy:
         if oof := score_model.get("oof_predictions"):
@@ -650,7 +673,10 @@ def import_inputs(args, rows, encoder, score_model, source, *, use_oof_xy=False)
                 print(f"X/Y из обучения вне фолда оценочной модели · {len(covered)} из {len(rows)} изображений.", flush=True)
         elif score_model.get("head"):
             print("Предупреждение: в чекпойнте X/Y нет oof_predictions; используются итоговые прогнозы X/Y.", flush=True)
-    return rows, import_features(features, scores), denormalize(scores)
+    coordinates = denormalize(scores)
+    if not torch.isfinite(coordinates).all():
+        raise ValueError("В координатах X/Y есть NaN или Inf.")
+    return rows, import_features(features, scores), coordinates
 
 
 def import_half_loss(scores, targets, threshold=IMPORT_THRESHOLD):
@@ -781,12 +807,19 @@ def fit_rating_ensemble(
 
 @torch.inference_mode()
 def import_scores(model, inputs, device, ratings=None):
+    checked_head_state(model.state_dict())
+    if isinstance(model, RatingImportHead) and ratings is None and model.image_rating is not None:
+        ratings = visual_ratings(model.image_rating, inputs, device)
     if isinstance(model, RatingImportHead) and ratings is not None:
-        return torch.cat([
+        scores = torch.cat([
             model(batch.to(device), codes.to(device)).squeeze(-1).cpu()
             for batch, codes in zip(inputs.split(256), ratings.split(256), strict=True)
         ])
-    return torch.cat([model(batch.to(device)).squeeze(-1).cpu() for batch in inputs.split(256)])
+    else:
+        scores = torch.cat([model(batch.to(device)).squeeze(-1).cpu() for batch in inputs.split(256)])
+    if not torch.isfinite(scores).all():
+        raise ValueError("В прогнозах модели импорта есть NaN или Inf.")
+    return scores
 
 
 def uncertainty_band(scores, targets, threshold):
@@ -854,8 +887,18 @@ def print_validation_metrics(label, metrics, threshold):
     print(f"{label} · порог {threshold:.10g} · {details}", flush=True)
 
 
+def validate_report_values(*columns):
+    for column in columns:
+        if column is None:
+            continue
+        values = column if isinstance(column, torch.Tensor) else torch.as_tensor(column, dtype=torch.float64)
+        if not torch.isfinite(values).all():
+            raise ValueError("В данных отчёта есть NaN или Inf.")
+
+
 def write_report(path, rows, scores, coordinates, threshold, *, train_scores=None, fold_numbers=None,
                  validation=None, tag_scores=None):
+    validate_report_values(scores, coordinates, threshold, train_scores, tag_scores, (validation or {}).get("uncertainty"))
     fields = ["gallery", "image_id", "md5", "x", "y", "import_score", "recommend_import"]
     labelled = bool(rows) and rows[0].label is not None
     if labelled:
@@ -896,33 +939,29 @@ def write_report(path, rows, scores, coordinates, threshold, *, train_scores=Non
     print(f"CSV · {len(rows)} изображений · {path}", flush=True)
 
 
-def validation_artifact(args, rows, scores, coordinates, threshold, *, train_scores, folds, band, tag_scores):
+@contextmanager
+def validation_artifact(args, write, *data, **options):
+    """Prepare the immutable revision, then publish --report only after the checkpoint."""
     directory = args.output.parent / ".import-reports"
     directory.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=directory) as work:
+    args.report.parent.mkdir(parents=True, exist_ok=True)
+    if args.report.is_dir():
+        raise ValueError(f"Для отчёта указан каталог: {args.report}.")
+    with tempfile.TemporaryDirectory(dir=args.report.parent) as work:
         staged = Path(work) / "validation.csv"
-        write_report(
-            staged, rows, scores, coordinates, threshold, train_scores=train_scores, fold_numbers=folds,
-            validation={"uncertainty": band}, tag_scores=tag_scores,
-        )
-        report_bytes = staged.read_bytes()
-        revision = hashlib.sha256(report_bytes).hexdigest()
-        artifact = directory / f"{revision}.csv"
-        staged.replace(artifact)
-        # Keep the explicit --report CSV available for earlier consumers.
-        if args.report.resolve() != artifact.resolve():
-            args.report.parent.mkdir(parents=True, exist_ok=True)
-            temporary = None
-            try:
-                with tempfile.NamedTemporaryFile(dir=args.report.parent, delete=False) as handle:
-                    temporary = Path(handle.name)
-                    handle.write(report_bytes)
-                temporary.replace(args.report)
-            finally:
-                if temporary is not None:
-                    temporary.unlink(missing_ok=True)
-        print(f"Отчёт ревизии · {revision} · {args.report}", flush=True)
-        return revision
+        write(staged, *data, **options)
+        with staged.open("rb") as stream:
+            revision = hashlib.file_digest(stream, "sha256").hexdigest()
+        artifact = directory.resolve() / f"{revision}.csv"
+        validate_distinct_paths(args.output, artifact)
+        if args.report.parent.resolve() / args.report.name != artifact:
+            with tempfile.TemporaryDirectory(dir=directory) as destination:
+                copy = Path(destination) / "validation.csv"
+                shutil.copy(staged, copy)
+                copy.replace(artifact)
+        yield revision
+        staged.replace(args.report)
+    print(f"Отчёт ревизии · {revision} · {args.report}", flush=True)
 
 
 def predict_import(args, encoder, saved, source):

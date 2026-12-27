@@ -1,5 +1,4 @@
 import csv
-import hashlib
 import math
 import tempfile
 from collections import Counter
@@ -21,18 +20,22 @@ from import_model import (
     RATINGS,
     ImportImage,
     RatingImportHead,
-    default_import_dataset,
+    default_arena_dataset,
     image_rating_model,
     import_inputs,
     tagged_validation_images,
     uncertainty_band,
+    validate_report_values,
+    validation_artifact,
+    visual_ratings,
 )
-from model import SCORE_MAX, SCORE_MIN, atomic_save, denormalize, mlp_axis, normalize
+from model import SCORE_MAX, SCORE_MIN, atomic_save, checked_head_state, denormalize, mlp_axis, normalize
 from train import (
     REPORT_TRAINING_LOSS,
     TRAINING_PHASH_MAX_BITS,
     grouped_folds,
     rating_groups,
+    release_backbones,
     report_training_loss,
     split_groups,
 )
@@ -739,6 +742,14 @@ def fit_regressor_ensemble(
 def write_regression_report(path, rows, scores, coordinates, threshold, *, train_scores=None, fold_numbers=None,
                             band=None, tag_scores=None, target_scores=None, elos=None, match_counts=None,
                             import_std=None, train_import_std=None):
+    validate_report_values(scores, coordinates, threshold, train_scores, band, tag_scores, target_scores, elos,
+                           import_std, train_import_std)
+    for field, column in (("score", target_scores), ("elo", elos)):
+        if column is None:
+            for row in rows:
+                value = getattr(row, field, None)
+                if value not in (None, "") and not math.isfinite(float(value)):
+                    raise ValueError("В данных отчёта есть NaN или Inf.")
     fields = [
         "gallery", "image_id", "md5", "x", "y", "import_score", "recommend_import", "label", "label_source",
         "train_import_score", "oof_fold", "sha256", "phash", "rating", "threshold", "uncertain_low", "uncertain_high",
@@ -781,26 +792,6 @@ def write_regression_report(path, rows, scores, coordinates, threshold, *, train
     print(f"CSV · {len(rows)} изображений · {path}", flush=True)
 
 
-def regression_artifact(args, *data, **options):
-    directory = args.output.parent / ".import-reports"
-    directory.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=directory) as work:
-        staged = Path(work) / "validation.csv"
-        write_regression_report(staged, *data, **options)
-        contents = staged.read_bytes()
-        revision = hashlib.sha256(contents).hexdigest()
-        artifact = directory / f"{revision}.csv"
-        staged.replace(artifact)
-        if args.report.resolve() != artifact.resolve():
-            args.report.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(dir=args.report.parent) as destination:
-                copy = Path(destination) / "validation.csv"
-                copy.write_bytes(contents)
-                copy.replace(args.report)
-    print(f"Отчёт ревизии · {revision} · {args.report}", flush=True)
-    return revision
-
-
 def arena_import_row(item):
     rating = RATINGS.index(item.rating) if isinstance(item.rating, str) else item.rating
     return ImportImage(
@@ -811,7 +802,7 @@ def arena_import_row(item):
     )
 
 
-def arena_validation_images(directory, dataset=None, source=None, *, samples=None):
+def arena_validation_images(directory, dataset=None, source=None, *, samples=None, discover_dataset=True):
     # An anchor need not be an Arena item. Its pHash can still exclude a whole component.
     if samples is None:
         samples = arena_data.read_arena_validation(directory / arena_data.ARENA_VALIDATION_FILENAME)
@@ -821,14 +812,10 @@ def arena_validation_images(directory, dataset=None, source=None, *, samples=Non
     ]
     if source is not None:
         tagged.extend(tagged_validation_images(source))
-    elif dataset is None:
-        candidate = default_import_dataset(
-            directory / "import-validation.csv", directory / "import-training.csv", require_binary_labels=False,
-        )
-        if candidate.is_file():
-            dataset = candidate
-        elif not tagged:
-            print("Нет офлайн-разметки для проверки тега meta:validation.", flush=True)
+    elif dataset is None and discover_dataset:
+        dataset = default_arena_dataset(directory)
+    if source is None and dataset is None and not tagged:
+        print("Нет офлайн-разметки для проверки тега meta:validation.", flush=True)
     if dataset is not None:
         # Regression reports may contain unlabelled images.
         with dataset.open(encoding="utf-8-sig", newline="") as stream:
@@ -900,10 +887,11 @@ def _print_regression_metrics(name, metrics):
 def train_import_regressor(args, encoder, score_model, source, *, items=None, matches=None, elo_scale=None,
                            rating_mode=None, prior_std=arena_data.BT_PRIOR_STD,
                            group_prior_std=arena_data.BT_GROUP_PRIOR_STD, validation_samples=None,
-                           binary_aux_weight: float = 0.0):
-    from import_training import import_progress, split_import_datasets
+                           binary_aux_weight: float = 0.0, _paths=None):
+    from import_training import import_progress, split_import_datasets, validate_import_training_paths
 
     validate_oof_options(args)
+    paths = _paths or validate_import_training_paths(args, regression=True, offline=source is None)
     rating_checkpoint = getattr(args, "rating_checkpoint", None)
     if rating_checkpoint is not None and not Path(rating_checkpoint).is_file():
         raise ValueError(f"Файл визуального классификатора rating не найден: {rating_checkpoint}")
@@ -931,11 +919,8 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
         recompute_mode = "bt-map"
 
     import_progress("Чтение оценок и матчей Арены")
-    directory = getattr(args, "arena_dir", None) or Path(__file__).resolve().parent.parent / ".monlearner"
-    items_path = getattr(args, "arena_items", None) or directory / arena_data.ARENA_ITEMS_FILENAME
     if items is None or matches is None:
-        matches_path = getattr(args, "arena_matches", None) or items_path.parent / arena_data.ARENA_MATCHES_FILENAME
-        snapshot_items, snapshot_matches = arena_data.read_arena_snapshot(items_path, matches_path)
+        snapshot_items, snapshot_matches = arena_data.read_arena_snapshot(paths.items, paths.matches)
         if items is None:
             items = snapshot_items
         if matches is None:
@@ -944,7 +929,8 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
     if not by_md5 or len(by_md5) != len(items):
         raise ValueError("Для обучения нужны изображения Арены с уникальными MD5.")
     rows = [arena_import_row(item) for item in items]
-    tagged = arena_validation_images(items_path.parent, getattr(args, "dataset", None), source, samples=validation_samples)
+    tagged = arena_validation_images(paths.items.parent, paths.dataset, source, samples=validation_samples,
+                                     discover_dataset=False)
     rows, _, validation_rows = split_import_datasets(rows, [], tagged)
     if not rows:
         raise ValueError("Вне групп meta:validation не осталось изображений Арены.")
@@ -959,6 +945,7 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
         validation_rows = covered
         inputs = torch.cat((inputs, validation_inputs))
         coordinates = torch.cat((coordinates, validation_xy))
+    release_backbones(encoder)
     all_rows = [*rows, *validation_rows]
     available = [by_md5[row.md5] for row in all_rows]
     # Full-arena ratings are evaluation and report data only.
@@ -974,8 +961,7 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
     if rating_checkpoint is not None:
         classifier = torch.load(rating_checkpoint, map_location="cpu", weights_only=True)
         head = image_rating_model(classifier, encoder.signature, encoder.spec.token_dim).to(device)
-        with torch.inference_mode():
-            visual = torch.cat([head(batch[:, :-2].to(device)).argmax(1) for batch in inputs.split(256)]).cpu()
+        visual = visual_ratings(head, inputs, device)
         del head
 
     n = len(rows)
@@ -1050,6 +1036,7 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
         model, fold_epochs, _ = fit(train, stage, target_epochs=epochs)
         outer_epochs.append(fold_epochs)
         oof_scores[valid], oof_tag[valid], oof_std[valid] = predict(model, valid)
+        del model
         for i in valid:
             fold_numbers[i] = number + 1
         import_progress(f"✓ {stage} · MAE {float((oof_scores[valid] - targets[valid]).abs().mean()):.3f}")
@@ -1092,24 +1079,18 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
             metrics["validation"] if classifier is None else evaluate(final_tag[n:], slice(n, None))
         )
     import_progress("Запись чекпойнта и отчёта")
-    revision = regression_artifact(
-        args, all_rows, torch.cat((oof_scores, final_scores[n:])) if folds else final_scores, coordinates, threshold,
-        train_scores=final_scores, fold_numbers=fold_numbers, band=band,
-        import_std=torch.cat((oof_std, final_std[n:])) if folds else final_std, train_import_std=final_std,
-        tag_scores=torch.cat((oof_tag, final_tag[n:])) if folds else final_tag, target_scores=targets,
-        elos=[item.elo for item in available], match_counts=counts,
-    )
+    state = checked_head_state(model.cpu().state_dict())
     model_fields = (
         "head", "encoder", "backbone", "image_size", "axes", "blocks", "head_kind", "architecture_version",
         "hidden_width", "hidden_depth", "hidden_widths", "dropout",
     )
-    atomic_save({
+    checkpoint = {
         "kind": KIND,
         "import_architecture": IMPORT_REGRESSOR_ARCH,
         "score_mode": "regression",
         "score_range": [float(SCORE_MIN), float(SCORE_MAX)],
         "elo_scale": elo_scale,
-        "model": model.cpu().state_dict(),
+        "model": state,
         "hidden_widths": list(widths),
         "ensemble_size": member_count,
         "epochs": epochs,
@@ -1130,7 +1111,6 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
         "threshold_source": threshold_source,
         "threshold_selection": {"kind": f"{threshold_source}_balanced_accuracy" if tuned else "fixed"},
         "uncertainty_band": band,
-        "validation_report_sha256": revision,
         "xy_checkpoint_sha256": args.xy_checkpoint_sha256,
         "trained_at": datetime.now(UTC).isoformat(),
         "training_samples": [(row.md5, row.phash) for row in rows],
@@ -1148,7 +1128,16 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
             "training_workers": 1, "oof_epochs": epochs if folds else None, "oof_metrics_scale": "regression",
             "oof_threshold_tuned_on_same_predictions": bool(folds and tuned), "phash_max_bits": TRAINING_PHASH_MAX_BITS,
         },
-    }, args.output)
+    }
+    with validation_artifact(
+        args, write_regression_report, all_rows, torch.cat((oof_scores, final_scores[n:])) if folds else final_scores,
+        coordinates, threshold, train_scores=final_scores, fold_numbers=fold_numbers, band=band,
+        import_std=torch.cat((oof_std, final_std[n:])) if folds else final_std, train_import_std=final_std,
+        tag_scores=torch.cat((oof_tag, final_tag[n:])) if folds else final_tag, target_scores=targets,
+        elos=[item.elo for item in available], match_counts=counts,
+    ) as revision:
+        checkpoint["validation_report_sha256"] = revision
+        atomic_save(checkpoint, args.output)
     for name, result in metrics.items():
         if result is not None and not name.startswith("tag_"):
             _print_regression_metrics(name, result)

@@ -178,6 +178,41 @@ async fn search_ranks_full_concatenation_and_filters_before_top_k() {
 }
 
 #[tokio::test]
+async fn search_filters_sparse_and_dense_candidates_across_word_boundaries() {
+    let tmp = tempdir().unwrap();
+    let svc = Service::start(tmp.path());
+    let key = |i: usize| format!("{i:032x}");
+    let rows: Vec<_> = (0..385)
+        .map(|i| json!({"md5":key(i),"embeddings":{(DINO):axis(768,1.)}}))
+        .collect();
+    svc.batch(Method::PUT, "embeddings", json!(rows)).await;
+    // Five candidates fit the sparse path. Six or more use the bitmap.
+    for (ids, expected) in [
+        (vec![], vec![]),
+        (vec![998, 999], vec![]),
+        (vec![384, 63, 64, 63, 999], vec![63, 384]),
+        (
+            vec![384, 63, 64, 63, 999, 0, 65, 127, 128],
+            vec![63, 65, 128, 384],
+        ),
+    ] {
+        let reply = svc
+            .search(json!({
+                "model":DINO, "md5":key(0),
+                "candidate_md5s":ids.into_iter().map(key).collect::<Vec<_>>(),
+                "exclude_md5s":[key(64), key(127), key(999)]
+            }))
+            .await;
+        assert_eq!(reply["indexed"], 385);
+        let matches: Vec<_> = expected
+            .into_iter()
+            .map(|i| json!({"md5":key(i),"similarity":1.0}))
+            .collect();
+        assert_eq!(reply["results"], json!(matches));
+    }
+}
+
+#[tokio::test]
 async fn single_model_indexes_include_partial_rows_and_track_completion() {
     let tmp = tempdir().unwrap();
     let svc = Service::start(tmp.path());
@@ -564,9 +599,51 @@ async fn compact_lookup_distinguishes_complete_partial_and_missing_in_request_or
     assert_eq!(reply.bytes().await.unwrap().as_ref(), expected.as_slice());
 }
 
+// Corrupt the temporary database through LMDB while the service is stopped.
+fn replace_vectors(root: &Path, model: &str, records: Vec<(u8, Vec<u8>)>) {
+    use heed::{CommitOrAbort, EnvOpenOptions, types::Bytes};
+    let env = unsafe { EnvOpenOptions::new().open(root.join(model)) }.unwrap();
+    env.create_databases_and_commit(env.write_txn().unwrap(), |opener, txn| {
+        let db = opener.create_database::<Bytes, Bytes>(txn, None)?;
+        for (id, bytes) in records {
+            db.put(txn, &[id; 16], &bytes)?;
+        }
+        Ok::<_, heed::Error>(CommitOrAbort::<_, ()>::Commit(()))
+    })
+    .unwrap()
+    .unwrap_commit();
+}
+
+#[tokio::test]
+async fn index_rejects_nonfinite_final_components_in_either_model() {
+    let tmp = tempdir().unwrap();
+    let key = hex::encode([1; 16]);
+    let svc = Service::start(tmp.path());
+    svc.batch(
+        Method::PUT,
+        "embeddings",
+        json!([{"md5":key,"embeddings":pair(1.,2.)}]),
+    )
+    .await;
+    drop(svc);
+    for (model, dim, invalid) in [(DINO, 768, f32::NAN), (SIGLIP, 1024, f32::NEG_INFINITY)] {
+        let mut bytes = 1f32.to_le_bytes().repeat(dim - 1);
+        bytes.extend(invalid.to_le_bytes());
+        replace_vectors(tmp.path(), model, vec![(1, bytes)]);
+    }
+    let svc = Service::start(tmp.path());
+    for model in [DINO, SIGLIP, "fusion"] {
+        assert_eq!(
+            svc.search_response(json!({"md5":key,"model":model}))
+                .await
+                .status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+}
+
 #[tokio::test]
 async fn malformed_published_vectors_fail_json_binary_and_index_reads() {
-    use heed::{CommitOrAbort, EnvOpenOptions, types::Bytes};
     let tmp = tempdir().unwrap();
     let keys = [1u8, 2, 3, 4, 5].map(|i| hex::encode([i; 16]));
     let rows: Vec<_> = keys
@@ -576,7 +653,6 @@ async fn malformed_published_vectors_fail_json_binary_and_index_reads() {
     let svc = Service::start(tmp.path());
     svc.batch(Method::PUT, "embeddings", json!(rows)).await;
     drop(svc);
-    // Corrupt the temporary database through LMDB while the service is stopped.
     for (model, records) in [
         (
             DINO,
@@ -594,16 +670,7 @@ async fn malformed_published_vectors_fail_json_binary_and_index_reads() {
             ],
         ),
     ] {
-        let env = unsafe { EnvOpenOptions::new().open(tmp.path().join(model)) }.unwrap();
-        env.create_databases_and_commit(env.write_txn().unwrap(), |opener, txn| {
-            let db = opener.create_database::<Bytes, Bytes>(txn, None)?;
-            for (id, bytes) in records {
-                db.put(txn, &[id; 16], &bytes)?;
-            }
-            Ok::<_, heed::Error>(CommitOrAbort::<_, ()>::Commit(()))
-        })
-        .unwrap()
-        .unwrap_commit();
+        replace_vectors(tmp.path(), model, records);
     }
     let svc = Service::start(tmp.path());
     for key in &keys {
@@ -637,6 +704,80 @@ fn open_error(root: &Path, mib: usize) -> String {
         .unwrap();
     assert!(!output.status.success());
     String::from_utf8(output.stderr).unwrap()
+}
+
+async fn leave_first_publication_pending(root: &Path) {
+    let key = "a".repeat(32);
+    let svc = Service::start(root);
+    // Abort the batch after the durable intent, before any masks are published.
+    let response = svc
+        .client
+        .put(format!("{}/v1/embeddings/batch", svc.url))
+        .json(&json!({"items":[
+            {"md5":key, "sha256":"0".repeat(64), "embeddings":pair(1.,2.)},
+            {"md5":key, "sha256":"1".repeat(64), "embeddings":pair(1.,2.)}
+        ]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn stale_pending_snapshot_cannot_hide_published_vectors() {
+    for (model, dim) in [(DINO, 768), (SIGLIP, 1024)] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        leave_first_publication_pending(root).await;
+        let metadata = root.join("metadata/data.mdb");
+        let pending = fs::read(&metadata).unwrap();
+        let svc = Service::start(root);
+        let rows = json!([{"md5":"a".repeat(32),"embeddings":{(model):axis(dim,1.)}}]);
+        assert_eq!(
+            svc.batch(Method::PUT, "embeddings", rows).await["inserted"],
+            1
+        );
+        drop(svc);
+        fs::write(metadata, pending).unwrap();
+        assert!(open_error(root, 32).contains("vector store generation"));
+    }
+}
+
+#[tokio::test]
+async fn interrupted_first_publication_stays_hidden_until_retry() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let key = "a".repeat(32);
+    leave_first_publication_pending(root).await;
+    // Reproduce a stop after either vector commit, before the metadata commit.
+    for (model, dim) in [(DINO, 768), (SIGLIP, 1024)] {
+        replace_vectors(root, model, vec![(0xaa, 1f32.to_le_bytes().repeat(dim))]);
+        let svc = Service::start(root);
+        assert_eq!(
+            svc.batch(Method::POST, "embeddings", json!([key])).await["results"][0]["status"],
+            404
+        );
+    }
+    // A second interruption must be recoverable from the refreshed intent.
+    leave_first_publication_pending(root).await;
+    replace_vectors(root, DINO, vec![(0xaa, 2f32.to_le_bytes().repeat(768))]);
+    let svc = Service::start(root);
+    assert_eq!(
+        svc.search(json!({"vector":axis(1792,1.)})).await["indexed"],
+        0
+    );
+    let rows = json!([{"md5":key,"sha256":"2".repeat(64),"embeddings":pair(3.,4.)}]);
+    for inserted in [1, 0] {
+        assert_eq!(
+            svc.batch(Method::PUT, "embeddings", rows.clone()).await["inserted"],
+            inserted
+        );
+    }
+    assert_eq!(svc.search(json!({"md5":key})).await["indexed"], 1);
+    drop(svc);
+    let svc = Service::start(root);
+    let reply = svc.batch(Method::POST, "embeddings", json!([key])).await;
+    assert_eq!(reply["results"][0], rows[0]);
 }
 
 #[tokio::test]

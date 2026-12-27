@@ -1,6 +1,7 @@
 from collections import OrderedDict
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
-from io import StringIO
+from http.client import HTTPResponse
+from io import BytesIO, StringIO
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -47,8 +48,10 @@ def json_server(respond):
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-            data = json.dumps(respond(self.path, payload)).encode()
-            self.send_response(200)
+            reply = respond(self.path, payload)
+            status, body = reply if isinstance(reply, tuple) else (200, reply)
+            data = json.dumps(body).encode()
+            self.send_response(status)
             self.send_header('Content-Type', 'application/json')
             self.send_header('Content-Length', str(len(data)))
             self.end_headers()
@@ -112,6 +115,47 @@ class MonEmbedDBTest(unittest.TestCase):
             conn.close.assert_not_called()
         client.close()
         conn.close.assert_called_once()
+
+    def test_missing_query_skips_retry_and_cooldown_but_server_failure_backs_off(self):
+        response = {'model': 'fusion', 'indexed': 1, 'results': []}
+        respond = Mock(return_value=response)
+        with json_server(respond) as url:
+            client = MonEmbedDBClient(url=url)
+            self.addCleanup(client.close)
+            self.assertEqual(search_similar(client, md5=row(1).md5), response)
+            respond.return_value = (404, {'error': 'missing query'})
+            with self.assertRaisesRegex(OSError, '404'):
+                search_similar(client, md5=row(2).md5)
+            self.assertEqual(respond.call_count, 2)
+            self.assertTrue(client.ready)
+            respond.return_value = response
+            self.assertEqual(search_similar(client, md5=row(1).md5), response)
+            respond.return_value = (503, {'error': 'unavailable'})
+            with self.assertRaisesRegex(OSError, '503'):
+                search_similar(client, md5=row(1).md5)
+            self.assertFalse(client.ready)
+
+    def test_query_miss_only_reuses_connection_after_complete_body(self):
+        for headers, body, complete in (
+            (b'Content-Length: 4', b'miss', True),
+            (b'Content-Length: 5000', b'x' * 5000, False),
+            (b'Content-Length: 20', b'miss', False),
+            (b'Transfer-Encoding: chunked', b'10\r\nmiss', False),
+        ):
+            with self.subTest(headers=headers):
+                sock = Mock()
+                sock.makefile.return_value = BytesIO(b'HTTP/1.1 404 Not Found\r\n' + headers + b'\r\n\r\n' + body)
+                response = HTTPResponse(sock)
+                response.begin()
+                client = MonEmbedDBClient(url='http://127.0.0.1:1')
+                self.addCleanup(client.close)
+                conn = client._conn = Mock()
+                conn.getresponse.return_value = response
+                with self.assertRaisesRegex(OSError, '404'):
+                    search_similar(client, md5=row(1).md5)
+                self.assertTrue(client.ready)
+                conn.request.assert_called_once()
+                self.assertEqual(conn.close.call_count, 0 if complete else 1)
 
     def test_search_failure_backs_off_all_reads_until_cooldown_expires(self):
         client = MonEmbedDBClient(url='http://127.0.0.1:1')

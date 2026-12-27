@@ -17,6 +17,7 @@ import {
   type Router,
 } from "./http.ts";
 import { imagePhash, type ImageRow, Monbooru, type MonbooruForward, parseConnection, searchQuery } from "./monbooru.ts";
+import { routerSfw } from "./predict.ts";
 import { assertSfwAllowed, isGeneralRating, withSfwQuery } from "./sfw.ts";
 import { type AuditIdentity, type ImportReviews, type Ratings, ratingTime, type SourceConfig } from "./storage.ts";
 
@@ -658,11 +659,21 @@ export class Annotation {
 
   register(router: Router) {
     const store = this.store;
+    // The global SFW state is registered after the annotation routes.
+    const queueScope = () => {
+      const state = routerSfw.get(router);
+      const sfw = state?.enabled() ?? this.isSfw();
+      return { sfw, sfw_epoch: state?.epoch() ?? "", sfw_version: state?.version() ?? Number(sfw) };
+    };
+    function staleScope(): never {
+      throw new HttpError(409, "Запрос, подключение или режим SFW изменились. Обновите разметку.", "queue_scope");
+    }
     router.get(
       "/api/state",
       () =>
         json({
           ...this.connection(),
+          ...queueScope(),
           configured: !!this.sourceConfig().token,
           axes: store.config.axes,
           count: store.size,
@@ -683,17 +694,31 @@ export class Annotation {
         ).then(json),
     );
     for (const path of ["/api/random", "/api/queue"]) {
-      router.get(path, ({ url }) =>
-        this.random(
-          this.source(),
-          boundedText(
-            url.searchParams.get("query") ?? store.config.query,
-            1024,
-            "Запрос monbooru",
-          ),
-          url.searchParams,
-        )
-      );
+      router.get(path, async ({ url }) => {
+        const { sfw_epoch, sfw_version } = queueScope();
+        const params = url.searchParams;
+        if ((params.has("sfw_epoch") || params.has("sfw_version")) &&
+          (params.get("sfw_epoch") !== sfw_epoch || params.get("sfw_version") !== String(sfw_version))) {
+          staleScope();
+        }
+        try {
+          const response = await this.random(
+            this.source(),
+            boundedText(
+              params.get("query") ?? store.config.query,
+              1024,
+              "Запрос monbooru",
+            ),
+            params,
+          );
+          response.headers.set("X-SFW-Epoch", sfw_epoch);
+          response.headers.set("X-SFW-Version", String(sfw_version));
+          return response;
+        } finally {
+          const current = queueScope();
+          if (current.sfw_epoch !== sfw_epoch || current.sfw_version !== sfw_version) staleScope();
+        }
+      });
     }
     router.get("/api/blind-review", ({ url }) => {
       if (!this.sourceConfig().token) throw new HttpError(400, "Сначала подключите monbooru.");
@@ -805,6 +830,9 @@ export class Annotation {
       const body = await readJson(request);
       const id = identity(body.image_id, body.md5);
       const expected = body.review_timestamp;
+      if (body.expected_unrated !== undefined && typeof body.expected_unrated !== "boolean") {
+        throw new HttpError(400, "Проверьте поле expected_unrated.");
+      }
       if (expected !== undefined && typeof expected !== "string") {
         throw new HttpError(400, "Проверьте исходную ревизию оценки.");
       }
@@ -817,7 +845,7 @@ export class Annotation {
         ...point(body),
         timestamp: new Date().toISOString(),
         phash: phash?.toLowerCase() || "",
-      }, expected);
+      }, expected, body.expected_unrated === true);
       return json({ count });
     });
     for (const mode of ["pair", "edit"]) {
@@ -911,18 +939,17 @@ export class Annotation {
       const { query } = store.config;
       if (!token) throw new HttpError(400, "Сначала подключите monbooru.");
       const row = identity(body.image_id, body.md5);
-      if (body.queued != null) {
-        const queued = object(body.queued);
-        if (
-          queued.query !== query || queued.url !== url ||
-          queued.source_gallery !== gallery
-        ) {
-          throw new HttpError(
-            409,
-            "Запрос или подключение изменились. Обновите разметку.",
-            "queue_scope",
-          );
-        }
+      const queued = body.queued == null ? null : object(body.queued);
+      const scope = queueScope();
+      const checkScope = (origin: Record<string, unknown>) => {
+        if ((scope.sfw_epoch || scope.sfw_version || "sfw_epoch" in origin || "sfw_version" in origin) &&
+          (origin.sfw_epoch !== scope.sfw_epoch || origin.sfw_version !== scope.sfw_version)) staleScope();
+      };
+      // Older prefetched requests carry the scope only on the next image.
+      if (!queued || "sfw_epoch" in body || "sfw_version" in body) checkScope(body);
+      if (queued) {
+        checkScope(queued);
+        if (queued.query !== query || queued.url !== url || queued.source_gallery !== gallery) staleScope();
         const { md5 } = identity(queued.image_id, queued.md5);
         if (store.getByMd5(md5)) {
           throw new HttpError(
@@ -938,7 +965,7 @@ export class Annotation {
         gallery: boundedText(body.gallery || gallery, 256, "Имя галереи"),
         point: rating ? [rating.x, rating.y] : null,
       }, source);
-      return json({ can_go_back: true });
+      return json({ can_go_back: true, ...scope });
     });
   }
 }

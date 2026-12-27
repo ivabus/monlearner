@@ -8,9 +8,13 @@ import {
 import { idleAfter, type Outcome, Visit } from "./activity.ts";
 import { day, expiryBreakdown, expiryLabel, expiryTime } from "./expiry.ts";
 import {
+  applyGroupDecisions,
   compareScores,
   type Decision,
+  type DecisionWarning,
+  explainScore,
   formatImportScore,
+  groupDecision,
   hasSavedRecommendation,
   HttpError,
   type Image,
@@ -21,6 +25,7 @@ import {
   recommendationStatus,
   RevisionChanged,
   type Score,
+  scoreAxes,
   Scorer,
   ScoreRevision,
 } from "./services.ts";
@@ -53,6 +58,27 @@ const labels = {
   remove: "Убрать",
   skip: "Пропустить",
 } satisfies Record<Decision | "skip", string>;
+
+const warningLabels = {
+  source_retained: "Исходник остался в streaming",
+  files_retained: "Изменённые файлы сохранены на диске",
+  cleanup_unconfirmed: "Удаление из streaming не подтверждено",
+} satisfies Record<DecisionWarning, string>;
+
+const groupLogOutcomes = {
+  applied: "Готово",
+  failed: "Не удалось",
+  stale: "Карточка изменилась",
+  unavailable: "Пост недоступен",
+  skipped: "skipped",
+} satisfies Record<Outcome, string>;
+
+function appliedLabel(decision: Decision) {
+  if (decision === "import") return "Импортировано в default";
+  if (decision === "import_train") return "Импортировано в default + train";
+  if (decision === "remove") return "Удалено из streaming";
+  return labels[decision];
+}
 
 function env(name: string) {
   const value = Deno.env.get(name);
@@ -146,21 +172,9 @@ function caption(
     lines.push(`<b>${label}</b> · <code>${html(list)}</code>`);
   }
   if (lines.length) lines.push("");
-  const format = (value: number | undefined) =>
-    typeof value === "number" && Number.isFinite(value)
-      ? value.toLocaleString("ru-RU", {
-        maximumFractionDigits: 2,
-        signDisplay: "exceptZero",
-      })
-      : "—";
-  const stored = (category: string) => {
-    const tag = image.tags.find((item) => item.category === category);
-    return tag?.name ? Number(tag.name) : undefined;
-  };
+  const { x, y } = scoreAxes(image, score);
   lines.push(
-    `<b>X</b> <code>${
-      format(score?.x ?? stored("style"))
-    }</code> · <b>Y</b> <code>${format(score?.y ?? stored("quality"))}</code>`,
+    `<b>X</b> <code>${x}</code> · <b>Y</b> <code>${y}</code>`,
   );
   const status = recommendationStatus(score);
   if (status === "unavailable") {
@@ -200,6 +214,7 @@ interface Session {
   pending?: Card;
   activeGroup?: {
     cards: Card[];
+    expanded: boolean;
     messageId: number;
     key: string;
     peers: number;
@@ -647,7 +662,21 @@ function photoInput(photo: Blob) {
 }
 
 const decisionLog = "monbot-decisions.jsonl";
-Deno.writeTextFileSync(decisionLog, "", { append: true, mode: 0o600 });
+function appendDecisionLog(entry?: object) {
+  try {
+    Deno.writeTextFileSync(
+      decisionLog,
+      entry ? JSON.stringify(entry) + "\n" : "",
+      {
+        append: true,
+        mode: 0o600,
+      },
+    );
+  } catch (error) {
+    console.error("Не удалось записать решение Monbot", error);
+  }
+}
+appendDecisionLog();
 
 function logDecision(
   ctx: Context,
@@ -656,18 +685,20 @@ function logDecision(
   action: Decision | "skip",
   outcome: Outcome,
   grouped = false,
-  legacyOutcome: string = outcome,
+  warning?: DecisionWarning,
 ) {
   const { image, score } = card;
   visit.decision(image.id, action, outcome, {
     ...cardDetails(card),
     grouped: grouped || Boolean(card.groupPosition),
+    warning,
   });
   const entry = {
     at: new Date().toISOString(),
     userId: ctx.from?.id,
     action: grouped && action === "skip" ? action : labels[action],
-    outcome: legacyOutcome,
+    outcome: grouped ? groupLogOutcomes[outcome] : outcome,
+    warning,
     grouped,
     gallery: "streaming",
     imageId: image.id,
@@ -680,10 +711,7 @@ function logDecision(
       image.sources?.find((source) => source.original)?.original,
     score,
   };
-  Deno.writeTextFileSync(decisionLog, JSON.stringify(entry) + "\n", {
-    append: true,
-    mode: 0o600,
-  });
+  appendDecisionLog(entry);
 }
 
 function cardDetails({ image, score }: Card) {
@@ -856,12 +884,31 @@ function cardText(current: Session, text: string) {
   return current.notice ? `<b>${html(current.notice)}</b>\n\n${text}` : text;
 }
 
+function expandedGroupKeyboard(size: number, index: number, key: string) {
+  return new InlineKeyboard()
+    .text(`Отклонить ${size}`, `group:reject:${key}`).text(
+      `Импортировать ${size}`,
+      `group:import:${key}`,
+    ).row()
+    .text(`Отклонить ${size} + train`, `group:reject_train:${key}`).text(
+      `Импортировать ${size} + train`,
+      `group:import_train:${key}`,
+    ).row()
+    .text("Разобрать по одному", `group:individual:${key}`).row()
+    .text("‹", `group:prev:${key}`).text(
+      `Кадр ${index + 1} из ${size}`,
+      `group:preview:${key}`,
+    ).text("›", `group:next:${key}`).row()
+    .text("Пропустить группу", `group:skip:${key}`);
+}
+
 async function showGroup(
   ctx: Context,
   current: Session,
   cards: Card[],
   peers: number,
   index = 0,
+  expanded = false,
 ) {
   await beginDisplay(ctx, current, `group:${cards[0].image.id}`);
   const counts = { recommended: 0, uncertain: 0, rejected: 0, unavailable: 0 };
@@ -880,21 +927,12 @@ async function showGroup(
     : "";
   const size = cards.length;
   const key = crypto.randomUUID().slice(0, 8);
-  const keyboard = new InlineKeyboard()
-    .text(`Отклонить ${size}`, `group:reject:${key}`).text(
-      `Импортировать ${size}`,
-      `group:import:${key}`,
-    ).row()
-    .text(`Отклонить ${size} + train`, `group:reject_train:${key}`).text(
-      `Импортировать ${size} + train`,
-      `group:import_train:${key}`,
-    ).row()
-    .text("Разобрать по одному", `group:individual:${key}`).row()
-    .text("‹", `group:prev:${key}`).text(
-      `Кадр ${index + 1} из ${size}`,
-      `group:preview:${key}`,
-    ).text("›", `group:next:${key}`).row()
-    .text("Пропустить группу", `group:skip:${key}`);
+  const keyboard = expanded
+    ? expandedGroupKeyboard(size, index, key)
+    : new InlineKeyboard()
+      .text(`Ещё ${size - 1} вариантов`, `group:expand:${key}`)
+      .text(`Отклонить остальные ${size - 1}`, `group:rest:${key}`)
+      .text("Пропустить группу", `group:skip:${key}`);
   const { image, preview, score } = cards[index];
   const text = cardText(
     current,
@@ -933,7 +971,7 @@ async function showGroup(
       ? new InputFile(compactPhoto, "unavailable.png")
       : undefined,
   );
-  current.activeGroup = { cards, messageId, key, peers, index };
+  current.activeGroup = { cards, messageId, key, peers, index, expanded };
   visitFor(ctx, current, "continue").view(image.id, {
     ...cardDetails(cards[index]),
     grouped: true,
@@ -1033,7 +1071,8 @@ async function show(ctx: Context, current: Session) {
       labels.import_train,
       `decision:import_train:${key}`,
     ).row()
-    .text(labels.remove, `decision:remove:${key}`).row()
+    .text(labels.remove, `decision:remove:${key}`)
+    .text("Почему?", `decision:explain:${key}`).row()
     .text(labels.skip, `decision:skip:${key}`);
   const text = cardText(current, caption(card));
   let messageId: number | undefined;
@@ -1071,7 +1110,8 @@ async function show(ctx: Context, current: Session) {
         ctx,
         current,
         `${text}\nФото этого поста недоступно.`,
-        new InlineKeyboard().text(labels.skip, `decision:skip:${key}`),
+        new InlineKeyboard().text("Почему?", `decision:explain:${key}`)
+          .text(labels.skip, `decision:skip:${key}`),
         current.display?.photo
           ? new InputFile(compactPhoto, "unavailable.png")
           : undefined,
@@ -1220,14 +1260,26 @@ bot.callbackQuery(
 );
 
 bot.callbackQuery(
-  /^group:(reject|reject_train|import|import_train|individual|skip|prev|next|preview):([a-f0-9]{8})$/,
+  /^group:(expand|rest|reject|reject_train|import|import_train|individual|skip|prev|next|preview):([a-f0-9]{8})$/,
   async (ctx) => {
     const current = sessions.get(ctx.from.id);
     const group = current?.activeGroup;
+    const action = ctx.match[1] as
+      | Exclude<Decision, "remove">
+      | "expand"
+      | "rest"
+      | "individual"
+      | "skip"
+      | "prev"
+      | "next"
+      | "preview";
+    const collapsedAction = action === "expand" || action === "rest";
+    const allowed = action === "skip" ||
+      (group?.expanded ? !collapsedAction : collapsedAction);
     if (
       !current || !group ||
       group.messageId !== ctx.callbackQuery.message?.message_id ||
-      group.key !== ctx.match[2]
+      group.key !== ctx.match[2] || !allowed
     ) {
       current?.visit?.event("action", {
         action: "group_callback",
@@ -1237,13 +1289,6 @@ bot.callbackQuery(
       return;
     }
     await ctx.answerCallbackQuery();
-    const action = ctx.match[1] as
-      | Exclude<Decision, "remove">
-      | "individual"
-      | "skip"
-      | "prev"
-      | "next"
-      | "preview";
     const visit = visitFor(ctx, current, "continue");
     visit.event("group_action", {
       ...cardDetails(group.cards[group.index]),
@@ -1251,11 +1296,23 @@ bot.callbackQuery(
       group_size: group.cards.length,
       group_index: group.index + 1,
     });
+    if (action === "expand") {
+      const key = crypto.randomUUID().slice(0, 8);
+      await ctx.editMessageReplyMarkup({
+        reply_markup: expandedGroupKeyboard(
+          group.cards.length,
+          group.index,
+          key,
+        ),
+      });
+      current.activeGroup = { ...group, expanded: true, key };
+      return;
+    }
     if (action === "prev" || action === "next") {
       const index =
         (group.index + (action === "next" ? 1 : -1) + group.cards.length) %
         group.cards.length;
-      await showGroup(ctx, current, group.cards, group.peers, index);
+      await showGroup(ctx, current, group.cards, group.peers, index, true);
       return;
     }
     if (action === "preview") return;
@@ -1277,39 +1334,30 @@ bot.callbackQuery(
       await show(ctx, current);
       return;
     }
+    const plan = groupDecision(group.cards, action);
+    current.individualGroup = { cards: plan.individual, index: 0 };
     let applied = 0;
-    const failed: Card[] = [];
-    for (const card of group.cards) {
-      const { image } = card;
-      let outcome: Outcome = "failed";
-      let legacyOutcome = "Не удалось";
-      try {
-        if (await monbooru.decide(image, action)) {
-          outcome = "applied";
-          legacyOutcome = "Готово";
-          applied++;
-        } else {
-          outcome = "stale";
-          legacyOutcome = "Карточка изменилась";
-        }
-      } catch (error) {
-        if (error instanceof HttpError && error.status === 404) {
-          outcome = "unavailable";
-          legacyOutcome = "Пост недоступен";
-        } else {
-          failed.push(card);
-        }
-      }
-      logDecision(ctx, visit, card, action, outcome, true, legacyOutcome);
+    const warnings = new Map<DecisionWarning, number>();
+    for await (
+      const { card, outcome, warning } of applyGroupDecisions(monbooru, plan)
+    ) {
+      if (outcome === "applied") applied++;
+      if (warning) warnings.set(warning, (warnings.get(warning) ?? 0) + 1);
+      logDecision(ctx, visit, card, plan.decision, outcome, true, warning);
     }
-    current.notice = `${labels[action]} · ${applied} из ${group.cards.length}`;
-    if (failed.length) current.individualGroup = { cards: failed, index: 0 };
+    current.notice = [
+      `${appliedLabel(plan.decision)} · ${applied} из ${plan.targets.length}`,
+      ...Array.from(
+        warnings,
+        ([warning, count]) => `${warningLabels[warning]} · ${count}`,
+      ),
+    ].join("\n");
     await show(ctx, current);
   },
 );
 
 bot.callbackQuery(
-  /^decision:(reject|reject_train|import|import_train|remove|skip):([a-f0-9]{8})$/,
+  /^decision:(reject|reject_train|import|import_train|remove|skip|explain):([a-f0-9]{8})$/,
   async (ctx) => {
     const current = sessions.get(ctx.from.id);
     const active = current?.active;
@@ -1325,39 +1373,38 @@ bot.callbackQuery(
       await ctx.answerCallbackQuery("Карточка устарела. Открой /start.");
       return;
     }
+    if (ctx.match[1] === "explain") {
+      await ctx.answerCallbackQuery({
+        text: explainScore(active.card.image, active.card.score),
+        show_alert: true,
+      });
+      return;
+    }
     const decision = ctx.match[1] as Decision | "skip";
     await ctx.answerCallbackQuery();
     const visit = visitFor(ctx, current, "continue");
     let outcome: Outcome = "skipped";
+    let warning: DecisionWarning | undefined;
     if (decision !== "skip") {
       try {
-        outcome = await monbooru.decide(active.card.image, decision)
-          ? "applied"
-          : "stale";
+        ({ outcome, warning } = await monbooru.decide(
+          active.card.image,
+          decision,
+        ));
       } catch (error) {
-        if (!(error instanceof HttpError && error.status === 404)) {
-          logDecision(ctx, visit, active.card, decision, "failed");
-          throw error;
-        }
-        outcome = "unavailable";
+        logDecision(ctx, visit, active.card, decision, "failed");
+        throw error;
       }
     }
-    const applied = outcome === "applied";
     const status = decision === "skip"
       ? "Пропущено"
-      : applied
-      ? decision === "remove" ? "Удалено из streaming" : labels[decision]
+      : outcome === "applied"
+      ? appliedLabel(decision)
+      : outcome === "unavailable"
+      ? "Пост недоступен"
       : "Карточка уже изменилась";
-    logDecision(
-      ctx,
-      visit,
-      active.card,
-      decision,
-      outcome,
-      false,
-      outcome === "unavailable" ? "stale" : outcome,
-    );
-    current.notice = status;
+    logDecision(ctx, visit, active.card, decision, outcome, false, warning);
+    current.notice = warning ? `${status} · ${warningLabels[warning]}` : status;
     await clear(ctx, current);
     await show(ctx, current);
   },

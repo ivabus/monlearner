@@ -26,6 +26,7 @@ Deno.test("similar removal checks every duplicate under lock and undoes legacy t
     Deno.writeTextFileSync(store.csvPath, csv);
     const annotation = new Annotation(store, [], async () => {}, reviews);
     let beforeCommit = () => {};
+    let version = 0, sfw = false;
     annotation.details = entries => {
       beforeCommit();
       return Promise.resolve(new Map(entries.map(row => [key(row), {
@@ -37,7 +38,7 @@ Deno.test("similar removal checks every duplicate under lock and undoes legacy t
     const router = new Router();
     annotation.register(router);
     registerSimilar(router, annotation, new Recommendations(source, new Predictions(worker, source, source),
-      reviews, join(dir, "report.csv"), join(dir, "import.pt"), false), worker);
+      reviews, join(dir, "report.csv"), join(dir, "import.pt"), false), worker, () => sfw, () => version);
     const base = "http://localhost/api/";
     const pair = async () => (await (await router.respond(new Request(base + "similar"))).json()).pairs[0];
     const post = (path: string, body: object) => router.respond(new Request(base + path, {
@@ -52,6 +53,13 @@ Deno.test("similar removal checks every duplicate under lock and undoes legacy t
     await assert.rejects(post("similar/remove-smaller", request), { status: 409 });
     await assert.rejects(post("similar/remove-smaller", { ...confirmed, affected_count: 2 }), { status: 409 });
     assert.equal(store.export(), csv);
+
+    beforeCommit = () => { version += 2; };
+    await assert.rejects(post("similar/save-and-remove", confirmed), { status: 403 });
+    beforeCommit = () => { sfw = true; };
+    await assert.rejects(post("similar/remove-smaller", confirmed), { status: 403 });
+    assert.equal(store.export(), csv);
+    sfw = false;
 
     // The visible point and number of rows stay unchanged while metadata loads.
     const edited = csv.replace(`1,${a},1,2,`, `1,${a},8,2,`);
@@ -287,6 +295,18 @@ Deno.test("global SFW verifies both sides of similar pairs and originals across 
         assert.deepEqual([left.image_id, right.image_id].sort(), ["1", "2"]);
       }
     }
+    const matches = source.matches;
+    source.matches = async (...args) => [
+      ...await matches(...args),
+      { id: 3, md5: training[2].md5, gallery: "streaming", rating: "general" },
+      { id: 5, md5: training[3].md5, gallery: "default", rating: "general" },
+    ];
+    for (const metric of ["embedding", "phash"]) {
+      const result = await (await get(`?mode=recommender&metric=${metric}`)).json();
+      assert.equal(result.rated, 2);
+      assert.deepEqual(result.pairs.map((pair: { right: { image_id: string } }) => pair.right.image_id), ["2"]);
+    }
+    source.matches = matches;
     const similarity = worker.similarity;
     worker.similarity = (...args) => {
       sfw = true;
@@ -315,5 +335,49 @@ Deno.test("global SFW verifies both sides of similar pairs and originals across 
       sfw = false;
       await assert.rejects(get(`/image/3/${training[2].md5}${query}`), { status: 403 });
     }
+  } finally { reviews.close(); await Deno.remove(dir, { recursive: true }); }
+});
+
+Deno.test("embedding reloads reject stale windows before caching and after details", async () => {
+  const dir = await Deno.makeTempDir();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  try {
+    const store = new Ratings(dir);
+    const training = [1, 2].map(i => ({
+      image_id: String(i), md5: String(i).repeat(32), gallery: "default" as const, label: i % 2,
+    }));
+    for (const { image_id, md5 } of training) store.saveOne({ image_id, md5, x: 1, y: 2, timestamp: "" });
+    const annotation = new Annotation(store, [], async () => {});
+    annotation.details = () => Promise.resolve(new Map());
+    const source = () => annotation.source(), worker = new Inference(dir, []);
+    const recs = new Recommendations(source, new Predictions(worker, source, source), reviews, "", "", false);
+    recs.trainingImages = () => Promise.resolve(training);
+    const router = new Router();
+    registerSimilar(router, annotation, recs, worker);
+    const model = { revision: "a", backbone: "test", encoder_name: "test", image_size: 384,
+      axes: { x: "x", y: "y" }, fusion: true, oof_available: false, threshold: null, uncertainty: null };
+    worker.info = () => Promise.resolve({ xy: model, import: model });
+    let calls = 0, reload = false;
+    worker.similarity = (_kind, rows) => {
+      calls++;
+      if (reload) model.revision = "b";
+      return Promise.resolve({ count: 1, page: 1, pages: 1, covered: rows.length, pairs: [{ left: rows[0], right: rows[1] }] });
+    };
+    const get = (mode: string) => router.respond(new Request(`http://localhost/api/similar?metric=embedding&mode=${mode}`));
+    for (const mode of ["xy", "recommender"]) {
+      calls = 0;
+      reload = true;
+      await assert.rejects(get(mode), { status: 409 });
+      reload = false;
+      model.revision = "a";
+      assert.equal((await (await get(mode)).json()).count, 1);
+      assert.equal((await (await get(mode)).json()).count, 1);
+      assert.equal(calls, 2);
+    }
+    annotation.details = () => {
+      model.revision = "b";
+      return Promise.resolve(new Map());
+    };
+    await assert.rejects(get("xy"), { status: 409 });
   } finally { reviews.close(); await Deno.remove(dir, { recursive: true }); }
 });

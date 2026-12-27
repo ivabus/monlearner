@@ -141,7 +141,11 @@ async function refreshCheckpoint(forceNotify = false) {
 
 const checkpointChanges = typeof BroadcastChannel === "function" ? new BroadcastChannel("monlearner-checkpoint") : null;
 checkpointChanges?.addEventListener("message", () => void refreshCheckpoint());
-window.addEventListener("pageshow", event => { if (event.persisted) void refreshCheckpoint(); });
+window.addEventListener("pageshow", event => {
+  if (!event.persisted) return;
+  document.head.append(sfwCover);
+  void refreshCheckpoint(true);
+});
 void refreshCheckpoint();
 
 export function checkpointChanged() {

@@ -156,6 +156,7 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
   let hoverURL: string | null = null;
   let hoverEvent: PointerEvent | null = null;
   let drawPending = false;
+  let overlayDirty = true;
   let layerDirty = true;
   let filterPending = false;
   let urlTimer: number | undefined;
@@ -205,15 +206,13 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
     return `${Math.floor(x)},${Math.floor(y)}`;
   }
 
-  function inBounds(left: number, right: number, bottom: number, top: number) {
-    const points = [];
+  function forEachInBounds(left: number, right: number, bottom: number, top: number, visit: (entry: MapRating) => void) {
     for (let x = Math.floor(left); x <= Math.floor(right); x++) {
       for (let y = Math.floor(bottom); y <= Math.floor(top); y++) {
         const cell = cells.get(cellKey(x, y));
-        if (cell) for (const point of cell) points.push(point);
+        if (cell) for (const point of cell) visit(point);
       }
     }
-    return points;
   }
 
   function project(x: number, y: number) {
@@ -279,9 +278,9 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
     ctx.lineWidth = 1;
     const low = unproject(left - 6, bottom + 6);
     const high = unproject(right + 6, top - 6);
-    for (const point of inBounds(low.x, high.x, low.y, high.y)) {
+    forEachInBounds(low.x, high.x, low.y, high.y, point => {
       const { x, y } = project(point.x, point.y);
-      if (x < left - 6 || x > right + 6 || y < top - 6 || y > bottom + 6) continue;
+      if (x < left - 6 || x > right + 6 || y < top - 6 || y > bottom + 6) return;
       if (semantic.size) ctx.fillStyle = semantic.get(point.md5)?.color ?? colors.unknown;
       else if (showColors) ctx.fillStyle = importPredictions[point.md5]?.color ?? colors.unknown;
       ctx.beginPath();
@@ -292,7 +291,7 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
         ctx.arc(x, y, 4.8, 0, 2 * Math.PI);
         ctx.stroke();
       }
-    }
+    });
     ctx.restore();
 
     ctx.font = `12px ${colorToken("--mono")}`;
@@ -324,7 +323,7 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
       hoverEvent = null;
       return;
     }
-    const ratio = window.devicePixelRatio || 1;
+    const ratio = Math.min(2, window.devicePixelRatio || 1);
     const pixelWidth = Math.round(width * ratio);
     const pixelHeight = Math.round(height * ratio);
     if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
@@ -335,12 +334,15 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
     if (layerDirty) {
       drawLayer(width, height, ratio);
       layerDirty = false;
+      overlayDirty = true;
     }
     if (event) {
       const { x, y } = pointerLocation(event);
-      setHover(inside(x, y) ? matches(x, y)[0] ?? null : null);
+      setHover(inside(x, y) ? nearest(x, y) : null);
     }
     drawPending = false;
+    if (!overlayDirty) return;
+    overlayDirty = false;
     screen.resetTransform();
     screen.clearRect(0, 0, pixelWidth, pixelHeight);
     screen.drawImage(layer, 0, 0);
@@ -370,6 +372,11 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
   }
 
   function redrawOverlay() {
+    overlayDirty = true;
+    scheduleDraw();
+  }
+
+  function scheduleDraw() {
     if (drawPending) return;
     drawPending = true;
     requestAnimationFrame(draw);
@@ -949,13 +956,33 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
     return x >= frame.left && x <= frame.left + frame.width && y >= frame.top && y <= frame.top + frame.height;
   }
 
-  function matches(x: number, y: number) {
+  function forEachHit(x: number, y: number, visit: (entry: MapRating, distanceSquared: number) => void) {
     const low = unproject(x - 9, y + 9);
     const high = unproject(x + 9, y - 9);
-    return inBounds(low.x, high.x, low.y, high.y).map(entry => {
+    forEachInBounds(low.x, high.x, low.y, high.y, entry => {
       const point = project(entry.x, entry.y);
-      return { entry, distance: Math.hypot(point.x - x, point.y - y) };
-    }).filter(hit => hit.distance <= 9).sort((a, b) => a.distance - b.distance).map(hit => hit.entry);
+      const dx = point.x - x, dy = point.y - y;
+      const distanceSquared = dx * dx + dy * dy;
+      if (distanceSquared <= 81) visit(entry, distanceSquared);
+    });
+  }
+
+  function nearest(x: number, y: number): MapRating | null {
+    let best: MapRating | null = null;
+    let distance = Infinity;
+    forEachHit(x, y, (entry, squared) => {
+      if (squared < distance) {
+        best = entry;
+        distance = squared;
+      }
+    });
+    return best;
+  }
+
+  function matches(x: number, y: number) {
+    const hits: { entry: MapRating; distance: number }[] = [];
+    forEachHit(x, y, (entry, distance) => hits.push({ entry, distance }));
+    return hits.sort((a, b) => a.distance - b.distance).map(hit => hit.entry);
   }
 
   canvas.addEventListener("wheel", event => {
@@ -1004,16 +1031,18 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
     if (pointer?.id !== event.pointerId) {
       if (pointer || gesture || event.pointerType === "touch") return;
       hoverEvent = event;
-      redrawOverlay();
+      scheduleDraw();
       return;
     }
+    if (pointer.dragged && pointer.origin.zoom === 1) return;
     const { x, y } = pointerLocation(event);
     const dx = x - pointer.x;
     const dy = y - pointer.y;
     if (!pointer.dragged && Math.hypot(dx, dy) < 4) return;
     pointer.dragged = true;
-    canvas.dataset.dragging = "true";
     const { origin } = pointer;
+    if (origin.zoom === 1) return;
+    canvas.dataset.dragging = "true";
     setView(
       origin.x - dx / frame.width * 20 / origin.zoom,
       origin.y + dy / frame.height * 20 / origin.zoom,

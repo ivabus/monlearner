@@ -6,10 +6,8 @@ import {
   identity,
   json,
   MAX_BYTES,
-  object,
   readBytes,
   readJson,
-  requireJson,
   type Point,
   type Router,
 } from "./http.ts";
@@ -59,16 +57,7 @@ async function verifyGeneralUpload(
 
 // A local image can exceed the standard 1 MiB JSON limit. Allow the same
 // decoded file size as /api/inference/file, plus base64 and JSON overhead.
-async function heatmapBody(request: Request) {
-  requireJson(request);
-  const bytes = await readBytes(request, 4 * Math.ceil(MAX_BYTES / 3) + 4096);
-  try {
-    return object(JSON.parse(new TextDecoder().decode(bytes)));
-  } catch (error) {
-    if (error instanceof HttpError) throw error;
-    throw new HttpError(400, "Некорректный JSON.");
-  }
-}
+const HEATMAP_BODY_LIMIT = 4 * Math.ceil(MAX_BYTES / 3) + 4096;
 
 export function registerModels(
   router: Router,
@@ -79,7 +68,10 @@ export function registerModels(
   candidates?: Record<ModelKind, string>,
 ) {
   if (sfw) routerSfw.set(router, sfw);
-  const guard = guardSfwRoutes(() => sfw?.enabled() ?? source().sfw, () => sfw?.version() ?? 0);
+  const guardFor = (getSource: () => Monbooru) =>
+    guardSfwRoutes(() => sfw?.enabled() ?? getSource().sfw, () => sfw?.version() ?? 0);
+  const guard = guardFor(source);
+  const guardGallery = guardFor(annotationSource);
 
   async function predictImage(
     bytes: Uint8Array,
@@ -193,44 +185,58 @@ export function registerModels(
       return json({
         kind, available: false, problem: "Нет обученного чекпойнта для сравнения.",
         active_revision: model.cachedInfo()?.[kind]?.revision ?? null, candidate_revision: null,
-        compared: 0, active_metrics: {}, candidate_metrics: {}, delta_metrics: {}, top_movers: [],
+        compared: 0, active_metrics: {}, candidate_metrics: {}, delta_metrics: {}, top_movers: [], top_flips: [],
       });
     }
+    const startedSfw = { enabled: sfw?.enabled() ?? source().sfw, version: sfw?.version() ?? 0 };
     const result = await model.compareModels(kind, path, 20, { signal: request.signal });
     const monbooru = source();
-    if (!(sfw?.enabled() ?? monbooru.sfw) || !result.top_movers.length) return json(result);
-    const hashes = result.top_movers.map(row => checksum(row.md5));
-    const allowed = monbooru.config.token ? await generalMatches(monbooru, hashes, request.signal) : [];
-    return json({
-      ...result,
-      top_movers: result.top_movers.filter(mover => allowed.some(row =>
-        row.md5?.toLowerCase() === mover.md5 && (!mover.gallery || mover.gallery === row.gallery) &&
-        (!mover.image_id || String(row.id) === String(mover.image_id))
-      )),
-    });
+    const flips = result.top_flips ?? [];
+    if (!(sfw?.enabled() ?? monbooru.sfw)) {
+      if (startedSfw.enabled || startedSfw.version !== (sfw?.version() ?? 0)) {
+        throw new HttpError(403, "Режим SFW изменился во время запроса — повторите запрос");
+      }
+      return json({ ...result, top_flips: flips });
+    }
+    const hashes = [...new Set([...result.top_movers, ...flips].map(row => checksum(row.md5)))];
+    const allowed = hashes.length && monbooru.config.token ? await generalMatches(monbooru, hashes, request.signal) : [];
+    const visible = (mover: typeof result.top_movers[number]) => allowed.some(row =>
+      row.md5?.toLowerCase() === mover.md5.toLowerCase() && (!mover.gallery || mover.gallery === row.gallery) &&
+      (!mover.image_id || String(row.id) === String(mover.image_id))
+    );
+    return json({ ...result, top_movers: result.top_movers.filter(visible), top_flips: flips.filter(visible) });
   });
-  router.post("/api/predict/gallery", async ({ request }) => {
+  router.post("/api/predict/gallery", guardGallery(async ({ request }, startedSfw, checkSfw) => {
     const body = await readJson(request);
     const id = identity(body.image_id, body.md5);
+    const name = body.gallery === undefined ? undefined : boundedText(body.gallery, 256, "Галерея");
+    if (name === "") throw new HttpError(400, "Укажите непустое имя галереи.");
     const metadata = (await model.info()).xy;
     if (!metadata) throw new HttpError(409, "Чекпойнт модели X/Y отсутствует.");
     const { signal } = request;
     const gallery = annotationSource();
-    const isSfw = () => sfw?.enabled() ?? gallery.sfw;
-    let { values, problem } = await model.predictXY([id], metadata.revision, { signal });
-    if (values[id.md5]) {
-      if (isSfw()) {
-        const rows = await generalMatches(gallery, [id.md5], signal);
-        assertSfwAllowed(rows.some(row => row.md5?.toLowerCase() === id.md5 && String(row.id) === id.image_id), true);
-      }
-    } else {
-      const file = await gallery.original(id.md5, undefined, undefined, signal);
+    const rows = startedSfw ? await generalMatches(gallery, [id.md5], signal)
+      : await gallery.matches([id.md5], "md5", "", signal);
+    checkSfw();
+    const matches = rows.filter(row => !row.is_missing && row.md5?.toLowerCase() === id.md5 &&
+      String(row.id) === id.image_id && (!name || gallery.galleryFor(row) === name));
+    if (!name && new Set(matches.map(row => gallery.galleryFor(row))).size > 1) {
+      throw new HttpError(409, "Изображение найдено в нескольких галереях. Укажите галерею.");
+    }
+    const [row] = matches;
+    assertSfwAllowed(!!row, startedSfw);
+    if (!row) throw new HttpError(404, "Изображение не найдено в галерее.");
+    let { values, problem } = await model.predictXY([{ ...id, sha256: row.sha256 }], metadata.revision, { signal });
+    if (!values[id.md5]) {
+      checkSfw();
+      const file = await gallery.file(row, false, signal);
+      checkSfw();
+      const { sha256 } = verifyGalleryOriginal(file.bytes, row, id.md5);
       ({ values, problem } = await model.predictXY([{
         ...id,
-        sha256: digest(file.bytes, "sha256"),
+        sha256,
         data: base64(file.bytes),
       }], metadata.revision, { signal }));
-      assertSfwAllowed(isGeneralRating(file.row), isSfw());
     }
     const point = values[id.md5];
     if (!point) {
@@ -242,10 +248,10 @@ export function registerModels(
       model_axes: metadata.axes,
       model_revision: metadata.revision,
     });
-  });
+  }));
   router.get("/api/inference/metrics", () => json(model.metrics()));
   router.post("/api/inference/heatmap", guard(async ({ request }, startedSfw, checkSfw) => {
-    const { head = "x", data, gallery, image_id, md5, expected_revision } = await heatmapBody(request);
+    const { head = "x", data, gallery, image_id, md5, expected_revision } = await readJson(request, HEATMAP_BODY_LIMIT);
     checkSfw();
     if (head !== "x" && head !== "y" && head !== "import") {
       throw new HttpError(400, "Выберите модель X, Y или импорта.");

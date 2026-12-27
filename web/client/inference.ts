@@ -1,8 +1,8 @@
-import { request } from "./api.js";
+import { HttpError, request } from "./api.js";
 import type { ExplainResult, InferenceHead, InferenceResult, PatchHeatmapResult } from "./contracts.js";
 import { errorMessage, get } from "./dom.js";
 import { setupInspector } from "./inference-inspector.js";
-import { onSfwChange, renderCheckpoint } from "./ui.js";
+import { checkpointChanged, onSfwChange, renderCheckpoint } from "./ui.js";
 
 const score = new Intl.NumberFormat("ru", { maximumFractionDigits: 2, signDisplay: "exceptZero" });
 const percent = new Intl.NumberFormat("ru", { style: "percent", maximumFractionDigits: 1 });
@@ -179,7 +179,7 @@ function setupHeatmap(head: HTMLSelectElement) {
         `SigLIP 2 ${percent.format(result.siglip_share)}`,
       ].join(" · ");
     } catch (error) {
-      if (signal.aborted) return;
+      if (signal.aborted || clearIfForbidden(error)) return;
       cache.delete(cacheKey);
       if (head.value !== target) return;
       active = null;
@@ -191,11 +191,22 @@ function setupHeatmap(head: HTMLSelectElement) {
   preview.addEventListener("load", align);
   new ResizeObserver(align).observe(preview);
   head.addEventListener("change", selectHead);
+  head.setAttribute("aria-keyshortcuts", "H");
+  head.title = "H — переключить карту влияния";
+  document.addEventListener("keydown", event => {
+    if (!source || event.defaultPrevented || event.repeat || event.isComposing || event.ctrlKey || event.metaKey ||
+        event.altKey || (event.code !== "KeyH" && event.key.toLowerCase() !== "h") || document.querySelector("dialog[open]") ||
+        (event.target instanceof HTMLElement && (event.target.isContentEditable || event.target.matches("input, textarea, select")))) return;
+    event.preventDefault();
+    const heads = source.result.recommendation?.revision ? ["off", "x", "y", "import"] : ["off", "x", "y"];
+    head.value = heads[(heads.indexOf(head.value) + 1) % heads.length];
+    void selectHead();
+  });
   layer.addEventListener("change", draw);
   opacity.addEventListener("input", updateOpacity);
   updateOpacity();
 
-  return (next: HeatmapSource | null = source) => {
+  return (next: HeatmapSource | null) => {
     controller.abort();
     controller = new AbortController();
     cache.clear();
@@ -284,7 +295,7 @@ explanation.addEventListener("toggle", async () => {
       neighbors.append(row);
     }
   } catch (error) {
-    if (controller.signal.aborted) return;
+    if (controller.signal.aborted || clearIfForbidden(error)) return;
     explanationStatus.dataset.error = "true";
     explanationStatus.textContent = errorMessage(error);
   } finally {
@@ -318,9 +329,7 @@ function render(result: InferenceResult | null, file?: File) {
   }
   const recommendation = result?.recommendation;
   const recommendationOutput = get("inference-import");
-  recommendationOutput.textContent = recommendation
-    ? recommendationText(recommendation)
-    : result && !result.recommendation_error ? "Модель импорта не загружена" : "—";
+  recommendationOutput.textContent = recommendation ? recommendationText(recommendation) : "—";
   recommendationOutput.dataset.recommendation = recommendation?.category ?? "";
   model.textContent = result ? `${result.encoder_name} · ${result.image_size}×${result.image_size}` : "";
   model.title = result?.model_revision ?? "";
@@ -354,8 +363,9 @@ async function predict(file?: File) {
   setBusy(true);
   status.textContent = file ? "Загружаю файл и рассчитываю прогноз…" : "Рассчитываю прогноз…";
   status.dataset.error = "false";
-  render(null);
-  inspect(null, true);
+  // Keep the entire previous prediction (including its file and overlays) until replacement succeeds.
+  const replacing = preview.hasAttribute("src");
+  if (!replacing) inspect(null, true);
   try {
     const response = file
       ? await request(`/api/inference/file?${new URLSearchParams({ name: file.name })}`, {
@@ -369,13 +379,17 @@ async function predict(file?: File) {
     if (token !== predictionToken) return;
     render(result, file);
     inspect(result);
-    status.textContent = "Прогноз готов.";
+    status.dataset.error = String(!!result.recommendation_error);
+    status.textContent = result.recommendation_error
+      ? "Прогноз X/Y готов. Не удалось рассчитать рекомендацию к импорту."
+      : result.recommendation ? "Прогноз готов." : "Прогноз X/Y готов.";
   } catch (error) {
-    if (token !== predictionToken) return;
-    render(null);
-    inspect(null);
-    status.dataset.error = "true";
-    status.textContent = errorMessage(error);
+    if (token !== predictionToken || clearIfForbidden(error)) return;
+    if (!replacing) inspect(null);
+    const cancelled = error instanceof DOMException && error.name === "AbortError";
+    status.dataset.error = String(!cancelled);
+    status.textContent = (cancelled ? "Расчёт отменён." : errorMessage(error)) +
+      (replacing ? " Показан предыдущий прогноз." : "");
   } finally {
     if (token === predictionToken) {
       predictionRequest = null;
@@ -384,19 +398,30 @@ async function predict(file?: File) {
   }
 }
 
-onSfwChange(sfw => {
+function clearPrediction() {
   predictionToken++;
   predictionRequest?.abort();
   predictionRequest = null;
-  if (sfw || busy) {
-    render(null);
-    inspect(null);
-  } else {
-    resetHeatmap();
-    resetExplanation(explainMd5);
-  }
+  render(null);
+  inspect(null);
   setBusy(false);
   status.dataset.error = "false";
+  status.textContent = "";
+}
+
+function clearIfForbidden(error: unknown) {
+  // An SFW change in another tab can reach the server before its broadcast arrives.
+  if (!(error instanceof HttpError) || error.status !== 403) return false;
+  clearPrediction();
+  status.dataset.error = "true";
+  status.textContent = error.message;
+  void checkpointChanged();
+  return true;
+}
+
+window.addEventListener("pagehide", clearPrediction);
+onSfwChange(sfw => {
+  clearPrediction();
   status.textContent = sfw
     ? "Режим SFW включён — нажмите «Рассчитать», чтобы загрузить general-изображение."
     : "Режим SFW выключен.";

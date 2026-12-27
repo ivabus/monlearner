@@ -1,8 +1,9 @@
 import hashlib
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from io import BytesIO
 from itertools import chain, combinations
+from pathlib import Path
 from time import monotonic
 
 import torch
@@ -19,6 +20,7 @@ from import_model import (
     RatingEnsemble,
     VisualImportMoE,
     VisualImportStack,
+    default_arena_dataset,
     fit_ensemble_member,
     fit_rating_ensemble,
     fit_rating_member,
@@ -33,16 +35,20 @@ from import_model import (
     uncertainty_band,
     validation_artifact,
     validation_metrics,
+    visual_ratings,
     visual_routes,
+    write_report,
 )
 from import_rbf import KERNEL, RIDGE, fit_joint_rbf, prepare_joint_rbf
-from model import atomic_save
+from model import atomic_save, checked_head_state
 from train import (
     REPORT_TRAINING_LOSS,
     TRAINING_PHASH_MAX_BITS,
     grouped_folds,
     rating_groups,
+    release_backbones,
     report_training_loss,
+    validate_distinct_paths,
 )
 from training_pool import parallel_training, training_workers
 
@@ -246,6 +252,7 @@ def train_import_ensembles(data, folds, args, device, workers):
         for partition, (indices, stage) in enumerate(zip(partitions, stages, strict=True)):
             model, epochs = fit_import_ensemble(*(tensor[indices] for tensor in data), args, device, stage)
             yield partition, model, epochs
+            del model
         return
 
     print(f"Metal · до {workers} MLP одновременно", flush=True)
@@ -267,6 +274,7 @@ def train_import_ensembles(data, folds, args, device, workers):
                 epoch_counts.append(member_epochs)
             del results[partition]
             yield partition, model.eval(), epoch_counts
+            del model, network
 
 
 def split_import_datasets(rows, calibration_rows, tagged_rows=()):
@@ -288,10 +296,13 @@ def split_import_datasets(rows, calibration_rows, tagged_rows=()):
 
 @torch.inference_mode()
 def ensemble_logits(model, inputs, ratings, device):
-    return torch.cat([
+    logits = torch.cat([
         model.mean_logits(batch.to(device), codes.to(device)).squeeze(1).cpu().double()
         for batch, codes in zip(inputs.split(256), ratings.split(256), strict=True)
     ])
+    if not torch.isfinite(logits).all():
+        raise ValueError("В прогнозах модели импорта есть NaN или Inf.")
+    return logits
 
 
 def fit_import_platt(logits, targets):
@@ -362,14 +373,54 @@ def choose_import_threshold(scores, targets, *, default_cutoff=IMPORT_THRESHOLD,
     return float(best[(best - default_cutoff).abs().argmin()])
 
 
-def _arena_ratings_locked(directory, mode, prior_std, *, group_prior_std, persist):
+@dataclass(frozen=True)
+class ImportTrainingPaths:
+    items: Path
+    matches: Path
+    dataset: Path | None
+
+
+def validate_import_training_paths(args, *, regression, bootstrap=False, offline=False):
+    default_dir = Path(__file__).resolve().parent.parent / ".monlearner"
+    directory = getattr(args, "arena_dir", None) or default_dir
+    items = getattr(args, "arena_items", None) or directory / arena_data.ARENA_ITEMS_FILENAME
+    matches = getattr(args, "arena_matches", None) or items.parent / arena_data.ARENA_MATCHES_FILENAME
+    dataset = getattr(args, "dataset", None)
+    if regression and offline and dataset is None:
+        dataset = default_arena_dataset(items.parent)
+    paths = [
+        items, matches, items.parent / "arena.lock", items.parent / "sfw.json",
+        arena_data.arena_lock_path(items), arena_data.arena_lock_path(matches),
+        items.parent / arena_data.ARENA_META_FILENAME, items.parent / arena_data.ARENA_VALIDATION_FILENAME,
+        getattr(args, "checkpoint", None), getattr(args, "rating_checkpoint", None),
+    ]
+    if bootstrap:
+        paths.extend((args.bootstrap_output or directory / arena_data.ARENA_BOOTSTRAP_FILENAME, dataset))
+    else:
+        report = getattr(args, "report", None)
+        paths.extend((getattr(args, "output", None), report))
+        if not regression:
+            paths.append(args.calibration_dataset)
+        # Offline training can refresh the standard report it just read.
+        standard = (items.parent if regression else default_dir) / "import-validation.csv"
+        if dataset and not (report and dataset.resolve() == report.resolve() == standard.resolve()):
+            paths.append(dataset)
+    validate_distinct_paths(*(path for path in paths if path is not None))
+    return ImportTrainingPaths(items, matches, dataset)
+
+
+def _arena_ratings_locked(items_path, matches_path, mode, prior_std=None):
     """The caller holds arena.lock from the first read through checkpoint publication."""
-    items_path = directory / arena_data.ARENA_ITEMS_FILENAME
-    matches_path = directory / arena_data.ARENA_MATCHES_FILENAME
     if not items_path.is_file():
         raise ValueError(f"CSV изображений Арены не найден: {items_path}.")
-    items = arena_data.read_arena_items(items_path)
-    matches = arena_data.read_arena_matches(matches_path)
+    items, matches, meta = arena_data.read_arena_records(items_path, matches_path)
+    meta = meta or {}
+    persist = mode != "none"
+    if not persist:
+        mode = meta.get("rating_mode", "bt-map")
+    if prior_std is None:
+        prior_std = meta.get("prior_std", arena_data.BT_PRIOR_STD)
+    group_prior_std = meta.get("group_prior_std", arena_data.BT_GROUP_PRIOR_STD)
     scale = None
     if items and (persist or matches):
         items, scale = arena_data.recompute_arena_ratings(
@@ -379,16 +430,16 @@ def _arena_ratings_locked(directory, mode, prior_std, *, group_prior_std, persis
             arena_data.write_arena_checkpoint(
                 items_path, matches_path, items, matches, mode=mode, prior_std=prior_std, group_prior_std=group_prior_std,
             )
-    return items, matches, scale
+    return dict(items=items, matches=matches, elo_scale=scale, rating_mode=mode,
+                prior_std=prior_std, group_prior_std=group_prior_std)
 
 
 def recompute_arena_files(directory, mode, prior_std=arena_data.BT_PRIOR_STD):
     with arena_data.arena_lock(directory / "arena"):
-        meta = arena_data.read_arena_meta(directory / arena_data.ARENA_META_FILENAME) or {}
-        items, _, scale = _arena_ratings_locked(
-            directory, mode, prior_std, group_prior_std=meta.get("group_prior_std", arena_data.BT_GROUP_PRIOR_STD),
-            persist=True,
+        snapshot = _arena_ratings_locked(
+            directory / arena_data.ARENA_ITEMS_FILENAME, directory / arena_data.ARENA_MATCHES_FILENAME, mode, prior_std,
         )
+    items, scale = snapshot["items"], snapshot["elo_scale"]
     if not items:
         raise ValueError("Для пересчёта нужны изображения Арены.")
     active = sum(item.matches for item in items) // 2
@@ -396,29 +447,20 @@ def recompute_arena_files(directory, mode, prior_std=arena_data.BT_PRIOR_STD):
     return scale
 
 
-def train_import(args, encoder, score_model, source, *, rows=None, full_validation=False):
+def train_import(args, encoder, score_model, source, *, rows=None, full_validation=False, _paths=None):
     architecture = getattr(args, "architecture", "mlp")
+    paths = _paths or validate_import_training_paths(args, regression=architecture == "regressor", offline=source is None)
     if architecture == "regressor":
         from import_regressor import regressor_weights, train_import_regressor
 
         regressor_weights(args)
-        directory = args.arena_dir
+        directory = paths.items.parent
         mode = getattr(args, "recompute_arena", "none")
-        persist = mode != "none"
-        with arena_data.arena_lock(directory / "arena", shared=not persist):
-            meta = arena_data.read_arena_meta(directory / arena_data.ARENA_META_FILENAME) or {}
-            if not persist:
-                mode = meta.get("rating_mode", "bt-map")
-            prior_std = meta.get("prior_std", arena_data.BT_PRIOR_STD)
-            group_prior_std = meta.get("group_prior_std", arena_data.BT_GROUP_PRIOR_STD)
+        with arena_data.arena_lock(directory / "arena", shared=mode == "none"):
             validation_samples = arena_data.read_arena_validation(directory / arena_data.ARENA_VALIDATION_FILENAME)
-            items, matches, scale = _arena_ratings_locked(
-                directory, mode, prior_std, group_prior_std=group_prior_std, persist=persist,
-            )
+            snapshot = _arena_ratings_locked(paths.items, paths.matches, mode)
         return train_import_regressor(
-            args, encoder, score_model, source, items=items, matches=matches, elo_scale=scale,
-            rating_mode=mode, prior_std=prior_std, group_prior_std=group_prior_std,
-            validation_samples=validation_samples,
+            args, encoder, score_model, source, **snapshot, validation_samples=validation_samples, _paths=paths,
         )
     joint_rbf = architecture == "rbf"
     if joint_rbf and score_model.get('backbone') != 'fusion-v03':
@@ -462,12 +504,6 @@ def train_import(args, encoder, score_model, source, *, rows=None, full_validati
     calibration_targets = torch.tensor([row.label for row in available_calibration], dtype=torch.float64)
     ratings = torch.tensor([row.rating for row in rows])
 
-    @torch.inference_mode()
-    def visual_ratings(head, values):
-        return torch.cat([head(batch[:, :-2].to(device)).argmax(dim=1).cpu() for batch in values.split(256)])
-
-    visual = visual_ratings(rating_head, inputs)
-    calibration_visual = visual_ratings(rating_head, calibration_inputs)
     if validation_rows:
         import_progress('Подготовка отложенной проверки')
         covered, validation_inputs, validation_xy = import_inputs(
@@ -475,7 +511,11 @@ def train_import(args, encoder, score_model, source, *, rows=None, full_validati
         )
         if len(covered) != len(validation_rows):
             raise ValueError(f"Эмбеддинги для meta:validation доступны у {len(covered)} из {len(validation_rows)} картинок.")
-        validation_visual = visual_ratings(rating_head, validation_inputs)
+    release_backbones(encoder)
+    visual = visual_ratings(rating_head, inputs, device)
+    calibration_visual = visual_ratings(rating_head, calibration_inputs, device)
+    if validation_rows:
+        validation_visual = visual_ratings(rating_head, validation_inputs, device)
     del rating_head
 
     if joint_rbf:
@@ -510,6 +550,7 @@ def train_import(args, encoder, score_model, source, *, rows=None, full_validati
                                    prepared=prepared, indices=None if outer == len(folds) else train)
             import_progress(f'✓ {stage} · {monotonic() - started:.1f} с')
             yield outer, fitted, None
+            del fitted
 
     workers = 1 if joint_rbf else training_workers(device, (len(folds) + 1) * ENSEMBLE_SIZE)
     import_progress(f'Обучение · {len(rows):,} примеров · {len(folds)} OOF-фолдов · '
@@ -526,6 +567,7 @@ def train_import(args, encoder, score_model, source, *, rows=None, full_validati
         model.to(device)
         oof_logits[valid] = ensemble_logits(model, inputs[valid], visual[valid], device)
         oof_tag_logits[valid] = ensemble_logits(model, inputs[valid], ratings[valid], device)
+        del model
         if not tune_threshold:
             print_validation_metrics(
                 label, validation_metrics(oof_logits[valid].sigmoid(), targets[valid], raw_threshold), raw_threshold,
@@ -583,20 +625,15 @@ def train_import(args, encoder, score_model, source, *, rows=None, full_validati
     else:
         valid_scores, valid_tag, validation_xy = oof_scores[:0], oof_tag[:0], coordinates[:0]
     import_progress('Запись чекпойнта и отчёта')
-    revision = validation_artifact(
-        args, [*rows, *validation_rows], torch.cat((oof_scores, valid_scores)),
-        torch.cat((coordinates, validation_xy)), threshold,
-        train_scores=torch.cat((train_scores, valid_scores)), folds=fold_numbers + [None] * len(validation_rows),
-        band=band, tag_scores=torch.cat((oof_tag, valid_tag)),
-    )
+    state = checked_head_state(model.cpu().state_dict())
     model_fields = (
         "head", "encoder", "backbone", "image_size", "axes", "blocks", "head_kind", "architecture_version",
         "hidden_width", "hidden_depth", "hidden_widths", "dropout",
     )
-    atomic_save({
+    checkpoint = {
         "kind": KIND,
         "import_architecture": KERNEL_RIDGE_IMPORT if joint_rbf else RATING_ENSEMBLE,
-        "model": model.cpu().state_dict(),
+        "model": state,
         **({"kernel": {**KERNEL, "prior": model.prior}, "regularization": RIDGE} if joint_rbf else {
         "hidden_widths": list(args.hidden_widths),
         "epochs": args.epochs,
@@ -624,7 +661,6 @@ def train_import(args, encoder, score_model, source, *, rows=None, full_validati
         },
         "calibration": calibration,
         "calibration_samples": [(row.md5, row.phash) for row in calibration_rows],
-        "validation_report_sha256": revision,
         "xy_checkpoint_sha256": args.xy_checkpoint_sha256,
         "trained_at": datetime.now(UTC).isoformat(),
         "training_samples": [(row.md5, row.phash) for row in rows],
@@ -648,7 +684,15 @@ def train_import(args, encoder, score_model, source, *, rows=None, full_validati
             "oof_threshold_tuned_on_same_predictions": tune_threshold,
             "phash_max_bits": TRAINING_PHASH_MAX_BITS,
         },
-    }, args.output)
+    }
+    with validation_artifact(
+        args, write_report, [*rows, *validation_rows], torch.cat((oof_scores, valid_scores)),
+        torch.cat((coordinates, validation_xy)), threshold,
+        train_scores=torch.cat((train_scores, valid_scores)), fold_numbers=fold_numbers + [None] * len(validation_rows),
+        validation={"uncertainty": band}, tag_scores=torch.cat((oof_tag, valid_tag)),
+    ) as revision:
+        checkpoint["validation_report_sha256"] = revision
+        atomic_save(checkpoint, args.output)
     for name, result in metrics.items():
         if result is not None and not name.startswith('tag_'):
             if REPORT_TRAINING_LOSS:

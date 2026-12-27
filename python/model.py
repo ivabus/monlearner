@@ -8,7 +8,7 @@ from pathlib import Path
 import timm
 import torch
 from huggingface_hub import hf_hub_download
-from PIL import Image, ImageOps
+from PIL import Image
 from safetensors.torch import load_file
 from torch import nn
 from torch.nn import functional as F
@@ -176,6 +176,18 @@ def validate_image_size(size):
     return size
 
 
+def padded_image(image, side, color):
+    # Match Rust's ties-to-even resize and keep extreme aspect ratios visible.
+    longest = max(image.size)
+    width, height = (max(1, round(length / longest * side)) for length in image.size)
+    resized = image.resize((width, height), Image.Resampling.BICUBIC)
+    if width == height:
+        return resized
+    padded = Image.new(image.mode, (side, side), color)
+    padded.paste(resized, (round((side - width) / 2), round((side - height) / 2)))
+    return padded
+
+
 class DinoEncoder:
     def __init__(self, weights, device, image_size=IMAGE_SIZE, backbone=DEFAULT_BACKBONE):
         self.device = device
@@ -199,10 +211,7 @@ class DinoEncoder:
         return self.weights.load(self.spec.architecture, self.device, img_size=self.image_size)
 
     def prepare(self, image):
-        padded = ImageOps.pad(
-            image, (self.image_size, self.image_size), Image.Resampling.BICUBIC, color=self.padding
-        )
-        return self.transform(padded)
+        return self.transform(padded_image(image, self.image_size, self.padding))
 
     @torch.no_grad()
     def encode(self, pixels, blocks=None):
@@ -259,9 +268,7 @@ class FusionEncoder:
         return self.siglip_weights.load(FUSION_PRESETS[self.backbone].siglip_architecture, self.device, num_classes=0)
 
     def prepare(self, image):
-        siglip = ImageOps.pad(
-            image, (self.image_size, self.image_size), Image.Resampling.BICUBIC, color=self.padding,
-        )
+        siglip = padded_image(image, self.image_size, self.padding)
         return torch.stack((self.dino.prepare(image), self.transform(siglip)))
 
     @torch.no_grad()
@@ -380,6 +387,13 @@ def denormalize(scores):
     return scores * (SCORE_MAX - SCORE_MIN) + SCORE_MIN
 
 
+def checked_head_state(state):
+    for name, value in state.items():
+        if value.is_floating_point() and not torch.isfinite(value).all():
+            raise ValueError(f"В параметрах модели есть NaN или Inf: {name}.")
+    return state
+
+
 def atomic_save(payload, path):
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
@@ -432,4 +446,5 @@ def load_head(saved, encoder):
         raise ValueError("Чекпойнт обучен с другими весами, разрешением или вариантом энкодера DINOv3.")
     head, blocks = build_score_head(saved, encoder.backbone, encoder.image_size)
     head.load_state_dict(saved["head"])
+    checked_head_state(head.state_dict())
     return head.eval().to(encoder.device), saved["axes"], blocks

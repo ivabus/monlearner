@@ -42,6 +42,7 @@ type Preparation = [PromiseSettledResult<HTMLImageElement>, PromiseSettledResult
 
 interface Card {
   row: ImportReviewCard;
+  abort: AbortController;
   pendingPrediction: boolean;
   sortedByDecision: boolean;
   mode?: ImportMode;
@@ -178,6 +179,26 @@ function discardPreview(card: Card, scope: Feed) {
   card.preview = undefined;
 }
 
+function discardCard(card: Card, scope: Feed) {
+  card.abort.abort();
+  scope.preparing.delete(card);
+  discardPreview(card, scope);
+}
+
+function cardSignal(card: Card, scope: Feed) {
+  const signals = [scope.abort.signal, card.abort.signal];
+  if (typeof AbortSignal.any === "function") return AbortSignal.any(signals);
+  const combined = new AbortController();
+  for (const signal of signals) {
+    if (signal.aborted) {
+      combined.abort(signal.reason);
+      break;
+    }
+    signal.addEventListener("abort", () => combined.abort(signal.reason), { once: true, signal: combined.signal });
+  }
+  return combined.signal;
+}
+
 function keepPreview(card: Card, scope: Feed, image: HTMLImageElement, fullSize: boolean) {
   if (feed !== scope || (current !== card && !scope.queue.includes(card)) || (!fullSize && card.preview)) {
     if (card.preview !== image) releasePreview(scope, image.src);
@@ -188,8 +209,8 @@ function keepPreview(card: Card, scope: Feed, image: HTMLImageElement, fullSize:
   if (current === card) showPreview(image);
 }
 
-async function decodePreview(path: string, row: ImportReviewCard, scope: Feed, background: boolean) {
-  const { signal } = scope.abort;
+async function decodePreview(path: string, card: Card, scope: Feed, background: boolean) {
+  const signal = cardSignal(card, scope);
   const endpoint = background ? path + (path.includes("?") ? "&" : "?") + "background=1" : path;
   const response = await request(endpoint, { signal, priority: background ? "low" : "auto" });
   const blob = await response.blob();
@@ -198,7 +219,7 @@ async function decodePreview(path: string, row: ImportReviewCard, scope: Feed, b
   scope.previews.add(url);
   try {
     const image = new Image();
-    image.alt = imageName(row);
+    image.alt = imageName(card.row);
     image.src = url;
     await image.decode();
     signal.throwIfAborted();
@@ -211,7 +232,7 @@ async function decodePreview(path: string, row: ImportReviewCard, scope: Feed, b
 
 function quickPreview(card: Card, scope: Feed) {
   const { row } = card;
-  card.thumbnail ??= decodePreview(`/api/import-review/thumbnail/${row.image_id}/${row.md5}?gallery=${row.gallery}`, row, scope, false).then(image => {
+  card.thumbnail ??= decodePreview(`/api/import-review/thumbnail/${row.image_id}/${row.md5}?gallery=${row.gallery}`, card, scope, false).then(image => {
     keepPreview(card, scope, image, false);
     return image;
   });
@@ -220,9 +241,10 @@ function quickPreview(card: Card, scope: Feed) {
 
 async function loadPreview(card: Card, scope: Feed, background: boolean) {
   try {
-    return await decodePreview(asset("image", card.row), card.row, scope, background);
+    return await decodePreview(asset("image", card.row), card, scope, background);
   } catch {
     scope.abort.signal.throwIfAborted();
+    card.abort.signal.throwIfAborted();
     return quickPreview(card, scope);
   }
 }
@@ -235,13 +257,13 @@ async function loadTags(row: ImportReviewCard, signal: AbortSignal): Promise<Imp
 function prepare(card: Card, scope: Feed, background = false) {
   if (card.prepared) return card.prepared;
   scope.preparing.add(card);
-  const tagsRequest = card.tags ??= loadTags(card.row, scope.abort.signal);
+  const tagsRequest = card.tags ??= loadTags(card.row, cardSignal(card, scope));
   card.media ??= loadPreview(card, scope, background).then(image => {
     keepPreview(card, scope, image, true);
     return image;
   });
   const prepared = Promise.allSettled([card.media, tagsRequest]).then(result => {
-    if (card.prepared !== prepared) return result;
+    if (card.prepared !== prepared || card.abort.signal.aborted) return result;
     card.preparation = result;
     scope.preparing.delete(card);
     const tags = result[1];
@@ -249,7 +271,7 @@ function prepare(card: Card, scope: Feed, background = false) {
       const position = scope.queue.indexOf(card);
       if (position >= 0) {
         scope.queue.splice(position, 1);
-        discardPreview(card, scope);
+        discardCard(card, scope);
       }
     }
     fillQueue(scope);
@@ -407,7 +429,7 @@ function loadBatch(scope: Feed) {
     const sortedByDecision = params.get("sort") === "recommendation";
     // Keep the exact saved value used for this page, even if the local model differs.
     scope.queue.push(...available.map(row => ({
-      row, sortedByDecision, pendingPrediction: !sortedByDecision,
+      row, abort: new AbortController(), sortedByDecision, pendingPrediction: !sortedByDecision,
       score: sortedByDecision ? row.import_score ?? undefined : undefined,
       mode: sortedByDecision ? row.import_score_mode ?? row.mode : undefined,
       threshold: sortedByDecision ? row.threshold : undefined,
@@ -479,7 +501,7 @@ function clearConfirmation(restoreFocus = false) {
 }
 
 function display(card: Card | null) {
-  if (current) discardPreview(current, feed);
+  if (current) discardCard(current, feed);
   current = card;
   explainRequest?.abort();
   explain.open = false;
@@ -799,11 +821,15 @@ async function readOperations() {
   if (JSON.stringify(rows) === JSON.stringify(operations)) return;
   operations = rows;
   for (const item of operations.filter(blocksCard)) feed?.decided.add(operationKey(item));
-  if (feed) feed.queue = feed.queue.filter(card => {
-    if (!feed.decided.has(decisionKey(card.row))) return true;
-    discardPreview(card, feed);
-    return false;
-  });
+  if (feed) {
+    const before = feed.queue.length;
+    feed.queue = feed.queue.filter(card => {
+      if (!feed.decided.has(decisionKey(card.row))) return true;
+      discardCard(card, feed);
+      return false;
+    });
+    if (feed.queue.length !== before) fillQueue(feed);
+  }
   renderOperations();
   const card = current;
   if (!submission && !moving && card && operations.some(item =>
@@ -838,7 +864,7 @@ function deferLabel(card: Card, expected: ImportTags, decision: string) {
     // Never reinsert a card from an earlier SFW state or a different filter.
     if (scope !== feed) return;
     const restored: Card = {
-      row, sortedByDecision: card.sortedByDecision, pendingPrediction: !card.sortedByDecision,
+      row, abort: new AbortController(), sortedByDecision: card.sortedByDecision, pendingPrediction: !card.sortedByDecision,
       mode: card.mode, score: card.score, threshold: card.threshold,
     };
     if ((showNow || !current) && !moving && !submission && !confirming) {

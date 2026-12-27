@@ -1,4 +1,4 @@
-import type { AuditIdentity, Axes, GalleryPrediction, ModelConfig, Point, ScorerSource, ScorerState } from "./contracts.js";
+import type { AuditIdentity, Axes, GalleryPrediction, ModelConfig, Point, RatingCount, ScorerSource, ScorerState } from "./contracts.js";
 
 type ViewName = "annotation" | "map" | "axis-view";
 
@@ -7,6 +7,7 @@ interface GalleryImageKey {
   md5: string;
   gallery?: string;
   cursor?: string | null;
+  queueScope?: { sfw_epoch: string; sfw_version: number };
 }
 
 interface AnnotationImage extends GalleryImageKey {
@@ -35,7 +36,7 @@ import { get, errorMessage } from "./dom.js";
 import { createMap } from "./map.js";
 import { createAxisView } from "./axis.js";
 import { createScorePlane } from "./score-plane.js";
-import { HttpError, json, request, writeRating } from "./api.js";
+import { HttpError, json, request } from "./api.js";
 import { annotationQueueSize, guardDraft, isEnablingSfw, onHistoryShortcut, onSfwChange, renderQueueProgress, setActionLabel, setupModelReload } from "./ui.js";
 
 const formatter = new Intl.NumberFormat("ru", {
@@ -61,6 +62,7 @@ type ManualEdit = { point: Point | null; invalidFields?: string[] };
 type SuspendedDraft = {
   source: string;
   image: Omit<GalleryImageKey, "cursor">;
+  savedPoint: Point | null;
   edit: ManualEdit;
   undo: ManualEdit[];
   redo: ManualEdit[];
@@ -182,7 +184,16 @@ async function saveRating(image: AnnotationImage, point: Point) {
     });
     return;
   }
-  const result = await writeRating(image.id, image.md5, point, image.phash);
+  const result = await json<RatingCount>("/api/rating", {
+    image_id: image.id, md5: image.md5, ...point, phash: image.phash, expected_unrated: true,
+  }).catch(error => {
+    if (error instanceof HttpError && error.status === 409 && !staleQueue(error) && current === image) {
+      clearAnnotationQueue();
+      refreshQueryProgress();
+      throw new Error("Изображение уже размечено. Ваши правки не записаны. Загрузите изображение заново.");
+    }
+    throw error;
+  });
   if (state && current === image) state.can_go_back = true;
   setCount(result.count);
 }
@@ -375,11 +386,26 @@ function showImage(image: AnnotationImage | null, point: Point | null = null, { 
   const draft = image && suspended.get(draftKey(image));
   if (draft && image) {
     suspended.delete(draftKey(image));
+    // A concurrent first rating must not turn an unrated draft into an overwrite.
+    savedPoint = draft.savedPoint;
     fromMap = draft.fromMap;
     for (const edit of draft.undo) undo.push(edit);
     for (const edit of draft.redo) redo.push(edit);
     applyEdit(draft.edit);
   } else renderScores();
+}
+
+function queueEnded(error: unknown): error is HttpError {
+  return error instanceof HttpError && (error.code === "empty_query" || error.code === "exhausted");
+}
+
+function staleQueue(error: unknown) {
+  return error instanceof HttpError && error.status === 409 && error.code === "queue_scope";
+}
+
+function finishQueue(message: string) {
+  showImage(null);
+  get("annotation-placeholder").textContent = message;
 }
 
 async function perform(message: string, operation: (signal: AbortSignal) => Promise<string | void>) {
@@ -390,10 +416,17 @@ async function perform(message: string, operation: (signal: AbortSignal) => Prom
   renderControls();
   status(message);
   try {
-    const result = await operation(signal);
+    const result = await operation(signal).catch(error => {
+      if (signal.aborted || !staleQueue(error) || operation === refreshAnnotationScope) throw error;
+      return refreshAnnotationScope(signal);
+    });
     if (!signal.aborted) status(result || "");
   } catch (error) {
-    if (!signal.aborted) status(errorMessage(error), true);
+    if (signal.aborted) return;
+    if (queueEnded(error)) {
+      finishQueue(error.message);
+      status(error.message);
+    } else status(errorMessage(error), true);
   } finally {
     busy = false;
     get("stage").setAttribute("aria-busy", "false");
@@ -412,6 +445,8 @@ async function fetchGallery(path: string, signal = galleryScope.signal, priority
   const x = headers.get("X-Rating-X");
   const y = headers.get("X-Rating-Y");
   const gallery = decodeURIComponent(headers.get("X-Image-Gallery") || "");
+  const epoch = headers.get("X-SFW-Epoch");
+  const version = headers.get("X-SFW-Version");
   const audit = headers.get("X-Audit-Identity");
   const auditIdentity: AuditIdentity | undefined = audit ? JSON.parse(audit) : undefined;
   const point = x !== null && y !== null ? { x: Number(x), y: Number(y) } : null;
@@ -431,6 +466,7 @@ async function fetchGallery(path: string, signal = galleryScope.signal, priority
       id, md5, preview, name: `${gallery || "monbooru"} #${id}`,
       phash: headers.get("X-Image-PHash"), page: headers.get("X-Image-Page"), gallery,
       cursor: headers.get("X-Image-Queue-Cursor"),
+      queueScope: epoch !== null && version !== null ? { sfw_epoch: epoch, sfw_version: Number(version) } : undefined,
       reviewTimestamp: headers.get("X-Review-Timestamp"),
       audit: headers.get("X-Audit-Review") === "1",
       auditIdentity,
@@ -463,8 +499,7 @@ function renderAnnotationQueue() {
   const output = get("annotation-queue");
   output.hidden = !annotationQueueEnabled();
   if (output.hidden) return;
-  const exhausted = annotationQueueError instanceof HttpError
-    && (annotationQueueError.code === "empty_query" || annotationQueueError.code === "exhausted");
+  const exhausted = queueEnded(annotationQueueError);
   renderQueueProgress(output, annotationQueue.length, Boolean(annotationRequest), exhausted,
     annotationQueueError && !exhausted ? errorMessage(annotationQueueError) : "");
   if (exhausted) output.title = errorMessage(annotationQueueError);
@@ -474,8 +509,12 @@ function nextImagePath(image: GalleryImageKey, scorer: ScorerState, queued: Gall
   const params = new URLSearchParams({
     previous: image.id, previous_gallery: image.gallery || "", exclude_previous: "1",
   });
-  const { cursor } = queued.at(-1) ?? image;
+  const { cursor, queueScope } = queued.at(-1) ?? image;
   if (cursor) params.set("after", cursor);
+  if (queueScope) {
+    params.set("sfw_epoch", queueScope.sfw_epoch);
+    params.set("sfw_version", String(queueScope.sfw_version));
+  }
   if (scorer.annotation_prefetch) {
     params.set("query", scorer.query);
     for (const { id, md5 } of [image, ...queued]) {
@@ -494,7 +533,7 @@ function fillAnnotationQueue() {
   annotationQueueError = null;
   renderAnnotationQueue();
   const queued = annotationQueue.map(entry => entry.image);
-  pending.promise = fetchGallery(nextImagePath({ ...current, id: current.id }, state, queued), controller.signal, "low")
+  pending.promise = fetchGallery(nextImagePath(current, state, queued), controller.signal, "low")
     .then(next => {
       if (controller.signal.aborted) {
         URL.revokeObjectURL(next.image.preview);
@@ -509,55 +548,75 @@ function fillAnnotationQueue() {
     .then(added => {
       if (annotationRequest !== pending) return;
       annotationRequest = null;
+      if (staleQueue(annotationQueueError) && !busy) {
+        void perform("Обновляю очередь…", refreshAnnotationScope);
+        return;
+      }
       if (added) fillAnnotationQueue();
       renderAnnotationQueue();
     });
+}
+
+async function refreshAnnotationScope(signal: AbortSignal) {
+  suspendDraft();
+  showImage(null);
+  previousImages.length = 0;
+  queryProgressRequest?.abort();
+  try {
+    const response = await request("/api/state", { signal });
+    const scorer: ScorerState = await response.json();
+    signal.throwIfAborted();
+    state = scorer;
+    setCount(scorer.count);
+    renderSource();
+    refreshQueryProgress();
+    if (scorer.configured) await loadInitialImage(signal);
+  } catch (error) {
+    if (!signal.aborted && !queueEnded(error)) nextPending = true;
+    throw error;
+  }
 }
 
 async function advance(image: AnnotationImage, point: Point | null) {
   const { signal } = galleryScope;
   const scorer = state;
   if (!image.id || !scorer) return;
+  if (blindReview) return loadGallery(annotationImagePath(scorer.query, image.cursor));
   const { id, md5, gallery, cursor } = image;
-  if (blindReview) {
-    try {
-      await loadGallery(annotationImagePath(scorer.query, cursor));
-    } catch (error) {
-      if (!(error instanceof HttpError) || error.code !== "exhausted") throw error;
-      showImage(null);
-      get("annotation-placeholder").textContent = error.message;
-    }
-    return;
-  }
-  const previous = { image_id: id, md5, gallery, point };
-  if (!annotationQueue.length) await annotationRequest?.promise;
-  signal.throwIfAborted();
-  let next = annotationQueue.shift();
-  renderAnnotationQueue();
-  while (next) {
+  const originScope = image.queueScope ?? (
+    scorer.sfw_epoch !== undefined && scorer.sfw_version !== undefined
+      ? { sfw_epoch: scorer.sfw_epoch, sfw_version: scorer.sfw_version }
+      : undefined
+  );
+  const previous = { image_id: id, md5, gallery, point, ...originScope };
+  let next;
+  while (true) {
+    if (!annotationQueue.length) await annotationRequest?.promise;
+    signal.throwIfAborted();
+    if (staleQueue(annotationQueueError)) throw annotationQueueError;
+    next = annotationQueue.shift();
+    renderAnnotationQueue();
+    if (!next) break;
     const queued = {
       image_id: next.image.id, md5: next.image.md5,
       query: scorer.query, url: scorer.url, source_gallery: scorer.gallery,
+      ...next.image.queueScope,
     };
     try {
       await json("/api/previous", { ...previous, queued });
       signal.throwIfAborted();
+      if (staleQueue(annotationQueueError)) throw annotationQueueError;
       break;
     } catch (error) {
       URL.revokeObjectURL(next.image.preview);
-      if (error instanceof HttpError && error.code === "queue_scope") clearAnnotationQueue();
       if (!(error instanceof HttpError) || error.code !== "queue_stale") throw error;
-      if (!annotationQueue.length) await annotationRequest?.promise;
-      signal.throwIfAborted();
-      next = annotationQueue.shift();
-      renderAnnotationQueue();
     }
   }
   if (!next) {
     await json("/api/previous", previous);
     signal.throwIfAborted();
     scorer.can_go_back = true;
-    next = await fetchGallery(nextImagePath({ id, md5, gallery, cursor }, scorer), signal);
+    next = await fetchGallery(nextImagePath(image, scorer), signal);
   }
   scorer.can_go_back = true;
   previousImages.push({ id, md5, gallery, cursor });
@@ -638,7 +697,7 @@ get("source", "form").addEventListener("submit", event => {
       try {
         next = await fetchGallery(annotationImagePath(query), signal);
       } catch (error) {
-        if (!(error instanceof HttpError) || (error.code !== "empty_query" && error.code !== "exhausted")) throw error;
+        if (!queueEnded(error)) throw error;
         message = errorMessage(error);
       }
       try {
@@ -652,16 +711,8 @@ get("source", "form").addEventListener("submit", event => {
         throw error;
       }
       previousImages.length = 0;
-      clearAnnotationQueue();
-      if (next) {
-        showImage(next.image, next.point);
-      } else if (blindReview) {
-        showImage(null);
-        get("annotation-placeholder").textContent = message;
-      } else if (current) {
-        current.review = true;
-        nextPending = false;
-      }
+      if (next) showImage(next.image, next.point);
+      else finishQueue(message);
       refreshQueryProgress();
       return message;
     });
@@ -721,9 +772,16 @@ function save() {
     }
     if (!image.review) {
       try {
-        await advance(image, point);
+        await advance(image, point).catch(error => {
+          if (signal.aborted || !staleQueue(error)) throw error;
+          return refreshAnnotationScope(signal);
+        });
       } catch (error) {
         if (signal.aborted) return;
+        if (queueEnded(error)) {
+          finishQueue(error.message);
+          return auditSummary ?? `Оценка #${image.id} сохранена. ${error.message}`;
+        }
         nextPending = true;
         throw new Error(`Оценка #${image.id} сохранена. ${errorMessage(error)}`);
       }
@@ -740,7 +798,7 @@ get("skip", "button").addEventListener("click", () => {
 });
 get("retry-next", "button").addEventListener("click", () => {
   const image = current;
-  if (image && mayReplace()) perform("Загружаю изображение…", () => advance(image, savedPoint));
+  if (mayReplace()) perform("Загружаю изображение…", image ? () => advance(image, savedPoint) : refreshAnnotationScope);
 });
 get("return-to-map", "button").addEventListener("click", () => showView("map"));
 get("back", "button").addEventListener("click", () => {
@@ -862,25 +920,38 @@ function openAnnotation() {
   fillAnnotationQueue();
   if (initialLoad || current || busy) return;
   initialLoad = true;
-  perform("Загружаю изображение…", async signal => {
-    // Revalidate the preview through the server. Blind reviews must use their own queue.
-    const draft = !blindReview && [...suspended.values()].reverse().find(item => !item.blind && item.source === state?.url);
-    if (draft) {
-      const { id, md5, gallery } = draft.image;
-      try {
-        const params = new URLSearchParams({ gallery: gallery ?? "" });
-        const next = await fetchGallery(`/api/image/${id}/${md5}?${params}`, signal);
-        if (next.image.id === id && next.image.md5 === md5) {
-          showImage({ ...next.image, review: draft.review }, next.point);
-          return "Черновик восстановлен.";
-        }
-        URL.revokeObjectURL(next.image.preview);
-      } catch {
-        signal.throwIfAborted();
+  perform("Загружаю изображение…", loadInitialImage);
+}
+
+async function loadInitialImage(signal: AbortSignal) {
+  // Revalidate the preview through the server. Blind reviews must use their own queue.
+  const draft = !blindReview && [...suspended.values()].reverse().find(item => !item.blind && item.source === state?.url);
+  if (draft) {
+    const { id, md5, gallery } = draft.image;
+    try {
+      const params = new URLSearchParams({ gallery: gallery ?? "" });
+      const next = await fetchGallery(`/api/image/${id}/${md5}?${params}`, signal);
+      if (next.image.id === id && next.image.md5 === md5) {
+        showImage({ ...next.image, review: draft.review }, next.point);
+        return "Черновик восстановлен.";
       }
+      URL.revokeObjectURL(next.image.preview);
+    } catch {
+      signal.throwIfAborted();
     }
-    await loadGallery(annotationImagePath());
-  });
+  }
+  await loadGallery(annotationImagePath());
+}
+
+function suspendDraft() {
+  if (current && state && hasDraft()) {
+    // Revalidate the preview without carrying over the old SFW queue cursor.
+    const { id, md5, gallery } = current;
+    suspended.set(draftKey(current), {
+      source: state.url, image: { id, md5, gallery }, savedPoint, edit: currentEdit(),
+      fromMap, review: Boolean(current.review), blind: blindReview, undo: undo.slice(), redo: redo.slice(),
+    });
+  }
 }
 
 onSfwChange(() => {
@@ -890,14 +961,7 @@ onSfwChange(() => {
   previousImages.length = 0;
   if (state) state.can_go_back = false;
   initialLoad = false;
-  if (current && state && hasDraft()) {
-    // Queue cursors are specific to the old SFW filter. Revalidate the rating on restore.
-    const { id, md5, gallery } = current;
-    suspended.set(draftKey(current), {
-      source: state.url, image: { id, md5, gallery }, edit: currentEdit(),
-      fromMap, review: Boolean(current.review), blind: blindReview, undo: undo.slice(), redo: redo.slice(),
-    });
-  }
+  suspendDraft();
   showImage(null);
   status("");
   map.reset();

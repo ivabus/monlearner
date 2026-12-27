@@ -14,6 +14,7 @@ import {
 import type { Inference } from "./inference.ts";
 import { generalMatches, snapshot } from "./maps.ts";
 import type { Monbooru } from "./monbooru.ts";
+import { guardSfwRoutes, routerSfw } from "./predict.ts";
 import { galleryName, type Labelled, type Recommendations } from "./recommendations.ts";
 import { assertSfwAllowed, isGeneralRating } from "./sfw.ts";
 
@@ -275,14 +276,22 @@ export function registerSimilar(
   annotation: Annotation,
   recommendations: Recommendations,
   worker: Inference,
-  isSfw: () => boolean = () => false,
+  isSfw: () => boolean = () => routerSfw.get(router)?.enabled() ?? false,
+  sfwVersion: () => number = () => routerSfw.get(router)?.version() ?? 0,
 ) {
+  const guard = guardSfwRoutes(isSfw, sfwVersion);
   const phashPageWindow = pairWindows<Labelled>(), embeddingPage = pairWindows<Labelled>();
   const xyPage = pairWindows<Rating>();
 
   async function candidates<T extends Item>(source: Monbooru, items: T[], sfw: boolean, signal: AbortSignal) {
     if (!sfw || !items.length) return items;
     const matches = await generalMatches(source, items.map(row => row.md5), signal);
+    // Manual ratings follow the MD5 across moves. A training label belongs to
+    // one specific gallery row, even when another copy is general.
+    if ("label" in items[0]) {
+      const allowed = new Set(matches.map(row => `${row.gallery}:${row.id}:${row.md5?.toLowerCase()}`));
+      return items.filter(row => "label" in row && allowed.has(`${row.gallery}:${key(row)}`));
+    }
     const allowed = new Set(matches.map(row => row.md5?.toLowerCase()));
     return items.filter(row => allowed.has(row.md5));
   }
@@ -325,7 +334,8 @@ export function registerSimilar(
 
   router.get("/api/similar", async ({ url, request }) => {
     const params = url.searchParams;
-    const sfw = isSfw();
+    const sfw = isSfw(), version = sfwVersion();
+    const stale = () => sfw !== isSfw() || version !== sfwVersion();
     const mode = params.get("mode") ?? "xy",
       metric = params.get("metric") ?? "phash",
       axis = params.get("axis") ?? "both";
@@ -348,6 +358,16 @@ export function registerSimilar(
       pairs: [], page: 1, pages: 1, count: 0, covered: 0, rated: 0, hashed: 0, metric,
       ...(mode === "xy" ? { axes: annotation.store.config.axes, warning: null } : {}),
     });
+    const models = metric === "embedding" ? await worker.info() : undefined;
+    const kind = mode === "recommender" && models?.import ? "import" : "xy";
+    const revision = models?.[kind]?.revision;
+    async function checkRevision() {
+      const current = await worker.info();
+      const active = mode === "recommender" && current.import ? "import" : "xy";
+      if (active !== kind || current[active]?.revision !== revision) {
+        throw new HttpError(409, "Модель изменилась во время запроса — повторите запрос");
+      }
+    }
     if (mode === "recommender") {
       const training = await recommendations.trainingImages(
         "",
@@ -357,18 +377,20 @@ export function registerSimilar(
       );
       const source = recommendations.source();
       const rows = await candidates(source, training, sfw, request.signal);
-      const visibility = sfw ? rows.map(row => row.md5) : false;
-      const models = metric === "embedding" ? await worker.info() : undefined;
-      const kind = models?.import ? "import" : "xy";
-      const model = models?.[kind];
+      const visibility = sfw ? rows.map(row => `${row.gallery}:${key(row)}`) : false;
       const result = metric === "phash"
         ? await phashPageWindow(training, [visibility, maxBits], page, 0,
           (w, size) => phashPage(rows, mode, axis, maxBits, minGap, w, size))
-        : model
-        ? await embeddingPage(training, [visibility, kind, model.revision, minSimilarity], page, rows.length,
-          (w, size) => worker.similarity(kind, rows, null, minSimilarity / 100, w, 0, size))
+        : revision
+        ? await embeddingPage(training, [visibility, kind, revision, minSimilarity], page, rows.length,
+          async (w, size) => {
+            const found = await worker.similarity(kind, rows, null, minSimilarity / 100, w, 0, size);
+            await checkRevision();
+            return found;
+          })
         : phashPairs([], mode, axis, maxBits, minGap, page);
-      if (!sfw && isSfw()) return hiddenPage();
+      if (models) await checkRevision();
+      if (stale()) return hiddenPage();
       const label = ({ image_id, gallery, md5, label, sha256 }: Labelled) => ({
         image_id,
         gallery,
@@ -399,16 +421,16 @@ export function registerSimilar(
     const aliases = annotation.store.snapshotAliases;
     const source = annotation.source();
     const rows = await candidates(source, [...distinct(ratings).values()], sfw, request.signal);
-    const xy = metric === "embedding" && rows.length ? (await worker.info()).xy : null;
     let result;
     if (metric === "phash") {
       result = await phashPage(rows, mode, axis, maxBits, minGap, page);
-    } else if (!xy) {
+    } else if (!revision || !rows.length) {
       result = phashPairs<Rating>([], mode, axis, maxBits, minGap, page);
     } else {
       const visibility = sfw ? rows.map(row => row.md5) : false;
-      result = await xyPage(source.config, [visibility, ratingsRevision, xy.revision, axis, minSimilarity, minGap], page, rows.length, async (w, size) => {
+      result = await xyPage(source.config, [visibility, ratingsRevision, revision, axis, minSimilarity, minGap], page, rows.length, async (w, size) => {
         let found = await worker.similarity("xy", rows, axis, minSimilarity / 100, w, minGap, size);
+        await checkRevision();
         if (found.missing?.length && source.config.token) {
           const hashes = new Map<string, string>();
           try {
@@ -420,6 +442,7 @@ export function registerSimilar(
             if (!(error instanceof HttpError)) throw error;
           }
           if (hashes.size) {
+            await checkRevision();
             found = await worker.similarity(
               "xy",
               rows.map((row) => ({ ...row, sha256: hashes.get(row.md5) })),
@@ -430,12 +453,13 @@ export function registerSimilar(
               size,
             );
           }
+          await checkRevision();
         }
         const { missing: _, ...pageResult } = found;
         return pageResult;
       });
     }
-    if (!sfw && isSfw()) return hiddenPage();
+    if (stale()) return hiddenPage();
     let details;
     try {
       details = await annotation.details(
@@ -445,7 +469,8 @@ export function registerSimilar(
       if (!(error instanceof HttpError)) throw error;
       details = new Map<string, { name: string; size: ImageSize | null }>();
     }
-    if (!sfw && isSfw()) return hiddenPage();
+    if (models) await checkRevision();
+    if (stale()) return hiddenPage();
     const display = (row: Rating & { sha256?: string }) => {
       const { sha256: _, ...fields } = row;
       return {
@@ -473,8 +498,9 @@ export function registerSimilar(
   });
 
   for (const action of ["remove-smaller", "save-and-remove"]) {
-    router.post(`/api/similar/${action}`, async ({ request }) => {
+    router.post(`/api/similar/${action}`, guard(async ({ request }, sfw, checkSfw) => {
       const body = await readJson(request);
+      checkSfw();
       const entries = ratingEntries(body.entries);
       const chosen = body.smaller;
       if ((chosen !== 0 && chosen !== 1) || entries[0].md5 === entries[1].md5) {
@@ -485,6 +511,11 @@ export function registerSimilar(
       }
       const changes = action === "save-and-remove" ? partialPoint(body) : undefined;
       const details = await annotation.details(entries);
+      checkSfw();
+      if (sfw) {
+        const matches = await generalMatches(annotation.source(), entries.map(row => row.md5), request.signal);
+        assertSfwAllowed(entries.every(entry => matches.some(row => row.md5?.toLowerCase() === entry.md5)), true);
+      }
       if (
         smaller(
           details.get(key(entries[0]))?.size,
@@ -496,6 +527,7 @@ export function registerSimilar(
           "Не удалось подтвердить, какое изображение меньше. Обновите список пар.",
         );
       }
+      checkSfw();
       return annotation.store.updateWithAliases((ratings, groups) => {
         if (entries.some(entry => !equalPoint(ratings.get(key(entry)), entry))) {
           throw new HttpError(409, "Оценки пары изменились. Обновите список пар.");
@@ -512,6 +544,7 @@ export function registerSimilar(
         ) {
           throw new HttpError(409, "Состав оценок изображения изменился. Обновите список пар.");
         }
+        checkSfw();
         ratings.delete(key(removed));
         let kept;
         if (changes) {
@@ -532,6 +565,6 @@ export function registerSimilar(
           ...(kept ? { kept } : {}),
         });
       });
-    });
+    }));
   }
 }

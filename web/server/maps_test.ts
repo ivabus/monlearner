@@ -187,8 +187,10 @@ Deno.test("map streams tagged points before scoring originals and cancels queued
     const points = await frame();
     assert.equal(points.kind, "map-points");
     assert.deepEqual(points.ratings.map(({ x, y }: { x: number; y: number }) => [x, y]), [[3, 4]]);
+    const pending = reader.read();
     const signal = await scoring.promise;
     await reader.cancel();
+    assert.equal((await pending).done, true);
     assert.equal(signal.aborted, true);
   } finally {
     reviews.close();
@@ -342,6 +344,9 @@ Deno.test("global SFW restricts manual and gallery maps, import scores, outliers
       assert.deepEqual(result.ratings.map((row: { md5: string }) => row.md5), [rows[0].md5], path);
       assert(!("sha256" in result.ratings[0]));
     }
+    rows[0].tags[0].name = "explicit";
+    for (const path of ["map", "map/recommender"]) assert.deepEqual((await data(path)).ratings, []);
+    rows[0].tags[0].name = "general";
     for (const suffix of ["", "?prediction=auto", "?prediction_source=auto"]) {
       assert.equal((await data("outliers" + suffix)).prediction_source, "oof");
     }
@@ -362,12 +367,10 @@ Deno.test("global SFW restricts manual and gallery maps, import scores, outliers
     worker.predictImport = (...args) => { sfw = true; return predictImport(...args); };
     for (const mode of ["final", "oof"]) {
       sfw = false;
-      const result = await data("outliers?prediction=" + mode);
-      assert.deepEqual(result.ratings.map((row: { md5: string }) => row.md5), [rows[0].md5]);
-      assert.deepEqual([result.total, result.gallery_count, result.skipped], [1, 1, 0]);
+      await assert.rejects(get("outliers?prediction=" + mode), { status: 403 });
     }
     sfw = false;
-    assert.deepEqual(Object.keys((await data("map/import")).predictions), [rows[0].md5]);
+    await assert.rejects(get("map/import"), { status: 403 });
     sfw = false;
     source.original = () => Promise.resolve({ bytes, mime: "image/jpeg", row: rows[1], page: "" });
     worker.preview = () => {
@@ -392,13 +395,14 @@ Deno.test("cached gallery predictions check live SFW visibility without download
   const md5 = "a".repeat(32);
   const row = { id: 1, md5, rating: "explicit", is_missing: false };
   source.matches = (hashes, field, query) => {
-    assert(sfw);
     assert.deepEqual(hashes, [md5]);
     assert.equal(field, "md5");
-    assert.match(query!, /rating:general/);
+    assert.equal(query, sfw ? "rating:general" : "");
     return Promise.resolve([row]);
   };
-  source.original = () => Promise.reject(new Error("Cache hit must not fetch the original"));
+  const unexpectedDownload = () => Promise.reject(new Error("Cache hit must not fetch the original"));
+  source.original = unexpectedDownload;
+  source.file = unexpectedDownload;
   worker.info = () => Promise.resolve({ import: null, xy: {
     revision: "xy", encoder_name: "test", image_size: 384, fusion: true, backbone: "test",
     axes: { x: "X", y: "Y" }, oof_available: false, threshold: null, uncertainty: null,
@@ -865,4 +869,163 @@ Deno.test("concepts, heatmaps and local inference reject SFW version changes dur
       assert.deepEqual(calls.splice(0), ["discover_concepts", "search_concept_axis", "patch_heatmap", "preview"]);
     }
   } finally { reviews.close(); await Deno.remove(dir, { recursive: true }); }
+});
+
+Deno.test("map JSON and NDJSON skip empty hashes and reject stale gallery, scoring and import frames", async () => {
+  const dir = await Deno.makeTempDir();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  try {
+    const store = new Ratings(dir), md5 = "1".repeat(32);
+    store.saveOne({ image_id: "1", md5, x: 1, y: 2, timestamp: "" });
+    const annotation = new Annotation(store, ["default"], async () => {});
+    const source = annotation.source(), worker = new Inference(dir, []);
+    const predictions = new Predictions(worker, () => source, () => source);
+    const recs = new Recommendations(() => source, predictions, reviews, "", "", false);
+    const router = new Router();
+    let version = 0, flipAt = "";
+    const flip = (stage: string) => { if (stage === flipAt) version += 2; };
+    registerMaps(router, annotation, recs, predictions, () => false, () => version);
+    worker.info = () => {
+      flip("info");
+      return Promise.resolve({ xy: testXY, import: testXY });
+    };
+    source.scan = async function* () {
+      yield { id: 2, md5: "", gallery: "default" };
+      flip("scan");
+      yield { id: 1, md5, sha256: "1".repeat(64), gallery: "default" };
+    };
+    worker.predictXY = () => {
+      flip("xy");
+      return Promise.resolve({ values: { [md5]: { x: 1, y: 2 } }, problem: null });
+    };
+    worker.predictImport = () => {
+      flip("import");
+      return Promise.resolve({ values: { [md5]: 0.8 }, problem: null });
+    };
+    const get = (path: string) => router.respond(new Request("http://localhost/api/map" + path));
+    const data = await (await get("/default")).json();
+    assert.equal(data.total, 1);
+    assert.equal(data.ratings[0].md5, md5);
+    const training = await (await get("/recommender")).json();
+    assert.equal(training.total, 1);
+    assert.equal(training.ratings[0].md5, md5);
+    const frames = (await (await get("/default?stream=1")).text()).trim().split("\n").map(line => JSON.parse(line));
+    assert.deepEqual(frames.flatMap(frame => frame.ratings ?? []).map(row => row.md5), [md5]);
+    assert.equal(frames.find(frame => frame.loading === false).total, 1);
+    flipAt = "info";
+    await assert.rejects(get("/import"), { status: 403 });
+    for (const [path, stages] of [
+      ["/default", ["scan", "xy", "import"]], ["/recommender", ["xy", "import"]], ["", ["import"]],
+    ] as const) {
+      for (flipAt of stages) {
+        if (path) await assert.rejects(get(path), { status: 403 });
+        const response = await get(path + "?stream=1&colors=1");
+        await assert.rejects(response.text(), { status: 403 });
+      }
+    }
+    flipAt = "";
+    const pending = get("");
+    version += 2;
+    await assert.rejects(pending, { status: 403 });
+  } finally { reviews.close(); await Deno.remove(dir, { recursive: true }); }
+});
+
+Deno.test("outliers reject a reload during OOF or final scoring", async () => {
+  const dir = await Deno.makeTempDir();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  try {
+    const store = new Ratings(dir), md5 = "a".repeat(32);
+    store.saveOne({ image_id: "1", md5, x: 1, y: 2, timestamp: "" });
+    const annotation = new Annotation(store, [], async () => {});
+    const source = () => annotation.source(), worker = new Inference(dir, []);
+    const model = { ...testXY, oof_available: true };
+    worker.info = () => Promise.resolve({ xy: model, import: null });
+    const reload = () => {
+      model.revision += "-new";
+      return { [md5]: { x: 3, y: 4 } };
+    };
+    worker.oof = () => Promise.resolve(reload());
+    worker.predictXY = () => Promise.resolve({ values: reload(), problem: null });
+    const predictions = new Predictions(worker, source, source), router = new Router();
+    registerMaps(router, annotation, new Recommendations(source, predictions, reviews, "", "", false), predictions);
+    for (const mode of ["auto", "oof", "final"]) {
+      await assert.rejects(router.respond(new Request("http://localhost/api/outliers?prediction=" + mode)), { status: 409 });
+    }
+  } finally { reviews.close(); await Deno.remove(dir, { recursive: true }); }
+});
+
+Deno.test("concept metadata reuses only complete non-SFW scans for 30 seconds in the same scope", async () => {
+  const dir = await Deno.makeTempDir();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  const now = Date.now;
+  try {
+    let time = now(), scans = 0, version = 0, sfw = false, fail = false;
+    Date.now = () => time;
+    const config = { ...DEFAULT_SOURCE, token: "test" }, galleries = ["default"];
+    let abort: AbortController | undefined;
+    const paused = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+    let pauseNext = false;
+    const source = () => {
+      const current = new Monbooru(config, galleries);
+      current.scan = async function* (gallery) {
+        scans++;
+        yield { gallery, id: 1, md5: "a".repeat(32), rating: "general", tags: [{ category: "artist", name: String(scans) }] };
+        if (pauseNext) {
+          pauseNext = false;
+          paused.resolve();
+          await resume.promise;
+        }
+        if (fail) throw new HttpError(502, "scan failed");
+        abort?.abort();
+      };
+      return current;
+    };
+    const worker = new Inference(dir, []), router = new Router();
+    const predictions = new Predictions(worker, source, source);
+    registerMaps(router, new Annotation(new Ratings(dir), [], async () => {}),
+      new Recommendations(source, predictions, reviews, "", "", false), predictions, () => sfw, () => version);
+    Object.assign(worker, {
+      discoverConcepts({ artists_by_md5 }: { artists_by_md5: Record<string, string[]> }) {
+        return Promise.resolve({ axes: [], blind_spots: [], artist: artists_by_md5["a".repeat(32)][0] });
+      },
+    });
+    const discover = async () => (await (await router.respond(new Request("http://localhost/api/concepts/discover", {
+      method: "POST", headers: { "content-type": "application/json" }, body: "{}", signal: abort?.signal,
+    }))).json()).artist;
+    assert.equal(await discover(), "1");
+    time += 29_999;
+    assert.equal(await discover(), "1");
+    time++;
+    assert.equal(await discover(), "2");
+    config.token = "new";
+    assert.equal(await discover(), "3");
+    galleries[0] = "streaming";
+    assert.equal(await discover(), "4");
+    config.url += "/new";
+    assert.equal(await discover(), "5");
+    version += 2;
+    assert.equal(await discover(), "6");
+    sfw = true;
+    assert.equal(await discover(), "7");
+    assert.equal(await discover(), "8");
+    sfw = false;
+    version++;
+    fail = true;
+    await assert.rejects(discover(), { status: 502 });
+    fail = false;
+    abort = new AbortController();
+    await assert.rejects(discover(), { name: "AbortError" });
+    abort = undefined;
+    assert.equal(await discover(), "11");
+    assert.equal(await discover(), "11");
+    time += 30_000;
+    pauseNext = true;
+    const older = discover();
+    await paused.promise;
+    assert.equal(await discover(), "13");
+    resume.resolve();
+    assert.equal(await older, "12");
+    assert.equal(await discover(), "13");
+    assert.equal(scans, 13);
+  } finally { Date.now = now; reviews.close(); await Deno.remove(dir, { recursive: true }); }
 });

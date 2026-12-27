@@ -20,9 +20,10 @@ function TrainingJob({kind, title, action, href, review}) {
         <Action data-compare="" type="button" aria-controls={`${kind}-comparison`} aria-expanded="false" hidden>
           Сравнить с активной
         </Action>
-        <Action data-activate="" type="button" hidden>Активировать обученную модель</Action>
+        <Action data-activate="" type="button" hidden disabled>Активировать обученную модель</Action>
         <a href={href}>{review}</a>
       </div>
+      <p className="status" role="status" data-activation-status=""></p>
       <section id={`${kind}-comparison`} data-comparison="" aria-label="Сравнение с активной моделью"
                style={{width: '100%', minWidth: 0, overflowX: 'auto', fontVariantNumeric: 'tabular-nums'}} hidden>
         <p data-comparison-status="" className="status" role="status"></p>

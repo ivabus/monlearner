@@ -10,6 +10,7 @@ export interface Image {
   canonical_path: string;
   aliases?: string[];
   is_inbox: boolean;
+  is_missing?: boolean;
   ingested_at?: string;
   recommended?: string | null;
   tags: Tag[];
@@ -75,13 +76,57 @@ export function compareScores(a: { score?: Score }, b: { score?: Score }) {
 }
 
 export function formatImportScore(score: Score) {
-  const format = (value: number) =>
-    value.toLocaleString("ru-RU", { maximumFractionDigits: 2 });
   const std = score.import_std;
   const spread = typeof std === "number" && Number.isFinite(std) && std >= 0
-    ? ` ±${format(std)}`
+    ? ` ±${formatScore(std)}`
     : "";
-  return format(score.import_score!) + spread;
+  return formatScore(score.import_score) + spread;
+}
+
+function formatScore(value?: number, signed = false) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+  const magnitude = Math.abs(value);
+  const tiny = signed && magnitude > 0 && magnitude < 0.005;
+  return value.toLocaleString("ru-RU", {
+    ...(tiny ? { maximumSignificantDigits: 2 } : { maximumFractionDigits: 2 }),
+    signDisplay: signed ? "exceptZero" : "auto",
+    notation: magnitude >= 1e6 || (tiny && magnitude < 1e-6)
+      ? "scientific"
+      : "standard",
+  });
+}
+
+export function scoreAxes(image: Image, score?: Score) {
+  const stored = (category: string) => {
+    const tag = image.tags.find((item) => item.category === category);
+    return tag?.name ? Number(tag.name) : undefined;
+  };
+  return {
+    x: formatScore(score?.x ?? stored("style"), true),
+    y: formatScore(score?.y ?? stored("quality"), true),
+  };
+}
+
+export function explainScore(image: Image, score?: Score) {
+  const { x, y } = scoreAxes(image, score);
+  const value = score?.import_score;
+  const threshold = score?.import_threshold;
+  const margin = value != null && threshold != null
+    ? value - threshold
+    : undefined;
+  const band = score?.import_band;
+  const std = score?.import_std;
+  return [
+    `X ${x} · Y ${y}`,
+    `Импорт ${formatScore(value)} · Порог ${formatScore(threshold)}`,
+    `Отступ от порога ${formatScore(margin, true)}`,
+    `Зона неопределённости ${
+      band ? `от ${formatScore(band[0])} до ${formatScore(band[1])}` : "—"
+    }`,
+    `Разброс ансамбля (σ) ${
+      formatScore(std != null && std >= 0 ? std : undefined)
+    }`,
+  ].join("\n");
 }
 
 export type Decision =
@@ -90,6 +135,48 @@ export type Decision =
   | "import"
   | "import_train"
   | "remove";
+
+export type DecisionWarning =
+  | "source_retained"
+  | "files_retained"
+  | "cleanup_unconfirmed";
+
+type DecisionResult =
+  | { outcome: "applied"; warning?: DecisionWarning }
+  | { outcome: "stale" | "unavailable"; warning?: never };
+
+export function groupDecision<T>(
+  cards: T[],
+  action: Exclude<Decision, "remove"> | "rest",
+) {
+  return {
+    decision: action === "rest" ? "reject" as const : action,
+    targets: action === "rest" ? cards.slice(1) : cards,
+    individual: action === "rest" ? cards.slice(0, 1) : [],
+  };
+}
+
+export async function* applyGroupDecisions<T extends { image: Image }>(
+  gallery: Monbooru,
+  { decision, targets, individual }: ReturnType<typeof groupDecision<T>>,
+) {
+  // The session owns this queue. Keep the anchor, failures and all untried
+  // cards recoverable before handing each result to the decision logger.
+  let next = individual.length;
+  individual.push(...targets);
+  for (const card of targets) {
+    let result: DecisionResult;
+    try {
+      result = await gallery.decide(card.image, decision, "group");
+    } catch {
+      next++;
+      yield { card, outcome: "failed" as const, warning: undefined };
+      continue;
+    }
+    individual.splice(next, 1);
+    yield { card, ...result };
+  }
+}
 
 export class HttpError extends Error {
   constructor(public status: number, service: string) {
@@ -107,6 +194,12 @@ const IMPORT_METADATA = [
   "meta:train_import",
   "meta:validation",
 ] as const;
+
+function tagNames(tags: Tag[]) {
+  return new Set(
+    tags.map(({ category, name }) => category ? `${category}:${name}` : name),
+  );
+}
 
 export class Monbooru {
   private verifiedTransfer?: { supported: boolean; until: number };
@@ -276,8 +369,8 @@ export class Monbooru {
     return this.search(query.filter(Boolean).join(" "), ids.length);
   }
 
-  async image(id: number): Promise<Image> {
-    return await (await this.request(`images/${id}`)).json() as Image;
+  async image(id: number, gallery = "streaming"): Promise<Image> {
+    return await (await this.request(`images/${id}`, gallery)).json() as Image;
   }
 
   async still(id: number, resize = false): Promise<Blob | undefined> {
@@ -368,21 +461,18 @@ export class Monbooru {
     copied = false,
     carry: readonly string[] = [],
   ) {
-    const present = new Set(
-      image.tags.map(({ category, name }) =>
-        category ? `${category}:${name}` : name
-      ),
-    );
+    const present = tagNames(image.tags);
     const desired = importing ? "meta:import" : "meta:no_import";
     const opposite = importing ? "meta:no_import" : "meta:import";
-    const add = [
+    const required = [
       ...new Set([
         desired,
         ...(train ? ["meta:train"] : []),
         ...(copied ? ["meta:streaming"] : []),
         ...carry,
       ]),
-    ].filter((tag) => !present.has(tag));
+    ];
+    const add = required.filter((tag) => !present.has(tag));
     const remove = present.has(opposite) ? [opposite] : [];
     for (
       const [method, tags] of [["POST", add], ["DELETE", remove]] as const
@@ -394,24 +484,12 @@ export class Monbooru {
         body: JSON.stringify({ tags, via: "monbot" }),
       });
       const result = (await response.json()) as Tag[] | { tags: Tag[] };
-      const applied = new Set(
-        (Array.isArray(result) ? result : result.tags).map((
-          { category, name },
-        ) => category ? `${category}:${name}` : name),
-      );
+      const applied = tagNames(Array.isArray(result) ? result : result.tags);
       if (tags.some((tag) => applied.has(tag) !== (method === "POST"))) {
         throw new Error("Monbooru не подтвердил служебные теги");
       }
     }
-  }
-
-  private carriedMetadata(image: Image): string[] {
-    const present = new Set(
-      image.tags.map(({ category, name }) =>
-        category ? `${category}:${name}` : name
-      ),
-    );
-    return IMPORT_METADATA.filter((tag) => present.has(tag));
+    return required;
   }
 
   private async copy(image: Image): Promise<Image> {
@@ -535,7 +613,7 @@ export class Monbooru {
     image: Image,
     protectedTag: "import" | "no_import",
     protectedNames: string[],
-  ) {
+  ): Promise<DecisionResult> {
     try {
       const removed = await this.request(
         `images/${image.id}/guarded`,
@@ -553,24 +631,28 @@ export class Monbooru {
       );
       if (removed.status === 200) {
         const result = await removed.json();
-        if (Number(result.kept_changed_files) > 0) return false;
+        if (Number(result.kept_changed_files) > 0) {
+          return { outcome: "applied", warning: "files_retained" };
+        }
       } else {
         await removed.body?.cancel();
         if (removed.status !== 204) {
           throw new Error("Monbooru не подтвердил удаление");
         }
       }
-      return true;
+      return { outcome: "applied" };
     } catch (error) {
-      if (error instanceof HttpError && error.status === 412) return false;
+      if (error instanceof HttpError && error.status === 412) {
+        return { outcome: "stale" };
+      }
       if (error instanceof HttpError && error.status === 404) {
         // A server without the guarded route can also return 404.
         try {
           await this.image(image.id);
-          return false;
+          return { outcome: "stale" };
         } catch (checkError) {
           if (checkError instanceof HttpError && checkError.status === 404) {
-            return true;
+            return { outcome: "applied" };
           }
           throw checkError;
         }
@@ -590,9 +672,20 @@ export class Monbooru {
     ) throw new HttpError(409, "Оригинал используется обеими галереями");
   }
 
-  async decide(expected: Image, decision: Decision) {
-    const image = await this.image(expected.id);
-    if (!image.is_inbox || image.sha256 !== expected.sha256) return false;
+  async decide(
+    expected: Image,
+    decision: Decision,
+    scope: "single" | "group" = "single",
+  ): Promise<DecisionResult> {
+    // Only a missing source card is terminal. A 404 during transfer or
+    // labelling must leave the decision available for retry.
+    const image = await this.image(expected.id).catch((error) => {
+      if (!(error instanceof HttpError && error.status === 404)) throw error;
+    });
+    if (!image) return { outcome: "unavailable" };
+    if (!image.is_inbox || image.sha256 !== expected.sha256) {
+      return { outcome: "stale" };
+    }
     if (decision === "remove") {
       const copies = await this.search(`hash:${image.sha256}`, 8, "default");
       this.checkSeparateFiles(image, copies);
@@ -608,25 +701,70 @@ export class Monbooru {
       const copy = await this.copy(image);
       this.checkSeparateFiles(image, [copy]);
       await this.verifyDefaultCopy(copy, image);
-      const carried = this.carriedMetadata(image);
-      await this.setLabel(copy, true, train, "default", true, carried);
+      const sourceTags = tagNames(image.tags);
+      const carried = IMPORT_METADATA.filter((tag) => sourceTags.has(tag));
+      const required = await this.setLabel(
+        copy,
+        true,
+        train,
+        "default",
+        true,
+        carried,
+      );
+      const confirmImport = async () => {
+        const latest = await this.image(copy.id, "default");
+        const labels = tagNames(latest.tags);
+        if (
+          latest.id !== copy.id || latest.sha256 !== image.sha256 ||
+          latest.is_missing || latest.canonical_path !== copy.canonical_path ||
+          labels.has("meta:no_import") || required.some((tag) =>
+            !labels.has(tag)
+          )
+        ) throw new Error("Не удалось подтвердить импорт в default");
+        this.checkSeparateFiles(image, [latest]);
+      };
+      await confirmImport();
       // Block training tags added after the snapshot used for the copy.
       const uncarried = IMPORT_METADATA.filter((tag) => !carried.includes(tag))
         .map((tag) => tag.slice("meta:".length));
-      return await this.guardedDelete(image, "no_import", uncarried);
+      // A conflicting decision may have changed default during cleanup.
+      let cleanup: DecisionResult;
+      try {
+        cleanup = await this.guardedDelete(image, "no_import", uncarried);
+      } catch {
+        await confirmImport();
+        return { outcome: "applied", warning: "cleanup_unconfirmed" };
+      }
+      if (cleanup.outcome === "stale") {
+        await confirmImport();
+        return { outcome: "applied", warning: "source_retained" };
+      }
+      return cleanup;
+    }
+    const [existing] = await this.search(`hash:${image.sha256}`, 1, "default");
+    const approved = (row: Image) => tagNames(row.tags).has("meta:import");
+    // A previous import can leave its streaming original in the inbox.
+    if (
+      scope === "group" && (approved(image) || (existing && approved(existing)))
+    ) {
+      return { outcome: "stale" };
+    }
+    if (existing) {
+      const copy = await this.image(existing.id, "default");
+      if (
+        copy.id !== existing.id || copy.sha256 !== image.sha256 ||
+        (scope === "group" && approved(copy))
+      ) return { outcome: "stale" };
+      await this.setLabel(copy, false, train, "default");
     }
     await this.setLabel(image, false, train, "streaming");
-    const [existing] = await this.search(`hash:${image.sha256}`, 1, "default");
-    if (existing && existing.sha256 === image.sha256) {
-      await this.setLabel(existing, false, train, "default");
-    }
     const patched = await this.request(`images/${image.id}`, "streaming", {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ is_inbox: false }),
     });
     await patched.body?.cancel();
-    return true;
+    return { outcome: "applied" };
   }
 }
 

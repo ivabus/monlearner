@@ -37,8 +37,15 @@ def _finite(tensor):
     return tensor
 
 
-def _column(values, size):
-    column = torch.as_tensor(values).detach().cpu().float().flatten()
+def _stat(value):
+    value = float(value)
+    if not math.isfinite(value):
+        raise ValueError("Non-finite model statistic.")
+    return value
+
+
+def _column(values, size, *, dtype=torch.float32):
+    column = torch.as_tensor(values, device="cpu", dtype=dtype).detach().flatten()
     if len(column) != size:
         raise ValueError("Expected one value per image.")
     return _finite(column)
@@ -180,26 +187,29 @@ def _global_r2(z, gradients, scores):
         x = projection[train] - center
         slope = x.dot(y[train] - mean) / x.dot(x).clamp_min(1e-30)
         prediction[test] = mean + slope * (projection[test] - center)
-    return float(1 - (y - prediction).square().sum() / total)
+    return _stat(1 - (y - prediction).square().sum() / total)
 
 
 def _shares(dino, siglip):
-    total = float(dino) + float(siglip)
+    total = _stat(float(dino) + float(siglip))
     return (float(dino) / total, float(siglip) / total) if total else (0., 0.)
 
 
 def _gradient_stats(z, gradients, scores):
+    if not gradients.any():
+        return {"global_r2": None, "mean_grad_cosine": None, "effective_rank": None,
+                "encoder_share": {"dino": 0., "siglip": 0.}}
     mean = gradients.mean(0)
     cosine = F.cosine_similarity(gradients, mean, dim=1).mean() if mean.norm() else None
     # Eigenvalues of the smaller Gram matrix are the squared singular values.
     g = (gradients if len(gradients) <= DIM else gradients.T).double()
-    energy = torch.linalg.eigvalsh(g @ g.T).clamp_min_(0)
+    energy = _finite(torch.linalg.eigvalsh(g @ g.T)).clamp_min_(0)
     p = energy[energy > 0] / energy.sum()
-    rank = float((-p.dot(p.log())).exp()) if len(p) else None
+    rank = _stat((-p.dot(p.log())).exp()) if len(p) else None
     dino, siglip = _shares(gradients[:, :DINO_DIM].square().sum(), gradients[:, DINO_DIM:].square().sum())
     return {
         "global_r2": _global_r2(z, gradients, scores),
-        "mean_grad_cosine": float(cosine) if cosine is not None else None,
+        "mean_grad_cosine": _stat(cosine) if cosine is not None else None,
         "effective_rank": rank, "encoder_share": {"dino": dino, "siglip": siglip},
     }
 
@@ -276,6 +286,9 @@ def _tag_evidence(values, artists, tags, split):
         support = defaultdict(set)
         ordered = sorted(group, key=values.__getitem__)
         n = math.ceil(.1 * len(group))
+        # A tie across either cutoff would assign evidence by input order.
+        if values[ordered[n - 1]] == values[ordered[n]] or values[ordered[-n - 1]] == values[ordered[-n]]:
+            return [], []
         top, bottom = Counter(), Counter()
         for tail, counter in ((ordered[-n:], top), (ordered[:n], bottom)):
             for i in tail:
@@ -315,6 +328,7 @@ def discover_concepts(head_model, Z, md5s, *, axis="x", xy=None, ratings=None, s
                       device="cpu", revision=None):
     """Return (JSON result, private axis_id -> unit CPU tensor).
 
+    Z can be a dense matrix or a mapping of MD5s to unstacked vectors.
     xy contains normalized [0, 1] XY predictions as in import_features. Pass
     xy_head instead for end-to-end derivatives. Missing XY defaults to neutral.
     scores, if provided, are scalar targets for orientation and correlation.
@@ -323,10 +337,14 @@ def discover_concepts(head_model, Z, md5s, *, axis="x", xy=None, ratings=None, s
         raise ValueError("Unknown concept axis.")
     if n_axes < 1 or max_samples < 2 or len(md5s) < 2:
         raise ValueError("Concept discovery needs at least two images and one axis.")
-    z = _matrix(Z, md5s)
     size = len(md5s)
     indices = random.Random(SEED).sample(range(size), max_samples) if size > max_samples else list(range(size))
-    z = _finite(z[indices].cpu().float())
+    if isinstance(Z, Mapping):
+        sampled = [md5s[i] for i in indices]
+        z = _matrix(torch.stack([Z[key] for key in sampled]), sampled)
+    else:
+        z = _matrix(Z, md5s)[indices]
+    z = _finite(z.cpu().float())
     artists, hashes = _metadata(md5s, phashes, artists_by_md5)
     split = _tag_split(artists, indices) if tags_by_md5 else None
     md5s, artists, hashes = ([items[i] for i in indices] for items in (md5s, artists, hashes))
@@ -349,15 +367,18 @@ def discover_concepts(head_model, Z, md5s, *, axis="x", xy=None, ratings=None, s
         "revision": revision, "analyzed": len(z), "axes": [], "blind_spots": [],
         **_gradient_stats(z, gradients, predictions),
     }
+    # Identical branches can have varying hidden activations that cancel in X-Y.
+    if report["effective_rank"] is None and predictions.min() == predictions.max():
+        return report, {}
     # Accumulate the mean in double precision so a constant activation
     # cannot produce a spurious axis through float32 reduction error.
     centered = hidden - hidden.mean(0, dtype=torch.float64).float()
     u, s, _ = _svd(centered, min(n_axes, len(z) - 1))
     if not len(s):
         return report, {}
-    ratios = (s.square() / centered.square().sum()).clamp_max(1.)
-    projections = u * s
-    weights = _ridge(z, projections)
+    ratios = _finite(s.square() / centered.square().sum()).clamp_max(1.)
+    projections = _finite(u * s)
+    weights = _finite(_ridge(z, projections))
     tags = [_tags(tags_by_md5.get(key, ())) for key in md5s] if tags_by_md5 else []
     steering = {}
     for index, (values, w) in enumerate(zip(projections.T, weights.T, strict=True)):
@@ -412,8 +433,8 @@ def _kmeans(points, k):
 def discover_blind_spots(Z, md5s, targets, oof_preds, *, phashes=None, artists_by_md5=None):
     """Return OOF error clusters. Evaluation errors never affect the learned regions."""
     z = _finite(_matrix(Z, md5s).cpu().float())
-    preds = _column(oof_preds, len(z))
-    errors = preds - _column(targets, len(z))
+    preds = _column(oof_preds, len(z), dtype=torch.float64)
+    errors = _finite(preds - _column(targets, len(z), dtype=torch.float64))
     artists, hashes = _metadata(md5s, phashes, artists_by_md5)
     groups = rating_groups([SimpleNamespace(md5=key, phash="" if h is None else f"{h:016x}")
                             for key, h in zip(md5s, hashes, strict=True)])
@@ -422,7 +443,7 @@ def discover_blind_spots(Z, md5s, targets, oof_preds, *, phashes=None, artists_b
     discovery, evaluation = split_groups(groups, .35, SEED)
     if len(discovery) < 8:
         return []
-    weights = errors[discovery].abs().clamp_max(6.)
+    weights = errors[discovery].abs().clamp_max(6.).float()
     centered = z - z[discovery].mean(0)
     _, s, basis = _svd(centered[discovery] * weights[:, None], 16)
     if not len(s):
@@ -434,24 +455,25 @@ def discover_blind_spots(Z, md5s, targets, oof_preds, *, phashes=None, artists_b
     centers = _kmeans(points[discovery], k)
     labels = torch.cdist(points, centers).argmin(1).tolist()
     absolute = errors.abs()
-    overall = float(absolute[discovery].mean())
-    baseline = float(absolute[evaluation].mean())
+    overall = _stat(absolute[discovery].mean())
+    baseline = _stat(absolute[evaluation].mean())
     clusters = []
     for cluster in range(len(centers)):
         train = [i for i in discovery if labels[i] == cluster]
         test = [i for i in evaluation if labels[i] == cluster]
         if not train:
             continue
-        bias = float(errors[train].mean())
-        mae = float(absolute[train].mean())
-        eval_mae = float(absolute[test].mean()) if test else None
-        eval_bias = float(errors[test].mean()) if test else None
+        bias = _stat(errors[train].mean())
+        mae = _stat(absolute[train].mean())
+        eval_mae = _stat(absolute[test].mean()) if test else None
+        eval_bias = _stat(errors[test].mean()) if test else None
         order = sorted(train, key=lambda i: -float(absolute[i]))
         clusters.append({
             "cluster_id": cluster, "count": len(train), "mae": mae,
             "overall_mae": overall, "signed_bias": bias, "eval_mae": eval_mae, "eval_bias": eval_bias,
             "replicated": (mae >= overall + .15 and len(test) >= 5
-                           and eval_mae >= baseline + .25 and bias * eval_bias > 0),
+                           and eval_mae >= baseline + .25 and abs(bias) > 1e-6 and abs(eval_bias) > 1e-6
+                           and bias * eval_bias > 0),
             "exemplars": _exemplars(order, errors, preds, md5s, artists, hashes),
         })
     return sorted(clusters, key=lambda c: c["mae"] - overall, reverse=True)

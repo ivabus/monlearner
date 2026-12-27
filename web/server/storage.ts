@@ -130,12 +130,23 @@ function latestByMD5(ratings: Rating[], aliases = new Map<string, Rating[]>()) {
     }
     for (const [md5, group] of aliases) {
       const latest = newest.get(md5)!;
-      if (latest.phash) continue;
-      const previous = group.findLast(row => row.phash && PHASH.test(row.phash));
-      if (previous) newest.set(md5, { ...latest, phash: previous.phash });
+      // Match train.read_ratings: points use CSV order on ties, hashes use
+      // their own timestamp and the lexicographically greatest nonempty hash.
+      let best = latest;
+      for (const row of group) {
+        if (!row.phash) continue;
+        const time = ratingTime(row.timestamp), bestTime = ratingTime(best.timestamp);
+        if (!best.phash || time > bestTime || (time === bestTime && row.phash > best.phash)) best = row;
+      }
+      if (best !== latest) newest.set(md5, { ...latest, phash: best.phash });
     }
   }
   return new Map([...newest.values()].map((row) => [key(row), row]));
+}
+
+function sameRow(a: Rating | undefined, b: Rating) {
+  return a && a.image_id === b.image_id && a.md5 === b.md5 && equalPoint(a, b) &&
+    a.timestamp === b.timestamp && a.phash === b.phash;
 }
 
 export class Ratings {
@@ -150,6 +161,7 @@ export class Ratings {
     rows: Map<string, Rating>;
     byMd5: Map<string, Rating>;
     aliases: Map<string, Rating[]>;
+    originals: Map<string, string[]>;
   };
 
   private version(path: string) {
@@ -231,9 +243,10 @@ export class Ratings {
     const version = this.version(this.csvPath);
     if (this.cached?.version === version) return this.cached;
     const aliases = new Map<string, Rating[]>();
-    const rows = this.parse(aliases);
+    const originals = new Map<string, string[]>();
+    const rows = this.parse(aliases, originals);
     const byMd5 = new Map([...rows.values()].map((row) => [row.md5, row]));
-    return this.cached = { version, rows, aliases, byMd5 };
+    return this.cached = { version, rows, aliases, byMd5, originals };
   }
 
   read(): Map<string, Rating> {
@@ -271,7 +284,7 @@ export class Ratings {
     const ratings = this.read();
     const result = edit(ratings);
     if (result instanceof Promise) throw new TypeError("Ratings.update requires a synchronous edit");
-    if (result !== false) this.write(ratings);
+    if (result !== false) this.write(ratings, result === undefined);
     return result;
   }
 
@@ -287,10 +300,13 @@ export class Ratings {
     return result;
   }
 
-  saveOne(row: Rating, expectedTimestamp?: string) {
+  saveOne(row: Rating, expectedTimestamp?: string, expectedUnrated = false) {
     using _lock = this.lock();
     const snap = this.snapshot();
     const previous = snap.byMd5.get(row.md5);
+    if (expectedUnrated && previous) {
+      throw new HttpError(409, "Изображение уже размечено. Загрузите картинку заново.");
+    }
     if (expectedTimestamp !== undefined && previous?.timestamp.trim() !== expectedTimestamp.trim()) {
       throw new HttpError(409, "Оценка уже изменилась. Загрузите картинку заново.");
     }
@@ -332,7 +348,7 @@ export class Ratings {
     return rows.size;
   }
 
-  private parse(aliases: Map<string, Rating[]>): Map<string, Rating> {
+  private parse(aliases: Map<string, Rating[]>, originals: Map<string, string[]>): Map<string, Rating> {
     const ratings: Rating[] = [];
     if (!exists(this.csvPath)) return new Map();
     const text = Deno.readTextFileSync(this.csvPath).replace(/^\uFEFF/, "");
@@ -361,6 +377,10 @@ export class Ratings {
       }
     }
     const latest = latestByMD5(ratings, aliases);
+    if (this.currentFormat && aliases.size) {
+      for (const md5 of aliases.keys()) originals.set(md5, []);
+      for (const [i, row] of ratings.entries()) originals.get(row.md5)?.push(csvRow(rows[i]));
+    }
     this.currentFormat &&= latest.size === ratings.length;
     return latest;
   }
@@ -370,16 +390,41 @@ export class Ratings {
       csvRow([image_id, md5, x, y, timestamp, phash]);
     const lines = [];
     for (const row of rows) {
+      const group = aliases?.get(row.md5);
+      const original = group && this.cached?.originals.get(row.md5);
+      const old = this.cached?.aliases.get(row.md5);
+      // The visible row can borrow a pHash from a different timestamp.
+      // Replay untouched groups in their original order, including repeated IDs.
+      if (original && old && sameRow(this.cached?.byMd5.get(row.md5), row) &&
+        group.length === old.length && group.every((alias, i) => sameRow(old[i], alias))) {
+        for (const saved of original) lines.push(saved);
+        continue;
+      }
       // The visible rating wins timestamp ties by appearing last.
-      for (const alias of aliases?.get(row.md5) ?? []) lines.push(line(alias));
+      for (const alias of group ?? []) lines.push(line(alias));
       lines.push(line(row));
     }
     overwrite(this.csvPath, [COLUMNS, ...lines, ""].join("\r\n"));
   }
 
-  private write(ratings: Map<string, Rating>) {
+  private write(ratings: Map<string, Rating>, compactIfUnchanged = false) {
     const latest = latestByMD5([...ratings.values()]);
-    this.writeRows(latest.values());
+    const snapshot = this.cached;
+    let aliases: Map<string, Rating[]> | undefined;
+    if (snapshot?.aliases.size) {
+      // A no-op update explicitly compacts the CSV. Ordinary edits compact
+      // only the edited MD5s, leaving unrelated duplicate groups intact.
+      const unchanged = new Map(snapshot.aliases);
+      let changed = latest.size !== snapshot.rows.size;
+      for (const [id, row] of latest) {
+        const old = snapshot.rows.get(id);
+        if (sameRow(old, row)) continue;
+        unchanged.delete(row.md5);
+        changed = true;
+      }
+      if (changed || !compactIfUnchanged) aliases = unchanged;
+    }
+    this.writeRows(latest.values(), aliases);
     ratings.clear();
     for (const [id, rating] of latest) ratings.set(id, rating);
   }
@@ -391,6 +436,7 @@ export class Ratings {
   change(ratings: Map<string, Rating>, changes: Change[]) {
     const byMd5 = new Map([...ratings.values()].map(row => [row.md5, row]));
     const seen = new Set<string>();
+    let changed = false;
     for (const change of changes) {
       if (seen.has(change.md5)) throw new HttpError(400, "В группе повторяется изображение.");
       seen.add(change.md5);
@@ -408,7 +454,9 @@ export class Ratings {
         y: change.y,
         timestamp: new Date().toISOString(),
       });
+      changed = true;
     }
+    return changed;
   }
 
   recoverLegacyEdit() {
