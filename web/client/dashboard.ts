@@ -1,4 +1,4 @@
-import { json } from "./api.js";
+import { request } from "./api.js";
 import type { DashboardAlert, DashboardResponse } from "./contracts.d.ts";
 import { errorMessage } from "./dom.js";
 import { checkpointDate, onSfwChange } from "./ui.js";
@@ -349,13 +349,17 @@ function renderServices(data: DashboardResponse) {
   servicesEl.append(dl);
 }
 
-let loading = false;
+let dashboardRequest: AbortController | undefined;
+let dashboardGeneration = 0;
 async function loadDashboard() {
-  if (loading) return;
-  loading = true;
+  const generation = ++dashboardGeneration;
+  dashboardRequest?.abort();
+  const controller = dashboardRequest = new AbortController();
   if (refreshBtn) refreshBtn.disabled = true;
   try {
-    const data = await json<DashboardResponse>("/api/dashboard");
+    const response = await request("/api/dashboard", { signal: controller.signal, cache: "no-store" });
+    const data: DashboardResponse = await response.json();
+    if (generation !== dashboardGeneration) return;
     if (updatedEl) {
       updatedEl.textContent = `Обновлено ${checkpointDate(data.generated_at, true)}${data.sfw ? " · Только SFW" : ""}`;
     }
@@ -368,10 +372,12 @@ async function loadDashboard() {
     renderAnnotations(data);
     renderServices(data);
   } catch (error) {
-    if (updatedEl) updatedEl.textContent = `Ошибка: ${errorMessage(error)}`;
+    if (generation === dashboardGeneration && updatedEl) updatedEl.textContent = `Ошибка: ${errorMessage(error)}`;
   } finally {
-    loading = false;
-    if (refreshBtn) refreshBtn.disabled = false;
+    if (generation === dashboardGeneration) {
+      dashboardRequest = undefined;
+      if (refreshBtn) refreshBtn.disabled = false;
+    }
   }
 }
 

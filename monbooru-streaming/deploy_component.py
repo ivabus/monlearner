@@ -6,8 +6,9 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
+import sys
 
-from deploy_model import ssh_args
+from deploy_model import is_local_host, ssh_args
 
 REMOTE = r'''
 import fcntl, hashlib, json, os, plistlib, re, shutil, signal, subprocess, sys, tempfile, time
@@ -50,11 +51,12 @@ def publish(path, data):
 def get_manifest():
     return json.loads(manifest.read_text()) if manifest.is_file() else {'schema': 1, 'components': {}}
 
-def record(name, path, readiness, previous=None):
+def record(name, path, readiness, previous=None, *, prior_record=None):
     data = get_manifest()
-    existing_prev = data['components'].get(name, {}).get('previous_sha256')
+    if prior_record is None:
+        prior_record = data['components'].get(name, {})
     current = digest(path)
-    resolved_prev = previous if previous is not None else existing_prev
+    resolved_prev = previous if previous is not None else prior_record.get('previous_sha256')
     entry = {'sha256': current, 'readiness': readiness, 'confirmed_at': int(time.time())}
     if resolved_prev and resolved_prev != current:
         entry['previous_sha256'] = resolved_prev
@@ -136,7 +138,7 @@ def recover(saved):
             os.link(backup, staged)
             staged.replace(target)
             sync(target.parent)
-    record(name, target, launch(name))
+    record(name, target, launch(name), prior_record=saved.get('previous_record'))
     journal.unlink()
     sync(root)
     backup.unlink()
@@ -168,9 +170,9 @@ with (root / '.scorer-release.lock').open('a') as lock:
             raise RuntimeError('recover the pending deployment first')
         target = targets[component]
         old = digest(target)
+        receipt = get_manifest()['components'].get(component, {})
         previous = None
         if action == 'rollback':
-            receipt = get_manifest()['components'].get(component, {})
             expected = receipt.get('previous_sha256')
             if receipt.get('sha256') != old or not expected:
                 raise RuntimeError('no previous component recorded for this artifact')
@@ -204,7 +206,8 @@ with (root / '.scorer-release.lock').open('a') as lock:
             if digest(backup) != old:
                 raise RuntimeError('rollback backup corrupted')
             sync(target.parent)
-            saved = {'component': component, 'backup': backup.name, 'sha256': old, 'candidate': expected}
+            saved = {'component': component, 'backup': backup.name, 'sha256': old, 'candidate': expected,
+                     'previous_record': receipt}
             publish(journal, saved)
             try:
                 staged.replace(target)
@@ -236,9 +239,12 @@ def main():
         sha = hashlib.file_digest(file, 'sha256').hexdigest() if args.artifact else ''
         size = os.fstat(file.fileno()).st_size
         file.seek(0)
-        subprocess.run([*ssh_args(),
-                        shlex.join(('python3', '-c', REMOTE, args.component or '', args.action, sha, str(size)))],
-                       stdin=file, check=True, timeout=180)
+        arguments = ('-c', REMOTE, args.component or '', args.action, sha, str(size))
+        if is_local_host():
+            command = [sys.executable, *arguments]
+        else:
+            command = [*ssh_args(), shlex.join(('python3', *arguments))]
+        subprocess.run(command, stdin=file, check=True, timeout=180)
 
 
 if __name__ == '__main__':

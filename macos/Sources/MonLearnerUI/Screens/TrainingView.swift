@@ -120,12 +120,16 @@ private struct TrainingSession: View {
     @ViewState private var errors: [ModelKind: String] = [:]
     @ViewState private var confirmRestart = false
     @ViewState private var generation = 0
-    @ViewState private var progress: String? = "Получаю состояние моделей…"
+    @ViewState private var commandProgress: String?
+    @ViewState private var loadingStatus = true
     @ViewState private var notice: String?
     @ViewState private var noticeIsError = false
 
     private var running: Bool { jobs.values.contains { $0.status == .running } }
-    private var locked: Bool { progress != nil || running }
+    private var locked: Bool { commandProgress != nil || loadingStatus || running }
+    private var progress: String? {
+        commandProgress ?? (loadingStatus ? "Получаю состояние моделей…" : nil)
+    }
 
     var body: some View {
         GeometryReader { geometry in
@@ -189,23 +193,30 @@ private struct TrainingSession: View {
 
     private func submit(_ command: TrainingCommand) {
         guard !locked else { return }
-        progress = command.progress
         notice = nil
+        if case .refresh = command {
+            loadingStatus = true
+            generation += 1
+            return
+        }
+        commandProgress = command.progress
         // A deployment must still reload the local models if the user leaves this screen.
         // Only the status reader is tied to the view's lifetime.
         Task {
             await execute(command)
+            commandProgress = nil
+            loadingStatus = true
             generation += 1
         }
     }
 
     private func monitor() async {
-        while !Task.isCancelled {
+        while !Task.isCancelled, commandProgress == nil {
             let nextPoll = ContinuousClock.now.advanced(by: .milliseconds(1_500))
             async let importJob = fetch(.recommender)
             async let xyJob = fetch(.xy)
             let results = await [importJob, xyJob]
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, commandProgress == nil else { return }
             var completed = false
             for result in results {
                 switch result {
@@ -229,7 +240,7 @@ private struct TrainingSession: View {
             }
             if completed { await appState.refreshConfig() }
             guard !Task.isCancelled else { return }
-            progress = nil
+            loadingStatus = false
             guard running else { return }
             do { try await Task.sleep(until: nextPoll, clock: .continuous) }
             catch { return }
@@ -270,11 +281,11 @@ private struct TrainingSession: View {
                 message = "\(kind.title) · чекпойнт активирован локально."
             case .deploy:
                 refreshConfig = true
-                let runtime = APIClient(baseURL: client.baseURL, apiToken: client.apiToken, timeout: 600)
+                let runtime = APIClient(baseURL: client.baseURL, apiToken: client.apiToken, timeout: 900)
                 let deployment: RuntimeResult = try await runtime.post("/api/runtime/deploy-models")
                 message = deployment.message ?? "Модели загружены на рантайм."
                 if let warning = deployment.warning { message += " " + warning }
-                progress = "Обновляю локальные модели…"
+                commandProgress = "Обновляю локальные модели…"
                 let reload: ReloadResult = try await client.post("/api/models/reload")
                 let failures = reload.failures
                 if !failures.isEmpty {
@@ -282,7 +293,7 @@ private struct TrainingSession: View {
                     message += " " + failures.joined(separator: ". ")
                 }
             case .restart:
-                let runtime = APIClient(baseURL: client.baseURL, apiToken: client.apiToken, timeout: 600)
+                let runtime = APIClient(baseURL: client.baseURL, apiToken: client.apiToken, timeout: 900)
                 let _: RuntimeResult = try await runtime.post("/api/runtime/restart")
                 message = "Рантайм перезапущен."
             }
@@ -519,7 +530,8 @@ private struct TrainingCard: View {
     @ViewBuilder private func buttons(_ info: TrainingInfo) -> some View {
         Button("Начать обучение", systemImage: "play.fill") {
             do {
-                let body = try preferences.settings.payload(for: kind, info: info)
+                var body = try preferences.settings.payload(for: kind, info: info)
+                body["expected_candidate_revision"] = JSONValue(info.candidate_revision.map { .string($0) } ?? .null)
                 validationError = nil
                 if info.trained_available == true {
                     pendingStart = body

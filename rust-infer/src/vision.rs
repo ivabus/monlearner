@@ -648,15 +648,15 @@ impl ImportRegressor {
     }
 
     fn statistics(members: &Tensor) -> Result<Vec<ImportScore>> {
-        // [members, batch, 1]. Keep the original mean and scale the population
-        // deviation by the slope of the same [-10, 10] transformation.
+        // Python averages probabilities, but rounds each member to score units
+        // in float32 before computing the population deviation.
         let mean = members.mean(0)?;
-        let std = members
-            .broadcast_sub(&mean)?
+        let scores = members.affine(20., -10.)?;
+        let std = scores
+            .broadcast_sub(&scores.mean(0)?)?
             .sqr()?
             .mean(0)?
-            .sqrt()?
-            .affine(20., 0.)?;
+            .sqrt()?;
         let stats = Tensor::cat(&[mean.affine(20., -10.)?, std], 1)?
             .flatten_all()?
             .to_vec1::<f32>()?;
@@ -1180,6 +1180,9 @@ mod tests {
         assert_eq!((scores[1].score, scores[1].std), (-2.5, Some(2.5)));
         let single = ImportRegressor::statistics(&members.narrow(0, 0, 1)?)?;
         assert_eq!((single[0].score, single[0].std), (-5., Some(0.)));
+        // Adjacent probabilities both round to -8.0 in PyTorch.
+        let near = Tensor::new(&[[[0.1f32]], [[0.10000001]]], &Device::Cpu)?;
+        assert_eq!(ImportRegressor::statistics(&near)?[0].std, Some(0.));
         Ok(())
     }
 

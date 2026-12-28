@@ -235,8 +235,11 @@ class LoadedModel:
             raise OSError("Чекпойнт изменился при чтении.")
         self.kind = kind
         self.id = hashlib.sha256(":".join(map(str, self.revision)).encode()).hexdigest()[:24]
-        if kind == "import" and self.saved.get("kind") != KIND:
-            raise ValueError("Для рекомендаций нужен чекпойнт, созданный командой train-import.")
+        if kind == "import":
+            if self.saved.get("kind") != KIND:
+                raise ValueError("Для рекомендаций нужен чекпойнт, созданный командой train-import.")
+            low, high = (-10.0, 10.0) if is_regression_checkpoint(self.saved) else (0.0, 1.0)
+            _validate_import_metadata(self.saved, low, high)
         self.score = self.saved if kind == "xy" else self.saved["score_model"]
         self.backbone, self.size = checkpoint_settings(self.score)
         self.axes = self.score.get("axes", {"x": "X", "y": "Y"})
@@ -337,9 +340,9 @@ class LoadedModel:
             return self.evaluate(features)
         embeddings = features.to(self.encoder.device, dtype=torch.float32)
         inputs = import_features(embeddings, self.head.score_head(embeddings))
-        ratings = regressor.rating_codes(inputs, None)
-        scores = regressor(inputs, ratings).flatten().tolist()
-        stds = regressor.member_std(inputs, ratings).flatten().tolist()
+        members = regressor.member_scores(inputs)
+        scores = denormalize(members.mean(dim=0)).flatten().tolist()
+        stds = denormalize(members).std(dim=0, unbiased=False).flatten().tolist()
         return [{"score": score, "std": std} for score, std in zip(scores, stds, strict=True)]
 
     @torch.inference_mode()
@@ -932,7 +935,7 @@ class Inference:
         head = request["head"]
         if head not in ("x", "y", "import"):
             raise ValueError("Неизвестная ось тепловой карты.")
-        subpixel = request.get("subpixel", 1)
+        subpixel = request.get("subpixel", 2)
         if type(subpixel) is not int or subpixel not in (1, 2):
             raise ValueError("Некорректное разрешение тепловой карты.")
         model = self.models["import" if head == "import" else "xy"]
@@ -1024,9 +1027,8 @@ class Inference:
                     self.embeddings.put(monembeddb.SIGLIP_MODEL, key, vector)
                 vectors.update(remote)
         keys = sorted(vectors)
-        if not keys:
-            raise ValueError("Нет доступных эмбеддингов SigLIP 2.")
-        return keys, torch.stack([vectors[key] for key in keys])
+        matrix = torch.stack([vectors[key] for key in keys]) if keys else torch.empty(0, monembeddb.SIGLIP_DIM)
+        return keys, matrix
 
     def semantic(self, request):
         taste = request["op"] == "taste_vocabulary"
@@ -1053,8 +1055,12 @@ class Inference:
                 prompts = [query, negative] if negative else [query]
                 if candidates is not None and not candidates:
                     return {**result, "available": True, "problem": None}
-            encoded = semantic_search.encode_texts(prompts, local_files_only=True)
             keys, matrix = self._siglip_vectors(candidates)
+            if not keys:
+                if not taste and candidates is not None:
+                    return {**result, "available": True, "problem": None}
+                raise ValueError("Нет доступных эмбеддингов SigLIP 2.")
+            encoded = semantic_search.encode_texts(prompts, local_files_only=True)
             if taste:
                 concepts = {tuple(pair): encoded[2 * i:2 * i + 2] for i, pair in enumerate(pairs)}
                 result["concepts"] = semantic_search.probe_taste_vocabulary(concepts, keys, matrix, targets)

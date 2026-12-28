@@ -297,7 +297,10 @@ private struct ViewerSession: View {
     @ViewState private var order: ViewerOrder = ViewerOrder(
         rawValue: UserDefaults.standard.string(forKey: ViewerDefaults.order) ?? ""
     ) ?? .standard
-    @ViewState private var seed = UserDefaults.standard.string(forKey: ViewerDefaults.seed) ?? ""
+    @ViewState private var seed = {
+        let saved = UserDefaults.standard.string(forKey: ViewerDefaults.seed) ?? ""
+        return ViewerSeed.isValid(saved) ? saved : ""
+    }()
     @ViewState private var skipVariants: Bool = UserDefaults.standard.bool(forKey: ViewerDefaults.skipVariants)
     @ViewState private var intervalSeconds: Double = {
         let saved = UserDefaults.standard.object(forKey: ViewerDefaults.interval) as? Double ?? 5
@@ -321,6 +324,7 @@ private struct ViewerSession: View {
     @ViewState private var hasMore: Bool = true
     @ViewState private var loading: Bool = false
     @ViewState private var errorText: String?
+    @ViewState private var seedError: String?
     @ViewState private var galleries: [String] = []
     @ViewState private var searchGeneration: Int = 0
 
@@ -450,10 +454,10 @@ private struct ViewerSession: View {
     }
 
     private func syncInspector() {
-        guard appState.selectedSection == .viewer, appState.showInspector, nonce == appState.sfwNonce else { return }
+        guard appState.selectedSection == .viewer, nonce == appState.sfwNonce, !appState.isTogglingSfw else { return }
         if let item = activeItem {
             inspect(item, openPanel: false)
-        } else {
+        } else if appState.inspectedImage != nil {
             appState.clearInspector()
         }
     }
@@ -468,7 +472,7 @@ private struct ViewerSession: View {
                     slideSwipe.offset = 0
                 }
             }
-            .onChange(of: activeItem?.uniqueKey, initial: true) { syncInspector() }
+            .onChange(of: activeItem, initial: true) { syncInspector() }
             .onChange(of: appState.showInspector) { syncInspector() }
             .onChange(of: appState.selectedSection) { syncInspector() }
             .onChange(of: loupeEnabled) { UserDefaults.standard.set(loupeEnabled, forKey: ViewerDefaults.loupeEnabled) }
@@ -887,9 +891,10 @@ private struct ViewerSession: View {
                             TextField("Случайный", text: $seed)
                                 .textFieldStyle(.roundedBorder)
                                 .focused($focusedField, equals: .seed)
+                                .onChange(of: seed) { seedError = nil }
                                 .onSubmit { startFreshSearch() }
                             Button {
-                                seed = String(UUID().uuidString.prefix(8)).lowercased()
+                                seed = ViewerSeed.generate()
                                 startFreshSearch()
                             } label: {
                                 Image(systemName: "dice")
@@ -952,7 +957,11 @@ private struct ViewerSession: View {
             if loading {
                 ProgressView().controlSize(.mini)
             }
-            if let errorText {
+            if let seedError {
+                Text(seedError)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if let errorText {
                 Text(errorText)
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1077,17 +1086,22 @@ private struct ViewerSession: View {
     }
 
     private func startFreshSearch() {
+        let explicitSeed = seed.trimmingCharacters(in: .whitespacesAndNewlines)
+        if sort == .random, !explicitSeed.isEmpty, !ViewerSeed.isValid(explicitSeed) {
+            seedError = "Seed должен быть целым числом от 1 до \(Int64.max)."
+            return
+        }
+        seedError = nil
         pageTask?.cancel()
         loading = false
         searchGeneration += 1
-        let explicitSeed = seed.trimmingCharacters(in: .whitespacesAndNewlines)
         let snapshot = SearchSnapshot(
             query: query.trimmingCharacters(in: .whitespacesAndNewlines),
             gallery: gallery,
             maxRating: effectiveMaxRating,
             sort: sort,
             order: order,
-            seed: sort == .random && explicitSeed.isEmpty ? String(UUID().uuidString.prefix(8)).lowercased() : explicitSeed,
+            seed: sort == .random && explicitSeed.isEmpty ? ViewerSeed.generate() : explicitSeed,
             skipVariants: skipVariants
         )
         searchSnapshot = snapshot

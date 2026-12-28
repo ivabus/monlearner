@@ -1086,6 +1086,11 @@ dialog .g-button.primary { margin-top: 4px; }
     clip-path: inset(50%);
   }
   .app-layout a.checkpoint-badge { display: none; }
+  .axis-filter .g-text-input, .axis-filter .select-field select {
+    min-width: 0;
+    width: 100%;
+  }
+  #axis-edit-form label { min-width: 0; white-space: normal; }
   .shell {
     width: calc(100% - 16px);
     height: auto;

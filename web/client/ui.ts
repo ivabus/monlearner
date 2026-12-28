@@ -1,6 +1,6 @@
 import { errorMessage } from "./dom.js";
 import type { ActiveImport, DeployModelsResult, ModelConfig, ReloadResult, SfwConfig } from "./contracts.js";
-import { json } from "./api.js";
+import { json, request } from "./api.js";
 
 export const annotationQueueSize = 8;
 
@@ -71,12 +71,13 @@ applySidebarCompact(readSidebarCompact());
 sidebarCollapseButton?.addEventListener("click", () => {
   applySidebarCompact(document.documentElement.dataset.sidebarCompact !== "true", true);
 });
-window.addEventListener("storage", (event) => {
+globalThis.addEventListener("storage", (event) => {
   if (event.key === SIDEBAR_STORAGE_KEY) applySidebarCompact(event.newValue === "1");
 });
 // Cover existing previews and any that finish loading before the server switches modes.
 const sfwCover = document.createElement("style");
 sfwCover.textContent = "img, video, canvas { visibility: hidden !important; }";
+const visibilityCover = sfwCover.cloneNode(true) as HTMLStyleElement;
 
 export function isSfw(): boolean {
   return sfwMode;
@@ -92,6 +93,8 @@ export function onSfwChange(listener: (sfw: boolean) => void): () => void {
 }
 
 function applySfw(next: boolean, notify: boolean, version?: number, epoch?: string, broadcast = false) {
+  const changed = next !== sfwMode || (sfwRevision > 0 &&
+    ((!!epoch && epoch !== sfwEpoch) || (version !== undefined && version !== sfwVersion)));
   if (epoch && epoch !== sfwEpoch) {
     // A delayed response from the previous process must not roll the tab back.
     if (retiredEpochs.has(epoch)) return false;
@@ -103,7 +106,7 @@ function applySfw(next: boolean, notify: boolean, version?: number, epoch?: stri
     if (version < sfwVersion) return false;
     sfwVersion = version;
   }
-  sfwRevision++;
+  if (changed || !sfwRevision) sfwRevision++;
   sfwMode = next;
   document.documentElement.dataset.sfw = String(next);
   if (sfwButton) {
@@ -112,7 +115,7 @@ function applySfw(next: boolean, notify: boolean, version?: number, epoch?: stri
   }
   if (sfwState) sfwState.textContent = next ? "вкл" : "выкл";
   if (broadcast) sfwChanges?.postMessage({ sfw: next, version, epoch });
-  if (!enablingSfw && (notify || sfwCover.isConnected)) {
+  if (!enablingSfw && (changed || notify || sfwCover.isConnected)) {
     for (const listener of sfwListeners) {
       try {
         listener(next);
@@ -126,8 +129,37 @@ function applySfw(next: boolean, notify: boolean, version?: number, epoch?: stri
 }
 
 sfwChanges?.addEventListener("message", ({ data }) => {
-  if (typeof data?.sfw === "boolean") applySfw(data.sfw, true, data.version, data.epoch);
+  if (typeof data?.sfw === "boolean") applySfw(data.sfw, false, data.version, data.epoch);
 });
+
+let sfwRequest: AbortController | undefined;
+async function syncSfw() {
+  if (document.hidden) return;
+  sfwRequest?.abort();
+  const controller = sfwRequest = new AbortController();
+  const revision = sfwRevision;
+  try {
+    const response = await request("/api/sfw", { cache: "no-store", signal: controller.signal });
+    const { sfw, version, epoch }: SfwConfig = await response.json();
+    if (controller.signal.aborted || typeof sfw !== "boolean") return;
+    if (revision === sfwRevision || (epoch === sfwEpoch && typeof version === "number")) {
+      applySfw(sfw, false, version, epoch);
+    }
+    visibilityCover.remove();
+  } catch (error) {
+    if (!controller.signal.aborted) console.warn("Не удалось проверить режим SFW", error);
+  } finally {
+    if (sfwRequest === controller) sfwRequest = undefined;
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    sfwRequest?.abort();
+    if (!sfwMode) document.head.append(visibilityCover);
+  } else void syncSfw();
+});
+globalThis.setInterval(syncSfw, 15_000);
 
 sfwButton?.addEventListener("click", async () => {
   const target = !sfwMode;
@@ -137,11 +169,11 @@ sfwButton?.addEventListener("click", async () => {
     if (target) document.head.append(sfwCover);
     const config = await json<SfwConfig>("/api/sfw", { sfw: target });
     enablingSfw = false;
-    if (!applySfw(config.sfw, true, config.version, config.epoch, true) && target) await refreshCheckpoint(true);
+    if (!applySfw(config.sfw, false, config.version, config.epoch, true) && target) await refreshCheckpoint(true);
   } catch (error) {
     enablingSfw = false;
     await refreshCheckpoint(true);
-    window.alert(`Не удалось сохранить режим SFW: ${errorMessage(error)}`);
+    globalThis.alert(`Не удалось сохранить режим SFW: ${errorMessage(error)}`);
   } finally {
     sfwButton.disabled = false;
   }
@@ -158,7 +190,7 @@ async function refreshCheckpoint(forceNotify = false) {
     if (!enablingSfw && typeof config.sfw === "boolean" &&
         ((typeof config.sfw_version === "number" && config.sfw_epoch === sfwEpoch) ||
           (request === configRequest && revision === sfwRevision))) {
-      applySfw(config.sfw, forceNotify || config.sfw !== sfwMode, config.sfw_version, config.sfw_epoch);
+      applySfw(config.sfw, forceNotify, config.sfw_version, config.sfw_epoch);
     }
     if (request !== configRequest) return;
     for (const badge of badges()) renderCheckpoint(badge, config.active_import, badge.dataset.activeCheckpoint === "details");
@@ -174,7 +206,7 @@ async function refreshCheckpoint(forceNotify = false) {
 
 const checkpointChanges = typeof BroadcastChannel === "function" ? new BroadcastChannel("monlearner-checkpoint") : null;
 checkpointChanges?.addEventListener("message", () => void refreshCheckpoint());
-window.addEventListener("pageshow", event => {
+globalThis.addEventListener("pageshow", event => {
   if (!event.persisted) return;
   document.head.append(sfwCover);
   void refreshCheckpoint(true);
@@ -279,10 +311,10 @@ export function setActionLabel(button: HTMLElement, text: string) {
 }
 
 export function guardDraft(isDirty: () => boolean) {
-  window.addEventListener("beforeunload", event => {
+  globalThis.addEventListener("beforeunload", event => {
     if (isDirty()) event.preventDefault();
   });
-  return () => !isDirty() || window.confirm("Сбросить несохранённые правки?");
+  return () => !isDirty() || globalThis.confirm("Сбросить несохранённые правки?");
 }
 
 function editingText(event: KeyboardEvent) {

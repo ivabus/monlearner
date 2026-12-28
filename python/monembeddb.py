@@ -201,8 +201,8 @@ def parse_json_batch(raw, rows, *, with_sha=False, models=MODELS):
     return features
 
 
-class _SearchMiss(OSError):
-    """A missing query digest permits local fallback without retry or backoff."""
+class _RequestRejected(OSError):
+    """An HTTP client error that won't improve with a retry or backoff."""
 
 
 def _post(conn, path, payload, accept="application/json"):
@@ -210,7 +210,8 @@ def _post(conn, path, payload, accept="application/json"):
     conn.request("POST", path, body, {"Content-Type": "application/json", "Accept": accept})
     with conn.getresponse() as response:
         if response.status != 200:
-            if response.status == 404 and path == "/v1/search/similar" and "md5" in payload:
+            error = f"MonEmbedDB ответил HTTP {response.status}."
+            if 400 <= response.status < 500 and response.status not in (408, 425, 429):
                 # Only reuse the socket if the bounded read consumed the entire body.
                 try:
                     response.read(4096)
@@ -219,9 +220,9 @@ def _post(conn, path, payload, accept="application/json"):
                     complete = False
                 if not complete:
                     conn.close()
-                raise _SearchMiss("MonEmbedDB ответил HTTP 404.")
+                raise _RequestRejected(error)
             response.read(4096)
-            raise OSError(f"MonEmbedDB ответил HTTP {response.status}.")
+            raise OSError(error)
         content_type = (response.getheader("Content-Type") or "").split(";", 1)[0].strip().lower()
         binary = content_type == FUSION_F32
         limit = BINARY_BODY_LIMIT if binary else JSON_BODY_LIMIT
@@ -243,7 +244,7 @@ def _post_session(target, ssh=None):
             raise OSError("MonEmbedDB временно недоступна.")
         try:
             yield partial(target._read_with_retry, _post)
-        except _SearchMiss:
+        except _RequestRejected:
             raise
         except (OSError, ValueError, http.client.HTTPException):
             target._backoff()
@@ -380,7 +381,7 @@ class MonEmbedDBClient:
         reused = self._conn is not None
         try:
             return read(self._connection(), *args, **kwargs)
-        except _SearchMiss:
+        except _RequestRejected:
             raise
         except (OSError, http.client.HTTPException):
             self.close()
@@ -402,7 +403,8 @@ class MonEmbedDBClient:
             for i in range(0, len(deduped), BATCH_SIZE):
                 features.update(self._read_with_retry(read_batch, deduped[i:i + BATCH_SIZE], with_sha=with_sha))
         except (OSError, ValueError, http.client.HTTPException) as error:
-            self._backoff()
+            if not isinstance(error, _RequestRejected):
+                self._backoff()
             print(f"MonEmbedDB · {error}", file=sys.stderr, flush=True)
         return features
 

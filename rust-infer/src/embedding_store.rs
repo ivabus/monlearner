@@ -5,11 +5,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     io::{BufReader, Read},
-    time::Duration,
+    sync::Mutex,
+    time::{Duration, Instant},
 };
 
 const FUSION_F32: &str = "application/vnd.monembeddb.fusion-f32-v1";
 const FUSION_DIM: usize = 1792;
+pub const CACHE_TIMEOUT: Duration = Duration::from_secs(1);
+const CACHE_COOLDOWN: Duration = Duration::from_secs(2);
 
 fn hex_digest<S: serde::Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(&hex::encode(bytes))
@@ -123,6 +126,7 @@ pub struct Store {
     endpoint: String,
     metadata_endpoint: String,
     agent: ureq::Agent,
+    retry_after: Mutex<Option<Instant>>,
 }
 
 #[derive(Deserialize)]
@@ -196,18 +200,44 @@ impl Store {
         Ok(Self {
             endpoint: format!("{endpoint}/v1/embeddings/batch"),
             metadata_endpoint: format!("{endpoint}/v1/metadata/batch"),
+            retry_after: Mutex::new(None),
             agent: ureq::AgentBuilder::new()
                 .redirects(0)
-                .timeout_connect(Duration::from_secs(2))
-                .timeout(Duration::from_secs(10))
+                .timeout_connect(Duration::from_millis(250))
+                .timeout(CACHE_TIMEOUT)
                 .build(),
         })
+    }
+
+    fn with_cooldown<T>(&self, request: impl FnOnce() -> Result<T>) -> Result<T> {
+        ensure!(
+            !self
+                .retry_after
+                .lock()
+                .unwrap()
+                .is_some_and(|until| Instant::now() < until),
+            "monembeddb temporarily unavailable"
+        );
+        let result = request();
+        if let Err(error) = &result
+            && (matches!(
+                error.downcast_ref::<ureq::Error>(),
+                Some(ureq::Error::Transport(_) | ureq::Error::Status(500..=599, _))
+            ) || error.is::<std::io::Error>())
+        {
+            *self.retry_after.lock().unwrap() = Some(Instant::now() + CACHE_COOLDOWN);
+        }
+        result
     }
 
     pub fn lookup(&self, digests: &[[u8; 16]]) -> Result<Vec<Option<Cached>>> {
         if digests.is_empty() {
             return Ok(Vec::new());
         }
+        self.with_cooldown(|| self.lookup_batch(digests))
+    }
+
+    fn lookup_batch(&self, digests: &[[u8; 16]]) -> Result<Vec<Option<Cached>>> {
         let hashes: Vec<_> = digests.iter().map(hex::encode).collect();
         let response = self
             .agent
@@ -249,45 +279,118 @@ impl Store {
     }
 
     pub fn write(&self, items: &[WriteItem]) -> Result<()> {
-        if !items.is_empty() {
-            let response = self
-                .agent
-                .put(&self.endpoint)
-                .send_json(serde_json::json!({"items": items}))?;
-            ensure!(
-                response.status() == 200,
-                "monembeddb write HTTP {}",
-                response.status()
-            );
-            let reply: serde_json::Value = response
-                .into_json()
-                .context("read monembeddb write response")?;
-            validate_write_response(&reply, items.len())?;
-        }
-        Ok(())
+        self.put(&self.endpoint, items, 200)
     }
 
     pub fn write_metadata(&self, items: &[ImageDigest]) -> Result<()> {
-        if !items.is_empty() {
+        self.put(&self.metadata_endpoint, items, 204)
+    }
+
+    fn put<T: Serialize>(&self, endpoint: &str, items: &[T], status: u16) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let deadline = Instant::now() + CACHE_TIMEOUT;
+        let send = |batch: &[T]| -> Result<()> {
+            let body = serde_json::json!({"items": batch});
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .context("monembeddb write deadline exceeded")?;
             let response = self
                 .agent
-                .put(&self.metadata_endpoint)
-                .send_json(serde_json::json!({"items": items}))?;
+                .put(endpoint)
+                .timeout(remaining)
+                .send_json(body)?;
             ensure!(
-                response.status() == 204,
-                "monembeddb metadata HTTP {}",
+                response.status() == status,
+                "monembeddb write HTTP {}",
                 response.status()
             );
-            // Read to EOF so ureq can return the connection to its pool.
-            std::io::copy(&mut response.into_reader(), &mut std::io::sink())?;
-        }
-        Ok(())
+            if status == 204 {
+                // Read to EOF so ureq can return the connection to its pool.
+                std::io::copy(&mut response.into_reader(), &mut std::io::sink())?;
+            } else {
+                let reply = response
+                    .into_json()
+                    .context("read monembeddb write response")?;
+                validate_write_response(&reply, batch.len())?;
+            }
+            Ok(())
+        };
+        let conflict = |error: &anyhow::Error| {
+            matches!(
+                error.downcast_ref::<ureq::Error>(),
+                Some(ureq::Error::Status(409, _))
+            )
+        };
+        self.with_cooldown(|| {
+            if let Err(error) = send(items) {
+                if items.len() == 1 || !conflict(&error) {
+                    return Err(error);
+                }
+                // Isolate conflicting digests within the original time budget.
+                for item in items {
+                    if let Err(error) = send(std::slice::from_ref(item)) {
+                        if !conflict(&error) {
+                            return Err(error);
+                        }
+                        eprintln!("write monembeddb item: {error:#}");
+                    }
+                }
+            }
+            Ok(())
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_conflicts_split_batches_and_server_failures_pause_reads_and_writes() -> Result<()> {
+        use tiny_http::{Response, Server};
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let store = Store::new(&format!("http://{}", server.server_addr()))?;
+        let items = [ImageDigest::new(b"a"), ImageDigest::new(b"b")];
+        let worker = std::thread::spawn(move || {
+            for (count, status) in [(2, 409), (1, 409), (1, 204), (2, 503)] {
+                let mut request = server
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap()
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_reader(request.as_reader()).unwrap();
+                assert_eq!(body["items"].as_array().unwrap().len(), count);
+                request.respond(Response::empty(status)).unwrap();
+            }
+            server
+        });
+        store.write_metadata(&items)?;
+        let error = store.write_metadata(&items).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<ureq::Error>(),
+            Some(ureq::Error::Status(503, _))
+        ));
+        let server = worker.join().unwrap();
+        assert!(store.lookup(&[items[0].md5]).is_err());
+        assert!(store.write_metadata(&items).is_err());
+        assert!(server.try_recv()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn stalled_batch_uses_one_timeout_and_enters_cooldown() -> Result<()> {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let store = Store::new(&format!("http://{}", server.server_addr()))?;
+        let items = [ImageDigest::new(b"a"), ImageDigest::new(b"b")];
+        let start = Instant::now();
+        assert!(store.write_metadata(&items).is_err());
+        assert!(store.write_metadata(&items).is_err());
+        assert!(start.elapsed() < CACHE_TIMEOUT * 2);
+        assert!(server.try_recv()?.is_some());
+        assert!(server.try_recv()?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn write_response_requires_object_with_bounded_unsigned_count() {

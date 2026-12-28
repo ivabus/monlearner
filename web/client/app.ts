@@ -103,7 +103,7 @@ let annotationQueueError: unknown = null;
 const humanFields = ["x", "y"].map(axis => get(`human-${axis}`, "input"));
 const hasDraft = () => invalidManual || Boolean(current && (manual?.x !== savedPoint?.x || manual?.y !== savedPoint?.y));
 const mayReplace = guardDraft(() => hasDraft() || busy);
-window.addEventListener("beforeunload", event => {
+globalThis.addEventListener("beforeunload", event => {
   if (suspended.size) event.preventDefault();
 });
 
@@ -637,7 +637,7 @@ function showView(view: ViewName, updateHistory = true) {
   const link = viewLinks.get(view)!;
   link.setAttribute("aria-current", "page");
   if (updateHistory) history.pushState(null, "", view === "map" ? map.url() : link.href);
-  window.scrollTo(0, 0);
+  globalThis.scrollTo(0, 0);
   if (view === "map") map.open();
   if (view === "axis-view") axisView.open();
   if (view === "annotation") openAnnotation();
@@ -656,8 +656,8 @@ function syncView() {
   showView(view === "map" ? "map" : view === "axis" ? "axis-view" : "annotation", false);
 }
 
-window.addEventListener("popstate", syncView);
-window.addEventListener("pageshow", ({ persisted }) => {
+globalThis.addEventListener("popstate", syncView);
+globalThis.addEventListener("pageshow", ({ persisted }) => {
   if (persisted && activeView === "map") map.open();
 });
 syncView();
@@ -728,7 +728,7 @@ get("predict", "button").addEventListener("click", async () => {
   renderControls();
   try {
     const forecast = await json<GalleryPrediction>("/api/predict/gallery", {
-      image_id: image.id, md5: image.md5,
+      image_id: image.id, md5: image.md5, gallery: image.gallery || undefined,
     });
     if (predictionRequest === pending && current === image) {
       if (config && forecast.model_revision !== config.model_revision) {

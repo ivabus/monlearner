@@ -121,7 +121,7 @@ def read_ratings(path):
             if phash and (md5 not in latest_phashes or (stamp, phash) > latest_phashes[md5]):
                 latest_phashes[md5] = (stamp, phash)
     for md5, (_, phash) in latest_phashes.items():
-        if not ratings[md5].phash:
+        if ratings[md5].phash != phash:
             ratings[md5] = replace(ratings[md5], phash=phash)
     return list(ratings.values())
 
@@ -375,7 +375,7 @@ def collect_fusion_embeddings(
     return reused
 
 
-def rating_groups(ratings):
+def rating_groups(ratings, variant_groups=()):
     groups = {}
     hashes = {}
     parents = {}
@@ -401,10 +401,23 @@ def rating_groups(ratings):
     for _, left, right in close_phash_pairs(((value, key) for key, value in hashes.items()), TRAINING_PHASH_MAX_BITS):
         parents[root(right)] = root(left)
 
+    for members in variant_groups:
+        present = [by_md5[md5] for md5 in members if md5 in by_md5]
+        for key in present[1:]:
+            parents[root(key)] = root(present[0])
+
     components = {}
     for key, indices in groups.items():
         components.setdefault(root(key), []).extend(indices)
     return list(components.values())
+
+
+def project_groups(rows, components):
+    """Keep transitive links through rows removed after grouping."""
+    groups = {}
+    for index, row in enumerate(rows):
+        groups.setdefault(components[row.md5], []).append(index)
+    return list(groups.values())
 
 
 def split_groups(groups, fraction, seed):
@@ -456,9 +469,35 @@ def release_backbones(encoder):
         torch.mps.empty_cache()
 
 
+def _xy_training_rows(args):
+    import arena_data
+
+    ratings = read_ratings(args.csv)
+    directory = getattr(args, "arena_dir", None)
+    if directory is None:
+        # An exported snapshot takes precedence over the local training data.
+        sidecars = (arena_data.ARENA_VALIDATION_FILENAME, arena_data.ARENA_VARIANT_GROUPS_FILENAME)
+        directory = next((root for root in (args.csv.parent, args.output.parent, args.cache.parent)
+                          if any((root / name).is_file() for name in sidecars)), args.csv.parent)
+    samples = arena_data.read_arena_validation(directory / arena_data.ARENA_VALIDATION_FILENAME)
+    anchors = [arena_data.ArenaItem(md5.lower(), 0, "default", phash=phash.lower()) for md5, phash in samples]
+    metadata = [*ratings, *anchors]
+    items = directory / arena_data.ARENA_ITEMS_FILENAME
+    if anchors and items.is_file():
+        # A bridge or the pHash of an MD5-only anchor can exist only in the Arena.
+        metadata.extend(arena_data.read_arena_items(items))
+    components = arena_data.training_components(metadata, directory)
+    if anchors:
+        held_out = {components[row.md5] for row in anchors}
+        total = len(ratings)
+        ratings = [row for row in ratings if components[row.md5] not in held_out]
+        print(f"X/Y · исключено строк из групп meta:validation · {total - len(ratings)}", flush=True)
+    return ratings, components
+
+
 def fit(args, encoder, source, axes):
     validate_distinct_paths(args.csv, args.output)
-    ratings = read_ratings(args.csv)
+    ratings, components = _xy_training_rows(args)
     if len(ratings) < 2:
         raise ValueError("В наборе оценок нужны как минимум две разные картинки.")
     resources = (args.cache, args.images_dir, source, args.embed_batch_size, args.workers)
@@ -481,7 +520,7 @@ def fit(args, encoder, source, axes):
     del features
     print(f'▶ X/Y · {len(available):,}/{len(ratings):,} эмбеддингов · '
           f'{data[0].shape[1]:,} признаков · {encoder.device}', flush=True)
-    groups = rating_groups(available)
+    groups = project_groups(available, components)
     print(f'✓ Группировка · {len(groups):,} групп · порог pHash ≤ {TRAINING_PHASH_MAX_BITS} бит', flush=True)
     if args.layers is not None:
         fit_evaluated_head(

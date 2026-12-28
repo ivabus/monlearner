@@ -14,6 +14,7 @@ import {
   type DecisionWarning,
   explainScore,
   formatImportScore,
+  GlobalSfw,
   groupDecision,
   hasSavedRecommendation,
   HttpError,
@@ -24,6 +25,7 @@ import {
   type RankedImage,
   recommendationStatus,
   RevisionChanged,
+  savedRecommendationStatus,
   type Score,
   scoreAxes,
   Scorer,
@@ -186,7 +188,7 @@ function caption(
       }</code>`,
     );
   }
-  const deadline = includeDeadline ? expiryTime(image, status) : undefined;
+  const deadline = includeDeadline ? expiryTime(image) : undefined;
   if (deadline !== undefined) lines.push(expiryLabel(deadline));
   const links = sourceLinks(image, includeMonbooru);
   if (links) lines.push("", links);
@@ -281,9 +283,67 @@ const scorerUrl = Deno.env.get("SCORER_URL");
 const scorer = scorerUrl
   ? new Scorer(scorerUrl, env("SCORER_TOKEN"))
   : undefined;
+const monlearnerUrl = Deno.env.get("MONLEARNER_URL")?.trim();
+const sfw = monlearnerUrl
+  ? new GlobalSfw(monlearnerUrl, monlearnerToken())
+  : undefined;
 const bot = new Bot(env("BOT_TOKEN"));
 const sessions = new Map<number, Session>();
 const handlingUpdate = new Set<number>();
+let sfwEnabled = false;
+let sfwRefresh: Promise<boolean> | undefined;
+
+function monlearnerToken() {
+  const token = Deno.env.get("MONLEARNER_TOKEN")?.trim();
+  if (token) return token;
+  const path = Deno.env.get("MONLEARNER_TOKEN_FILE")?.trim();
+  if (path) return Deno.readTextFileSync(path).trim();
+}
+
+class SfwSelectionChanged extends Error {}
+
+function refreshSfw(): Promise<boolean> | undefined {
+  if (!sfw) return;
+  return sfwRefresh ??= applySfw(sfw).finally(() => {
+    sfwRefresh = undefined;
+  });
+}
+
+async function applySfw(state: GlobalSfw) {
+  const enabled = await state.enabled().catch(() => {
+    console.warn("Не удалось проверить режим SFW MonLearner");
+    return undefined;
+  });
+  const effective = enabled ?? true;
+  if (effective === sfwEnabled) return enabled !== undefined;
+  sfwEnabled = effective;
+  const previous = [...sessions];
+  sessions.clear();
+
+  const text = effective
+    ? "Режим SFW включён. /next откроет карточки general."
+    : "Режим SFW выключен. /next продолжит просмотр.";
+  await Promise.all(previous.map(async ([userId, current]) => {
+    finishVisit(current, "sfw_changed");
+    const display = current.display;
+    if (!display) return;
+    try {
+      const options = { reply_markup: new InlineKeyboard() };
+      if (display.photo) {
+        await bot.api.editMessageMedia(userId, display.id, {
+          type: "photo",
+          media: new InputFile(compactPhoto, "closed.png"),
+          caption: text,
+        }, options);
+      } else {
+        await bot.api.editMessageText(userId, display.id, text, options);
+      }
+    } catch {
+      await bot.api.deleteMessage(userId, display.id).catch(() => {});
+    }
+  }));
+  return enabled !== undefined;
+}
 
 bot.use(async (ctx, next) => {
   const userId = ctx.from?.id;
@@ -293,6 +353,7 @@ bot.use(async (ctx, next) => {
   ) return;
   handlingUpdate.add(userId);
   try {
+    await refreshSfw();
     await next();
   } finally {
     handlingUpdate.delete(userId);
@@ -304,13 +365,15 @@ function session(userId: number, filters?: Partial<Filters>): Session {
   if (previous && !filters) return previous;
   const stored = savedFilters[userId];
   const savedRating = ratings.find(([value]) => value === stored?.rating)?.[0];
+  const selectedRating = filters?.rating ?? savedRating ??
+    previous?.rating ?? "general";
   const savedRecommendation = Object.keys(recommendationLabels).find(
     (value) => value === stored?.recommendation,
   ) as Recommendation | undefined;
   const current: Session = {
     display: previous?.display,
     displayKind: previous?.displayKind,
-    rating: filters?.rating ?? previous?.rating ?? savedRating ?? "general",
+    rating: sfwEnabled ? "general" : selectedRating,
     recommendation: filters?.recommendation ?? previous?.recommendation ??
       savedRecommendation ?? "all",
     expiryOnly: filters?.expiryOnly ?? previous?.expiryOnly ??
@@ -321,7 +384,7 @@ function session(userId: number, filters?: Partial<Filters>): Session {
     filters?.expiryOnly !== undefined
   ) {
     saveFilters(userId, {
-      rating: current.rating,
+      rating: selectedRating,
       recommendation: current.recommendation,
       expiryOnly: current.expiryOnly,
     });
@@ -347,53 +410,29 @@ async function clear(ctx: Context, current?: Session) {
   }
 }
 
-async function inboxDeadlines(
-  rating: Rating,
-  requireScores = false,
-  revision?: ScoreRevision,
-) {
-  const limit = 200;
-  const candidates: { image: Image; deadline: number; score?: Score }[] = [];
-  let before: number | undefined;
-  while (true) {
-    const images = await monbooru.inbox(rating, limit, before);
-    if (!images.length) return candidates;
-    const scores = await scorer?.scores(images, revision).catch((error) => {
-      if (requireScores || error instanceof RevisionChanged) throw error;
-      return undefined;
-    });
-    for (const [index, image] of images.entries()) {
-      const score = scores?.[index];
-      const deadline = expiryTime(image, recommendationStatus(score));
-      if (deadline !== undefined) candidates.push({ image, deadline, score });
-    }
-    if (images.length < limit) return candidates;
-    before = images.at(-1)!.id;
+async function inboxDeadlines(rating: Rating) {
+  const candidates = new Map<number, { image: Image; deadline: number }>();
+  for await (const image of monbooru.expiryInbox(rating)) {
+    const deadline = expiryTime(image);
+    if (deadline === undefined) candidates.delete(image.id);
+    else candidates.set(image.id, { image, deadline });
   }
+  return [...candidates.values()];
 }
 
-async function rankExpiring(
-  current: Session,
-  revision: ScoreRevision,
-): Promise<RankedImage[]> {
+function matchesExpiry(image: Image, current: Session, cutoff: number) {
+  return (expiryTime(image) ?? Infinity) <= cutoff &&
+    (current.recommendation === "all" ||
+      savedRecommendationStatus(image) === current.recommendation);
+}
+
+async function rankExpiring(current: Session): Promise<RankedImage[]> {
+  if (current.recommendation === "unavailable") return [];
   const cutoff = Date.now() + day;
-  const candidates = (await inboxDeadlines(
-    current.rating,
-    current.recommendation !== "all",
-    revision,
-  ))
-    .filter(({ deadline }) => deadline <= cutoff)
-    .sort((a, b) => a.deadline - b.deadline || a.image.id - b.image.id);
-  const ranked: RankedImage[] = [];
-  for (const { image: { id, sha256 }, score } of candidates) {
-    if (
-      current.recommendation === "all" ||
-      recommendationStatus(score) === current.recommendation
-    ) {
-      ranked.push({ id, sha256, score });
-    }
-  }
-  return ranked;
+  return (await inboxDeadlines(current.rating))
+    .filter(({ image }) => matchesExpiry(image, current, cutoff))
+    .sort((a, b) => a.deadline - b.deadline || a.image.id - b.image.id)
+    .map(({ image: { id, sha256 } }) => ({ id, sha256 }));
 }
 
 async function expirySummary(
@@ -418,8 +457,8 @@ async function expirySummary(
       rejected: 0,
       unavailable: 0,
     };
-    for (const { score } of urgent) {
-      counts[recommendationStatus(score)]++;
+    for (const { image } of urgent) {
+      counts[savedRecommendationStatus(image)]++;
     }
     lines.push(
       "",
@@ -459,11 +498,12 @@ const reminderClock = new Intl.DateTimeFormat("sv-SE", {
 });
 let checkingReminders = false;
 async function sendExpiryReminders() {
-  if (checkingReminders) return;
+  if (checkingReminders || (sfw && handlingUpdate.size)) return;
   const [date, hour] = reminderClock.format(new Date()).split(" ");
   if (Number(hour) < 10) return;
   checkingReminders = true;
   try {
+    if (await refreshSfw() === false) return;
     const summaries = new Map<
       Rating,
       Awaited<ReturnType<typeof expirySummary>>
@@ -478,7 +518,10 @@ async function sendExpiryReminders() {
         summaries.set(rating, summary);
       }
       const { text, urgent } = summary;
-      if (!savedFilters[userId]?.reminders) continue;
+      if (
+        !savedFilters[userId]?.reminders ||
+        session(Number(userId)).rating !== rating
+      ) continue;
       if (urgent) {
         await bot.api.sendMessage(userId, `Напоминание об очистке\n\n${text}`);
       }
@@ -539,21 +582,34 @@ async function nextRankedCard(current: Session): Promise<Card | undefined> {
     scorer,
     current.rating,
     current.recommendation,
-    current.expiryOnly
-      ? (revision) => rankExpiring(current, revision)
-      : undefined,
+    current.expiryOnly ? () => rankExpiring(current) : undefined,
   );
   while (true) {
     const entry = await feed.next();
     if (!entry) return;
-    const { image, score } = entry;
-    if (current.seenGroupMembers?.has(image.id)) continue;
+    if (current.seenGroupMembers?.has(entry.image.id)) continue;
+    const image = await monbooru.withSavedRecommendation(
+      entry.image,
+      current.rating,
+    ).catch(
+      (error) => {
+        if (current.expiryOnly) throw error;
+        return entry.image;
+      },
+    );
     if (
-      current.expiryOnly &&
-      (expiryTime(image, recommendationStatus(score)) ?? Infinity) >
-        Date.now() + day
-    ) continue;
-    const preview = await monbooru.still(image.id).catch(() => undefined);
+      current.expiryOnly && !matchesExpiry(image, current, Date.now() + day)
+    ) {
+      continue;
+    }
+    const [preview, score] = await Promise.all([
+      monbooru.still(image.id).catch(() => undefined),
+      current.expiryOnly
+        ? scorer?.scores([image]).then(([score]) => score).catch(() =>
+          undefined
+        )
+        : entry.score,
+    ]);
     return { image, preview, score };
   }
 }
@@ -564,16 +620,19 @@ async function loadCard(current: Session): Promise<Card | undefined> {
   }
   const [image] = await monbooru.inbox(current.rating, 1, current.before);
   if (!image) return;
-  const [preview, score, detail] = await Promise.all([
+  const [preview, score, detail, saved] = await Promise.all([
     monbooru.still(image.id).catch(() => undefined),
     scorer?.scores([image]).then(([score]) => score).catch(() => {
       console.warn("Прогноз временно недоступен");
       return undefined;
     }),
     monbooru.image(image.id).catch(() => undefined),
+    monbooru.withSavedRecommendation(image, current.rating).catch(() => image),
   ]);
   return {
-    image: detail?.sha256 === image.sha256 ? detail : image,
+    image: detail?.sha256 === image.sha256
+      ? { ...detail, recommended: saved.recommended ?? detail.recommended }
+      : saved,
     preview,
     score,
   };
@@ -589,13 +648,15 @@ async function groupFor(
   const images: Image[] = [];
   let peers = 0;
   const unavailableOnly = !scorer && current.recommendation === "unavailable";
+  const peersRating = sfwEnabled ? "general" : "all";
+  const sameFilter = current.rating === peersRating && !unavailableOnly;
   for (let offset = 0; offset < ids.length; offset += 32) {
     const page = ids.slice(offset, offset + 32);
     const [inbox, filtered] = await Promise.all([
-      monbooru.relatedInbox("all", page),
-      current.rating === "all" && !unavailableOnly
+      monbooru.relatedInbox(peersRating, page, false, sameFilter),
+      sameFilter
         ? undefined
-        : monbooru.relatedInbox(current.rating, page, unavailableOnly),
+        : monbooru.relatedInbox(current.rating, page, unavailableOnly, true),
     ]);
     peers += inbox.length;
     images.push(...(filtered ?? inbox));
@@ -621,14 +682,11 @@ async function groupFor(
       const score = image.id === anchor.image.id
         ? anchor.score ?? scores?.[index]
         : scores?.[index];
-      const status = recommendationStatus(score);
       if (
-        current.expiryOnly &&
-        (expiryTime(image, status) ?? Infinity) > Date.now() + day
-      ) continue;
-      if (
-        current.recommendation === "all" ||
-        status === current.recommendation
+        current.expiryOnly
+          ? matchesExpiry(image, current, Date.now() + day)
+          : current.recommendation === "all" ||
+            recommendationStatus(score) === current.recommendation
       ) {
         const preview = image.id === anchor.image.id
           ? anchor.preview
@@ -767,6 +825,10 @@ async function renderCard(
   keyboard?: InlineKeyboard,
   photo?: InputFile,
 ): Promise<number> {
+  if (keyboard && sfw) {
+    await refreshSfw();
+    if (sessions.get(ctx.from!.id) !== current) throw new SfwSelectionChanged();
+  }
   const display = current.display;
   const options = { parse_mode: "HTML" as const, reply_markup: keyboard };
   const chatId = ctx.chat!.id;
@@ -987,17 +1049,31 @@ async function nextGroupMember(current: Session): Promise<Card | undefined> {
   if (!group) return;
   while (group.index < group.cards.length) {
     const card = group.cards[group.index];
-    const image = await monbooru.image(card.image.id).catch((error) => {
+    const detail = await monbooru.image(card.image.id).catch((error) => {
       if (!(error instanceof HttpError && error.status === 404)) throw error;
       return undefined;
     });
+    if (
+      !detail?.is_inbox || detail.sha256 !== card.image.sha256 ||
+      !matchesRating(detail, current.rating) ||
+      (!scorer && current.recommendation === "unavailable" &&
+        hasSavedRecommendation(detail))
+    ) {
+      group.index++;
+      continue;
+    }
+    const image = current.expiryOnly
+      ? await monbooru.withSavedRecommendation(detail, current.rating)
+      : {
+        ...detail,
+        recommended: detail.recommended ?? card.image.recommended,
+      };
     group.index++;
     if (
-      !image?.is_inbox || image.sha256 !== card.image.sha256 ||
-      !matchesRating(image, current.rating) ||
-      (!scorer && current.recommendation === "unavailable" &&
-        hasSavedRecommendation(image))
-    ) continue;
+      current.expiryOnly && !matchesExpiry(image, current, Date.now() + day)
+    ) {
+      continue;
+    }
     const preview = card.preview ??
       await monbooru.still(image.id).catch(() => undefined);
     return {
@@ -1201,6 +1277,10 @@ bot.command("reminders", async (ctx) => {
 });
 
 bot.command("rating", async (ctx) => {
+  if (sfwEnabled) {
+    await ctx.reply("В режиме SFW доступны только изображения general.");
+    return;
+  }
   const keyboard = new InlineKeyboard();
   ratings.forEach(([value, label], index) => {
     keyboard.text(label, `rating:${value}`);
@@ -1213,6 +1293,12 @@ bot.callbackQuery(/^rating:(.+)$/, async (ctx) => {
   const rating = ratings.find(([value]) => value === ctx.match[1])?.[0];
   if (!rating) {
     await ctx.answerCallbackQuery("Неизвестный фильтр");
+    return;
+  }
+  if (sfwEnabled && rating !== "general") {
+    await ctx.answerCallbackQuery(
+      "В режиме SFW доступен только rating general.",
+    );
     return;
   }
   await ctx.answerCallbackQuery();
@@ -1241,13 +1327,6 @@ bot.callbackQuery(
   /^recommendation:(all|recommended|uncertain|rejected|unavailable)$/,
   async (ctx) => {
     const recommendation = ctx.match[1] as Recommendation;
-    if (
-      !scorer && session(ctx.from.id).expiryOnly && recommendation !== "all" &&
-      recommendation !== "unavailable"
-    ) {
-      await ctx.answerCallbackQuery("Rust-оценщик не настроен.");
-      return;
-    }
     await ctx.answerCallbackQuery();
     const current = await restartSelection(ctx, "recommendation_filter", {
       recommendation,
@@ -1411,6 +1490,11 @@ bot.callbackQuery(
 );
 
 bot.catch(async ({ ctx, error }) => {
+  if (error instanceof SfwSelectionChanged) {
+    await ctx.reply("Режим SFW изменился. /next обновит подборку.")
+      .catch(() => {});
+    return;
+  }
   sessions.get(ctx.from!.id)?.visit?.event("error", {
     status: error instanceof HttpError
       ? error.status
@@ -1468,6 +1552,11 @@ await bot.start({
       void sendExpiryReminders();
       void sendInboxReminders();
     }, 60_000);
+    if (sfw) {
+      setInterval(() => {
+        if (sessions.size && !handlingUpdate.size) void refreshSfw();
+      }, 5_000);
+    }
     console.log("Monbot запущен");
   },
 });

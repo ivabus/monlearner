@@ -1,23 +1,11 @@
-import type { Image } from "./services.ts";
+import { type Image, savedRecommendationStatus } from "./services.ts";
 
 export const day = 24 * 60 * 60 * 1000;
-let envRetention: string | undefined;
-try {
-  envRetention = Deno.env.get("STREAMING_TTL_DAYS");
-} catch {
-  // Optional when running under restricted --allow-env (e.g. unit tests).
-}
-const overrideRetentionDays = envRetention !== undefined
-  ? Number(envRetention)
-  : undefined;
-if (
-  overrideRetentionDays !== undefined &&
-  (!Number.isSafeInteger(overrideRetentionDays) || overrideRetentionDays <= 0)
-) {
-  throw new Error("STREAMING_TTL_DAYS должен быть целым положительным числом");
-}
-const rejectedRetention = (overrideRetentionDays ?? 2) * day;
-const recommendedRetention = (overrideRetentionDays ?? 5) * day;
+const retention = {
+  rejected: 2 * day,
+  recommended: 5 * day,
+  uncertain: 5 * day,
+};
 const protectedMetaTags = new Set([
   "train",
   "import",
@@ -33,28 +21,17 @@ const clock = new Intl.DateTimeFormat("ru-RU", {
   minute: "2-digit",
 });
 
-export type ExpiryRecommendation =
-  | "recommended"
-  | "uncertain"
-  | "rejected"
-  | "unavailable";
-
-export function expiryTime(
-  image: Image,
-  recommendation: ExpiryRecommendation = "unavailable",
-): number | undefined {
+export function expiryTime(image: Image): number | undefined {
   if (
     image.tags.some(({ category, name }) =>
       category === "meta" && protectedMetaTags.has(name)
     )
   ) return;
+  const recommendation = savedRecommendationStatus(image);
   if (recommendation === "unavailable") return;
   const ingested = Date.parse(image.ingested_at ?? "");
   if (!Number.isFinite(ingested)) return;
-  const ttl = recommendation === "rejected"
-    ? rejectedRetention
-    : recommendedRetention;
-  return ingested + ttl;
+  return ingested + retention[recommendation];
 }
 
 export function expiryLabel(time: number, now = Date.now()): string {

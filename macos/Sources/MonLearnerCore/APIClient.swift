@@ -119,10 +119,35 @@ public struct HTTPResponseMeta: Sendable {
     }
 }
 
+// URLSession can follow redirects for both API calls and image downloads.
+final class OriginRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        var redirected = request
+        if let source = task.originalRequest?.url, let origin = APIClient.origin(of: source),
+           let target = request.url, APIClient.origin(of: target) == origin {
+            completionHandler(redirected)
+            return
+        }
+        redirected.setValue(nil, forHTTPHeaderField: "Authorization")
+        completionHandler(redirected)
+    }
+}
+
 public final class APIClient: Sendable {
+    public static func origin(of url: URL) -> String? {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = url.host?.lowercased(), !host.isEmpty else { return nil }
+        return "\(scheme)://\(host):\(url.port ?? (scheme == "https" ? 443 : 80))"
+    }
+
     public let baseURL: URL
     public let apiToken: String
     private let session: URLSession
+    private let timeout: TimeInterval
 
     public convenience init(baseURL: URL = URL(string: "http://127.0.0.1:8766")!, apiToken: String = "") {
         self.init(baseURL: baseURL, apiToken: apiToken, timeout: 60)
@@ -131,18 +156,21 @@ public final class APIClient: Sendable {
     public init(baseURL: URL = URL(string: "http://127.0.0.1:8766")!, apiToken: String = "", timeout: TimeInterval) {
         self.baseURL = baseURL
         self.apiToken = apiToken
+        self.timeout = timeout
         let config = URLSessionConfiguration.default
         config.httpMaximumConnectionsPerHost = 12
         config.timeoutIntervalForRequest = timeout
-        config.timeoutIntervalForResource = 600
+        config.timeoutIntervalForResource = max(600, timeout + 60)
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.urlCache = nil
-        self.session = URLSession(configuration: config)
+        self.session = URLSession(configuration: config, delegate: OriginRedirectDelegate(), delegateQueue: nil)
     }
 
+    deinit { session.finishTasksAndInvalidate() }
+
     public func url(path: String, query: [URLQueryItem] = []) -> URL {
-        if path.hasPrefix("http://") || path.hasPrefix("https://"),
-           var absolute = URLComponents(string: path) {
+        if !path.hasPrefix("/"), var absolute = URLComponents(string: path),
+           let scheme = absolute.scheme?.lowercased(), scheme == "http" || scheme == "https", absolute.host != nil {
             if !query.isEmpty {
                 absolute.queryItems = (absolute.queryItems ?? []) + query
             }
@@ -230,11 +258,12 @@ public final class APIClient: Sendable {
     }
 
     func request(path: String, query: [URLQueryItem] = [], extraHeaders: [String: String] = [:]) -> URLRequest {
-        var request = URLRequest(url: url(path: path, query: query))
-        for (name, value) in extraHeaders {
+        var request = URLRequest(url: url(path: path, query: query), timeoutInterval: timeout)
+        for (name, value) in extraHeaders where name.lowercased() != "authorization" {
             request.setValue(value, forHTTPHeaderField: name)
         }
-        if !apiToken.isEmpty {
+        if !apiToken.isEmpty, let origin = Self.origin(of: baseURL),
+           let target = request.url, Self.origin(of: target) == origin {
             request.setValue("Bearer \(apiToken)", forHTTPHeaderField: "Authorization")
         }
         return request

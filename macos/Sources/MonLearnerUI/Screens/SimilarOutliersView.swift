@@ -126,9 +126,28 @@ private final class ReviewStore<Report: Decodable & Sendable> {
     var saving = false
     var loadedRequest: ReviewRequest?
     var appendFailure: String?
+    private(set) var selection: InspectedImage?
     private var generation = 0
 
     func reload() { revision += 1 }
+
+    func inspect(_ image: InspectedImage, appState: AppState) {
+        appState.inspect(image)
+        if appState.inspectedImage?.identity == image.identity { selection = image }
+    }
+
+    func reconcileSelection(_ current: InspectedImage?, section: AppSection, appState: AppState) {
+        guard appState.selectedSection == section, let selection else { return }
+        if let current {
+            if appState.inspectedImage?.identity == selection.identity, appState.inspectedImage != current {
+                appState.inspect(current, openPanel: false)
+            }
+            self.selection = current
+        } else {
+            if appState.inspectedImage?.identity == selection.identity { appState.clearInspector() }
+            self.selection = nil
+        }
+    }
 
     private func current(_ request: ReviewRequest, token: Int, appState: AppState) -> Bool {
         !Task.isCancelled && token == generation && request.revision == revision
@@ -174,10 +193,11 @@ private final class ReviewStore<Report: Decodable & Sendable> {
             defer { saving = false }
             do {
                 let updated = try await operation(client)
-                guard client === appState.client, nonce == appState.sfwNonce else {
+                guard client === appState.client, nonce == appState.sfwNonce, !appState.isTogglingSfw else {
                     reload()
                     return
                 }
+                appState.refreshInspector()
                 switch updated {
                 case .replace(let value): report = value
                 case .reload: reload()
@@ -383,8 +403,12 @@ private struct ReviewRating: Decodable, Sendable, Identifiable {
     var thumbnail: String { "/api/map/thumbnail/\(id)" }
     var preview: String { "/api/map/image/\(id)" }
     func inspected(sfwVerified: Bool) -> InspectedImage {
-        InspectedImage(md5: md5, imageID: image_id, previewURL: preview,
+        InspectedImage(md5: md5, imageID: image_id, gallery: "", previewURL: preview,
                        originalURL: "/api/similar/original/\(id)", sfwVerified: sfwVerified)
+    }
+
+    func matches(_ item: InspectedImage) -> Bool {
+        item.imageID == image_id && item.md5 == md5
     }
 
     func entry(changes: ReviewPoint? = nil) -> RatingEntry {
@@ -686,7 +710,7 @@ private struct PairCard: View {
 
     private func side(_ rating: ReviewRating, smaller: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Button { appState.inspect(rating.inspected(sfwVerified: appState.sfw)) } label: {
+            Button { store.inspect(rating.inspected(sfwVerified: appState.sfw), appState: appState) } label: {
                 ReviewThumbnail(path: rating.thumbnail, height: 196)
                     .contentShape(Rectangle())
             }
@@ -712,7 +736,7 @@ private struct PairCard: View {
                 .labelStyle(.iconOnly)
                 .help("Исправить оценку")
                 Button("Инспектор", systemImage: "sidebar.trailing") {
-                    appState.inspect(rating.inspected(sfwVerified: appState.sfw))
+                    store.inspect(rating.inspected(sfwVerified: appState.sfw), appState: appState)
                 }
                 .labelStyle(.iconOnly).help("Показать в инспекторе")
                 OpenMonbooruButton(rating: rating)
@@ -770,6 +794,11 @@ public struct SimilarView: View {
         } results: { report in
             let summary = "Найдено пар — \(report.count) · Сравнено \(report.covered) из \(report.rated) изображений"
             let axes = report.axes
+            let selected = store.selection.flatMap { item in
+                report.pairs.lazy
+                    .first { $0.left.matches(item) || $0.right.matches(item) }
+                    .map { ($0.left.matches(item) ? $0.left : $0.right).inspected(sfwVerified: appState.sfw) }
+            }
             ReviewGrid(rows: report.pairs, summary: summary, warning: report.warning, minimum: 520) { pair in
                 PairCard(pair: pair, axes: axes, store: store, remove: remove)
             } footer: {
@@ -779,6 +808,12 @@ public struct SimilarView: View {
                 }
                 .id(report.page)
                 .padding(.bottom, 10)
+            }
+            .onChange(of: selected, initial: true) {
+                store.reconcileSelection(selected, section: .similar, appState: appState)
+            }
+            .onChange(of: appState.selectedSection) {
+                store.reconcileSelection(selected, section: .similar, appState: appState)
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
@@ -930,8 +965,9 @@ private struct XYOutlierCard: View {
 
     var body: some View {
         let rating = row.rating
+        let item = rating.inspected(sfwVerified: appState.sfw)
         VStack(spacing: 10) {
-            Button { appState.inspect(rating.inspected(sfwVerified: appState.sfw)) } label: {
+            Button { store.inspect(item, appState: appState) } label: {
                 VStack(spacing: 9) {
                     ReviewThumbnail(path: rating.thumbnail)
                     HStack {
@@ -959,11 +995,12 @@ private struct XYOutlierCard: View {
             }
         }
         .padding(12)
-        .higContentCard(selected: appState.showInspector && appState.inspectedImage?.md5 == rating.md5)
+        .higContentCard(selected: appState.showInspector && appState.inspectedImage?.identity == item.identity)
     }
 }
 
 public struct OutliersView: View {
+    @Environment(AppState.self) private var appState
     @ViewState private var store = ReviewStore<XYReport>()
     @ViewState private var source = ReviewSource(
         rawValue: UserDefaults.standard.string(forKey: "monlearner.outliers.source") ?? ""
@@ -1002,8 +1039,17 @@ public struct OutliersView: View {
             let filters = XYFilters(axis: axis, search: search, minGap: minGap)
             FilteredReviews(version: store.reportVersion, filters: filters, select: report.filtered) { applied, rows in
                 let summary = "К разбору — \(rows.count) · С прогнозом \(report.ratings.count) из \(report.total)"
+                let selected = store.selection.flatMap { item in
+                    rows.first { $0.rating.matches(item) }?.rating.inspected(sfwVerified: appState.sfw)
+                }
                 ReviewGrid(rows: rows, summary: summary, warning: report.notices) { row in
                     XYOutlierCard(row: row, axes: report.axes, axis: applied.axis, store: store)
+                }
+                .onChange(of: selected, initial: true) {
+                    store.reconcileSelection(selected, section: .outliers, appState: appState)
+                }
+                .onChange(of: appState.selectedSection) {
+                    store.reconcileSelection(selected, section: .outliers, appState: appState)
                 }
             }
         }
@@ -1254,8 +1300,9 @@ private struct ImportOutlierCard: View {
     @ViewState private var choice: ImportChoice?
 
     var body: some View {
+        let item = row.inspected(sfwVerified: appState.sfw)
         VStack(spacing: 10) {
-            Button { appState.inspect(row.inspected(sfwVerified: appState.sfw)) } label: {
+            Button { store.inspect(item, appState: appState) } label: {
                 VStack(spacing: 9) {
                     ReviewThumbnail(path: row.thumbnail)
                     HStack {
@@ -1304,8 +1351,7 @@ private struct ImportOutlierCard: View {
             }
         }
         .padding(12)
-        .higContentCard(selected: appState.showInspector && appState.inspectedImage?.id == row.md5
-                        && appState.inspectedImage?.gallery == row.gallery)
+        .higContentCard(selected: appState.showInspector && appState.inspectedImage?.identity == item.identity)
     }
 
     private func save(_ body: DecisionBody, choice: ImportChoice) {
@@ -1320,6 +1366,7 @@ private struct ImportOutlierCard: View {
 }
 
 public struct ImportOutliersView: View {
+    @Environment(AppState.self) private var appState
     @ViewState private var store = ReviewStore<ImportReport>()
     @ViewState private var filters = ImportFilters()
 
@@ -1342,8 +1389,18 @@ public struct ImportOutliersView: View {
                 let bucket = report.bucket(for: applied.source)
                 let summary = "Показано \(rows.count) из \(bucket.errors.count) ошибок · С прогнозом \(bucket.scored) из \(report.total)"
                 let warning = report.skipped > 0 ? "Пропущено строк отчёта — \(report.skipped)" : nil
+                let selected = store.selection.flatMap { item in
+                    rows.first { $0.gallery == item.gallery && $0.image_id == item.imageID && $0.md5 == item.md5 }?
+                        .inspected(sfwVerified: appState.sfw)
+                }
                 ReviewGrid(rows: rows, summary: summary, warning: warning) { row in
                     ImportOutlierCard(row: row, threshold: report.threshold, store: store)
+                }
+                .onChange(of: selected, initial: true) {
+                    store.reconcileSelection(selected, section: .importOutliers, appState: appState)
+                }
+                .onChange(of: appState.selectedSection) {
+                    store.reconcileSelection(selected, section: .importOutliers, appState: appState)
                 }
             }
         }

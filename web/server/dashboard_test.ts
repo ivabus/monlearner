@@ -121,6 +121,51 @@ Deno.test("dashboard computes coverage, match depth, graph chains, 14d activity,
     assert.equal(sfwDash.arena.compared, 2);
     assert.equal(sfwDash.arena.active_matches, 1);
     assert.deepEqual(sfwDash.arena.by_rating.map((r) => r.rating), ["general"]);
+    assert.equal(sfwDash.arena.today_matches, 1);
+    assert.equal(sfwDash.arena.pending_bt_matches, 1);
+
+    arenaStore.recordVote({ leftMd5: md5(3), rightMd5: md5(4), outcome: "left", mode: "mixed" });
+    arenaStore.recordVote({ leftMd5: md5(1), rightMd5: md5(4), outcome: "right", mode: "mixed" });
+    const mixed = await buildDashboard(deps);
+    assert.deepEqual(mixed.arena, sfwDash.arena);
+    assert.equal(arenaStore.stats().compared_items, 5);
+
+    // Only the hidden opponent plays. Its visible neighbour must not gain coverage.
+    arenaStore.undoLastVote();
+    arenaStore.undoLastVote();
+    arenaStore.confirmVariantGroup({ members: [md5(3), md5(4)] });
+    assert.equal(arenaStore.stats().spring_linked_items, 1);
+    assert.equal((await buildDashboard(deps)).arena.spring_linked, 0);
+
+    sfw = false;
+    Deno.writeTextFileSync(join(dir, "arena", "arena-variants.json"), JSON.stringify({
+      version: 1,
+      pairs: [
+        [md5(1), md5(3), 0.99], // Already grouped on one side.
+        [md5(1), md5(5), 0.95],
+        [md5(1), md5(2), 0.96],
+        [md5(2), md5(5), 0.98],
+      ],
+    }));
+    assert.equal((await buildDashboard(deps)).arena.variants.pending_candidates, 1);
+    arenaStore.dismissVariantPairs([md5(1), md5(2)]);
+    arenaStore.dismissVariantPairs([md5(2), md5(5)]);
+    assert.equal((await buildDashboard(deps)).arena.variants.pending_candidates, 0);
+
+    // The chains route caps a page at 50 components.
+    arenaStore.upsertItems(Array.from({ length: 102 }, (_, i) => ({
+      image_id: String(10 + i), md5: md5(10 + i), sha256: sha(10 + i), gallery: "default",
+      source: "manual", rating: "general", label: null, phash: "", init_elo: 1500,
+    })));
+    for (let i = 10; i < 112; i += 2) {
+      const pair = { leftMd5: md5(i), rightMd5: md5(i + 1), outcome: "draw", mode: "mixed" } as const;
+      arenaStore.recordVote(pair);
+      arenaStore.recordVote(pair);
+    }
+    const graph = (await buildDashboard(deps)).arena.graph;
+    assert.equal(graph.components, 53);
+    assert.equal(graph.cycles, 51);
+    assert.equal(graph.chains_with_cycles, 51);
 
     reviews.close();
   } finally {

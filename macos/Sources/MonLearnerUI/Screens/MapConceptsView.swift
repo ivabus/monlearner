@@ -52,22 +52,27 @@ private struct MapImport: Decodable, Sendable {
     }
 }
 
-private struct SemanticRequest: Encodable, Sendable, Equatable {
+private struct SemanticQuery: Sendable, Equatable {
     let query: String
     let negative_query: String?
+}
+
+private struct SemanticRequest: Encodable, Sendable {
+    let query: String
+    let negative_query: String?
+    let candidate_md5s: [String]
+    let top_k = 100
 }
 
 private struct SemanticSearchResult: Decodable, Sendable {
     struct Hit: Decodable, Sendable {
         let md5: String
-        let score, percentile: Double
+        let score: Double
     }
     let available: Bool
-    let problem, negative_query: String?
-    let query: String
+    let problem: String?
     let scores: [String: Double]
     let ranked: [Hit]
-    let coverage: Int
 }
 
 private struct TasteVocabularyResult: Decodable, Sendable {
@@ -186,13 +191,18 @@ private struct MapImage {
     }
 
     @MainActor
-    func inspect(in app: AppState, prediction: Double? = nil, label: Int? = nil) {
-        guard let thumbnail else { return }
-        app.inspect(InspectedImage(
+    func inspection(in app: AppState, prediction: Double? = nil, label: Int? = nil) -> InspectedImage? {
+        guard let thumbnail else { return nil }
+        return InspectedImage(
             md5: md5, imageID: imageID ?? title, gallery: gallery ?? "default",
             previewURL: thumbnail, originalURL: path("image"), pageURL: page,
             modelScore: prediction, label: label, sfwVerified: app.sfw
-        ))
+        )
+    }
+
+    @MainActor
+    func inspect(in app: AppState, prediction: Double? = nil, label: Int? = nil) {
+        if let item = inspection(in: app, prediction: prediction, label: label) { app.inspect(item) }
     }
 }
 
@@ -307,8 +317,8 @@ private struct MapSession: View {
     @ViewState private var negative = ""
     @ViewState private var excluding = UserDefaults.standard.bool(forKey: "monlearner.map.excluding")
     @ViewState private var vocabulary = false
-    @ViewState private var request: SemanticRequest?
-    @ViewState private var semantic: SemanticSearchResult?
+    @ViewState private var request: SemanticQuery?
+    @ViewState private var semantic: [String: Double]?
     @ViewState private var searchError: String?
     @ViewState private var discoveryID: UUID?
     @ViewState private var discovering = false
@@ -318,6 +328,7 @@ private struct MapSession: View {
     @ViewState private var revision = 0
 
     private var searching: Bool { request != nil && semantic == nil && searchError == nil }
+    private var readyRequest: SemanticQuery? { data != nil || !loading ? request : nil }
     private var axes: Axes { data?.axes ?? app.axes }
 
     var body: some View {
@@ -335,11 +346,16 @@ private struct MapSession: View {
         .onChange(of: showTerrain) { UserDefaults.standard.set(showTerrain, forKey: "monlearner.map.showTerrain") }
         .onChange(of: showShadows) { UserDefaults.standard.set(showShadows, forKey: "monlearner.map.showShadows") }
         .task { await loadMap() }
-        .task(id: request) { if let request { await search(request) } }
+        .task(id: readyRequest) { if let readyRequest { await search(readyRequest) } }
+        .onChange(of: app.selectedSection, initial: true) { syncMapInspector() }
+        .onChange(of: app.showInspector) { syncMapInspector() }
         .onChange(of: mode) {
-            if mode != .concepts {
+            if mode == .concepts {
+                clearInspector()
+            } else {
                 discoveryID = nil
                 discovering = false
+                syncMapInspector()
             }
         }
         .task(id: discoveryID) {
@@ -351,6 +367,7 @@ private struct MapSession: View {
             let updated = await MapPlot.prepare(data.ratings, predictions, semantic, color)
             guard !Task.isCancelled else { return }
             plot = updated
+            syncMapInspector()
         }
     }
 
@@ -457,10 +474,10 @@ private struct MapSession: View {
         }
     }
 
-    private var currentRequest: SemanticRequest? {
+    private var currentRequest: SemanticQuery? {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let omit = negative.trimmingCharacters(in: .whitespacesAndNewlines)
-        return text.isEmpty ? nil : SemanticRequest(query: text, negative_query: excluding && !omit.isEmpty ? omit : nil)
+        return text.isEmpty ? nil : SemanticQuery(query: text, negative_query: excluding && !omit.isEmpty ? omit : nil)
     }
 
     private func invalidateSearch() {
@@ -512,16 +529,41 @@ private struct MapSession: View {
         }
     }
 
-    private func search(_ input: SemanticRequest) async {
+    private func search(_ input: SemanticQuery) async {
+        let candidates = Set((data?.ratings ?? []).lazy.filter { $0.x.isFinite && $0.y.isFinite }.map(\.md5)).sorted()
+        guard !candidates.isEmpty else {
+            searchError = "Нет точек для поиска в текущей выборке."
+            request = nil
+            return
+        }
+
+        let client = app.client
+        let batchSize = 25_000
+        var scores: [String: Double] = [:]
         do {
-            let result: SemanticSearchResult = try await app.client.post("/api/search/semantic", body: input)
-            guard !Task.isCancelled, request == input else { return }
-            guard result.available, !result.scores.isEmpty || !result.ranked.isEmpty else {
-                searchError = result.problem ?? (result.available ? "Нет совпадений." : "Семантический поиск недоступен.")
+            for start in stride(from: 0, to: candidates.count, by: batchSize) {
+                guard !Task.isCancelled, request == input else { return }
+                let end = min(start + batchSize, candidates.count)
+                let body = SemanticRequest(
+                    query: input.query, negative_query: input.negative_query,
+                    candidate_md5s: Array(candidates[start..<end])
+                )
+                let result: SemanticSearchResult = try await client.post("/api/search/semantic", body: body)
+                guard !Task.isCancelled, request == input else { return }
+                guard result.available else {
+                    searchError = result.problem ?? "Семантический поиск недоступен."
+                    request = nil
+                    return
+                }
+                scores.merge(result.scores) { _, latest in latest }
+                for hit in result.ranked { scores[hit.md5] = hit.score }
+            }
+            guard !scores.isEmpty else {
+                searchError = "Для этой выборки нет эмбеддингов."
                 request = nil
                 return
             }
-            semantic = result
+            semantic = scores
             color = .semantic
             revision += 1
         } catch {
@@ -532,6 +574,7 @@ private struct MapSession: View {
     }
 
     private func discover(_ id: UUID) async {
+        clearInspector()
         discovering = true
         discovery = nil
         discoveryError = nil
@@ -632,12 +675,12 @@ private struct MapSession: View {
         case .semantic:
             HStack {
                 Text("Совпадений \(plot.matches) из \(plot.points.count)")
-                    .help("Охват поиска · \(semantic?.coverage ?? 0)")
+                    .help("Охват поиска · \(semantic?.count ?? 0)")
                 if !plot.topMatches.isEmpty {
                     Menu("Лучшие") {
                         ForEach(plot.topMatches, id: \.self) { index in
                             let point = plot.points[index]
-                            Button("\(point.rating.image.title) · \(metric(point.similarity))") { select(index, in: plot) }
+                            Button("\(point.rating.image.title) · \(metric(point.similarity))") { select(index) }
                         }
                     }
                     .fixedSize()
@@ -670,12 +713,12 @@ private struct MapSession: View {
     private func map(_ plot: MapPlot) -> some View {
         ZStack {
             if mode == .flat {
-                RatingCanvas(plot: plot, axes: axes, selected: selected) { select($0, in: plot) }
+                RatingCanvas(plot: plot, axes: axes, selected: selected) { select($0) }
             } else {
                 TasteScene(
                     plot: plot, axes: axes, selected: selected, reset: cameraReset,
                     showTerrain: showTerrain, showShadows: showShadows
-                ) { select($0, in: plot) }
+                ) { select($0) }
                     .overlay(alignment: .bottomTrailing) {
                         HStack(spacing: 8) {
                             Toggle(isOn: $showTerrain) {
@@ -713,12 +756,27 @@ private struct MapSession: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func select(_ index: Int?, in plot: MapPlot) {
+    private func select(_ index: Int?) {
         withAnimation(reduceMotion ? nil : HIGMotion.snappy) { selected = index }
-        if let index, plot.points.indices.contains(index) {
-            let item = plot.points[index]
-            item.rating.image.inspect(in: app, prediction: item.prediction?.score, label: item.rating.label)
+        syncMapInspector(openPanel: index != nil)
+    }
+
+    private func syncMapInspector(openPanel: Bool = false) {
+        guard mode != .concepts, app.selectedSection == .map, !app.isTogglingSfw else { return }
+        guard let plot, let selected, plot.points.indices.contains(selected) else {
+            clearInspector()
+            return
         }
+        let point = plot.points[selected]
+        if let image = point.rating.image.inspection(in: app, prediction: point.prediction?.score, label: point.rating.label),
+           openPanel || app.inspectedImage != image {
+            app.inspect(image, openPanel: openPanel)
+        }
+    }
+
+    private func clearInspector() {
+        guard app.selectedSection == .map, app.inspectedImage != nil else { return }
+        app.clearInspector()
     }
 
     private func preview(_ point: MapPlot.Point) -> some View {
@@ -748,6 +806,7 @@ private struct MapSession: View {
             .font(.caption.monospacedDigit()).frame(maxWidth: 200, alignment: .leading)
             Button {
                 withAnimation(reduceMotion ? nil : HIGMotion.snappy) { selected = nil }
+                clearInspector()
             } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
             .buttonStyle(.plain).help("Закрыть карточку")
         }
@@ -764,6 +823,7 @@ private struct MapSession: View {
                 }
                 .frame(maxWidth: 310)
                 .onChange(of: axis) {
+                    clearInspector()
                     discoveryID = nil
                     discovery = nil
                     discoveryError = nil
@@ -886,12 +946,11 @@ private struct MapPlot: Sendable {
     }
 
     static func prepare(
-        _ rows: [MapRating], _ model: MapImport?, _ semantic: SemanticSearchResult?, _ color: MapColor
+        _ rows: [MapRating], _ model: MapImport?, _ semantic: [String: Double]?, _ color: MapColor
     ) async -> MapPlot {
         var cells = [[Int]](repeating: [], count: 40 * 40)
         let valid = rows.filter { $0.x.isFinite && $0.y.isFinite }
-        var values = semantic?.scores ?? [:]
-        for hit in semantic?.ranked ?? [] { values[hit.md5] = hit.score }
+        let values = semantic ?? [:]
         var matches = [(index: Int, score: Double)]()
         var labels = false
         for (i, row) in valid.enumerated() {
@@ -2308,6 +2367,7 @@ private struct TasteScene {
             let slop: CGFloat = 5
             let maxRadius = CGFloat(style.z) / 2 + slop
             var best: Int?
+            var bestIsExact = false
             var bestDistance = CGFloat.infinity
             var bestDepth = CGFloat.infinity
             for (index, point) in plot.points.enumerated() {
@@ -2323,10 +2383,13 @@ private struct TasteScene {
                 let depth = -CGFloat(camera.convertPosition(point.position, from: nil).z)
                 guard depth > 0 else { continue }
                 let diameter = style.x * point.sizeScale * 28 / max(0.5, Float(depth))
-                let radius = CGFloat(min(style.z, max(style.y, diameter))) / 2 + slop
-                guard distance <= radius * radius else { continue }
-                if depth < bestDepth || (depth == bestDepth && distance < bestDistance) {
+                let radius = CGFloat(min(style.z, max(style.y, diameter))) / 2
+                let isExact = distance <= radius * radius
+                let expanded = radius + slop
+                guard distance <= expanded * expanded, isExact || !bestIsExact else { continue }
+                if (isExact && !bestIsExact) || depth < bestDepth || (depth == bestDepth && distance < bestDistance) {
                     best = index
+                    bestIsExact = isExact
                     bestDistance = distance
                     bestDepth = depth
                 }
@@ -2536,7 +2599,7 @@ private struct AxisDirection: View {
                 Spacer(minLength: 0)
                 if searchID != nil { ProgressView().controlSize(.small) }
                 Button("Искать \(sign)") {
-                    results = nil
+                    clearResults()
                     errorText = nil
                     searchID = UUID()
                 }
@@ -2549,7 +2612,7 @@ private struct AxisDirection: View {
             if let results {
                 HStack {
                     Text("streaming · \(results.count)").font(.subheadline.weight(.medium))
-                    Button("Скрыть") { self.results = nil }.buttonStyle(.borderless)
+                    Button("Скрыть") { clearResults() }.buttonStyle(.borderless)
                 }
                 if results.isEmpty { Text("Совпадений нет.").foregroundStyle(.secondary) }
                 else { ConceptStrip(items: results) }
@@ -2572,6 +2635,14 @@ private struct AxisDirection: View {
             }
             searchID = nil
         }
+    }
+
+    private func clearResults() {
+        if app.selectedSection == .map, let inspected = app.inspectedImage,
+           results?.contains(where: { $0.image.inspection(in: app)?.identity == inspected.identity }) == true {
+            app.clearInspector()
+        }
+        results = nil
     }
 }
 

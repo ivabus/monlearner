@@ -28,6 +28,8 @@ def main():
     checkpoint = args.import_checkpoint or args.checkpoint or (checkpoint if checkpoint.is_file() else ROOT / "head.pt")
     suffix = "import" if args.import_checkpoint else f"v{args.architecture}"
     output = args.output or RUST_ROOT / f"dist/monlearner-head-{suffix}.safetensors"
+    if output.resolve() == checkpoint.resolve() or (output.exists() and output.samefile(checkpoint)):
+        parser.error("Output must differ from the input checkpoint.")
     torch.set_num_threads(4)
     spec = json.loads((RUST_ROOT / f"model/architecture-v{args.architecture}.json").read_text(encoding="utf-8"))
     with checkpoint.open("rb") as stream:
@@ -101,7 +103,10 @@ def main():
                 parser.error(f"Invalid import {field}.")
             return float(value)
 
-        threshold = score_float(recommendation.get("threshold"), "threshold")
+        threshold = recommendation.get("threshold")
+        if threshold is None and args.architecture == "0.6":
+            threshold = 0.0
+        threshold = score_float(threshold, "threshold")
         metadata["import_threshold"] = json.dumps(float(threshold))
         band = recommendation.get("uncertainty_band")
         if band is not None:
@@ -139,6 +144,8 @@ def main():
             for i, (n_in, n_out) in enumerate(zip([inputs + 2 + 5 + 4, *widths], [*widths, 1], strict=True)):
                 layer = f"{prefix}.head.{i * 3 + 1}"
                 store_layer(state, layer, f"import.{layer}", n_in, n_out)
+        if set(state) != {key.removeprefix("import.") for key in tensors if key.startswith("import.")}:
+            parser.error("Import regressor weights do not match ensemble_size and hidden_widths.")
         metadata.update(import_widths=json.dumps(widths),
                         import_rating="xy-style-import-regressor-v1", import_score_mode="regression",
                         import_regressor_members=str(members), image_rating_widths=json.dumps(rating_widths))
@@ -282,6 +289,9 @@ def main():
     with TemporaryDirectory(dir=output.parent) as temp:
         path = Path(temp) / "head.safetensors"
         save_file(tensors, path, metadata=metadata)
+        limit_mib = 512 if args.architecture in ("0.5", "0.6") else 24
+        if path.stat().st_size > limit_mib * 1024 * 1024:
+            parser.error(f"Exported head exceeds the Rust limit of {limit_mib} MiB.")
         path.replace(output)
     print(f"Exported v{spec['version']} head to {output}")
 

@@ -18,7 +18,7 @@ import numpy as np
 
 from import_model import RATINGS
 from similar import PhashIndex
-from train import TRAINING_PHASH_MAX_BITS, rating_time
+from train import TRAINING_PHASH_MAX_BITS, rating_groups, rating_time
 
 ELO_CENTER = 1500.0
 ELO_BOOTSTRAP_SCALE = 150.0
@@ -399,6 +399,15 @@ def read_arena_variant_groups(path: Path) -> tuple[list[VariantGroup], list[tupl
         return groups, sorted(dismissed)
     except (OSError, ValueError, RecursionError) as error:
         raise ValueError(f"Некорректный файл групп вариантов Арены {path}.") from error
+
+
+def training_components(rows, directory=None):
+    """Map all metadata to components before filtering by labels or embedding coverage."""
+    variants = []
+    if directory is not None:
+        variants, _ = read_arena_variant_groups(directory / ARENA_VARIANT_GROUPS_FILENAME)
+    groups = rating_groups(rows, (group.members for group in variants))
+    return {rows[i].md5: number for number, indices in enumerate(groups) for i in indices}
 
 
 def read_arena_variant_inputs(directory: Path, mode, group_prior_std):

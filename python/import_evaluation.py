@@ -121,6 +121,26 @@ def _signed_score_metrics(scores, targets, threshold):
     }
 
 
+def auto_metrics(scores, labels, band):
+    """The band includes both endpoints. Auto-recall alone excludes deferred positives."""
+    low, high = band
+    scores = scores.double()
+    uncertain = (scores >= low) & (scores <= high)
+    confident = labels[~uncertain]
+    positive = scores[~uncertain] > high
+    hits = int(confident[positive].sum())
+    predicted_count, positive_count = int(positive.sum()), int(confident.sum())
+    total_positives = int(labels.sum())
+    return {
+        "uncertain_count": int(uncertain.sum()), "uncertain_share": float(uncertain.double().mean()),
+        "auto_precision": hits / predicted_count if predicted_count else None,
+        "auto_recall": hits / positive_count if positive_count else None,
+        "auto_recall_total": hits / total_positives if total_positives else None,
+        "auto_coverage": len(confident) / len(labels),
+        "auto_error_rate": float((positive != confident).double().mean()) if len(confident) else None,
+    }
+
+
 def evaluate_import(args, encoder, saved, source, revision):
     sample = args.sample.read_bytes()
     reader = csv.DictReader(io.StringIO(sample.decode("utf-8-sig"), newline=""))
@@ -177,6 +197,7 @@ def evaluate_import(args, encoder, saved, source, revision):
             raise ValueError(f"{mode}: прогнозы импорта должны быть конечными.")
     threshold = saved["threshold"]
     metrics = _signed_score_metrics if is_regression_checkpoint(saved) else validation_metrics
+    band = saved.get("uncertainty_band")
     result = {
         "checkpoint": revision,
         "sample_sha256": hashlib.sha256(sample).hexdigest(),
@@ -193,6 +214,18 @@ def evaluate_import(args, encoder, saved, source, revision):
             for mode, values in scores.items()
         },
     }
+    if band is not None:
+        result["uncertainty_band"] = band
+        for mode, values in scores.items():
+            variant = result["variants"][mode]
+            variant.update(auto_metrics(values, targets, band))
+            variant["by_rating"] = {}
+            for code, name in enumerate(RATINGS):
+                mask = ratings == code
+                if mask.any():
+                    variant["by_rating"][name] = {
+                        "images": int(mask.sum()), **auto_metrics(values[mask], targets[mask], band),
+                    }
     encoded = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
     args.report.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.report.parent) as work:

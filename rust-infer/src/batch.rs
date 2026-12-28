@@ -1,6 +1,6 @@
 use crate::{
     ImageTooLarge,
-    embedding_store::{Cached, ImageDigest, Store, Vectors, WriteItem},
+    embedding_store::{CACHE_TIMEOUT, Cached, ImageDigest, Store, Vectors, WriteItem},
     http::HeadSnapshot,
     image_input, load_image, parse_digest, vision,
 };
@@ -234,23 +234,12 @@ pub enum Writes {
 
 impl Writes {
     pub fn flush(self, store: &Store) {
-        fn retry<T>(items: &[T], write: impl Fn(&[T]) -> Result<()>) {
-            if let Err(error) = write(items) {
-                if items.len() > 1 {
-                    eprintln!("write monembeddb batch failed, retrying individually: {error:#}");
-                    for item in items {
-                        if let Err(error) = write(std::slice::from_ref(item)) {
-                            eprintln!("write monembeddb item: {error:#}");
-                        }
-                    }
-                } else {
-                    eprintln!("write monembeddb: {error:#}");
-                }
-            }
-        }
-        match self {
-            Self::Embeddings(items) => retry(&items, |items| store.write(items)),
-            Self::Metadata(items) => retry(&items, |items| store.write_metadata(items)),
+        let result = match self {
+            Self::Embeddings(items) => store.write(&items),
+            Self::Metadata(items) => store.write_metadata(&items),
+        };
+        if let Err(error) = result {
+            eprintln!("write monembeddb: {error:#}");
         }
     }
 }
@@ -334,14 +323,22 @@ impl Scorer<'_> {
 
     fn lookup(&self, keys: &[[u8; 16]]) -> Result<Vec<Option<Cached>>> {
         // Reads of just-scored images must see the preceding successful write.
+        let deadline = Instant::now() + CACHE_TIMEOUT;
+        let mut timed_out = false;
         self.pending_writes.borrow_mut().retain(|(writing, done)| {
             if writing.iter().any(|key| keys.contains(key)) {
-                let _ = done.recv();
-                false
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let pending = matches!(
+                    done.recv_timeout(remaining),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                );
+                timed_out |= pending;
+                pending
             } else {
                 matches!(done.try_recv(), Err(mpsc::TryRecvError::Empty))
             }
         });
+        ensure!(!timed_out, "monembeddb pending write timed out");
         match self.store {
             Some(store) => store.lookup(keys),
             None => Ok((0..keys.len()).map(|_| None).collect()),
@@ -601,12 +598,14 @@ impl Scorer<'_> {
         if writing.is_empty() {
             return;
         }
-        // Backpressure when the cache is slow; never grow the queue or drop writes.
+        // The cache is optional. A stalled writer must not block unrelated scores.
         let (done, wait) = mpsc::channel();
-        if writer.send((writes, done)).is_err() {
-            eprintln!("monembeddb writer stopped");
-        } else {
-            self.pending_writes.borrow_mut().push((writing, wait));
+        match writer.try_send((writes, done)) {
+            Ok(()) => self.pending_writes.borrow_mut().push((writing, wait)),
+            Err(mpsc::TrySendError::Full(_)) => {
+                eprintln!("monembeddb writer busy, skipping cache write")
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => eprintln!("monembeddb writer stopped"),
         }
     }
 

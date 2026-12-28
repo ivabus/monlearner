@@ -359,6 +359,12 @@ Deno.test("global SFW restricts manual and gallery maps, import scores, outliers
       assert.equal((await asset(0)).status, 200);
       for (const i of [1, 2]) await assert.rejects(asset(i), { status: 403 });
     }
+    const changes = rows.map(({ id, md5 }) => ({ image_id: id, md5, x: 8, y: 2, previous: { x: 1, y: 2 } }));
+    const original = store.export();
+    await assert.rejects(postJson(router, "map/ratings", { entries: changes }), { status: 403 });
+    assert.equal(store.export(), original);
+    assert.equal((await postJson(router, "map/ratings", { entries: changes.slice(0, 1) })).status, 200);
+    assert.equal(store.getByMd5(rows[0].md5)?.x, 8);
     sfw = false;
     assert.equal((await data("outliers")).ratings.length, 3);
     const xy = worker.predictXY, oof = worker.oof, predictImport = worker.predictImport;
@@ -707,17 +713,18 @@ Deno.test("heatmaps verify Monbooru originals and recheck global SFW after infer
   const router = new Router();
   registerModels(router, worker, () => source, () => source);
   const heatmap = (body: object) => postJson(router, "inference/heatmap", body);
-  const grid = new Array(24 * 24).fill(0.25);
+  const grid = new Array(48 * 48).fill(0.25);
   Object.assign(worker, {
     call(payload: Record<string, unknown>, options: { signal: AbortSignal }) {
       assert(options.signal);
       calls++;
       assert.equal(payload.op, "patch_heatmap");
       assert.equal(payload.data, "AQID");
+      assert.equal(payload.subpixel, 2);
       if (enableDuringWork) sfw = true;
       return Promise.resolve({
         available: true, head: payload.head, model_revision: payload.expected_revision ?? null,
-        grid_rows: 24, grid_cols: 24, combined: grid, dino: grid, siglip: grid,
+        grid_rows: 48, grid_cols: 48, combined: grid, dino: grid, siglip: grid,
         dino_share: 0.5, siglip_share: 0.5, content_box: [0, 0.1, 1, 0.9],
       });
     },
@@ -737,6 +744,9 @@ Deno.test("heatmaps verify Monbooru originals and recheck global SFW after infer
   }
   for (const body of [{}, { head: "xy", md5 }, { data: "!" }, { ...target, data: "AQID" }, { md5, expected_revision: 3 }]) {
     await assert.rejects(heatmap(body), { status: 400 });
+  }
+  for (const subpixel of [1, 3, null, "2"]) {
+    await assert.rejects(heatmap({ ...target, subpixel }), { status: 400 });
   }
   assert.equal(calls, 0);
   const result = await (await heatmap(target)).json();

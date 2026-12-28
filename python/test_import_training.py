@@ -146,6 +146,18 @@ class ImportAgeDecayTest(unittest.TestCase):
 
 
 class ImportValidationTest(unittest.TestCase):
+    def test_confirmed_variant_links_validation_to_platt_and_training(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        a, b, c, d = [ImportImage(i, "default", f"{i:032x}", "", "", i % 2) for i in range(4)]
+        valid = replace(a, has_validation_tag=True)
+        b, c = replace(b, phash="0" * 16), replace(c, phash="0" * 15 + "1")
+        (root / "arena-variant-groups.json").write_text(json.dumps({
+            "version": 1, "dismissed": [], "groups": [
+                {"id": "siblings", "primary_md5": a.md5, "members": [a.md5, b.md5]},
+            ],
+        }))
+        self.assertEqual(split_import_datasets([valid, b, d], [c], directory=root), ([d], [], [valid]))
+
     def test_validation_excludes_platt_through_a_training_bridge(self):
         def image(i, phash):
             return ImportImage(i, "default", f"{i:032x}", f"{i:064x}", f"{phash:016x}", i % 2)

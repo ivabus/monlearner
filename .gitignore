@@ -21,6 +21,10 @@ __pycache__/
 # Secrets / local env
 .env
 .env.*
+api.token
+monbooru.json
+danbooru.json
+scorer.token
 
 # Build outputs
 /dist/

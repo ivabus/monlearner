@@ -18,30 +18,34 @@ Deno.test("Arena's Elo threshold follows active import model reloads and rejects
   try {
     const source = () => new Monbooru(DEFAULT_SOURCE, ["default"]);
     const worker = new Inference(dir, []);
+    worker.info = () => Promise.reject(new Error("worker unavailable"));
     const recommendations = new Recommendations(source, new Predictions(worker, source, source), reviews, "", "", false);
-    assert.equal(recommendations.getThresholdElo(), undefined);
+    assert.equal(await recommendations.getThresholdElo(), undefined);
     const regression: ModelInfo = {
       revision: "reg1", encoder_name: "test", image_size: 384, fusion: true, backbone: "test",
       axes: { x: "X", y: "Y" }, oof_available: false, threshold: -2.5, uncertainty: null,
       import_mode: "regression", elo_scale: { center: 1600, std: 120, sigma_span: 4 },
     };
     let active: ModelInfo | null = regression;
+    worker.info = () => Promise.resolve({ xy: null, import: active });
+    assert.equal(await recommendations.getThresholdElo(), 1600 + 120 * 4 * Math.atanh(-0.25));
     worker.cachedInfo = () => ({ xy: null, import: active });
-    assert.equal(recommendations.getThresholdElo(), 1600 + 120 * 4 * Math.atanh(-0.25));
+    worker.info = () => assert.fail("should reuse cached model info");
+    assert.equal(await recommendations.getThresholdElo(), 1600 + 120 * 4 * Math.atanh(-0.25));
     active = { ...regression, revision: "reg2", threshold: 2, elo_scale: { center: 1500, std: 100 } };
-    assert.equal(recommendations.getThresholdElo(), 1500 + 100 * 3 * Math.atanh(0.2));
+    assert.equal(await recommendations.getThresholdElo(), 1500 + 100 * 3 * Math.atanh(0.2));
     active = { ...regression, threshold: null };
-    assert.equal(recommendations.getThresholdElo(), 1600);
+    assert.equal(await recommendations.getThresholdElo(), 1600);
     for (const change of [
       { import_mode: "classification" as const, threshold: 0.5 }, { elo_scale: null }, { threshold: NaN },
       { threshold: 10 }, { threshold: -10 },
       { elo_scale: { center: 1500, std: 0 } }, { elo_scale: { center: 1500, std: 100, sigma_span: -1 } },
     ]) {
       active = { ...regression, ...change };
-      assert.equal(recommendations.getThresholdElo(), undefined);
+      assert.equal(await recommendations.getThresholdElo(), undefined);
     }
     active = null;
-    assert.equal(recommendations.getThresholdElo(), undefined);
+    assert.equal(await recommendations.getThresholdElo(), undefined);
   } finally { reviews.close(); await Deno.remove(dir, { recursive: true }); }
 });
 
@@ -51,6 +55,7 @@ Deno.test("Arena model scores reuse final regression predictions and follow SFW 
   try {
     const source = () => new Monbooru(DEFAULT_SOURCE, ["default"]);
     const worker = new Inference(dir, []);
+    worker.info = () => Promise.reject(new Error("worker unavailable"));
     const path = join(dir, "report.csv");
     let sfw = false;
     const recommendations = new Recommendations(source, new Predictions(worker, source, source),
@@ -69,7 +74,10 @@ Deno.test("Arena model scores reuse final regression predictions and follow SFW 
       `default,3,${c},,1,0,1,general\n` +
       `default,4,${"d".repeat(32)},1,2,,1,general\n` +
       `default,5,${"e".repeat(32)},0,1,Infinity,2,general\n`);
+    worker.cachedInfo = () => undefined;
+    worker.info = () => Promise.resolve({ xy: null, import: model });
     const scores = await recommendations.getModelScoreMap();
+    worker.cachedInfo = () => ({ xy: null, import: model });
     assert.deepEqual(scores, new Map([[a, 2.5], [b, -4], [c, 0]]));
     assert.equal(await recommendations.getModelScoreMap(), scores);
     sfw = true;
@@ -79,12 +87,13 @@ Deno.test("Arena model scores reuse final regression predictions and follow SFW 
   } finally { reviews.close(); await Deno.remove(dir, { recursive: true }); }
 });
 
-Deno.test("Arena signals use only the cached regressor and its local report", async (t) => {
+Deno.test("Arena signals use the active regressor and its local report", async (t) => {
   const dir = await Deno.makeTempDir();
   const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
   try {
     const source = () => new Monbooru(DEFAULT_SOURCE, ["default"]);
     const worker = new Inference(dir, []);
+    worker.info = () => Promise.reject(new Error("worker unavailable"));
     const predictions = new Predictions(worker, source, source);
     const path = join(dir, "report.csv"), checkpoint = join(dir, "import.pt");
     const recommendations = new Recommendations(source, predictions, reviews, path, checkpoint, false);
@@ -96,6 +105,10 @@ Deno.test("Arena signals use only the cached regressor and its local report", as
     const a = "a".repeat(32), b = "b".repeat(32), c = "c".repeat(32);
     const report = header + `${a},0,0.5,-2,1\n`;
     assert.deepEqual(await recommendations.getArenaSignals(), {});
+    await Deno.writeTextFile(path, report);
+    worker.info = () => Promise.resolve({ xy: null, import: regression });
+    assert.equal((await recommendations.getArenaSignals()).uncertaintyByMd5?.get(a), 0.5);
+    await Deno.remove(path);
     let active = regression;
     worker.cachedInfo = () => ({ xy: null, import: active });
 
@@ -1440,10 +1453,11 @@ Deno.test("SFW never hides a default copy from transfer and shared-path deletion
   } finally { reviews.close(); await Deno.remove(dir, { recursive: true }); }
 });
 
-Deno.test("legacy cleanup verifies an approved non-general default copy with SFW enabled", async () => {
+Deno.test("outlier decisions reject hidden images before writes and verify the copy when SFW is off", async () => {
   const dir = await Deno.makeTempDir();
   const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
-  const source = new Monbooru({ ...DEFAULT_SOURCE, token: "test" }, ["streaming", "default"], undefined, true);
+  let sfw = true;
+  const source = new Monbooru({ ...DEFAULT_SOURCE, token: "test" }, ["streaming", "default"], undefined, () => sfw);
   const bytes = new Uint8Array([3, 4, 5]);
   const md5 = digest(bytes), sha256 = digest(bytes, "sha256");
   const tags = ["import", "streaming"].map(name => ({ category: "meta", name }));
@@ -1478,17 +1492,29 @@ Deno.test("legacy cleanup verifies an approved non-general default copy with SFW
   worker.info = () => Promise.resolve({ xy: null, import: null });
   const predictions = new Predictions(worker, () => source, () => source);
   const app = new Recommendations(() => source, predictions, reviews,
-    join(dir, "report.csv"), join(dir, "import.pt"), false, () => true);
+    join(dir, "report.csv"), join(dir, "import.pt"), false, () => sfw);
   const router = new Router();
   app.register(router);
   try {
     const url = "http://localhost/api/import-outliers";
-    const response = await router.respond(new Request(url + "/decision/1/" + md5, {
+    const decision = url + "/decision/1/" + md5;
+    const post = () => router.respond(new Request(decision, {
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ gallery: "streaming", decision: "import" }),
     }));
+    for (const rating of ["explicit", ""]) {
+      original.rating = rating;
+      await assert.rejects(router.respond(new Request(decision + "?gallery=streaming")), { status: 403 });
+      await assert.rejects(post(), { status: 403 });
+    }
+    original.rating = "general";
+    await assert.rejects(post(), { status: 403 }); // The default copy is still hidden.
+    assert(!verified && !deleted);
+    sfw = false;
+    const response = await post();
     assert.equal(response.status, 200);
     assert(deleted);
+    sfw = true;
     await assert.rejects(router.respond(new Request(url + "/image/9/" + md5 + "?gallery=default")), { status: 403 });
   } finally {
     await app.close();

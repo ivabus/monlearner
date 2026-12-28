@@ -460,6 +460,38 @@ device = "cpu"
         self.assertIn("changed 1", output)
         self.assertEqual(self.sql(path, "SELECT image_id FROM image_recommendations ORDER BY image_id"), [(1,), (3,)])
 
+    def test_batch_keeps_recommendations_written_during_scoring(self):
+        for mode in ("--resume", "--force"):
+            with self.subTest(mode=mode):
+                path = self.gallery(3, mode.removeprefix("--"))
+                self.seed(path, 1, revision="old")
+                self.seed(path, 3, revision="old")
+
+                def save_new_model(_):
+                    self.sql(path, "UPDATE image_recommendations SET revision='newer' WHERE image_id=1")
+                    self.seed(path, 2, revision="newer")
+
+                self.server.on_batch = save_new_model
+                output = self.invoke("--db", path, mode)
+                self.assertIn("changed 2", output)
+                self.assertEqual(self.sql(path, "SELECT revision, score FROM image_recommendations ORDER BY image_id"),
+                                 [("newer", .1), ("newer", .1), (REVISION, .8)])
+
+    def test_file_fallback_keeps_recommendation_written_during_cache_lookup(self):
+        path = self.gallery(1)
+        (path.parent / "1.jpg").touch()
+        self.server.misses.add(sha(1))
+
+        def save_new_model(reply):
+            if reply["results"][0].get("cache_miss"):
+                self.seed(path, 1, revision="newer")
+
+        self.server.on_batch = save_new_model
+        output = self.invoke("--db", path, "--fallback-files", "--force")
+        self.assertIn("changed 1", output)
+        self.assertEqual(self.requested(), [[1], [1]])
+        self.assertEqual(self.sql(path, "SELECT revision, score FROM image_recommendations"), [("newer", .1)])
+
     def test_hot_reload_between_batches_stops_then_resumes_under_new_revision(self):
         path = self.gallery(4)
         new_head = "b" * 64

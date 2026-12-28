@@ -127,9 +127,9 @@ def make_parser():
         command.add_argument("--workers", type=positive_int, default=4)
     for command in (init_arena, recompute, sync_variants, train_promotion):
         command.add_argument("--arena-dir", type=Path, default=ROOT / ".monlearner")
-    for command in (init_arena, recompute):
-        command.add_argument("--prior-std", type=float, default=BT_PRIOR_STD)
-    sync_variants.add_argument("--prior-std", type=float, default=None)
+    recompute.add_argument("--prior-std", type=float, default=BT_PRIOR_STD)
+    for command in (init_arena, sync_variants):
+        command.add_argument("--prior-std", type=float, default=None)
     for command in (init_arena, train_promotion):
         command.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT, help="Голова для расчёта X/Y.")
         command.add_argument("--rating-checkpoint", type=Path, default=ROOT / ".monlearner" / "rating-model.pt",
@@ -223,6 +223,7 @@ def make_parser():
         external.add_argument("--monembeddb-ssh", help="SSH-хост, на котором MonEmbedDB слушает 127.0.0.1:18458.")
 
     train.add_argument("--csv", type=Path, help="CSV оценок (по умолчанию ../monscorer/ratings.csv).")
+    train.add_argument("--arena-dir", type=Path, help="Каталог групп вариантов и отложенной выборки Арены.")
     train.add_argument(
         "--backbone", choices=tuple(BACKBONES), default=FUSION_V03_BACKBONE,
         help="DINOv3 отдельно или в связке с SigLIP 2. По умолчанию %(default)s.",
@@ -351,7 +352,8 @@ def run_import_command(args, config, token):
     if bootstrap:
         if not math.isfinite(args.weight_decay) or args.weight_decay < 0:
             raise ValueError("Требуется конечный --weight-decay >= 0.")
-        if not math.isfinite(args.clip_z) or args.clip_z <= 0 or not math.isfinite(args.prior_std) or args.prior_std <= 0:
+        if (not math.isfinite(args.clip_z) or args.clip_z <= 0
+                or args.prior_std is not None and (not math.isfinite(args.prior_std) or args.prior_std <= 0)):
             raise ValueError("Требуются конечные положительные --clip-z и --prior-std.")
     if training and (not math.isfinite(args.train_tag_multiplier) or args.train_tag_multiplier <= 0):
         raise ValueError("Требуется конечный --train-tag-multiplier > 0.")

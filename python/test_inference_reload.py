@@ -26,7 +26,38 @@ from import_regressor import IMPORT_REGRESSOR_ARCH, ImportRegressorEnsemble
 from inference import ArenaBootstrapModel, Inference, LoadedModel, _validate_import_metadata
 from model import ALL_BLOCKS, BACKBONES, FEATURE_DIM, LEGACY_BLOCKS, fuse_features, linear_head
 from monembeddb import FUSION_DIM, SIGLIP_MODEL, compatible_signature
+from similar import embedding_pair_page
 from train import fusion_cache_dir
+
+
+class SimilarityPaginationTest(unittest.TestCase):
+    def test_invalid_page_ranges_are_rejected_before_tiling(self):
+        for page, size in ((0, 1), (-1, 12), (1, 0), (1, -1), (1.5, 1)):
+            with self.subTest(page=page, size=size), self.assertRaises(ValueError):
+                embedding_pair_page([], 0., page, size)
+
+    def test_retention_limit_bounds_last_page_and_count(self):
+        vector = torch.tensor([1., 0.])
+        items = [(SimpleNamespace(label=label, id=i), vector) for label in (1, 0) for i in range(5)]
+        with patch("similar._MAX_RETAINED_PAIRS", 10), patch("similar._TILE_COLUMNS", 3):
+            for requested, size, page, pages, expected in (
+                (1, 4, 1, 3, [(0, 0), (0, 1), (0, 2), (0, 3)]),
+                (2, 4, 2, 3, [(0, 4), (1, 0), (1, 1), (1, 2)]),
+                (10 ** 30, 4, 3, 3, [(1, 3), (1, 4)]),
+                (2, 30, 1, 1, [(i, j) for i in range(2) for j in range(5)]),
+            ):
+                with self.subTest(requested=requested, size=size):
+                    covered, count, current, page_count, pairs = embedding_pair_page(items, 1., requested, size)
+                    self.assertEqual((covered, count, current, page_count), (10, 10, page, pages))
+                    self.assertEqual([(left.id, right.id) for _, _, left, right in pairs], expected)
+
+    def test_cosine_rounds_only_values_within_one_part_per_million_of_one(self):
+        items = [(SimpleNamespace(label=1), torch.tensor([1., 0.]))]
+        items.extend((SimpleNamespace(label=0, id=i), torch.tensor([1., offset]))
+                     for i, offset in enumerate((.001, .002)))
+        _, count, _, _, pairs = embedding_pair_page(items, 1., 1, 10)
+        self.assertEqual(count, 1)
+        self.assertEqual([(score, right.id) for score, _, _, right in pairs], [(1., 0)])
 
 
 class RatingActivationTest(unittest.TestCase):
@@ -436,9 +467,11 @@ class InferenceTest(unittest.TestCase):
         self.encoder.blocks = (12,)
         self.encoder.prepare = Mock(return_value=torch.zeros(2, 3, 1, 1))
         self.encoder.dino = SimpleNamespace(model=Mock())
-        self.encoder.dino.model.forward_intermediates.return_value = (torch.randn(1, 576, 768),)
+        self.encoder.dino.model.forward_intermediates.side_effect = (
+            lambda pixels, **_: (torch.randn(len(pixels), 576, 768),)
+        )
         self.encoder.siglip = SimpleNamespace(attn_pool=lambda tokens: tokens.mean(1),
-                                              forward_features=Mock(return_value=torch.randn(1, 576, 1024)))
+                                              forward_features=lambda pixels: torch.randn(len(pixels), 576, 1024))
         compute = concepts.compute_patch_heatmap
 
         def check_gradients(*args, **kwargs):
@@ -457,12 +490,14 @@ class InferenceTest(unittest.TestCase):
                 self.assertTrue(result["available"], result["problem"])
                 self.assertEqual(result["model_revision"], revision)
                 self.assertEqual(result["head"], name)
-                self.assertEqual((result["grid_rows"], result["grid_cols"]), (24, 24))
+                self.assertEqual((result["grid_rows"], result["grid_cols"]), (48, 48))
                 self.assertEqual(result["content_box"], [0., .25, 1., .75])
                 for grid in ("combined", "dino", "siglip"):
-                    self.assertEqual(len(result[grid]), 576)
+                    self.assertEqual(len(result[grid]), 48 * 48)
                     self.assertTrue(all(-1 <= value <= 1 for value in result[grid]))
                 json.dumps(result, allow_nan=False)
+            coarse = self.worker.execute({"op": "patch_heatmap", "head": "x", "data": data, "subpixel": 1})
+            self.assertEqual((coarse["grid_rows"], coarse["grid_cols"]), (24, 24))
             with self.assertRaises(ImageError):
                 self.worker.execute({"op": "patch_heatmap", "head": "x", "data": "YWJj"})
 
@@ -486,6 +521,27 @@ class InferenceTest(unittest.TestCase):
         model.saved = {"logit_mean": 1., "logit_std": -.1}
         with self.assertRaisesRegex(ValueError, "logit_std"):
             model.initialize(self.encoder)
+
+    def test_import_metadata_is_validated_when_loading_a_checkpoint(self):
+        base = {"kind": KIND, "score_model": self.score}
+        cases = (
+            ({"threshold": float("nan")}, "threshold"),
+            ({"threshold": 2.}, "threshold"),
+            ({"uncertainty_band": [.2, float("inf")]}, "uncertainty_band"),
+            ({"uncertainty_band": [.8, .2]}, "uncertainty_band"),
+            ({"uncertainty_band": [.6, .9]}, "uncertainty_band"),
+            ({"score_mode": "regression", "threshold": -3., "uncertainty_band": [-11., 4.]}, "uncertainty_band"),
+        )
+        for metadata, field in cases:
+            with self.subTest(metadata=metadata), self.assertRaisesRegex(ValueError, field):
+                torch.save({**base, **metadata}, self.imp)
+                LoadedModel(self.imp, "import")
+        for metadata in ({"uncertainty_band": [0., 1.]},
+                         {"score_mode": "regression", "threshold": -3., "uncertainty_band": [-5., 1.]}):
+            with self.subTest(metadata=metadata):
+                torch.save({**base, **metadata}, self.imp)
+                self.assertEqual(LoadedModel(self.imp, "import").saved["uncertainty_band"],
+                                 metadata["uncertainty_band"])
 
     def test_reload_rechecks_earlier_checkpoint_after_final_smoke(self):
         torch.save(self.score, self.xy)
@@ -565,7 +621,10 @@ class InferenceTest(unittest.TestCase):
             expected = {"score": head(inputs).item(), "std": head.member_std(inputs).item()}
         self.assertGreater(expected["std"], 0)
         request = {"op": "predict", "kind": "import", "revision": model.id, "rows": [{"md5": key}]}
-        self.assertEqual(self.worker.execute(request)["values"][key], expected)
+        regressor = model.head.regressor
+        with patch.object(regressor, "member_scores", wraps=regressor.member_scores) as member_scores:
+            self.assertEqual(self.worker.execute(request)["values"][key], expected)
+            member_scores.assert_called_once()
         with patch.object(model, "predict_batch", side_effect=AssertionError("cache miss")):
             self.assertEqual(self.worker.execute(dict(request, op="predict_import"))["values"][key], expected)
 
@@ -704,6 +763,20 @@ class InferenceTest(unittest.TestCase):
             self.assertIn("weights unavailable", result["problem"])
             self.assertEqual(result["ranked"], [])
             self.assertEqual(result["scores"], {})
+
+    def test_semantic_search_candidate_cache_miss_returns_empty_results(self):
+        key = self.keys[0]
+        request = {"op": "semantic_search", "query": "light", "candidate_md5s": [key]}
+        expected = {"available": True, "problem": None, "query": "light", "negative_query": None,
+                    "coverage": 0, "scores": {}, "ranked": []}
+        with patch("semantic_search.encode_texts") as encode:
+            self.assertEqual(self.worker.execute(request), expected)
+            self.worker.monembeddb.configure(url="http://127.0.0.1:1")
+            with patch("monembeddb.fetch_siglip_embeddings", return_value={}) as fetch:
+                self.assertEqual(self.worker.execute(request), expected)
+                fetch.assert_called_once_with([key], self.worker.monembeddb)
+            encode.assert_not_called()
+        self.assertFalse(self.worker.execute(dict(request, candidate_md5s=None))["available"])
 
     def test_siglip_matches_raw_and_compatible_fusion_caches(self):
         query, base, large, incompatible = self.keys[:4]

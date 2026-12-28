@@ -73,8 +73,11 @@ private struct AnnotationState: Decodable, Sendable {
     let annotation_queue_by_image: Bool
 
     var parameters: [URLQueryItem] {
+        [URLQueryItem(name: "query", value: query)]
+    }
+
+    var sfwParameters: [URLQueryItem] {
         [
-            URLQueryItem(name: "query", value: query),
             URLQueryItem(name: "sfw_epoch", value: sfw_epoch),
             URLQueryItem(name: "sfw_version", value: String(sfw_version)),
         ]
@@ -161,20 +164,21 @@ private struct AnnotationImage: Identifiable, Sendable {
     var saved: RatingPoint?
     let audit: AuditIdentity?
     let reviewTimestamp: String?
+    let sfwVerified: Bool
 
     static func fetch(
         _ client: APIClient, _ path: String, query: [URLQueryItem] = [],
-        scope: AnnotationState? = nil
+        scope: AnnotationState
     ) async throws -> Self {
-        let (data, meta) = try await client.getData(path, query: query)
+        let (data, meta) = try await client.getData(path, query: query + scope.sfwParameters)
         try Task.checkCancellation()
+        if meta.header("X-SFW-Epoch") != scope.sfw_epoch
+            || meta.header("X-SFW-Version") != String(scope.sfw_version) {
+            throw APIError(status: 409, message: "Режим SFW изменился.", code: "queue_scope")
+        }
         guard let imageID = meta.header("X-Image-Id"), !imageID.isEmpty,
               let md5 = meta.header("X-Image-MD5"), !md5.isEmpty else {
             throw APIError(status: 200, message: "Сервер не передал ID и MD5 изображения.")
-        }
-        if let scope, meta.header("X-SFW-Epoch") != scope.sfw_epoch
-            || meta.header("X-SFW-Version") != String(scope.sfw_version) {
-            throw APIError(status: 409, message: "Режим SFW изменился.", code: "queue_scope")
         }
         let gallery = meta.header("X-Image-Gallery") ?? ""
         let entry = HistoryEntry(
@@ -198,7 +202,8 @@ private struct AnnotationImage: Identifiable, Sendable {
         return Self(
             bytes: data, entry: entry, page: meta.header("X-Image-Page"),
             phash: meta.header("X-Image-PHash"), lookup: meta.header("X-Image-MD5-Lookup") == "1",
-            saved: audit == nil ? point : nil, audit: audit, reviewTimestamp: meta.header("X-Review-Timestamp")
+            saved: audit == nil ? point : nil, audit: audit, reviewTimestamp: meta.header("X-Review-Timestamp"),
+            sfwVerified: scope.sfw
         )
     }
 
@@ -230,7 +235,7 @@ private struct AnnotationImage: Identifiable, Sendable {
             image_id: entry.image_id, md5: entry.md5, gallery: entry.gallery, point: saved,
             sfw_epoch: state.sfw_epoch, sfw_version: state.sfw_version, queued: queued
         )
-        let _: JSONValue = try await client.post("/api/previous", body: body)
+        let _: JSONValue = try await client.post("/api/previous", body: body, query: state.sfwParameters)
     }
 
     func decode() async throws -> CGImage {
@@ -503,7 +508,7 @@ private struct AnnotationWorkspace: View {
             }
         }
         .onChange(of: loupe) { UserDefaults.standard.set(loupe, forKey: "monlearner.annotation.loupe") }
-        .onChange(of: image?.entry.md5, initial: true) { _, _ in syncInspector() }
+        .onChange(of: image?.id, initial: true) { _, _ in syncInspector() }
         .onChange(of: audit) { _, _ in syncInspector() }
         .onChange(of: appState.showInspector) { _, _ in syncInspector() }
         .onChange(of: appState.selectedSection) { _, _ in syncInspector() }
@@ -652,15 +657,17 @@ private struct AnnotationWorkspace: View {
             imageID: entry.image_id,
             gallery: entry.gallery,
             previewURL: "/api/map/thumbnail/\(entry.image_id)/\(entry.md5)",
-            originalURL: appState.client.url(path: entry.path, query: entry.query).absoluteString,
+            originalURL: appState.client.url(
+                path: entry.path, query: entry.query + (state?.sfwParameters ?? [])
+            ).absoluteString,
             pageURL: image.page,
-            sfwVerified: appState.sfw,
+            sfwVerified: image.sfwVerified,
             hideScores: audit
         )
     }
 
     private func syncInspector() {
-        guard appState.selectedSection == .annotation, !appState.isTogglingSfw, appState.showInspector else { return }
+        guard appState.selectedSection == .annotation, !appState.isTogglingSfw else { return }
         if let image {
             let item = inspectedImage(for: image)
             if appState.inspectedImage != item {
@@ -827,14 +834,19 @@ private extension AnnotationWorkspace {
                     guard var current = image, let state else { return }
                     if action == .save {
                         guard let point = draft.point else { return }
-                        try await save(current, point: point)
+                        try await save(current, point: point, scope: state)
                         try Task.checkCancellation()
                         saved = true
                         current.saved = point
                         image = current
                         HIGHaptics.notify(.success)
                         saves += 1
-                        if !audit { progressRevision += 1 }
+                        if !audit {
+                            progressRevision += 1
+                            if appState.inspectedImage?.identity == inspectedImage(for: current).identity {
+                                appState.refreshInspector()
+                            }
+                        }
                         if current.lookup {
                             appState.showToast("Оценка сохранена")
                             return
@@ -842,7 +854,8 @@ private extension AnnotationWorkspace {
                     }
                     try await advance(current, state: state)
                 }
-            } catch let error as APIError where error.code == "queue_scope" {
+            } catch let error as APIError where error.code == "queue_scope"
+                || (error.status == 403 && error.message.hasPrefix("Режим SFW изменился")) {
                 try Task.checkCancellation()
                 try await load()
             }
@@ -879,21 +892,27 @@ private extension AnnotationWorkspace {
         progress = nil
         progressError = nil
         state = nil
-        let config: AnnotationState = try await appState.client.get("/api/state")
+        let client = appState.client
+        let nonce = appState.sfwNonce
+        let config: AnnotationState = try await client.get("/api/state")
         try Task.checkCancellation()
-        if config.sfw != appState.sfw || config.sfw_epoch != appState.sfwEpoch || config.sfw_version != appState.sfwVersion {
+        guard client === appState.client, nonce == appState.sfwNonce, !appState.isTogglingSfw else { return }
+        if config.sfw != appState.sfw || config.sfw_epoch != appState.sfwEpoch
+            || config.sfw_version != appState.sfwVersion {
+            let policyChanged = config.sfw != appState.sfw
             appState.applySfwState(enabled: config.sfw, version: config.sfw_version, epoch: config.sfw_epoch)
-            return
+            if policyChanged { return }
+            guard config.sfw_epoch == appState.sfwEpoch, config.sfw_version == appState.sfwVersion else { return }
         }
         state = config
         guard config.configured else { return }
         if audit {
             // The first audit request creates the sample, even if no images can be served.
             defer { progressRevision += 1 }
-            try await display(AnnotationImage.fetch(appState.client, "/api/blind-audit"))
+            try await display(AnnotationImage.fetch(client, "/api/blind-audit", scope: config))
         } else {
             progressRevision += 1
-            try await display(AnnotationImage.fetch(appState.client, "/api/random", query: config.parameters, scope: config))
+            try await display(AnnotationImage.fetch(client, "/api/random", query: config.parameters, scope: config))
         }
     }
 
@@ -909,7 +928,8 @@ private extension AnnotationWorkspace {
     }
 
     func reopen(_ entry: HistoryEntry, lookup: Bool = false) async throws {
-        var next = try await AnnotationImage.fetch(appState.client, entry.path, query: entry.query)
+        guard let state else { return }
+        var next = try await AnnotationImage.fetch(appState.client, entry.path, query: entry.query, scope: state)
         next.entry.cursor = entry.cursor
         next.lookup = lookup
         try await display(next)
@@ -919,6 +939,7 @@ private extension AnnotationWorkspace {
     }
 
     func goBack() async throws {
+        guard let state else { return }
         if let entry = history.last {
             do {
                 try await reopen(entry)
@@ -928,15 +949,15 @@ private extension AnnotationWorkspace {
             }
             history.removeLast()
         } else {
-            try await display(AnnotationImage.fetch(appState.client, "/api/previous"))
+            try await display(AnnotationImage.fetch(appState.client, "/api/previous", scope: state))
             queue.removeAll()
             queueEnded = false
             queueError = nil
         }
-        state?.can_go_back = false
+        self.state?.can_go_back = false
     }
 
-    func save(_ current: AnnotationImage, point: RatingPoint) async throws {
+    func save(_ current: AnnotationImage, point: RatingPoint, scope: AnnotationState) async throws {
         let key = current.entry
         let client = appState.client
         if audit {
@@ -945,7 +966,7 @@ private extension AnnotationWorkspace {
             }
             let body = AuditRating(image_id: key.image_id, md5: key.md5, x: point.x, y: point.y,
                                    review_timestamp: timestamp, audit_identity: identity)
-            let summary: AuditMetrics = try await client.post("/api/blind-audit", body: body)
+            let summary: AuditMetrics = try await client.post("/api/blind-audit", body: body, query: scope.sfwParameters)
             try Task.checkCancellation()
             metrics = summary
             return
@@ -968,7 +989,7 @@ private extension AnnotationWorkspace {
         let client = appState.client
         if audit {
             let query = [URLQueryItem(name: "after", value: current.entry.cursor ?? "0")]
-            try await display(AnnotationImage.fetch(client, "/api/blind-audit", query: query))
+            try await display(AnnotationImage.fetch(client, "/api/blind-audit", query: query, scope: config))
             return
         }
 
@@ -1221,9 +1242,13 @@ private struct RestoreRatingView: View {
         .interactiveDismissDisabled(saving)
         .task(id: saving) {
             guard saving, let payload else { return }
+            let client = appState.client
+            let nonce = appState.sfwNonce
             do {
-                let _: RatingCount = try await appState.client.post("/api/rating-restore", body: payload)
+                let _: RatingCount = try await client.post("/api/rating-restore", body: payload)
                 try Task.checkCancellation()
+                guard client === appState.client, nonce == appState.sfwNonce else { return }
+                appState.refreshInspector()
                 onRestore()
                 dismiss()
             } catch {
@@ -1324,10 +1349,15 @@ private struct AxisGallery: View {
     @ViewState private var rows: [RatedImage] = []
     @ViewState private var refresh = 0
     @ViewState private var loading = true
+    @ViewState private var verifiedSfw = false
     @ViewState private var issue: String?
+    @ViewState private var selection: InspectedImage?
 
     var body: some View {
         let matches = filters.select(rows)
+        let selectionVisible = selection.map { selected in
+            matches.contains { $0.image_id == selected.imageID && $0.md5 == selected.md5 }
+        }
         VStack(spacing: 0) {
             VStack(spacing: 12) {
                 ViewThatFits(in: .horizontal) {
@@ -1379,10 +1409,17 @@ private struct AxisGallery: View {
                 ScrollView {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 180, maximum: 260), spacing: 12)], spacing: 12) {
                         ForEach(matches) { row in
-                            AxisTile(row: row, axis: filters.axis) { updated in
+                            AxisTile(row: row, axis: filters.axis, sfwVerified: verifiedSfw) { item in
+                                selection = item
+                                appState.inspect(item)
+                            } onSave: { updated in
                                 guard let index = rows.firstIndex(where: { $0.id == updated.id }) else { return }
                                 rows[index] = updated
                                 rows = filters.ordered(rows)
+                                if let selected = appState.inspectedImage,
+                                   selected.imageID == updated.image_id, selected.md5 == updated.md5 {
+                                    appState.refreshInspector()
+                                }
                                 appState.showToast("Оценка #\(updated.image_id) изменена")
                             }
                         }
@@ -1393,6 +1430,11 @@ private struct AxisGallery: View {
             }
         }
         .task(id: refresh) { await reload() }
+        .onChange(of: selectionVisible) {
+            guard selectionVisible == false, let selection, appState.selectedSection == .axisView else { return }
+            if appState.inspectedImage?.identity == selection.identity { appState.clearInspector() }
+            self.selection = nil
+        }
         .onChange(of: filters.axis) {
             UserDefaults.standard.set(filters.axis.rawValue, forKey: "monlearner.axis.axis")
             rows = filters.ordered(rows)
@@ -1468,12 +1510,17 @@ private struct AxisGallery: View {
     }
 
     private func reload() async {
+        let sfw = appState.sfw
+        let nonce = appState.sfwNonce
+        let client = appState.client
         loading = true
         issue = nil
         do {
-            let query = appState.sfw ? [URLQueryItem(name: "sfw", value: "1")] : []
-            let map: RatingMap = try await appState.client.get("/api/map", query: query)
+            let query = sfw ? [URLQueryItem(name: "sfw", value: "1")] : []
+            let map: RatingMap = try await client.get("/api/map", query: query)
             try Task.checkCancellation()
+            guard client === appState.client, nonce == appState.sfwNonce, !appState.isTogglingSfw else { return }
+            verifiedSfw = sfw
             rows = filters.ordered(map.ratings)
             issue = map.warning
         } catch {
@@ -1487,18 +1534,26 @@ private struct AxisTile: View {
     @Environment(AppState.self) private var appState
     let row: RatedImage
     let axis: RatingAxis
+    let sfwVerified: Bool
+    let onSelect: (InspectedImage) -> Void
     let onSave: (RatedImage) -> Void
     @ViewState private var editing = false
 
     var body: some View {
-        let selected = appState.showInspector && appState.inspectedImage?.md5 == row.md5
+        let scope = [
+            URLQueryItem(name: "sfw_epoch", value: appState.sfwEpoch),
+            URLQueryItem(name: "sfw_version", value: String(appState.sfwVersion)),
+        ]
+        let item = InspectedImage(
+            md5: row.md5, imageID: row.image_id, gallery: "",
+            previewURL: "/api/map/image/\(row.id)",
+            originalURL: appState.client.url(path: "/api/image/\(row.id)", query: scope).absoluteString,
+            sfwVerified: sfwVerified
+        )
+        let selected = appState.showInspector && appState.inspectedImage?.identity == item.identity
         VStack(alignment: .leading, spacing: 8) {
             Button {
-                appState.inspect(InspectedImage(
-                    md5: row.md5, imageID: row.image_id, gallery: "monbooru",
-                    previewURL: "/api/map/image/\(row.id)", originalURL: "/api/image/\(row.id)",
-                    score: axis.score(row), sfwVerified: appState.sfw
-                ))
+                onSelect(item)
             } label: {
                 VStack(alignment: .leading, spacing: 8) {
                     Rectangle().fill(HIGColor.windowBackground)
@@ -1526,8 +1581,7 @@ private struct AxisTile: View {
                 .popover(isPresented: $editing) {
                     AxisRatingEditor(row: row) { updated in
                         editing = false
-                        HIGHaptics.notify(.success)
-                onSave(updated)
+                        onSave(updated)
                     }
                 }
             }
@@ -1586,10 +1640,13 @@ private struct AxisRatingEditor: View {
         .padding(16).frame(width: 314).disabled(saving).interactiveDismissDisabled(saving)
         .task(id: saving) {
             guard saving, let point = draft.point else { return }
+            let client = appState.client
+            let nonce = appState.sfwNonce
             do {
                 let edit = RatingEdit(image_id: row.image_id, md5: row.md5, x: row.x, y: row.y, changes: point)
-                let reply = try await edit.save(using: appState.client)
+                let reply = try await edit.save(using: client)
                 try Task.checkCancellation()
+                guard client === appState.client, nonce == appState.sfwNonce else { return }
                 guard let updated = reply.ratings.first, updated.id == row.id else {
                     throw APIError(status: 200, message: "Обновите список оценок.")
                 }

@@ -284,6 +284,7 @@ class StreamingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.api.write_json.call_args.args[1]['source_md5'], digest)
         self.post['file_size'] = None
         del self.api.upload
+        self.predictor.predict.return_value = (-1.5, 0)
         self.api.request = Mock(return_value=(201, {'image': self.image}))
         with (patch.object(stream.HTTP, 'open', return_value=io.BytesIO(b'original')),
               patch.object(stream, 'multipart', wraps=stream.multipart) as multipart):

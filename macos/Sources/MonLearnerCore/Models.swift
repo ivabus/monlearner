@@ -232,10 +232,27 @@ public struct ExplainResultDTO: Codable, Sendable, Equatable {
     public let artist_stats: [ArtistStatDTO]?
 }
 
+public enum ViewerSeed {
+    public static func generate() -> String {
+        String(Int64.random(in: 1...Int64.max))
+    }
+
+    public static func isValid(_ value: String) -> Bool {
+        value.utf8.allSatisfy { (48...57).contains($0) } && (Int64(value) ?? 0) > 0
+    }
+}
+
 // MARK: - Inspector Item Selection
 
 public struct InspectedImage: Sendable, Equatable, Identifiable {
-    public var id: String { md5 }
+    public struct Identity: Hashable, Sendable {
+        public let md5: String
+        public let gallery: String
+        public let imageID: String
+    }
+
+    public var identity: Identity { Identity(md5: md5, gallery: gallery, imageID: imageID) }
+    public var id: Identity { identity }
     public let md5: String
     public let imageID: String
     public let gallery: String

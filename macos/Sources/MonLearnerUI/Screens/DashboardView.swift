@@ -8,10 +8,16 @@ public struct DashboardView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @ViewState private var data: DashboardDTO?
+    @ViewState private var dataScope: String?
+    @ViewState private var generation = 0
     @ViewState private var loading = false
     @ViewState private var errorText: String?
 
     public init() {}
+
+    private var scope: String {
+        "\(appState.sfwNonce)|\(ObjectIdentifier(appState.client))"
+    }
 
     private var isCompact: Bool {
         #if os(iOS)
@@ -23,9 +29,9 @@ public struct DashboardView: View {
 
     public var body: some View {
         Group {
-            if let data {
+            if !appState.isTogglingSfw, dataScope == scope, let data {
                 content(data)
-            } else if let errorText {
+            } else if !appState.isTogglingSfw, dataScope == scope, let errorText {
                 HIGEmptyState(
                     "Не удалось загрузить обзор",
                     symbol: "chart.bar.xaxis.ascending",
@@ -39,7 +45,7 @@ public struct DashboardView: View {
             }
         }
         .background(HIGColor.windowBackground)
-        .task(id: "\(appState.sfwNonce)|\(ObjectIdentifier(appState.client))") {
+        .task(id: appState.isTogglingSfw ? nil : scope) {
             await refresh()
         }
     }
@@ -688,16 +694,23 @@ public struct DashboardView: View {
     }
 
     private func refresh() async {
-        guard !loading else { return }
+        guard !Task.isCancelled, !appState.isTogglingSfw else { return }
+        generation += 1
+        let token = generation
+        let scope = self.scope
         loading = true
         errorText = nil
-        defer { loading = false }
+        defer { if token == generation { loading = false } }
         do {
-            data = try await appState.client.get("/api/dashboard")
+            let result: DashboardDTO = try await appState.client.get("/api/dashboard")
+            guard !Task.isCancelled, token == generation, scope == self.scope, !appState.isTogglingSfw else { return }
+            data = result
+            dataScope = scope
         } catch {
-            if !Task.isCancelled {
-                errorText = error.localizedDescription
-            }
+            guard !Task.isCancelled, token == generation, scope == self.scope, !appState.isTogglingSfw else { return }
+            if dataScope != scope { data = nil }
+            dataScope = scope
+            errorText = error.localizedDescription
         }
     }
 

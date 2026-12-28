@@ -1,9 +1,10 @@
 import type { DashboardAlert, DashboardResponse } from "../client/contracts.d.ts";
-import type { ArenaStore } from "./arena-storage.ts";
+import { type ArenaStore, distribution, recomputeArenaRatings, VARIANT_HARD_SIMILARITY } from "./arena-storage.ts";
+import { buildVariantCandidateClusters } from "./arena.ts";
 import { json, type Router } from "./http.ts";
 import type { Inference } from "./inference.ts";
 import type { Monbooru } from "./monbooru.ts";
-import { exists, type ImportReviews, type Ratings, type SourceConfig } from "./storage.ts";
+import { exists, type ImportReviews, type Ratings, ratingTime, type SourceConfig } from "./storage.ts";
 
 export interface DashboardDeps {
   arenaStore: ArenaStore;
@@ -79,10 +80,29 @@ export async function buildDashboard(
   const visibleItems = sfw
     ? snapshot.items.filter((item) => item.rating === "general")
     : snapshot.items;
-  const visibleMd5 = new Set(visibleItems.map((item) => item.md5));
-  const activeMatches = snapshot.matches.filter((m) =>
-    !m.undone && visibleMd5.has(m.left_md5) && visibleMd5.has(m.right_md5)
-  );
+  const visibleMd5 = new Map(visibleItems.map((item) => [item.md5, item]));
+  const isVisibleMatch = (m: typeof snapshot.matches[number]) =>
+    !m.undone && visibleMd5.has(m.left_md5) && visibleMd5.has(m.right_md5);
+  const activeMatches = snapshot.matches.filter(isVisibleMatch);
+  const variantPairs = deps.arenaStore.readVariants();
+  const variantGroups = deps.arenaStore.readVariantGroups();
+  if (sfw && visibleItems.length !== snapshot.items.length) {
+    // Replay only the visible graph on detached copies. Global Elo and spring
+    // links can include opponents that are hidden even for a general image.
+    for (const item of visibleItems) item.elo = item.init_elo;
+    const result = recomputeArenaRatings(
+      visibleItems, activeMatches, arenaStats.rating_mode, arenaStats.prior_std,
+      arenaStats.group_prior_std, variantPairs, variantGroups.groups, variantGroups.dismissed,
+    );
+    arenaStats.spring_linked_items = result.springLinkedItems;
+    arenaStats.elo_stats = distribution(visibleItems.map(item => item.elo));
+    arenaStats.today_matches = activeMatches.filter(match =>
+      new Date(ratingTime(match.timestamp)).toDateString() === now.toDateString()
+    ).length;
+    if (arenaStats.pending_bt_matches) {
+      arenaStats.pending_bt_matches = snapshot.matches.slice(-arenaStats.pending_bt_matches).filter(isVisibleMatch).length;
+    }
+  }
 
   const depthBuckets = [
     { bucket: "0", count: 0 },
@@ -96,7 +116,6 @@ export async function buildDashboard(
   const labelCounts = { import: 0, no_import: 0, unlabelled: 0 };
   let compared = 0;
   let maxElo: number | null = null;
-  const eloValues: number[] = [];
 
   for (const item of visibleItems) {
     const m = item.matches;
@@ -107,7 +126,6 @@ export async function buildDashboard(
     else depthBuckets[4].count++;
 
     if (m > 0) compared++;
-    eloValues.push(item.elo);
     if (maxElo === null || item.elo > maxElo) maxElo = item.elo;
 
     const r = ratingMap.get(item.rating) ?? { total: 0, compared: 0, eloSum: 0, scoreSum: 0 };
@@ -135,32 +153,22 @@ export async function buildDashboard(
   }
 
   // Chains / graph connectivity & cycles
-  const chains = deps.arenaStore.chains({ sfw, limit: 2000 });
-  let cycles = 0;
-  let chainsWithCycles = 0;
-  for (const chain of chains.chains) {
-    cycles += chain.cycles;
-    if (chain.cycles > 0) chainsWithCycles++;
-  }
+  const { summary } = deps.arenaStore.chains({ sfw, limit: 1 });
 
   // Variants coverage
-  const variantPairs = deps.arenaStore.readVariants();
-  const variantGroups = deps.arenaStore.readVariantGroups();
   const visibleGroups = variantGroups.groups
     .map((group) => group.members.filter((md5) => visibleMd5.has(md5)))
-    .filter((members) => members.length >= 2);
+    .filter((members) => members.length > 0);
   const groupedMd5s = new Set(visibleGroups.flat());
-  const dismissedSet = new Set(variantGroups.dismissed.map(([a, b]) => pairKey(a, b)));
-  let pendingCandidates = 0;
-  for (const [leftMd5, rightMd5] of variantPairs) {
-    if (!visibleMd5.has(leftMd5) || !visibleMd5.has(rightMd5)) continue;
-    if (groupedMd5s.has(leftMd5) && groupedMd5s.has(rightMd5)) continue;
-    if (dismissedSet.has(pairKey(leftMd5, rightMd5))) continue;
-    pendingCandidates++;
-  }
+  const dismissedSet = new Set(variantGroups.dismissed
+    .filter(([a, b]) => visibleMd5.has(a) && visibleMd5.has(b))
+    .map(([a, b]) => pairKey(a, b)));
+  const pendingCandidates = buildVariantCandidateClusters(
+    visibleMd5, variantPairs, VARIANT_HARD_SIMILARITY, dismissedSet, groupedMd5s,
+  ).length;
 
   const pool = visibleItems.length;
-  const springLinked = sfw ? Math.min(pool - compared, arenaStats.spring_linked_items ?? 0) : (arenaStats.spring_linked_items ?? 0);
+  const springLinked = arenaStats.spring_linked_items;
   const effectiveCovered = Math.min(pool, compared + springLinked);
 
   const byRating = [...ratingMap.entries()]
@@ -311,7 +319,9 @@ export async function buildDashboard(
     total_nodes: totalChainNodes,
     largest_size: largestChainSize,
     isolated_pairs: isolatedPairs,
-  } = chains.summary;
+    cycles,
+    chains_with_cycles: chainsWithCycles,
+  } = summary;
   if (totalChains > 1 && totalChainNodes > 0) {
     const giantPct = pct(largestChainSize, totalChainNodes);
     if (giantPct < 90 || isolatedPairs >= 5) {
@@ -394,7 +404,7 @@ export async function buildDashboard(
         confirmed_groups: visibleGroups.length,
         grouped_items: groupedMd5s.size,
         pending_candidates: pendingCandidates,
-        dismissed: variantGroups.dismissed.length,
+        dismissed: dismissedSet.size,
       },
       by_rating: byRating,
       by_source: bySource,

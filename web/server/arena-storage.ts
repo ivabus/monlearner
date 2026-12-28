@@ -116,7 +116,7 @@ export function outcomeValue(outcome: ArenaOutcome) {
   return outcome === "left" ? 1 : outcome === "right" ? 0 : 0.5;
 }
 
-function distribution(values: number[]) {
+export function distribution(values: number[]) {
   const n = values.length;
   if (!n) return { min: 0, max: 0, median: 0, mean: 0, std: 0 };
   values.sort((a, b) => a - b);
@@ -1170,6 +1170,7 @@ function changes(item: ArenaItem) {
 }
 
 interface Vote {
+  pendingItems?: readonly ArenaItem[];
   sfw?: boolean;
   matchId?: string;
   leftMd5: string;
@@ -1179,6 +1180,14 @@ interface Vote {
   ratingMode?: ArenaRatingMode;
   priorStd?: number;
   groupPriorStd?: number | null;
+}
+
+interface UpsertOptions {
+  insertOnly?: boolean;
+  overwrite?: boolean;
+  priorStd?: number;
+  groupPriorStd?: number | null;
+  sfw?: boolean;
 }
 
 interface ArenaMeta {
@@ -1314,9 +1323,8 @@ export class ArenaStore {
     const byMd5 = new Map<string, ArenaItem>();
     let maxElo = 0;
     for (const item of items) {
-      const previous = byMd5.get(item.md5);
-      if (previous && previous.rating !== item.rating) {
-        throw new HttpError(500, "Противоречивые рейтинги изображения в arena-items.csv.");
+      if (byMd5.has(item.md5)) {
+        throw new HttpError(500, "Повторяющийся MD5 в arena-items.csv.");
       }
       byMd5.set(item.md5, item);
       maxElo = Math.max(maxElo, Math.abs(item.init_elo));
@@ -1635,10 +1643,17 @@ export class ArenaStore {
     if (this.dirtyItems || this.pendingBtMatches) this.rebuild(ratingMode, priorStd, groupPriorStd);
   }
 
-  readSnapshot({ withValidation = false } = {}) {
+  readSnapshot({ withValidation = false, extraItems = [] }: {
+    withValidation?: boolean;
+    extraItems?: readonly ArenaItem[];
+  } = {}) {
     using _lock = this.lock();
+    const extras = extraItems.filter((item) => !this.byMd5.has(item.md5));
+    const items = extras.length ? [...this.itemsCache, ...extras] : this.itemsCache;
     let validationMd5s: Set<string> | undefined;
-    if (withValidation) {
+    if (withValidation && extras.length) {
+      validationMd5s = readValidationMd5s(this.validationPath, items);
+    } else if (withValidation) {
       const key = `${this.cachedRevision!.items.key}|${revision(this.validationPath).key}`;
       if (this.validationCache?.key !== key) {
         this.validationCache = { key, md5s: readValidationMd5s(this.validationPath, this.itemsCache) };
@@ -1646,7 +1661,7 @@ export class ArenaStore {
       validationMd5s = new Set(this.validationCache.md5s);
     }
     return {
-      items: this.itemsCache.map((item) => ({ ...item })),
+      items: items.map((item) => ({ ...item })),
       matches: this.matchesCache.map((match) => ({ ...match })),
       centerElo: this.eloScale.center,
       priorStd: this.priorStd,
@@ -1698,21 +1713,33 @@ export class ArenaStore {
     };
   }
 
-  private validateJournalPriors(mode = this.ratingMode, prior = this.priorStd, group = this.groupPriorStd) {
+  private validateJournalPriors(
+    mode = this.ratingMode, prior = this.priorStd, group = this.groupPriorStd,
+    pendingItems: readonly ArenaItem[] = [],
+  ) {
     validatePrior(prior);
     validateGroupPrior(group);
     if (mode === "bt-map") {
       const hasVariants = !!group && this.readVariantsLocked().length > 0;
       const hasConfirmedGroups = !!group && this.readVariantGroupsLocked().groups.length > 0;
-      validateBtBounds(prior, group, this.itemsCache.length, this.maxPriorElo, hasVariants, hasConfirmedGroups);
+      const maxElo = pendingItems.reduce((max, row) => Math.max(max, Math.abs(row.init_elo)), this.maxPriorElo);
+      validateBtBounds(
+        prior, group, this.itemsCache.length + pendingItems.length, maxElo, hasVariants, hasConfirmedGroups,
+      );
     }
   }
 
-  recordVote({ leftMd5, rightMd5, outcome, mode, ratingMode, priorStd, groupPriorStd, matchId, sfw = false }: Vote) {
+  recordVote({
+    leftMd5, rightMd5, outcome, mode, ratingMode, priorStd, groupPriorStd, matchId, sfw = false, pendingItems = [],
+  }: Vote) {
     using _lock = this.lock();
     leftMd5 = checksum(leftMd5);
     rightMd5 = checksum(rightMd5);
-    const left = this.byMd5.get(leftMd5), right = this.byMd5.get(rightMd5);
+    let left = this.byMd5.get(leftMd5), right = this.byMd5.get(rightMd5);
+    const pendingLeft = left ? undefined : pendingItems.find((item) => item.md5 === leftMd5);
+    const pendingRight = right ? undefined : pendingItems.find((item) => item.md5 === rightMd5);
+    left ??= pendingLeft;
+    right ??= pendingRight;
     assertSfwAllowed(left?.rating === "general" && right?.rating === "general", sfw);
     if (leftMd5 === rightMd5) throw new HttpError(400, "Нельзя сравнивать изображение с самим собой.");
     if (!left || !right) throw new HttpError(404, "Изображение не найдено в Арене.");
@@ -1732,7 +1759,18 @@ export class ArenaStore {
     }
     priorStd ??= this.priorStd;
     if (groupPriorStd === undefined) groupPriorStd = this.groupPriorStd;
-    this.validateJournalPriors(ratingMode, priorStd, groupPriorStd);
+    const pending = [pendingLeft, pendingRight].filter((item) => item !== undefined);
+    this.validateJournalPriors(ratingMode, priorStd, groupPriorStd, pending);
+    const modeChanged = ratingMode !== undefined && ratingMode !== this.ratingMode;
+    const poolAdded = pending.length
+      ? this.upsertItemsLocked(pending, ratingMode, { insertOnly: true, priorStd, groupPriorStd }).added
+      : 0;
+    if (poolAdded) {
+      left = this.byMd5.get(leftMd5)!;
+      right = this.byMd5.get(rightMd5)!;
+    } else if (modeChanged) {
+      this.rebuild(ratingMode, priorStd, groupPriorStd);
+    }
     const leftChange = changes(left), rightChange = changes(right);
     const kLeft = adaptiveKFactor(left.matches), kRight = adaptiveKFactor(right.matches);
     const value = outcomeValue(outcome), delta = value - eloExpected(left.elo, right.elo);
@@ -1766,15 +1804,13 @@ export class ArenaStore {
     left.score = scoreFor(left.elo, this.eloScale);
     right.score = scoreFor(right.elo, this.eloScale);
     left.updated_at = right.updated_at = match.timestamp;
-    const recorded = { match, left: leftChange(), right: rightChange() };
-    this.byId.set(match.match_id, recorded);
     const hadSprings = this.ratingMode === "bt-map" && !!this.groupPriorStd;
     this.ratingMode = ratingMode ?? this.ratingMode;
     this.priorStd = priorStd;
     this.groupPriorStd = groupPriorStd;
     this.dirtyItems = true;
     this.pendingBtMatches++;
-    if (this.pendingBtMatches >= this.autoFlushInterval) {
+    if (modeChanged || this.pendingBtMatches >= this.autoFlushInterval) {
       this.rebuild();
     } else {
       const hasSprings = this.ratingMode === "bt-map" && !!this.groupPriorStd;
@@ -1783,7 +1819,9 @@ export class ArenaStore {
       }
       this.saveMeta();
     }
-    return this.voteResult(recorded, sfw);
+    const recorded = { match, left: leftChange(), right: rightChange() };
+    this.byId.set(match.match_id, recorded);
+    return { ...this.voteResult(recorded, sfw), ...(poolAdded ? { pool_added: poolAdded } : {}) };
   }
 
   undoLastVote(
@@ -1828,26 +1866,37 @@ export class ArenaStore {
   upsertItems(
     incoming: ArenaInput[],
     ratingMode?: ArenaRatingMode,
-    options: boolean | {
-      insertOnly?: boolean;
-      overwrite?: boolean;
-      priorStd?: number;
-      groupPriorStd?: number | null;
-    } = {},
+    options: boolean | UpsertOptions = {},
   ) {
     using _lock = this.lock();
-    const { insertOnly, overwrite, priorStd, groupPriorStd } = typeof options === "boolean"
+    return this.upsertItemsLocked(incoming, ratingMode, typeof options === "boolean"
       ? { insertOnly: options }
-      : options;
+      : options);
+  }
+
+  private upsertItemsLocked(
+    incoming: ArenaInput[],
+    ratingMode: ArenaRatingMode | undefined,
+    { insertOnly, overwrite, priorStd, groupPriorStd, sfw }: UpsertOptions,
+  ) {
     if (groupPriorStd !== undefined) validateGroupPrior(groupPriorStd);
-    const updated_at = new Date().toISOString();
-    let added = 0, updated = 0, skipped = 0;
-    for (const row of incoming) {
+    const prepared = incoming.map((row) => {
       const { init_elo, elo = init_elo } = row;
       if (!Number.isFinite(init_elo) || !Number.isFinite(elo)) {
         throw new HttpError(400, "Некорректный рейтинг Elo.");
       }
       const metadata = { ...arenaMetadata(row), init_elo };
+      if (sfw) {
+        const previous = this.byMd5.get(metadata.md5);
+        if (!previous || !insertOnly) {
+          assertSfwAllowed(metadata.rating === "general" && (!previous || previous.rating === "general"), sfw);
+        }
+      }
+      return { metadata, elo };
+    });
+    const updated_at = new Date().toISOString();
+    let added = 0, updated = 0, skipped = 0;
+    for (const { metadata, elo } of prepared) {
       const previous = this.byMd5.get(metadata.md5);
       if (previous) {
         // Import review can rediscover a labelled image under a different
@@ -1943,9 +1992,12 @@ export class ArenaStore {
       : allChains;
 
     let total_nodes = 0, total_matches = 0, largest_size = 0, isolated_pairs = 0, chains_ge_3 = 0;
+    let cycles = 0, chains_with_cycles = 0;
     for (const chain of matching) {
       total_nodes += chain.size;
       total_matches += chain.matches_count;
+      cycles += chain.cycles;
+      if (chain.cycles > 0) chains_with_cycles++;
       if (chain.size > largest_size) largest_size = chain.size;
       if (chain.size === 2) isolated_pairs++;
       if (chain.size >= 3) chains_ge_3++;
@@ -2005,6 +2057,8 @@ export class ArenaStore {
         largest_size,
         isolated_pairs,
         chains_ge_3,
+        cycles,
+        chains_with_cycles,
       },
       total: filtered.length,
       limit,

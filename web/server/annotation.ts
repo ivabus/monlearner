@@ -17,8 +17,8 @@ import {
   type Router,
 } from "./http.ts";
 import { imagePhash, type ImageRow, Monbooru, type MonbooruForward, parseConnection, searchQuery } from "./monbooru.ts";
-import { routerSfw } from "./predict.ts";
-import { assertSfwAllowed, isGeneralRating, withSfwQuery } from "./sfw.ts";
+import { guardSfwRoutes, routerSfw } from "./predict.ts";
+import { assertSfwAllowed, isGeneralRating, SFW_QUERY, withSfwQuery } from "./sfw.ts";
 import { type AuditIdentity, type ImportReviews, type Ratings, ratingTime, type SourceConfig } from "./storage.ts";
 
 const QUEUE_SIZE = 8;
@@ -89,6 +89,10 @@ function sameRating(
     (a.phash ?? "") === (b.phash ?? "");
 }
 
+function matchesIdentity(row: ImageRow, target: { image_id: string | number; md5: string }) {
+  return !row.is_missing && String(row.id) === String(target.image_id) && row.md5?.toLowerCase() === target.md5;
+}
+
 export interface ImageSize {
   width: number;
   height: number;
@@ -131,6 +135,14 @@ export class Annotation {
   }
   groups(source: Monbooru) {
     return this.galleries.length ? this.galleries : [source.gallery];
+  }
+
+  async assertRatingTargetsVisible(targets: { md5: string }[], signal: AbortSignal) {
+    const hashes = [...new Set(targets.map(({ md5 }) => md5))];
+    const rows = await this.source().matches(hashes, "md5", SFW_QUERY, signal);
+    const visible = new Set(rows.filter(row => !row.is_missing && isGeneralRating(row))
+      .map(row => row.md5?.toLowerCase()));
+    assertSfwAllowed(hashes.every(md5 => visible.has(md5)), true);
   }
 
   private connection() {
@@ -259,7 +271,9 @@ export class Annotation {
         list.push(row);
         byId.set(String(row.id), list);
       }
-      const missingMd5s = [...new Set(batch.filter(r => !byId.has(r.image_id)).map(r => r.md5))];
+      const missingMd5s = [...new Set(batch.filter(r => !byId.get(r.image_id)?.some(row =>
+        matchesIdentity(row, r)
+      )).map(r => r.md5))];
       const byMd5 = new Map<string, ImageRow[]>();
       if (missingMd5s.length) {
         for (const row of await source.matches(missingMd5s, "md5", md5 ? "" : searchQuery(query))) {
@@ -304,9 +318,8 @@ export class Annotation {
       const batch = pending.slice(start, start + PAGE_SIZE);
       const matches = await source.matches([...new Set(batch.map(({ image_id }) => image_id))], "id");
       // Another gallery can already be using the sampled ID for different bytes.
-      const missingMd5s = batch.filter(entry => !matches.some(row =>
-        !row.is_missing && String(row.id) === entry.image_id && row.md5?.toLowerCase() === entry.md5
-      )).map(entry => entry.md5);
+      const missingMd5s = batch.filter(entry => !matches.some(row => matchesIdentity(row, entry)))
+        .map(entry => entry.md5);
       const md5Matches = missingMd5s.length ? await source.matches(missingMd5s, "md5") : [];
       for (const entry of batch) {
         const candidates = [
@@ -448,7 +461,7 @@ export class Annotation {
       const candidates = target.gallery
         ? await new Monbooru(source.config, [target.gallery], source.forward, () => source.sfw).matches(ids, "id")
         : await source.matches(ids, "id");
-      const byMd5 = candidates.length || !target.md5
+      const byMd5 = candidates.some(row => matchesIdentity(row, target))
         ? []
         : await source.matches([target.md5], "md5");
       for (const row of [...candidates, ...byMd5]) {
@@ -466,8 +479,8 @@ export class Annotation {
         const indexed = await source.matches([
           ...new Set(batch.map((row) => row.image_id)),
         ], "id");
-        const matchedIds = new Set(indexed.map((row) => String(row.id)));
-        const missingMd5s = [...new Set(batch.filter(r => !matchedIds.has(r.image_id)).map(r => r.md5))];
+        const missingMd5s = [...new Set(batch.filter(r => !indexed.some(row => matchesIdentity(row, r)))
+          .map(r => r.md5))];
         const md5Indexed = missingMd5s.length ? await source.matches(missingMd5s, "md5") : [];
         for (const rating of batch) {
           const candidates = [
@@ -668,6 +681,27 @@ export class Annotation {
     function staleScope(): never {
       throw new HttpError(409, "Запрос, подключение или режим SFW изменились. Обновите разметку.", "queue_scope");
     }
+    function checkRequestedScope(params: URLSearchParams, onStale: () => never) {
+      const scope = queueScope();
+      if ((params.has("sfw_epoch") || params.has("sfw_version")) &&
+        (params.get("sfw_epoch") !== scope.sfw_epoch || params.get("sfw_version") !== String(scope.sfw_version))) {
+        onStale();
+      }
+      return scope;
+    }
+    const guardSfw = guardSfwRoutes(() => queueScope().sfw, () => queueScope().sfw_version);
+    const guardImage = (handler: Parameters<typeof guardSfw>[0]) =>
+      guardSfw(async (context, sfw, checkSfw) => {
+        const { sfw_epoch, sfw_version } = checkRequestedScope(context.url.searchParams, () => {
+          throw new HttpError(403, "Режим SFW изменился. Обновите разметку.");
+        });
+        const response = await handler(context, sfw, checkSfw);
+        if (context.request.method !== "POST") {
+          response.headers.set("X-SFW-Epoch", sfw_epoch);
+          response.headers.set("X-SFW-Version", String(sfw_version));
+        }
+        return response;
+      });
     router.get(
       "/api/state",
       () =>
@@ -695,12 +729,8 @@ export class Annotation {
     );
     for (const path of ["/api/random", "/api/queue"]) {
       router.get(path, async ({ url }) => {
-        const { sfw_epoch, sfw_version } = queueScope();
         const params = url.searchParams;
-        if ((params.has("sfw_epoch") || params.has("sfw_version")) &&
-          (params.get("sfw_epoch") !== sfw_epoch || params.get("sfw_version") !== String(sfw_version))) {
-          staleScope();
-        }
+        const { sfw_epoch, sfw_version } = checkRequestedScope(params, staleScope);
         try {
           const response = await this.random(
             this.source(),
@@ -730,14 +760,14 @@ export class Annotation {
     });
     const reviews = this.reviews;
     if (reviews) {
-      router.get("/api/blind-audit", ({ url }) => {
+      router.get("/api/blind-audit", guardImage(({ url }) => {
         const source = this.source();
         if (!source.config.token) throw new HttpError(400, "Сначала подключите monbooru.");
         const after = url.searchParams.get("after") ?? "0";
         if (!/^\d{1,3}$/.test(after)) throw new HttpError(400, "Некорректная позиция контрольной выборки.");
         return this.auditImage(source, Number(after), reviews);
-      });
-      router.post("/api/blind-audit", async ({ request }) => {
+      }));
+      router.post("/api/blind-audit", guardImage(async ({ request }, sfw, checkSfw) => {
         const body = await readJson(request);
         const source = this.source();
         const audit = body.audit_identity === undefined ? undefined : auditIdentity(body.audit_identity);
@@ -747,16 +777,18 @@ export class Annotation {
           throw new HttpError(400, "Нужна исходная ревизия оценки.");
         }
         const row = { ...identity(body.image_id, body.md5), ...point(body), timestamp: new Date().toISOString() };
+        if (sfw) await this.assertRatingTargetsVisible([row], request.signal);
+        checkSfw();
         if (!reviews.reviewRatingAudit(source.url, row, originalTimestamp.trim(), audit)) {
           throw new HttpError(409, "Эта оценка уже записана. Загрузите следующую картинку.");
         }
         return json(reviews.ratingAuditMetrics(source.url));
-      });
+      }));
       router.get("/api/blind-audit/metrics", () => json(reviews.ratingAuditMetrics(this.source().url)));
     }
-    router.get("/api/previous", () => this.history(this.source()));
+    router.get("/api/previous", guardImage(() => this.history(this.source())));
     for (const path of ["/api/previous/:image_id/:md5", "/api/image/:image_id/:md5"]) {
-      router.get(path, ({ url, params }) => {
+      router.get(path, guardImage(({ url, params }) => {
         const id = identity(params.image_id, params.md5);
         return this.history(
           this.source(),
@@ -764,7 +796,7 @@ export class Annotation {
           id.md5,
           boundedText(url.searchParams.get("gallery") ?? "", 256, "Имя галереи"),
         );
-      });
+      }));
     }
     router.get("/ratings.csv", () =>
       new Response(store.export(), {
@@ -826,7 +858,7 @@ export class Annotation {
       store.configure({ axes });
       return json(axes);
     });
-    router.post("/api/rating", async ({ request }) => {
+    router.post("/api/rating", guardSfw(async ({ request }, sfw, checkSfw) => {
       const body = await readJson(request);
       const id = identity(body.image_id, body.md5);
       const expected = body.review_timestamp;
@@ -840,16 +872,19 @@ export class Annotation {
       if (phash != null && (typeof phash !== "string" || !PHASH.test(phash))) {
         throw new HttpError(400, "Некорректный pHash изображения.");
       }
-      const count = store.saveOne({
+      const row = {
         ...id,
         ...point(body),
         timestamp: new Date().toISOString(),
         phash: phash?.toLowerCase() || "",
-      }, expected, body.expected_unrated === true);
+      };
+      if (sfw) await this.assertRatingTargetsVisible([row], request.signal);
+      checkSfw();
+      const count = store.saveOne(row, expected, body.expected_unrated === true);
       return json({ count });
-    });
+    }));
     for (const mode of ["pair", "edit"]) {
-      router.post(`/api/rating-${mode}`, async ({ request }) => {
+      router.post(`/api/rating-${mode}`, guardSfw(async ({ request }, sfw, checkSfw) => {
         const body = await readJson(request);
         const entries = ratingEntries(body.entries, mode === "pair" ? 2 : 1);
         const changes = entries.map((entry, i) => ({
@@ -859,6 +894,8 @@ export class Annotation {
           ),
           previous: entry,
         }));
+        if (sfw) await this.assertRatingTargetsVisible(changes, request.signal);
+        checkSfw();
         const ratings = store.update(ratings => {
           if (
             changes.some((change) => !equalPoint(ratings.get(key(change)), change)) &&
@@ -876,9 +913,9 @@ export class Annotation {
           count: ratings.size,
           ...(mode === "edit" ? { ratings: entries.map((entry) => ratings.get(key(entry))) } : {}),
         });
-      });
+      }));
     }
-    router.post("/api/rating-restore", async ({ request }) => {
+    router.post("/api/rating-restore", guardSfw(async ({ request }, sfw, checkSfw) => {
       const body = await readJson(request);
       const id = identity(body.image_id, body.md5);
       const restored = { ...id, ...savedRating(body) };
@@ -894,6 +931,10 @@ export class Annotation {
         }
         return copy;
       });
+      const kept = body.kept == null ? null : object(body.kept);
+      const other = kept && identity(kept.image_id, kept.md5);
+      if (sfw) await this.assertRatingTargetsVisible(other ? [id, other] : [id], request.signal);
+      checkSfw();
       const ratings = store.updateWithAliases((ratings, groups) => {
         const existing = ratings.values().find(row => row.md5 === id.md5);
         const oldCopies = groups.get(id.md5) ?? [];
@@ -904,9 +945,7 @@ export class Annotation {
         )) {
           throw new HttpError(409, "У изображения уже есть новая оценка.");
         }
-        if (body.kept != null) {
-          const kept = object(body.kept);
-          const other = identity(kept.image_id, kept.md5);
+        if (kept && other) {
           const previous = savedRating(kept.previous),
             current = savedRating(kept.current);
           if (other.md5 === id.md5) {
@@ -931,9 +970,10 @@ export class Annotation {
         return ratings;
       });
       return json({ count: ratings.size });
-    });
-    router.post("/api/previous", async ({ request }) => {
+    }));
+    router.post("/api/previous", guardImage(async ({ request }, _sfw, checkSfw) => {
       const body = await readJson(request);
+      checkSfw();
       const source = this.sourceConfig();
       const { url, gallery, token } = source;
       const { query } = store.config;
@@ -966,6 +1006,6 @@ export class Annotation {
         point: rating ? [rating.x, rating.y] : null,
       }, source);
       return json({ can_go_back: true, ...scope });
-    });
+    }));
   }
 }

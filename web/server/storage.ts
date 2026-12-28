@@ -886,21 +886,19 @@ export class ImportReviews {
         sum(CASE WHEN status='saved' AND decision IN ('reject','reject_train') THEN 1 ELSE 0 END) AS rejected_total
       FROM import_operations WHERE source=?
     `).get(source) as Record<string, unknown> | undefined;
-    const recent24h = this.db.prepare(`
-      SELECT count(*) AS n FROM import_review_events
-      WHERE event='decision_saved' AND at>=?
-    `).get(since24hIso) as Record<string, unknown> | undefined;
+    // Older events have no operation and cannot be attributed to a connection.
     const daily = this.db.prepare(`
-      SELECT substr(at, 1, 10) AS day, count(*) AS n
-      FROM import_review_events
-      WHERE event='decision_saved' AND at>=?
-      GROUP BY substr(at, 1, 10)
-    `).all(since14dIso) as Array<{ day: string; n: number }>;
+      SELECT substr(e.at, 1, 10) AS day, count(*) AS n, sum(e.at >= ?) AS recent
+      FROM import_review_events e
+      LEFT JOIN import_operations o ON o.id = json_extract(e.details, '$.operation_id')
+      WHERE e.event='decision_saved' AND e.at>=? AND (o.id IS NULL OR o.source=?)
+      GROUP BY substr(e.at, 1, 10)
+    `).all(since24hIso, since14dIso, source) as Array<{ day: string; n: number; recent: number }>;
     return {
       pending_ops: Number(ops?.pending_ops ?? 0),
       failed_ops: Number(ops?.failed_ops ?? 0),
       saved_total: Number(ops?.saved_total ?? 0),
-      saved_24h: Number(recent24h?.n ?? 0),
+      saved_24h: daily.reduce((sum, row) => sum + Number(row.recent), 0),
       accepted_total: Number(ops?.accepted_total ?? 0),
       rejected_total: Number(ops?.rejected_total ?? 0),
       daily_decisions: Object.fromEntries(daily.map((row) => [String(row.day), Number(row.n)])),

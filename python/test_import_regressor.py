@@ -33,6 +33,7 @@ from import_regressor import (
     MIN_REGRESSOR_EPOCHS,
     REGRESSOR_PATIENCE,
     ImportRegressorEnsemble,
+    _calibration_split,
     _fit_regressor_ensemble_batched,
     _regressor_predictions,
     arena_sample_weights,
@@ -64,6 +65,15 @@ def match(left, right, outcome, undone=False):
 
 
 class ImportRegressorTest(unittest.TestCase):
+    def test_fixed_epoch_calibration_holds_out_whole_groups_and_counts_only_labels(self):
+        groups = [[i, i + 1] for i in range(0, 100, 2)]
+        labels = torch.tensor([0, 1] * 5 + [-1] * 90)
+        train, valid = _calibration_split(groups, labels, 42)
+        self.assertIn(valid, groups[:5])
+        self.assertCountEqual(train + valid, range(100))
+        self.assertEqual(int((labels[train] >= 0).sum()), 8)
+        self.assertIsNone(_calibration_split(groups, torch.tensor([1] + [0] * 99), 42))
+
     def test_ensemble_scores_ratings_and_uncertainty(self):
         torch.manual_seed(32)
         model = ImportRegressorEnsemble(6, (16, 8), 3, dropout=.2).eval()
@@ -323,6 +333,7 @@ class RegressionMetricsTest(unittest.TestCase):
             "mean_member_std": 11 / 6, "error_uncertainty_corr": 1, "compared_images": 2, "compared_bias": -1.,
             "specificity": 2 / 3, "positive_rate": .5, "f1": 2 / 3, "uncertain_count": 2, "uncertain_share": 1 / 3,
             "auto_precision": .5, "auto_recall": .5, "auto_error_rate": .5,
+            "auto_recall_total": 1 / 3, "auto_coverage": 2 / 3,
         }.items():
             with self.subTest(key=key):
                 self.assertAlmostEqual(result[key], expected)
@@ -346,6 +357,8 @@ class RegressionMetricsTest(unittest.TestCase):
             self.assertAlmostEqual(metrics["positive_rate"], 10 / 110)
             self.assertEqual(metrics["uncertain_count"], 110)
             self.assertEqual(metrics["uncertain_share"], 1.)
+            self.assertEqual(metrics["auto_coverage"], 0.)
+            self.assertEqual(metrics["auto_recall_total"], 0.)
             for key in ("auto_precision", "auto_recall", "auto_error_rate"):
                 self.assertIsNone(metrics[key])
             for k in (20, 50, 100):
@@ -1043,6 +1056,51 @@ class ArenaTrainingTest(unittest.TestCase):
         self.assertEqual(saved["validation_samples"], [(items[0].md5, "")])
         self.assertEqual(set(saved["oof_predictions"]), {row.md5 for row in items[2:]})
         self.assertEqual(saved["train_images"], 3)
+
+    def test_export_tags_and_pre_filter_components_in_oof(self):
+        hashes = ["0" * 16, "00000000000001ff", "000000000003ffff", "", "", "", "", ""]
+        items = [ArenaItem(f"{i:032x}", i, "default", phash=h, label=i % 2)
+                 for i, h in enumerate(hashes, 1)]
+        self.args.dataset = self.root / "import.csv"
+        self.args.dataset.write_text(
+            "md5,tags\n"
+            f"{items[4].md5},meta:import meta:validation meta:train\n"
+            f"{items[6].md5},meta:validation_other\n"
+        )
+        (self.root / "arena-variant-groups.json").write_text(json.dumps({
+            "version": 1, "dismissed": [],
+            "groups": [{"id": str(i), "primary_md5": items[i].md5,
+                        "members": [items[i].md5, items[i + 1].md5]} for i in (2, 4)],
+        }))
+
+        def partial_inputs(args, rows, *rest, **kwargs):
+            return self.inputs(args, [r for r in rows if r.image_id != 2], *rest, **kwargs)
+
+        with patch("import_regressor.import_inputs", side_effect=partial_inputs), redirect_stdout(StringIO()):
+            train_import_regressor(self.args, self.encoder, {}, None, items=items, matches=[])
+        saved = torch.load(self.args.output, weights_only=True)
+        self.assertEqual(saved["validation_samples"], [(items[4].md5, "")])
+        self.assertEqual(set(saved["oof_predictions"]), {items[i].md5 for i in (0, 2, 3, 6, 7)})
+        with self.args.report.open() as stream:
+            folds = {int(row["image_id"]): row["oof_fold"] for row in csv.DictReader(stream)}
+        self.assertEqual(folds[1], folds[3])
+        self.assertEqual(folds[3], folds[4])
+        self.assertEqual(len({folds[1], folds[7], folds[8]}), 3)
+
+    def test_offline_unlabelled_bridge_outside_arena_excludes_neighbour(self):
+        items = [ArenaItem(f"{i:032x}", i, "default", phash="0" * 12 + "ffff" if i == 1 else "")
+                 for i in range(1, 4)]
+        self.args.dataset = self.root / "report-input.csv"
+        self.args.dataset.write_text(
+            "md5,phash,label,meta_validation\n"
+            f"{'a' * 32},0000000000000000,,1\n"
+            f"{'b' * 32},00000000000000ff,,0\n"
+        )
+        with patch("import_regressor.import_inputs", side_effect=self.inputs), redirect_stdout(StringIO()):
+            train_import_regressor(self.args, self.encoder, {}, None, items=items, matches=[])
+        saved = torch.load(self.args.output, weights_only=True)
+        self.assertEqual(saved["training_samples"], [(item.md5, "") for item in items[1:]])
+        self.assertEqual(saved["validation_images"], 0)
 
     def test_sidecar_combines_with_unlabelled_report_or_online_tags(self):
         items = [ArenaItem(f"{i:032x}", i, "default") for i in range(1, 6)]

@@ -61,7 +61,7 @@ public struct ImageInspectorView: View {
                 .background(HIGColor.windowBackground)
             }
         }
-        .onChange(of: appState.inspectedImage?.md5) {
+        .onChange(of: appState.inspectedImage?.identity) {
             neighborFilter = .all
             showAllTags = false
             copiedMD5 = false
@@ -135,7 +135,7 @@ public struct ImageInspectorView: View {
     private func heroPreview(_ item: InspectedImage) -> some View {
         let explain = appState.explainResult
         let effectiveRating = item.rating ?? explain?.rating
-        let effectiveLabel = item.hideScores ? nil : (item.label ?? explain?.label)
+        let effectiveLabel = item.hideScores ? nil : (explain?.label ?? item.label)
         let previewPath = !item.previewURL.isEmpty
             ? item.previewURL
             : (item.originalURL ?? "")
@@ -148,7 +148,7 @@ public struct ImageInspectorView: View {
                 .overlay {
                     if !previewPath.isEmpty {
                         RemoteImageView(path: previewPath, maxPixelSize: 720, contentMode: .fit)
-                            .id("\(item.md5)|\(previewPath)")
+                            .id(item.identity)
                             .padding(4)
                     } else {
                         Image(systemName: "photo")
@@ -321,9 +321,9 @@ public struct ImageInspectorView: View {
             let modelScore = item.modelScore ?? explain?.import_score
             let modelStd = explain?.import_std
             let arena = explain?.arena
-            let elo = item.elo ?? arena?.elo
-            let arenaScore = item.score ?? arena?.score
-            let matches = item.matches ?? arena?.matches
+            let elo = arena?.elo ?? item.elo
+            let arenaScore = arena?.score ?? item.score
+            let matches = arena?.matches ?? item.matches
 
             if xVal != nil || yVal != nil || modelScore != nil || elo != nil || arenaScore != nil {
                 VStack(alignment: .leading, spacing: 10) {
@@ -596,9 +596,9 @@ public struct ImageInspectorView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .higContentCard(cornerRadius: 10)
                 } else if let explain = appState.explainResult {
-                    let all = explain.neighbors
-                    let accepted = explain.default_neighbors ?? all.filter { $0.label == 1 }
-                    let rejected = explain.rejected_neighbors ?? all.filter { $0.label == 0 }
+                    let all = visibleNeighbors(explain.neighbors)
+                    let accepted = visibleNeighbors(explain.default_neighbors ?? all.filter { $0.label == 1 })
+                    let rejected = visibleNeighbors(explain.rejected_neighbors ?? all.filter { $0.label == 0 })
                     let filtered: [ExplainNeighborDTO] = switch neighborFilter {
                     case .all: all
                     case .accepted: accepted
@@ -651,19 +651,22 @@ public struct ImageInspectorView: View {
         }
     }
 
+    private func visibleNeighbors(_ neighbors: [ExplainNeighborDTO]) -> [ExplainNeighborDTO] {
+        appState.sfw ? neighbors.filter { $0.rating == "general" } : neighbors
+    }
+
     private func neighborTile(_ neighbor: ExplainNeighborDTO) -> some View {
         let percent = Int(round(neighbor.similarity * 100))
         let decision = neighbor.label.map { $0 == 1 ? "Принято" : "Отклонено" } ?? "Без оценки"
         let inspected = InspectedImage(
             md5: neighbor.md5,
-            imageID: neighbor.image_id ?? String(neighbor.md5.prefix(8)),
+            imageID: neighbor.image_id ?? "",
             gallery: neighbor.gallery ?? "",
             previewURL: neighbor.preview_url ?? "",
             pageURL: neighbor.page,
             rating: neighbor.rating,
             modelScore: neighbor.import_score,
-            label: neighbor.label,
-            sfwVerified: appState.sfw || neighbor.rating == "general"
+            label: neighbor.label
         )
 
         return Button {
@@ -676,7 +679,7 @@ public struct ImageInspectorView: View {
                 .overlay {
                     if let preview = neighbor.preview_url, !preview.isEmpty {
                         RemoteImageView(path: preview, maxPixelSize: 220, contentMode: .fill)
-                            .id("\(neighbor.md5)|\(preview)")
+                            .id(inspected.identity)
                     } else {
                         ZStack {
                             HIGColor.controlBackground

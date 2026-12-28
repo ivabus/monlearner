@@ -251,7 +251,7 @@ export function registerModels(
   }));
   router.get("/api/inference/metrics", () => json(model.metrics()));
   router.post("/api/inference/heatmap", guard(async ({ request }, startedSfw, checkSfw) => {
-    const { head = "x", data, gallery, image_id, md5, expected_revision, subpixel } = await readJson(request, HEATMAP_BODY_LIMIT);
+    const { head = "x", data, gallery, image_id, md5, expected_revision, subpixel = 2 } = await readJson(request, HEATMAP_BODY_LIMIT);
     checkSfw();
     if (head !== "x" && head !== "y" && head !== "import") {
       throw new HttpError(400, "Выберите модель X, Y или импорта.");
@@ -259,8 +259,8 @@ export function registerModels(
     if (expected_revision !== undefined && typeof expected_revision !== "string") {
       throw new HttpError(400, "Некорректная версия модели.");
     }
-    if (subpixel !== undefined && subpixel !== 1 && subpixel !== 2) {
-      throw new HttpError(400, "Параметр subpixel должен быть 1 или 2.");
+    if (subpixel !== 2) {
+      throw new HttpError(400, "Параметр subpixel должен быть равен 2.");
     }
     const { signal } = request;
     const monbooru = source();
@@ -278,7 +278,7 @@ export function registerModels(
         await verifyGeneralUpload(monbooru, imageDigests(Uint8Array.fromBase64(data)), signal);
         checkSfw();
       }
-      return json(await model.patchHeatmap({ head, data, expected_revision, ...(subpixel ? { subpixel } : {}) }, { signal }));
+      return json(await model.patchHeatmap({ head, data, expected_revision, subpixel }, { signal }));
     }
 
     const hash = checksum(md5);
@@ -302,7 +302,7 @@ export function registerModels(
     verifyGalleryOriginal(file.bytes, file.row, hash);
     const general = !file.row.is_missing && isGeneralRating(file.row) && !!(file.row.md5 || file.row.sha256);
     assertSfwAllowed(general, startedSfw);
-    return json(await model.patchHeatmap({ head, data: base64(file.bytes), expected_revision, ...(subpixel ? { subpixel } : {}) }, { signal }));
+    return json(await model.patchHeatmap({ head, data: base64(file.bytes), expected_revision, subpixel }, { signal }));
   }));
   router.get("/api/inference/weights", async ({ request }) => {
     return json(await model.weights({ signal: request.signal }));

@@ -230,10 +230,11 @@ private enum InferenceTab: String, CaseIterable {
 }
 
 private struct InferenceWorkspace: View {
+    private static let galleryDefaultsKey = "monlearner.inference.gallery"
     @Environment(AppState.self) private var appState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ViewState private var query = UserDefaults.standard.string(forKey: "monlearner.inference.query") ?? ""
-    @ViewState private var gallery = UserDefaults.standard.string(forKey: "monlearner.inference.gallery") ?? ""
+    @ViewState private var gallery = ""
     private enum InputField { case gallery, query }
     @FocusState private var focusedField: InputField?
     @ViewState private var targeted = false
@@ -250,14 +251,15 @@ private struct InferenceWorkspace: View {
 
     private var isCompactPhone: Bool {
         #if os(iOS)
-        sizeClass == .compact
+        UIDevice.current.userInterfaceIdiom == .phone || sizeClass == .compact
         #else
         false
         #endif
     }
 
-    private var headerLayout: AnyLayout {
-        isCompactPhone ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout())
+    private var pendingTargetKey: String? {
+        guard appState.selectedSection == .inference else { return nil }
+        return appState.pendingInferenceTarget.map { "\($0.gallery)/\($0.md5)" }
     }
 
     var body: some View {
@@ -269,17 +271,29 @@ private struct InferenceWorkspace: View {
             }
         }
         .onChange(of: query) { UserDefaults.standard.set(query, forKey: "monlearner.inference.query") }
-        .onChange(of: gallery) { UserDefaults.standard.set(gallery, forKey: "monlearner.inference.gallery") }
-        .onChange(of: result?.prediction.md5, initial: true) { _, _ in syncInspector() }
+        .onChange(of: isCompactPhone, initial: true) {
+            #if os(iOS)
+            if UIDevice.current.userInterfaceIdiom == .phone {
+                UserDefaults.standard.removeObject(forKey: Self.galleryDefaultsKey)
+            }
+            #endif
+            gallery = isCompactPhone ? "" : UserDefaults.standard.string(forKey: Self.galleryDefaultsKey) ?? ""
+        }
+        .onChange(of: gallery) {
+            if !isCompactPhone {
+                UserDefaults.standard.set(gallery, forKey: Self.galleryDefaultsKey)
+            }
+        }
+        .onChange(of: result?.id, initial: true) { _, _ in syncInspector() }
         .onChange(of: appState.showInspector) { _, _ in syncInspector() }
         .onChange(of: appState.selectedSection) { _, _ in syncInspector() }
-        .task(id: appState.pendingInferenceTarget?.md5) {
-            guard let target = appState.pendingInferenceTarget else { return }
+        .task(id: pendingTargetKey) {
+            guard !Task.isCancelled, pendingTargetKey != nil, let target = appState.pendingInferenceTarget else { return }
             appState.pendingInferenceTarget = nil
+            cancelPrediction()
             query = target.md5
-            gallery = target.gallery
             UserDefaults.standard.set(true, forKey: "monlearner.inference.heatmapVisible")
-            predict()
+            predict(in: target.gallery)
         }
         .onDrop(of: [.fileURL, .image], isTargeted: $targeted, perform: drop)
         #if os(iOS)
@@ -297,15 +311,12 @@ private struct InferenceWorkspace: View {
             }
         }
         #endif
-        .onDisappear {
-            request?.cancel()
-            request = nil
-        }
+        .onDisappear { cancelPrediction() }
     }
 
     private var regularBody: some View {
         VStack(spacing: 12) {
-            headerLayout {
+            HStack {
                 HStack {
                     Text("Инференс").font(.title2.bold())
                     Spacer()
@@ -373,6 +384,10 @@ private struct InferenceWorkspace: View {
                 stage
                     .frame(minHeight: 320)
 
+                if request != nil {
+                    predictionProgress
+                }
+
                 detailsCompact
             }
             .padding(.horizontal, 12)
@@ -406,12 +421,14 @@ private struct InferenceWorkspace: View {
     }
 
     private func syncInspector() {
-        guard appState.selectedSection == .inference, !appState.isTogglingSfw, appState.showInspector else { return }
+        guard appState.selectedSection == .inference, !appState.isTogglingSfw else { return }
         if let prediction = result?.prediction {
             let item = prediction.inspected(sfwVerified: appState.sfw)
             if appState.inspectedImage != item {
                 appState.inspect(item, openPanel: false)
             }
+        } else if appState.inspectedImage != nil {
+            appState.clearInspector()
         }
     }
 
@@ -475,18 +492,10 @@ private struct InferenceWorkspace: View {
                 }
                 .padding()
             }
-            if request != nil {
-                HStack {
-                    ProgressView().controlSize(.small)
-                    Text("Расчёт прогноза…")
-                    Button("Отменить", role: .cancel) {
-                        request?.cancel()
-                        request = nil
-                    }
-                    .keyboardShortcut(.cancelAction)
-                }
-                .padding(12)
-                .floatingGlassChrome(in: Capsule())
+            if request != nil && !isCompactPhone {
+                predictionProgress
+                    .padding(12)
+                    .floatingGlassChrome(in: Capsule())
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -499,6 +508,15 @@ private struct InferenceWorkspace: View {
                 .animation(reduceMotion ? nil : HIGMotion.snappy, value: targeted)
         }
         .contentShape(Rectangle())
+    }
+
+    private var predictionProgress: some View {
+        HStack {
+            ProgressView().controlSize(.small)
+            Text("Расчёт прогноза…")
+            Button("Отменить", role: .cancel) { cancelPrediction() }
+                .keyboardShortcut(.cancelAction)
+        }
     }
 
     private var tabSelection: Binding<InferenceTab> {
@@ -569,12 +587,15 @@ private struct InferenceWorkspace: View {
         return true
     }
 
-    private func predict(upload: @escaping @MainActor () async throws -> Upload? = { nil }) {
-        guard request == nil else { return }
+    private func predict(
+        in targetGallery: String? = nil,
+        upload: @escaping @MainActor () async throws -> Upload? = { nil }
+    ) {
+        guard request == nil, !appState.isTogglingSfw else { return }
         focusedField = nil
         let nonce = appState.sfwNonce
         let client = appState.client
-        let name = gallery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = (targetGallery ?? (isCompactPhone ? "" : gallery)).trimmingCharacters(in: .whitespacesAndNewlines)
         let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
         problem = nil
         request = Task {
@@ -588,11 +609,13 @@ private struct InferenceWorkspace: View {
                 let file = try await upload()
                 try Task.checkCancellation()
                 let next = try await PredictionResult.load(client: client, query: search, gallery: name, upload: file)
-                guard !Task.isCancelled, nonce == appState.sfwNonce, !appState.isTogglingSfw else { return }
+                guard !Task.isCancelled, nonce == appState.sfwNonce,
+                      client === appState.client, !appState.isTogglingSfw else { return }
                 result = next
                 tab = .result
             } catch {
-                guard !Task.isCancelled, nonce == appState.sfwNonce else { return }
+                guard !Task.isCancelled, nonce == appState.sfwNonce,
+                      client === appState.client, !appState.isTogglingSfw else { return }
                 if (error as? APIError)?.status == 403 {
                     forbidden(error.localizedDescription)
                 } else {
@@ -602,9 +625,13 @@ private struct InferenceWorkspace: View {
         }
     }
 
-    private func forbidden(_ message: String) {
+    private func cancelPrediction() {
         request?.cancel()
         request = nil
+    }
+
+    private func forbidden(_ message: String) {
+        cancelPrediction()
         result = nil
         problem = message
         Task { await appState.refreshConfig() }
@@ -913,7 +940,7 @@ private struct PreviewStage: View {
 
     private var isCompactPhone: Bool {
         #if os(iOS)
-        sizeClass == .compact
+        UIDevice.current.userInterfaceIdiom == .phone || sizeClass == .compact
         #else
         false
         #endif

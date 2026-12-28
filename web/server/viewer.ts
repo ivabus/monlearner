@@ -2,7 +2,7 @@ import { checksum, HttpError, json, Router } from "./http.ts";
 import type { ImageRow, Monbooru } from "./monbooru.ts";
 import { assertSfwAllowed, isGeneralRating, withSfwQuery } from "./sfw.ts";
 
-const PHOTO_TYPES = new Set(["jpeg", "jpg", "png", "webp", "gif"]);
+const PHOTO_TYPES = new Set(["jpeg", "jpg", "png", "webp", "gif", "avif", "jxl"]);
 const RATINGS = ["general", "sensitive", "questionable", "explicit"] as const;
 type MaxRating = (typeof RATINGS)[number];
 
@@ -24,6 +24,13 @@ export function withRatingCeiling(query: string, maximum: MaxRating): string {
 function isPhotoType(fileType: unknown): boolean {
   if (typeof fileType !== "string" || !fileType.trim()) return true;
   return PHOTO_TYPES.has(fileType.trim().toLowerCase());
+}
+
+function imageRating(row: ImageRow): string | null {
+  const rating = row.rating?.trim() || (Array.isArray(row.tags)
+    ? row.tags.find(tag => tag?.category === "rating")?.name?.trim()
+    : undefined);
+  return rating?.toLowerCase() || null;
 }
 
 async function mapConcurrent<T, R>(
@@ -109,7 +116,7 @@ export function registerViewer(
       if (sfwAtStart) {
         if (!isGeneralRating(row)) continue;
       } else {
-        const rating = row.rating?.trim().toLowerCase();
+        const rating = imageRating(row);
         if (rating) {
           const rank = RATINGS.indexOf(rating as MaxRating);
           if (rank < 0 || rank > maxRank) continue;
@@ -159,7 +166,7 @@ export function registerViewer(
         id,
         md5,
         gallery: g,
-        rating: row.rating ?? null,
+        rating: imageRating(row),
         width: typeof row.width === "number" ? row.width : null,
         height: typeof row.height === "number" ? row.height : null,
         file_type: typeof row.file_type === "string" ? row.file_type : "",

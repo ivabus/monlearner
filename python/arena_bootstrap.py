@@ -36,8 +36,8 @@ from import_model import (
     training_images,
     validation_metrics,
 )
-from import_training import split_import_datasets
-from train import REPORT_TRAINING_LOSS, grouped_folds, rating_groups, report_training_loss
+from import_training import partition_import_datasets
+from train import REPORT_TRAINING_LOSS, grouped_folds, project_groups, report_training_loss
 from training_pool import tensor_loader
 
 BOOTSTRAP_KIND = "arena-bootstrap-v1"
@@ -214,7 +214,7 @@ def train_arena_bootstrap(args, encoder, score_model, source, *, rows=None, prog
         else:
             rows = training_images(source)
             tagged = tagged_validation_images(source)
-    rows, _, validation_rows = split_import_datasets(rows, [], tagged)
+    rows, _, validation_rows, components = partition_import_datasets(rows, [], tagged, directory=items_path.parent)
     validation_samples = [(row.md5, row.phash) for row in chain(validation_rows, tagged)]
     rows = [row for row in rows if row.label in (0, 1)]
     if {row.label for row in rows} != {0, 1}:
@@ -253,7 +253,7 @@ def train_arena_bootstrap(args, encoder, score_model, source, *, rows=None, prog
         "batch_size": getattr(args, "batch_size", IMPORT_BATCH_SIZE),
     }
     clip_z = getattr(args, "clip_z", DEFAULT_BOOTSTRAP_CLIP_Z)
-    folds = [list(chain.from_iterable(fold)) for fold in grouped_folds(rating_groups(rows), args.seed)]
+    folds = [list(chain.from_iterable(fold)) for fold in grouped_folds(project_groups(rows, components), args.seed)]
     report(f"Обучение начальной модели арены · {len(rows):,} примеров · {len(folds)} OOF-фолдов · {device}")
     oof_logits = torch.empty(len(rows), dtype=torch.float64)
     for number, valid in enumerate(folds):

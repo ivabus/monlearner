@@ -412,8 +412,20 @@ export class Recommendations {
     private readonly arena?: ArenaStore,
   ) {}
 
-  getThresholdElo() {
-    const model = this.models.worker.cachedInfo()?.import;
+  private async arenaModel() {
+    const { worker } = this.models;
+    try {
+      return (worker.cachedInfo() ?? await worker.info()).import;
+    } catch {
+      return null;
+    }
+  }
+
+  async getThresholdElo() {
+    return this.thresholdElo(await this.arenaModel());
+  }
+
+  private thresholdElo(model: ModelInfo | null) {
     if (model?.import_mode !== "regression" || !model.elo_scale) return undefined;
     const { center, std, sigma_span = NORM_SIGMA_SPAN } = model.elo_scale;
     const threshold = model.threshold ?? 0;
@@ -424,9 +436,9 @@ export class Recommendations {
   }
 
   async getModelScoreMap(): Promise<ReadonlyMap<string, number>> {
-    const model = this.models.worker.cachedInfo()?.import;
-    if (model?.import_mode !== "regression") return new Map();
     const sfw = this.isSfw();
+    const model = await this.arenaModel();
+    if (model?.import_mode !== "regression") return new Map();
     try {
       const report = await this.reportData(model, this.scope(model), sfw);
       return this.isSfw() === sfw ? report.modelScores : new Map();
@@ -436,7 +448,7 @@ export class Recommendations {
   }
 
   async getArenaSignals(): Promise<ArenaSignals> {
-    const model = this.models.worker.cachedInfo()?.import;
+    const model = await this.arenaModel();
     if (model?.import_mode !== "regression") return {};
     try {
       const { path, sha256 } = this.resolveReport(model);
@@ -618,7 +630,7 @@ export class Recommendations {
     const sfw = this.isSfw();
     const arenaItems = this.arena?.readItems();
     const arenaByMd5 = arenaItems && new Map(arenaItems.map(item => [item.md5, item]));
-    const thresholdElo = this.getThresholdElo() ?? 1500;
+    const thresholdElo = this.thresholdElo(model) ?? 1500;
     try {
       const { mode, threshold, uncertainty, total, skipped, items } = await this.reportData(model, scope, sfw);
       for (const row of items) {
@@ -736,13 +748,19 @@ export class Recommendations {
     id: string,
     md5: string,
     expectedHash?: string,
+    sfw = false,
   ) {
+    const readImage = async () => {
+      const image = await this.image(source, gallery, id, md5);
+      assertSfwAllowed(!image.is_missing && isGeneralRating(image), sfw);
+      return image;
+    };
     // For a displayed feed card the SHA is already known. Read both live states
     // concurrently, but never use the speculative copy for a different original.
     if (gallery === "streaming" && expectedHash !== undefined) {
       if (!/^[a-f0-9]{64}$/.test(expectedHash)) throw new HttpError(400, "Проверьте SHA-256 карточки.");
       const [image, copy] = await Promise.all([
-        this.image(source, gallery, id, md5), this.defaultCopy(source, expectedHash),
+        readImage(), this.defaultCopy(source, expectedHash),
       ]);
       if (image.sha256?.toLowerCase() !== expectedHash) {
         this.evictStreaming(source, id, md5);
@@ -750,7 +768,7 @@ export class Recommendations {
       }
       return { image, copy };
     }
-    const image = await this.image(source, gallery, id, md5);
+    const image = await readImage();
     const copy = gallery === "streaming" ? await this.defaultCopy(source, image.sha256) : undefined;
     return { image, copy };
   }
@@ -1184,13 +1202,13 @@ export class Recommendations {
     expected: unknown,
     trainingSample: boolean,
     checkSfw: () => void,
-    pairSfw = false,
+    sfw: boolean,
   ) {
     const [importing, train] = DECISIONS[decision];
     const source = this.source();
-    const { image, copy } = await this.images(source, gallery, id, md5);
+    const { image, copy } = await this.images(source, gallery, id, md5, undefined, sfw);
     checkSfw();
-    assertSfwAllowed(!image.is_missing && isGeneralRating(image), pairSfw);
+    if (copy) assertSfwAllowed(!copy.is_missing && isGeneralRating(copy), sfw);
     if (trainingSample && !pendingTrainingSample(tags(image))) {
       throw new HttpError(409, "Карточка уже разобрана или у неё больше нет метки meta:train_import.");
     }
@@ -1585,7 +1603,7 @@ export class Recommendations {
       );
       router.post(
         `/api/${page}/decision/:image_id/:md5`,
-        guard(async ({ request, params }, _sfw, checkSfw) => {
+        guard(async ({ request, params }, sfw, checkSfw) => {
           const id = identity(params.image_id, params.md5),
             body = await readJson(request);
           const gallery = galleryName(body.gallery);
@@ -1624,6 +1642,7 @@ export class Recommendations {
                 body.expected,
                 trainingSample,
                 checkSfw,
+                sfw,
               );
             } finally {
               this.labels = undefined;
@@ -1686,7 +1705,7 @@ export class Recommendations {
     );
     router.get(
       "/api/import-outliers/decision/:image_id/:md5",
-      guard(async ({ url, params }) => {
+      guard(async ({ url, params }, sfw) => {
         const id = identity(params.image_id, params.md5);
         const { image, copy } = await this.images(
           this.source(),
@@ -1694,6 +1713,7 @@ export class Recommendations {
           id.image_id,
           id.md5,
           url.searchParams.get("sha256") ?? undefined,
+          sfw,
         );
         return json(this.state(image, copy));
       }),

@@ -82,6 +82,11 @@ def _metadata(md5s, phashes, artists_by_md5):
     return artists, hashes
 
 
+def _image_groups(md5s, hashes):
+    return rating_groups([SimpleNamespace(md5=key, phash="" if h is None else f"{h:016x}")
+                          for key, h in zip(md5s, hashes, strict=True)])
+
+
 def _exemplars(order, values, scores, md5s, artists, hashes):
     chosen, seen, used, nearby = [], set(), set(), []
     for i in order:
@@ -236,8 +241,8 @@ def _ridge(z, projections):
     return F.normalize(weights, dim=0).float()
 
 
-def _tag_split(artists, indices=None):
-    """Keep connected collaborations together, including bridges outside the sample."""
+def _tag_split(artists, indices=None, *, image_groups=()):
+    """Keep collaborations and pHash variants together, including unsampled bridges."""
     parents = {}
 
     def root(name):
@@ -246,14 +251,22 @@ def _tag_split(artists, indices=None):
             name = parents[name]
         return name
 
+    def join(left, right):
+        left, right = root(left), root(right)
+        parents[max(left, right)] = min(left, right)
+
     representatives = []
     for artist in artists:
         names = _artist_names(artist)
         representatives.append(names[0] if names else None)
         for name in names:
             parents.setdefault(name, name)
-            left, right = root(names[0]), root(name)
-            parents[max(left, right)] = min(left, right)
+            join(names[0], name)
+
+    for group in image_groups:
+        names = [representatives[i] for i in group if representatives[i] is not None]
+        for name in names[1:]:
+            join(names[0], name)
 
     groups = sorted({root(name) for name in parents})
     random.Random(SEED).shuffle(groups)
@@ -346,7 +359,7 @@ def discover_concepts(head_model, Z, md5s, *, axis="x", xy=None, ratings=None, s
         z = _matrix(Z, md5s)[indices]
     z = _finite(z.cpu().float())
     artists, hashes = _metadata(md5s, phashes, artists_by_md5)
-    split = _tag_split(artists, indices) if tags_by_md5 else None
+    split = _tag_split(artists, indices, image_groups=_image_groups(md5s, hashes)) if tags_by_md5 else None
     md5s, artists, hashes = ([items[i] for i in indices] for items in (md5s, artists, hashes))
     if xy is not None:
         xy = torch.as_tensor(xy).detach()
@@ -436,13 +449,13 @@ def discover_blind_spots(Z, md5s, targets, oof_preds, *, phashes=None, artists_b
     preds = _column(oof_preds, len(z), dtype=torch.float64)
     errors = _finite(preds - _column(targets, len(z), dtype=torch.float64))
     artists, hashes = _metadata(md5s, phashes, artists_by_md5)
-    groups = rating_groups([SimpleNamespace(md5=key, phash="" if h is None else f"{h:016x}")
-                            for key, h in zip(md5s, hashes, strict=True)])
+    groups = _image_groups(md5s, hashes)
     if len(groups) < 2:
         return []
     discovery, evaluation = split_groups(groups, .35, SEED)
     if len(discovery) < 8:
         return []
+    group_by_index = {i: group_id for group_id, group in enumerate(groups) for i in group}
     weights = errors[discovery].abs().clamp_max(6.).float()
     centered = z - z[discovery].mean(0)
     _, s, basis = _svd(centered[discovery] * weights[:, None], 16)
@@ -471,7 +484,7 @@ def discover_blind_spots(Z, md5s, targets, oof_preds, *, phashes=None, artists_b
         clusters.append({
             "cluster_id": cluster, "count": len(train), "mae": mae,
             "overall_mae": overall, "signed_bias": bias, "eval_mae": eval_mae, "eval_bias": eval_bias,
-            "replicated": (mae >= overall + .15 and len(test) >= 5
+            "replicated": (mae >= overall + .15 and len({group_by_index[i] for i in test}) >= 5
                            and eval_mae >= baseline + .25 and abs(bias) > 1e-6 and abs(eval_bias) > 1e-6
                            and bias * eval_bias > 0),
             "exemplars": _exemplars(order, errors, preds, md5s, artists, hashes),

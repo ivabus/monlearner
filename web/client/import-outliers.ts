@@ -325,7 +325,7 @@ decisions.addEventListener("click", event => {
     notices.prepend(notice);
     render(following);
     // Delay the write so Undo also preserves the original training tag.
-    const timer = window.setTimeout(() => {
+    const timer = globalThis.setTimeout(() => {
       notice.textContent = `${name(row)} · Сохраняю решение…`;
       writes = writes.then(() => saveDecision(row, tags, decision, undefined, notice));
     }, 5000);

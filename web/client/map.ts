@@ -323,7 +323,7 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
       hoverEvent = null;
       return;
     }
-    const ratio = Math.min(2, window.devicePixelRatio || 1);
+    const ratio = Math.min(2, globalThis.devicePixelRatio || 1);
     const pixelWidth = Math.round(width * ratio);
     const pixelHeight = Math.round(height * ratio);
     if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {

@@ -1,3 +1,4 @@
+import json
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from io import BytesIO, StringIO
@@ -9,6 +10,7 @@ from unittest.mock import patch
 import torch
 from PIL import Image
 
+import arena_data
 import cli
 from images import ImageError, decode_image
 from model import DinoEncoder, FusionEncoder, linear_head, load_head
@@ -16,7 +18,7 @@ from train import embedding_batches, fit, read_ratings, release_backbones
 
 
 class RatingsTest(unittest.TestCase):
-    def test_equal_timestamp_keeps_last_rows_own_phash(self):
+    def test_equal_timestamp_uses_last_points_and_largest_nonempty_phash(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "ratings.csv"
             path.write_text(
@@ -25,7 +27,53 @@ class RatingsTest(unittest.TestCase):
                 f"2,{'a' * 32},3,4,2026-01-02T11:00:00.000999+03:00,{'a' * 16}\n"
             )
             row, = read_ratings(path)
-            self.assertEqual((row.image_id, row.phash), (2, "a" * 16))
+            self.assertEqual((row.image_id, row.x, row.y, row.phash), (2, 3, 4, "f" * 16))
+
+    def test_xy_excludes_validation_components_and_keeps_missing_embedding_bridges(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        path = root / "ratings.csv"
+        keys = [f"{i:032x}" for i in range(8)]
+        hashes = [0x1ff, 0x3ffff, None, 0xffffffffffffffff, 0xfffffffffffffe00, 0xfffffffffffc0000, None, None]
+        path.write_text("image_id,md5,x,y,phash\n" + "".join(
+            f"{i + 1},{key},1,2,{value:016x}\n" if value is not None else f"{i + 1},{key},1,2,\n"
+            for i, (key, value) in enumerate(zip(keys, hashes, strict=True))
+        ))
+        (root / "arena-validation.json").write_text(json.dumps({
+            "validation_samples": [["f" * 32, "0" * 16]], "validation_md5s": [keys[7]],
+        }))
+        (root / "arena-variant-groups.json").write_text(json.dumps({
+            "version": 1, "dismissed": [],
+            "groups": [{"id": "g", "primary_md5": keys[1], "members": keys[1:3]}],
+        }))
+        args = SimpleNamespace(csv=path, output=root / "head.pt", cache=root / "cache", images_dir=None,
+                               embed_batch_size=1, workers=1, layers=[12], val_fraction=.2)
+        encoder = SimpleNamespace(backbone="base", device="cpu")
+        features = {keys[i]: torch.zeros(3) for i in (3, 5, 6)}
+        with (patch("train.collect_embeddings", return_value=features) as collect,
+              patch("train.fit_evaluated_head") as train, redirect_stdout(StringIO()) as log):
+            fit(args, encoder, None, {})
+        self.assertEqual([row.md5 for row in collect.call_args.args[0]], keys[3:7])
+        self.assertEqual(train.call_args.args[4:6], ([[0, 1], [2]], list(features)))
+        self.assertIn("meta:validation · 4", log.getvalue())
+
+    def test_xy_resolves_md5_only_anchor_and_unrated_bridge_in_data_directory(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        path = root / "ratings.csv"
+        path.write_text("image_id,md5,x,y,phash\n" + "".join(
+            f"{i},{i:032x},1,2,{phash}\n" for i, phash in enumerate(("0" * 12 + "ffff", "", ""), 1)
+        ))
+        data = root / "data"
+        anchor = arena_data.ArenaItem("a" * 32, 4, "default", phash="0" * 16)
+        bridge = arena_data.ArenaItem("b" * 32, 5, "default", phash="0" * 14 + "ff")
+        arena_data.write_arena_items(data / "arena-items.csv", [anchor, bridge])
+        (data / "arena-validation.json").write_text(json.dumps({"validation_md5s": [anchor.md5]}))
+        args = SimpleNamespace(csv=path, output=root / "head.pt", cache=data / "embeddings", images_dir=None,
+                               embed_batch_size=1, workers=1, layers=[12], val_fraction=0)
+        features = {f"{i:032x}": torch.zeros(3) for i in (2, 3)}
+        with (patch("train.collect_embeddings", return_value=features) as collect,
+              patch("train.fit_evaluated_head"), redirect_stdout(StringIO())):
+            fit(args, SimpleNamespace(backbone="base", device="cpu"), None, {})
+        self.assertEqual([row.image_id for row in collect.call_args.args[0]], [2, 3])
 
     def test_train_rejects_csv_alias_before_loading_weights(self):
         with TemporaryDirectory() as directory:

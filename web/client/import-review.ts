@@ -95,10 +95,10 @@ const operationLabels = new Map(buttons.map(button => [button.dataset.reviewActi
 let operations: Operation[] = [];
 const pendingLabels = new Set<string>();
 let submission: {
+  scope: Feed; key: string; submitting: boolean;
   id: string; row: ImportReviewCard; decision: string; expected: ImportTags;
   visitId: string; recommendation?: ImportCategory;
 } | undefined;
-let submitting = false;
 let operationPoll: number | undefined;
 let operationRequest: Promise<void> | undefined;
 const operationKey = (operation: Operation) => operation.md5;
@@ -501,6 +501,10 @@ function clearConfirmation(restoreFocus = false) {
 }
 
 function display(card: Card | null) {
+  if (submission) {
+    submission = undefined;
+    get("decision-result").replaceChildren();
+  }
   if (current) discardCard(current, feed);
   current = card;
   explainRequest?.abort();
@@ -676,7 +680,7 @@ toArena.addEventListener("click", async () => {
     if (current?.row.md5 === md5) {
       arenaStatus.hidden = false;
       arenaStatus.textContent = added ? "Добавлено в Арену" : "Уже в Арене";
-      arenaFeedbackTimer = window.setTimeout(() => { arenaStatus.hidden = true; }, 2500);
+      arenaFeedbackTimer = globalThis.setTimeout(() => { arenaStatus.hidden = true; }, 2500);
     }
   } catch (error) {
     arenaSubmissions.delete(md5);
@@ -809,7 +813,7 @@ function refreshOperations() {
   clearTimeout(operationPoll);
   operationRequest = readOperations().finally(() => {
     operationRequest = undefined;
-    if (!document.hidden) operationPoll = window.setTimeout(() => {
+    if (!document.hidden) operationPoll = globalThis.setTimeout(() => {
       if (!document.hidden) void refreshOperations().catch(() => {});
     }, 2000);
   });
@@ -879,7 +883,7 @@ function deferLabel(card: Card, expected: ImportTags, decision: string) {
     }
   }
 
-  const timer = window.setTimeout(async () => {
+  const timer = globalThis.setTimeout(async () => {
     notice.textContent = `${imageName(row)} · Сохраняю решение…`;
     activity("decision_confirmed", details);
     try {
@@ -908,12 +912,12 @@ function deferLabel(card: Card, expected: ImportTags, decision: string) {
   });
 }
 
-async function submitOperation() {
-  if (submitting || !submission) return;
-  const { id, row, decision, expected, visitId, recommendation } = submission;
-  const scope = feed;
+async function submitOperation(operation: NonNullable<typeof submission>) {
+  const { scope, key, id, row, decision, expected, visitId, recommendation } = operation;
+  const isCurrent = () => submission === operation && feed === scope && !!current && decisionKey(current.row) === key;
+  if (operation.submitting || !isCurrent()) return;
   const output = get("decision-result");
-  submitting = true;
+  operation.submitting = true;
   controls();
   const deleting = decision === "delete";
   output.textContent = deleting ? "Удаляю изображение…" : "Записываю решение в очередь…";
@@ -930,14 +934,16 @@ async function submitOperation() {
         training_sample: row.training_sample,
       });
     }
+    void refreshOperations().catch(() => {});
+    if (!isCurrent()) return;
     submission = undefined;
-    feed.decided.add(decisionKey(row));
+    scope.decided.add(key);
     const outcome = keptChangedFiles ? "запись удалена, изменившийся файл оставлен на диске"
       : deleting ? "удалено из галереи" : "решение в очереди";
     output.textContent = `${imageName(row)} · ${outcome}.`;
-    if (scope === feed && current && decisionKey(current.row) === decisionKey(row)) void advance();
-    void refreshOperations().catch(() => {});
+    void advance();
   } catch (error) {
+    if (!isCurrent()) return;
     const details = { ...cardDetails(row), operation_id: id, action: decision };
     activity("decision_submission_failed", details);
     output.textContent = errorMessage(error) + " ";
@@ -945,13 +951,15 @@ async function submitOperation() {
     retry.type = "button";
     retry.textContent = deleting ? "Повторить удаление" : "Повторить сохранение";
     retry.addEventListener("click", () => {
+      if (!isCurrent()) return;
       activity("decision_retry_requested", details);
-      void submitOperation();
+      void submitOperation(operation);
     });
     const cancel = document.createElement("button");
     cancel.type = "button";
     cancel.textContent = "Вернуться к карточке";
     cancel.addEventListener("click", () => {
+      if (!isCurrent() || operation.submitting) return;
       activity("decision_cancelled", details);
       submission = undefined;
       output.textContent = "";
@@ -960,8 +968,8 @@ async function submitOperation() {
     });
     output.append(retry, cancel);
   } finally {
-    submitting = false;
-    controls();
+    operation.submitting = false;
+    if (isCurrent()) controls();
   }
 }
 
@@ -969,7 +977,7 @@ guardDraft(() => !!submission || pendingLabels.size > 0);
 
 for (const button of buttons) {
   button.addEventListener("click", () => {
-    if (!current?.preview || !currentTags || !reviewable(current.row, currentTags) || moving) return;
+    if (submission || !current?.preview || !currentTags || !reviewable(current.row, currentTags) || moving) return;
     const decision = button.dataset.reviewAction!;
     const approving = decision.startsWith("import");
     const training = decision.endsWith("_train");
@@ -997,11 +1005,12 @@ for (const button of buttons) {
     }
     clearConfirmation();
     submission = {
+      scope: feed, key: decisionKey(current.row), submitting: false,
       id: crypto.randomUUID(), row: current.row, decision, expected: currentTags,
       visitId: visit!.id, recommendation: current.row.recommendation ?? undefined,
     };
     activity("decision_confirmed", { ...cardDetails(current.row), operation_id: submission.id, action: decision });
-    void submitOperation();
+    void submitOperation(submission);
   });
 }
 
@@ -1024,11 +1033,11 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden) clearTimeout(operationPoll);
   else void refreshOperations().catch(() => {});
 });
-window.addEventListener("pagehide", () => {
+globalThis.addEventListener("pagehide", () => {
   activity("visit_finished", { reason: "leave" });
   visit = undefined;
 });
-window.addEventListener("pageshow", event => {
+globalThis.addEventListener("pageshow", event => {
   if (event.persisted && feed && !visit) {
     openVisit(feed.filters, "restored");
     recordVisibleCard();

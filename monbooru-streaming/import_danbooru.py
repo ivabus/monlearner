@@ -786,13 +786,12 @@ class Monbooru:
         tags = response_tags(image)
         if not any(tag["category"] == "meta" and tag["name"] == "streaming" for tag in tags):
             raise RetryPost(f"monbooru did not confirm {STREAMING_TAG} for image {image_id}")
-        if status == 200:
-            wanted = set(model_tags(job.scores))
-            existing = score_forms(tags)
-            if wanted - existing:
-                raise RetryPost("monbooru did not accept both new scores")
-            if obsolete := existing - wanted:
-                self.write_json(f"images/{image_id}/tags", {"tags": sorted(obsolete)}, method="DELETE")
+        wanted = set(model_tags(job.scores))
+        existing = score_forms(tags)
+        if wanted - existing:
+            raise RetryPost("monbooru did not accept both new scores")
+        if status == 200 and (obsolete := existing - wanted):
+            self.write_json(f"images/{image_id}/tags", {"tags": sorted(obsolete)}, method="DELETE")
         return image_id, "imported" if status == 201 else "merged"
 
 
@@ -1347,7 +1346,7 @@ def retention_pass(monbooru, now, *, after=0, budget=None):
     now = datetime.fromtimestamp(now, timezone.utc)
     rejected_before = now - REJECTED_RETENTION
     recommended_before = now - RECOMMENDED_RETENTION
-    # Search dates include the whole cutoff day; deletion rechecks the
+    # Search through the end of the UTC cutoff day. Deletion rechecks the
     # actual recommendation and exact timestamps inside the transaction.
     exclude_protected = " ".join(f"-meta:{tag}" for tag in sorted(RETENTION_TAGS))
 
@@ -1355,7 +1354,7 @@ def retention_pass(monbooru, now, *, after=0, budget=None):
         # ID-sorted results omit recommendation fields. Require a saved
         # recommendation in every search branch, including for MP4/WebM.
         return " OR ".join(
-            f"id:>{after} recommended:{value} date:<={cutoff.date()} {exclude_protected}"
+            f"id:>{after} recommended:{value} date:<={cutoff.date()}T23:59:59Z {exclude_protected}"
             for value, cutoff in (("false", rejected_before), ("true", recommended_before),
                                   ("maybe", recommended_before))
         )

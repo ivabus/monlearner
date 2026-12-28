@@ -70,6 +70,7 @@ def close_phash_pairs(hashed_items, max_bits):
 
 _TILE_ROWS = 256
 _TILE_COLUMNS = 4096
+_MAX_RETAINED_PAIRS = 250_000
 
 
 def embedding_pair_order(similarity, gap, pair_ids=None):
@@ -107,6 +108,8 @@ def _embedding_tile(left, right, start, right_start, min_similarity, coordinates
 
 @torch.inference_mode()
 def embedding_pair_page(items, min_similarity, page, page_size, *, axis=None, min_gap=0):
+    if type(page) is not int or page < 1 or type(page_size) is not int or page_size < 1:
+        raise ValueError("Номер и размер страницы должны быть положительными целыми числами.")
     if not items:
         return 0, 0, 1, 1, []
     entries, features = zip(*items)
@@ -128,7 +131,7 @@ def embedding_pair_page(items, min_similarity, page, page_size, *, axis=None, mi
 
     total = 0
     retained = None
-    limit = page * page_size
+    limit = min(page * page_size, _MAX_RETAINED_PAIRS)
     multiple_columns = len(right) > _TILE_COLUMNS
     for start in range(0, len(left), _TILE_ROWS):
         first_column = start if coordinates is not None else 0
@@ -151,20 +154,22 @@ def embedding_pair_page(items, min_similarity, page, page_size, *, axis=None, mi
                     gaps = gaps[best]
             retained = ids, values, gaps
 
-    pages = max(1, (total + page_size - 1) // page_size)
+    count = min(total, _MAX_RETAINED_PAIRS)
+    pages = max(1, (count + page_size - 1) // page_size)
     page = min(page, pages)
     if retained is None:
-        return len(entries), total, page, pages, []
+        return len(entries), count, page, pages, []
     ids, values, gaps = retained
     offset = (page - 1) * page_size
+    end = min(offset + page_size, len(ids))
     if total > limit:
         # Every nonempty block after the first trim also sorted and trimmed the retained pairs.
-        indices = range(offset, offset + page_size)
+        indices = range(offset, end)
     else:
         order = embedding_pair_order(values, gaps, ids if multiple_columns else None)
-        indices = order[offset:offset + page_size].tolist()
+        indices = order[offset:end].tolist()
     visible = []
     for k in indices:
         i, j = divmod(int(ids[k]), len(right))
         visible.append((float(values[k]), float(gaps[k]) if gaps is not None else None, left[i], right[j]))
-    return len(entries), total, page, pages, visible
+    return len(entries), count, page, pages, visible

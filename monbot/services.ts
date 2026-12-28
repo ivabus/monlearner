@@ -53,6 +53,21 @@ export function hasSavedRecommendation(image: Image) {
 type RankedRecommendation = keyof typeof savedRecommendations;
 type Recommendation = RankedRecommendation | "unavailable" | "all";
 
+export function savedRecommendationStatus(
+  image: Image,
+): Exclude<Recommendation, "all"> {
+  switch (image.recommended) {
+    case "true":
+      return "recommended";
+    case "maybe":
+      return "uncertain";
+    case "false":
+      return "rejected";
+    default:
+      return "unavailable";
+  }
+}
+
 export function recommendationStatus(
   score?: Score,
 ): Exclude<Recommendation, "all"> {
@@ -167,7 +182,7 @@ export async function* applyGroupDecisions<T extends { image: Image }>(
   for (const card of targets) {
     let result: DecisionResult;
     try {
-      result = await gallery.decide(card.image, decision, "group");
+      result = await gallery.decide(card.image, decision);
     } catch {
       next++;
       yield { card, outcome: "failed" as const, warning: undefined };
@@ -186,6 +201,46 @@ export class HttpError extends Error {
 
 export function endpoint(base: string, path: string): string {
   return `${base.replace(/\/+$/, "")}/${path}`;
+}
+
+export class GlobalSfw {
+  private cached?: { enabled: boolean; until: number };
+  private pending?: Promise<boolean>;
+
+  constructor(
+    private url: string,
+    private token?: string,
+    private fetcher = fetch,
+    private now = Date.now,
+  ) {}
+
+  enabled(): Promise<boolean> {
+    if (this.cached && this.cached.until > this.now()) {
+      return Promise.resolve(this.cached.enabled);
+    }
+    return this.pending ??= this.refresh().finally(() => {
+      this.pending = undefined;
+    });
+  }
+
+  private async refresh() {
+    const response = await this.fetcher(endpoint(this.url, "api/sfw"), {
+      headers: this.token ? { Authorization: `Bearer ${this.token}` } : {},
+      redirect: "error",
+      cache: "no-store",
+      signal: AbortSignal.timeout(3_000),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new HttpError(response.status, "MonLearner SFW");
+    }
+    const state = await response.json();
+    if (typeof state?.sfw !== "boolean") {
+      throw new Error("Неверный ответ MonLearner SFW");
+    }
+    this.cached = { enabled: state.sfw, until: this.now() + 5_000 };
+    return this.cached.enabled;
+  }
 }
 
 const IMAGE_QUERY = "mime:jpeg,png,webp,avif,jxl,gif";
@@ -249,11 +304,12 @@ export class Monbooru {
     q: string,
     limit: number,
     gallery = "streaming",
+    sort = "id",
   ) {
     const params = new URLSearchParams({
       q,
       limit: String(limit),
-      sort: "id",
+      sort,
       order: "desc",
     });
     const response = await this.request(`images/search?${params}`, gallery);
@@ -288,6 +344,38 @@ export class Monbooru {
     const terms = this.inboxFilters(rating, unavailableOnly);
     if (before !== undefined) terms.push(`id:<${before}`);
     return this.search(terms.filter(Boolean).join(" "), limit);
+  }
+
+  async *expiryInbox(rating: string) {
+    const limit = 200;
+    for (const category of Object.values(savedRecommendations)) {
+      let before: number | undefined;
+      while (true) {
+        const terms = [...this.inboxFilters(rating), `recommended:${category}`];
+        if (before !== undefined) terms.push(`id:<${before}`);
+        const images = await this.search(
+          terms.filter(Boolean).join(" "),
+          limit,
+        );
+        for (const image of images) {
+          if (matchesRating(image, rating)) {
+            // ID-sorted results omit the saved category carried by the query.
+            yield {
+              ...image,
+              recommended: image.recommended === undefined
+                ? category
+                : image.recommended,
+            };
+          }
+        }
+        if (images.length < limit) break;
+        const last = images.at(-1)!.id;
+        if (before !== undefined && last >= before) {
+          throw new Error("Monbooru не продвинул курсор очереди очистки");
+        }
+        before = last;
+      }
+    }
   }
 
   async rankedInbox(
@@ -361,12 +449,29 @@ export class Monbooru {
     ];
   }
 
-  relatedInbox(rating: string, ids: number[], unavailableOnly = false) {
+  relatedInbox(
+    rating: string,
+    ids: number[],
+    unavailableOnly = false,
+    includeSaved = false,
+  ) {
     const query = [
       ...this.inboxFilters(rating, unavailableOnly),
       `( ${ids.map((id) => `id:${id}`).join(" OR ")} )`,
     ];
-    return this.search(query.filter(Boolean).join(" "), ids.length);
+    return this.search(
+      query.filter(Boolean).join(" "),
+      ids.length,
+      "streaming",
+      includeSaved ? "import_score" : "id",
+    );
+  }
+
+  async withSavedRecommendation(image: Image, rating: string): Promise<Image> {
+    const [saved] = await this.relatedInbox(rating, [image.id], false, true);
+    return saved?.id === image.id && saved.sha256 === image.sha256
+      ? { ...image, recommended: saved.recommended }
+      : image;
   }
 
   async image(id: number, gallery = "streaming"): Promise<Image> {
@@ -675,7 +780,6 @@ export class Monbooru {
   async decide(
     expected: Image,
     decision: Decision,
-    scope: "single" | "group" = "single",
   ): Promise<DecisionResult> {
     // Only a missing source card is terminal. A 404 during transfer or
     // labelling must leave the decision available for retry.
@@ -741,19 +845,16 @@ export class Monbooru {
       }
       return cleanup;
     }
-    const [existing] = await this.search(`hash:${image.sha256}`, 1, "default");
     const approved = (row: Image) => tagNames(row.tags).has("meta:import");
     // A previous import can leave its streaming original in the inbox.
-    if (
-      scope === "group" && (approved(image) || (existing && approved(existing)))
-    ) {
-      return { outcome: "stale" };
-    }
+    if (approved(image)) return { outcome: "stale" };
+    const [existing] = await this.search(`hash:${image.sha256}`, 1, "default");
     if (existing) {
+      if (approved(existing)) return { outcome: "stale" };
       const copy = await this.image(existing.id, "default");
       if (
         copy.id !== existing.id || copy.sha256 !== image.sha256 ||
-        (scope === "group" && approved(copy))
+        approved(copy)
       ) return { outcome: "stale" };
       await this.setLabel(copy, false, train, "default");
     }

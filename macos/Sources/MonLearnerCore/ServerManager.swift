@@ -4,6 +4,7 @@ public enum ServerStatus: Sendable, Equatable {
     case disconnected
     case starting
     case connected(managed: Bool)
+    case authorizationFailed(Int)
     case failed(String)
 }
 
@@ -29,12 +30,16 @@ public final class ServerManager: @unchecked Sendable {
 
     private let probeSession: URLSession
 
-    public init() {
+    public convenience init() {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 2
         config.timeoutIntervalForResource = 2
         config.urlCache = nil
-        probeSession = URLSession(configuration: config)
+        self.init(probeConfiguration: config)
+    }
+
+    init(probeConfiguration: URLSessionConfiguration) {
+        probeSession = URLSession(configuration: probeConfiguration, delegate: OriginRedirectDelegate(), delegateQueue: nil)
     }
 
     #if os(macOS)
@@ -79,16 +84,23 @@ public final class ServerManager: @unchecked Sendable {
     #endif
 
     public func isReachable(client: APIClient) async -> Bool {
-        if Task.isCancelled { return false }
+        if case .connected = await probe(client: client) { return true }
+        return false
+    }
+
+    private func probe(client: APIClient) async -> ServerStatus {
+        if Task.isCancelled { return .disconnected }
         do {
             let (data, response) = try await probeSession.data(for: client.request(path: "/api/sfw"))
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                return false
+            guard let http = response as? HTTPURLResponse else { return .disconnected }
+            if http.statusCode == 401 || http.statusCode == 403 {
+                return .authorizationFailed(http.statusCode)
             }
+            guard (200..<300).contains(http.statusCode) else { return .disconnected }
             _ = try JSONDecoder().decode(SfwConfig.self, from: data)
-            return true
+            return .connected(managed: isManaging(client.baseURL))
         } catch {
-            return false
+            return .disconnected
         }
     }
 
@@ -150,7 +162,7 @@ public final class ServerManager: @unchecked Sendable {
         }
         return sharedTask.isCancelled ? .disconnected : status
         #elseif os(iOS)
-        return await isReachable(client: client) ? .connected(managed: false) : .disconnected
+        return await probe(client: client)
         #endif
     }
 
@@ -165,9 +177,8 @@ public final class ServerManager: @unchecked Sendable {
         guard !Task.isCancelled else { return .disconnected }
         retirePreviousServer(for: client.baseURL, generation: expected)
         guard !Task.isCancelled else { return .disconnected }
-        if await isReachable(client: client) {
-            return .connected(managed: isManaging(client.baseURL))
-        }
+        let status = await probe(client: client)
+        guard status == .disconnected else { return status }
         guard autoStart else {
             return .disconnected
         }
@@ -193,13 +204,13 @@ public final class ServerManager: @unchecked Sendable {
         }
         while ContinuousClock.now < deadline {
             if Task.isCancelled { return .disconnected }
-            let reachable = await isReachable(client: client)
+            let status = await probe(client: client)
             if Task.isCancelled { return .disconnected }
             if !isManaging(client.baseURL) {
                 let tail = recentLogs().suffix(4).joined(separator: "\n")
                 return .failed(tail.isEmpty ? "Сервер завершился при запуске." : tail)
             }
-            if reachable { return .connected(managed: true) }
+            if status != .disconnected { return status }
             do {
                 try await Task.sleep(for: .milliseconds(200))
             } catch {

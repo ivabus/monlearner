@@ -45,7 +45,7 @@ from train import (
     REPORT_TRAINING_LOSS,
     TRAINING_PHASH_MAX_BITS,
     grouped_folds,
-    rating_groups,
+    project_groups,
     release_backbones,
     report_training_loss,
     validate_distinct_paths,
@@ -277,21 +277,22 @@ def train_import_ensembles(data, folds, args, device, workers):
             del model, network
 
 
-def split_import_datasets(rows, calibration_rows, tagged_rows=()):
+def split_import_datasets(rows, calibration_rows, tagged_rows=(), *, directory=None):
+    return partition_import_datasets(rows, calibration_rows, tagged_rows, directory=directory)[:3]
+
+
+def partition_import_datasets(rows, calibration_rows, tagged_rows, *, directory, bridges=()):
     combined = [*rows, *calibration_rows, *tagged_rows]
     tagged_start = len(rows) + len(calibration_rows)
     validation_md5s = {row.md5 for i, row in enumerate(combined) if i >= tagged_start or row.has_validation_tag}
-    # Build components before removing any bridge between validation and Platt.
-    excluded = set()
-    for group in rating_groups(combined):
-        if any(combined[i].md5 in validation_md5s for i in group):
-            excluded.update(group)
-        elif any(i >= len(rows) for i in group):
-            excluded.update(i for i in group if i < len(rows))
-    train = [row for i, row in enumerate(rows) if i not in excluded]
-    calibration = [row for i, row in enumerate(calibration_rows, len(rows)) if i not in excluded]
+    combined.extend(bridges)
+    components = arena_data.training_components(combined, directory)
+    held_out = {components[md5] for md5 in validation_md5s}
+    excluded = held_out | {components[row.md5] for row in calibration_rows}
+    train = [row for row in rows if components[row.md5] not in excluded]
+    calibration = [row for row in calibration_rows if components[row.md5] not in held_out]
     validation = [replace(row, has_validation_tag=True) for row in rows if row.md5 in validation_md5s]
-    return train, calibration, validation
+    return train, calibration, validation, components
 
 
 @torch.inference_mode()
@@ -477,7 +478,9 @@ def train_import(args, encoder, score_model, source, *, rows=None, full_validati
     if rows is None:
         rows = training_images(source)
         tagged_rows = tagged_validation_images(source)
-    rows, calibration_rows, validation_rows = split_import_datasets(rows, calibration_rows, tagged_rows)
+    rows, calibration_rows, validation_rows, components = partition_import_datasets(
+        rows, calibration_rows, tagged_rows, directory=paths.items.parent,
+    )
     if joint_rbf and len(rows) > MAX_RBF_SUPPORTS:
         raise ValueError(f"Совместная RBF поддерживает не более {MAX_RBF_SUPPORTS} опор (сейчас {len(rows)}).")
     if not 0 < sum(row.label for row in calibration_rows) < len(calibration_rows):
@@ -529,7 +532,7 @@ def train_import(args, encoder, score_model, source, *, rows=None, full_validati
     folds = []
     tune_threshold = joint_rbf or getattr(args, "tune_threshold", False)
     if full_validation or tune_threshold:
-        folds = [list(chain.from_iterable(fold)) for fold in grouped_folds(rating_groups(rows), args.seed)]
+        folds = [list(chain.from_iterable(fold)) for fold in grouped_folds(project_groups(rows, components), args.seed)]
         if not folds:
             message = "Для OOF-проверки нужны как минимум две разные группы картинок."
             if tune_threshold:

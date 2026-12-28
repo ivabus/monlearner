@@ -334,19 +334,35 @@ def revision(s):
 try:
     if len(sys.argv) == 2:
         print(revision(os.stat(source)))
-    else:
-        target, expected = sys.argv[2:]
+    elif sys.argv[2] == "copy":
+        target, expected = sys.argv[3:]
         with open(source, "rb") as src:
-            if revision(os.fstat(src.fileno())) == expected:
+            stamp = os.fstat(src.fileno())
+            copied = revision(stamp)
+            if not expected or copied == expected:
                 with open(target, "xb") as dst:
                     shutil.copyfileobj(src, dst)
-                print(revision(os.stat(source)))
+                    dst.flush()
+                    os.utime(dst.fileno(), ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                if revision(os.fstat(src.fileno())) == copied and (not expected or revision(os.stat(source)) == expected):
+                    print(copied)
+    elif sys.argv[2] == "remove":
+        expected, *artifacts = sys.argv[3:]
+        if revision(os.stat(source)) == expected:
+            os.unlink(source)
+            for path in artifacts:
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
 except FileNotFoundError:
     pass
 `;
 
-async function candidateRevision(path: string, ...copy: [target: string, expected: string] | []) {
-  const [prog, args] = pythonCommand(["-B", "-c", CHECKPOINT_REVISION, path, ...copy]);
+async function candidateRevision(
+  path: string, ...operation: [] | ["copy", target: string, expected: string] | ["remove", expected: string, ...artifacts: string[]]
+) {
+  const [prog, args] = pythonCommand(["-B", "-c", CHECKPOINT_REVISION, path, ...operation]);
   return await command(prog, args, "Не удалось проверить ревизию кандидата.", 60_000) || null;
 }
 
@@ -389,10 +405,10 @@ export function registerRuntime(
   inference: Inference,
   getSource: () => SourceConfig,
   envMonEmbedDB?: string,
+  heavyJob: { busy: boolean } = { busy: false },
 ) {
   let runtimeBusy = false, reloadBusy = false;
   let activeTraining: Deno.ChildProcess | undefined;
-  let trainingBusy = false;
   let closed = false;
 
   async function reload(kinds: ModelKind[], candidate?: string) {
@@ -418,16 +434,11 @@ export function registerRuntime(
     cleanup.defer(() => Deno.remove(candidatePath).catch((error) => {
       if (!(error instanceof Deno.errors.NotFound)) console.warn("Удаление кандидата", error);
     }));
-    if (expectedRevision !== undefined) {
-      if (!/^[a-f0-9]{24}$/.test(expectedRevision) ||
-        await candidateRevision(trained, candidatePath, expectedRevision) !== expectedRevision) {
-        return null;
-      }
-    } else {
-      await Deno.copyFile(trained, candidatePath);
-    }
+    if (expectedRevision !== undefined && !/^[a-f0-9]{24}$/.test(expectedRevision)) return null;
+    const revision = await candidateRevision(trained, "copy", candidatePath, expectedRevision ?? "");
+    if (revision === null) return null;
     const previousRevision = (await inference.info())[kind]?.revision ?? null;
-    const trainedAt = (await Deno.stat(trained)).mtime?.toISOString() ?? null;
+    const trainedAt = (await Deno.stat(candidatePath)).mtime?.toISOString() ?? null;
     const trainedValidation = validationPath(trained);
     let sha = reportSha256 ?? null;
     if (kind === "import" && !sha) {
@@ -457,30 +468,112 @@ export function registerRuntime(
       else if (!exists(targetReport)) throw new HttpError(422, "Не найден отчёт обученного рекомендателя.");
       else await verifiedReport(targetReport, sha);
     }
-    return { kind, active, candidatePath, previousRevision, trained, trainedAt, trainedValidation, sourceReport, validation, sha };
+    return { kind, active, candidatePath, previousRevision, revision, trained, trainedAt, trainedValidation, sourceReport, validation, sha };
   }
 
   type Prepared = NonNullable<Awaited<ReturnType<typeof prepareTrained>>>;
 
-  async function promoteTrained(prepared: Prepared) {
-    const { kind, candidatePath, previousRevision, trained, trainedAt, trainedValidation, sourceReport, validation } = prepared;
-    const outcomes = await reload([kind], basename(candidatePath));
-    if (outcomes[kind] !== "loaded" && outcomes[kind] !== "current") {
+  async function verifyPromotion(
+    { kind, previousRevision, trainedAt }: Prepared, outcome: Awaited<ReturnType<typeof reload>>[ModelKind],
+  ) {
+    if (outcome !== "loaded" && outcome !== "current") {
       throw new HttpError(422, "Не удалось активировать обученный чекпойнт.");
     }
     const after = (await inference.info())[kind];
     if (!after?.revision) {
       throw new HttpError(422, "После активации чекпойнт не загрузился в воркер инференса.");
     }
-    if (outcomes[kind] === "loaded" && previousRevision && after.revision === previousRevision) {
+    if (outcome === "loaded" && previousRevision && after.revision === previousRevision) {
       throw new HttpError(422, "Воркер инференса остался на старой ревизии чекпойнта — активация отменена.");
     }
     after.trained_at ??= trainedAt;
-    if (validation) await writeReportAtomic(validation, settings.report);
-    if (sourceReport) await Deno.remove(sourceReport).catch(() => {});
-    await Deno.remove(trained).catch(() => {});
-    if (kind === "import") await Deno.remove(trainedValidation).catch(() => {});
     return after;
+  }
+
+  async function consumeTrained({ trained, revision, sourceReport, trainedValidation }: Prepared) {
+    try {
+      await candidateRevision(trained, "remove", revision, ...(sourceReport ? [sourceReport, trainedValidation] : []));
+    } catch (error) {
+      console.warn("Удаление обработанного кандидата", error);
+    }
+  }
+
+  async function promoteTrained(prepared: Prepared) {
+    const outcomes = await reload([prepared.kind], basename(prepared.candidatePath));
+    const after = await verifyPromotion(prepared, outcomes[prepared.kind]);
+    if (prepared.validation) await writeReportAtomic(prepared.validation, settings.report);
+    await consumeTrained(prepared);
+    return after;
+  }
+
+  async function promotePair(cleanup: AsyncDisposableStack, xy: Prepared, importer: Prepared) {
+    const destinations = [xy.active, importer.active, ...(importer.validation ? [settings.report] : [])];
+    const backups = new Map<string, string>();
+    const retained = new Set<string>();
+    for (const path of destinations) {
+      if (!exists(path)) continue;
+      const backup = join(dirname(path), `.promotion-backup-${crypto.randomUUID()}`);
+      await Deno.link(path, backup);
+      backups.set(path, backup);
+      cleanup.defer(async () => {
+        if (retained.has(backup)) return;
+        await Deno.remove(backup).catch(error => {
+          if (!(error instanceof Deno.errors.NotFound)) console.warn("Удаление резервной копии чекпойнта", error);
+        });
+      });
+    }
+    const changed: string[] = [];
+    const loaded: Prepared[] = [];
+    try {
+      for (const { active, candidatePath } of [xy, importer]) {
+        await Deno.rename(candidatePath, active);
+        changed.push(active);
+      }
+      if (importer.validation) {
+        await writeReportAtomic(importer.validation, settings.report);
+        changed.push(settings.report);
+      }
+      // Reload the pair together so a failed smoke test cannot publish only one model.
+      const outcomes = await reload(["xy", "import"]);
+      for (const candidate of [xy, importer]) {
+        if (outcomes[candidate.kind] === "loaded") loaded.push(candidate);
+      }
+      for (const candidate of [xy, importer]) await verifyPromotion(candidate, outcomes[candidate.kind]);
+    } catch (error) {
+      const failures = [];
+      for (const path of changed.reverse()) {
+        const backup = backups.get(path);
+        try {
+          if (backup) await Deno.rename(backup, path);
+          else await Deno.remove(path).catch(error => {
+            if (!(error instanceof Deno.errors.NotFound)) throw error;
+          });
+        } catch (rollbackError) {
+          if (backup) retained.add(backup);
+          failures.push(rollbackError);
+        }
+      }
+      if (loaded.length && !failures.length) {
+        try {
+          const previous = loaded.filter(({ active }) => backups.has(active)).map(({ kind }) => kind);
+          if (previous.length) {
+            const restored = await reload(previous);
+            if (previous.some(kind => restored[kind] !== "loaded" && restored[kind] !== "current")) {
+              throw new Error("Воркер не загрузил прежние чекпойнты.");
+            }
+          }
+          if (previous.length !== loaded.length) throw new Error("У загруженного чекпойнта не было прежней версии.");
+        } catch (rollbackError) {
+          failures.push(rollbackError);
+        }
+      }
+      if (failures.length) {
+        console.error("Восстановление активных чекпойнтов", error, failures);
+        throw new HttpError(500, "Не удалось восстановить активные чекпойнты после сбоя активации.");
+      }
+      throw error;
+    }
+    await Promise.all([consumeTrained(xy), consumeTrained(importer)]);
   }
 
   async function preflightDeployment(checkpoint: string, importer: string, preparedSha?: string | null) {
@@ -520,9 +613,6 @@ export function registerRuntime(
       kind,
       new TrainingJob(`${settings.reviews}.training-${kind}.json`, join(`${settings.reviews}.training-logs`, kind), async (line, options) => {
         const { offline, epochsX, epochsY, learningRate, externalEmbeddings } = options;
-        if (closed || trainingBusy) throw new HttpError(409, "Обучение уже выполняется или сервер остановлен.");
-        trainingBusy = true;
-        using _releaseTraining = { [Symbol.dispose]() { trainingBusy = false; } };
         const rating = kind === "xy";
         const target = trainingOutput(rating ? settings.checkpoint : settings.importCheckpoint);
         const dir = dirname(target);
@@ -643,6 +733,10 @@ export function registerRuntime(
     const start = context.request.method === "POST";
     let offline = false;
     const body = start ? await readJson(context.request) : {};
+    const { expected_candidate_revision: expected } = body;
+    if (expected !== undefined && expected !== null && typeof expected !== "string") {
+      throw new HttpError(400, "Поле expected_candidate_revision должно быть строкой или null.");
+    }
     const hyperparameters = trainingHyperparameters(body, kind);
     if (body.external_embeddings !== undefined && typeof body.external_embeddings !== "boolean") {
       throw new HttpError(400, "Поле external_embeddings должно быть логическим значением.");
@@ -653,6 +747,9 @@ export function registerRuntime(
         throw new HttpError(400, "Поле offline должно быть логическим значением.");
       }
       offline = body.offline === true;
+    }
+    if (start && (closed || heavyJob.busy)) {
+      throw new HttpError(409, "Дождитесь завершения фонового расчёта или обучения.");
     }
     const metadata = await inference.info();
     const supportsExternal = !settings.noMonembeddb && (kind === "xy" || metadata.xy?.backbone === "fusion-v03");
@@ -672,12 +769,31 @@ export function registerRuntime(
         if (exists(artifact)) dataset = artifact;
       }
     }
-    if (start && trainingBusy && !jobs[kind].running()) {
-      throw new HttpError(409, "Сначала дождитесь завершения другого обучения.");
+    const output = trainingOutput(kind === "xy" ? settings.checkpoint : settings.importCheckpoint);
+    const job = jobs[kind];
+    let candidate: string | null;
+    if (start) {
+      if (closed || heavyJob.busy) throw new HttpError(409, "Дождитесь завершения фонового расчёта или обучения.");
+      if (runtimeBusy) throw new HttpError(409, "Дождитесь завершения операции с рантаймом.");
+      heavyJob.busy = true;
+      try {
+        candidate = exists(output) ? await candidateRevision(output) : null;
+        if (expected !== undefined && candidate !== expected) {
+          throw new HttpError(409, "Кандидат обновился — обновите страницу перед обучением.");
+        }
+        if (closed) throw new HttpError(409, "Сервер остановлен.");
+        job.status(true, { offline, dataset: offline ? dataset : undefined, ...hyperparameters, externalEmbeddings });
+      } catch (error) {
+        heavyJob.busy = false;
+        throw error;
+      }
+      const release = () => { heavyJob.busy = false; };
+      void job.finished.then(release, release);
+    } else {
+      candidate = exists(output) ? await candidateRevision(output) : null;
     }
-    if (start && runtimeBusy) throw new HttpError(409, "Дождитесь завершения операции с рантаймом.");
     const state = canTrain
-      ? jobs[kind].status(start, { offline, dataset: offline ? dataset : undefined, ...hyperparameters, externalEmbeddings })
+      ? job.status(false)
       : { status: "unavailable", message: "", log: [], run_id: null, loss: [] };
     const source = getSource();
     const routing = model?.import_routing;
@@ -687,8 +803,6 @@ export function registerRuntime(
     const directObjective = reg?.objective === "direct_bce_bt" ? "BCE + BT"
       : reg?.objective === "direct_bce" ? "BCE" : null;
     const supportsSampleWeights = kind === "import" && !directObjective;
-    const output = trainingOutput(kind === "xy" ? settings.checkpoint : settings.importCheckpoint);
-    const candidate = exists(output) ? await candidateRevision(output) : null;
     const info = {
       model_type: kind === "xy" ? "Регрессор X/Y [−10…+10]"
         : !model ? null : model.import_mode === "regression" ? "Регрессор [−10…+10]" : "Классификатор [0…1]",
@@ -751,6 +865,8 @@ export function registerRuntime(
       start && state.status === "running" ? 202 : 200,
     );
   }
+  router.post("/api/train", (context) => training(context, "xy"));
+  router.post("/api/train-import", (context) => training(context, "import"));
 
   for (
     const [path, kind] of [
@@ -783,7 +899,7 @@ export function registerRuntime(
     if (expected_revision !== undefined && typeof expected_revision !== "string") {
       throw new HttpError(400, "Некорректная версия модели.");
     }
-    if (runtimeBusy || trainingBusy || reloadBusy) {
+    if (runtimeBusy || heavyJob.busy || reloadBusy) {
       throw new HttpError(409, "Дождитесь завершения обучения или операции с рантаймом.");
     }
     runtimeBusy = true;
@@ -811,7 +927,7 @@ export function registerRuntime(
 
   router.post("/api/runtime/deploy-models", async ({ request }) => {
     requireJson(request);
-    if (runtimeBusy || trainingBusy || reloadBusy) {
+    if (runtimeBusy || heavyJob.busy || reloadBusy) {
       throw new HttpError(
         409,
         "Другая операция с рантаймом или обучение ещё выполняется.",
@@ -880,10 +996,12 @@ export function registerRuntime(
         "Не удалось загрузить модели на рантайм.",
         10 * 60_000,
       );
-      const promoted: ModelKind[] = [];
-      for (const [kind, candidate] of prepared) {
-        await promoteTrained(candidate);
-        promoted.push(kind);
+      const promoted = [...prepared.keys()];
+      const xy = prepared.get("xy"), importer = prepared.get("import");
+      if (xy && importer) {
+        await promotePair(cleanup, xy, importer);
+      } else {
+        for (const candidate of prepared.values()) await promoteTrained(candidate);
       }
       const unchanged = output.includes("Release unchanged");
       const promotedLabels = promoted.map((kind) => kind === "xy" ? "X/Y" : "рекомендателя").join(" и ");

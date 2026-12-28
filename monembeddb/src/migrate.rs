@@ -230,6 +230,7 @@ impl Monbooru {
     async fn scan(&self, gallery: &str, wanted: &HashSet<[u8; 32]>) -> Result<Vec<Metadata>> {
         let mut last_id = 0;
         let mut found = Vec::new();
+        let mut empty_md5 = 0;
         loop {
             let query = if last_id == 0 {
                 String::new()
@@ -260,19 +261,26 @@ impl Monbooru {
                     continue;
                 }
                 if let (Some(md5), Some(sha256)) = (row.md5, row.sha256) {
-                    let mut meta = Metadata {
+                    if md5.is_empty() {
+                        empty_md5 += 1;
+                        continue;
+                    }
+                    if !wanted.contains(&sha_key(&sha256)?) {
+                        continue;
+                    }
+                    // merge_mapping normalizes only the selected records.
+                    found.push(Metadata {
                         md5,
                         sha256,
                         file_size: row.file_size,
-                    };
-                    meta.normalize()?;
-                    if wanted.contains(&sha_key(&meta.sha256)?) {
-                        found.push(meta);
-                    }
+                    });
                 }
             }
         }
-        eprintln!("Monbooru {gallery}: {} matching images", found.len());
+        eprintln!(
+            "Monbooru {gallery}: {} matching images, {empty_md5} skipped with empty MD5",
+            found.len()
+        );
         Ok(found)
     }
 }

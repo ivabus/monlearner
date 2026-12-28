@@ -135,6 +135,27 @@ class MonEmbedDBTest(unittest.TestCase):
                 search_similar(client, md5=row(1).md5)
             self.assertFalse(client.ready)
 
+    def test_client_errors_do_not_retry_or_back_off_other_reads(self):
+        item = row(1)
+        signature = json.loads(ARCH.read_text())['encoder_signature']
+        response = {'model': 'fusion', 'indexed': 1, 'results': []}
+        respond = Mock(return_value=response)
+        with json_server(respond) as url, redirect_stderr(StringIO()):
+            client = MonEmbedDBClient(url=url)
+            self.addCleanup(client.close)
+            self.assertEqual(search_similar(client, md5=item.md5), response)
+            respond.return_value = (400, {'error': 'bad request'})
+            with self.assertRaisesRegex(OSError, '400'):
+                search_similar(client, vector=[1.])
+            self.assertTrue(client.ready)
+            self.assertEqual(fetch_siglip_embeddings([item.md5], client), {})
+            self.assertTrue(client.ready)
+            self.assertEqual(client.fetch([item], signature), {})
+            self.assertTrue(client.ready)
+            self.assertEqual(respond.call_count, 4)
+            respond.return_value = response
+            self.assertEqual(search_similar(client, md5=item.md5), response)
+
     def test_query_miss_only_reuses_connection_after_complete_body(self):
         for headers, body, complete in (
             (b'Content-Length: 4', b'miss', True),

@@ -28,7 +28,7 @@ _BLOCK_ROWS = 1024
 
 
 def canonicalize_variant_pairs(
-    pairs, *, min_similarity: float = VARIANT_MIN_SIMILARITY, round_digits: int | None = None,
+    pairs, *, min_similarity: float = VARIANT_MIN_SIMILARITY,
 ) -> list[tuple[str, str, float]]:
     best: dict[tuple[str, str], float] = {}
     for entry in pairs:
@@ -53,10 +53,7 @@ def canonicalize_variant_pairs(
         previous = best.get(key)
         if previous is None or score > previous:
             best[key] = score
-    return [
-        (a, b, round(score, round_digits) if round_digits is not None else score)
-        for (a, b), score in sorted(best.items())
-    ]
+    return [(a, b, score) for (a, b), score in sorted(best.items())]
 
 
 def read_arena_variants(
@@ -91,7 +88,7 @@ def write_arena_variants(
     top_k: int = VARIANT_TOP_K,
     embedding_count: int | None = None,
 ) -> list[tuple[str, str, float]]:
-    normalized = canonicalize_variant_pairs(pairs, min_similarity=min_similarity, round_digits=4)
+    normalized = canonicalize_variant_pairs(pairs, min_similarity=min_similarity)
     payload = {
         "version": 1,
         "min_similarity": float(min_similarity),
@@ -285,6 +282,14 @@ def sync_arena_variants(
     del matrix
     out_path = arena_dir / ARENA_VARIANTS_FILENAME
     with arena_data.arena_lock(arena_dir / "arena"):
+        active_md5s = {item.md5 for item in arena_data.read_arena_items(items_path)}
+        missing_md5s = active_md5s.difference(ordered_md5s)
+        pairs = [(a, b, sim) for a, b, sim in pairs if a in active_md5s and b in active_md5s]
+        if missing_md5s:
+            pairs.extend(
+                (a, b, sim) for a, b, sim in read_arena_variants(out_path, min_similarity=min_similarity)
+                if a in active_md5s and b in active_md5s and (a in missing_md5s or b in missing_md5s)
+            )
         written = write_arena_variants(
             out_path,
             pairs,

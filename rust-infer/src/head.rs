@@ -435,6 +435,15 @@ fn validate_tensor(tensors: &SafeTensors<'_>, key: &str, shape: &[usize]) -> Res
     Ok(())
 }
 
+pub fn python_checkpoint_sha256(data: &[u8]) -> Result<Option<String>> {
+    let (_, header) = SafeTensors::read_metadata(data)?;
+    Ok(header
+        .metadata()
+        .as_ref()
+        .and_then(|metadata| metadata.get("python_checkpoint_sha256"))
+        .cloned())
+}
+
 pub fn rating_revision(data: &[u8]) -> Result<String> {
     let tensors = SafeTensors::deserialize(data)?;
     let mut names: Vec<_> = tensors

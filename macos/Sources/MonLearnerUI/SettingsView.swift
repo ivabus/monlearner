@@ -1,3 +1,4 @@
+import MonLearnerCore
 import SwiftUI
 
 public struct SettingsView: View {
@@ -16,7 +17,13 @@ public struct SettingsView: View {
 
         Form {
             Section("Сервер MonLearner") {
-                TextField("Адрес API", text: $urlDraft)
+                TextField("Адрес API", text: Binding(
+                    get: { urlDraft },
+                    set: { draft in
+                        if Self.origin(urlDraft) != Self.origin(draft) { token = "" }
+                        urlDraft = draft
+                    }
+                ))
                     #if os(macOS)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { if validURL { apply() } }
@@ -76,6 +83,10 @@ public struct SettingsView: View {
             urlDraft = appState.serverURLString
             token = appState.apiToken
         }
+    }
+
+    private static func origin(_ draft: String) -> String? {
+        AppState.validatedServerURL(draft).flatMap { APIClient.origin(of: $0) }
     }
 
     private func apply() {

@@ -232,13 +232,13 @@ class Gallery:
         if args.fallback_files and "canonical_path" not in images:
             raise ValueError(f"{path}: --fallback-files requires images.canonical_path")
         md5 = "i.md5" if "md5" in images else "''"
-        self.cache_query = f"SELECT i.id, i.sha256, {md5} {source}"
+        stored_revision = "(SELECT revision FROM image_recommendations WHERE image_id = i.id)"
+        self.cache_query = f"SELECT i.id, i.sha256, {md5}, {stored_revision} {source}"
         self.file_query = f"SELECT i.id, i.sha256, {md5}, i.canonical_path {source}"
         self.stale = db.execute("SELECT count(*) FROM image_recommendations WHERE revision <> ?",
                                 (scorer.revision,)).fetchone()[0]
 
-        # Recheck eligibility and digest under the write lock. Monbooru may
-        # have edited, scored or deleted the image while HTTP was in flight.
+        # Recheck eligibility, digest and the original revision under the write lock.
         fields = ["revision", "score", "value", "color"]
         if self.with_mode:
             fields.append("score_mode")
@@ -246,6 +246,7 @@ class Gallery:
         self.upsert = f"""INSERT INTO image_recommendations (image_id, sha256, {', '.join(fields)})
             SELECT i.id, i.sha256, {', '.join('?' for _ in fields)} FROM images i
             WHERE i.id = ? AND i.sha256 = ? AND {eligible}
+              AND {stored_revision} IS ?
             ON CONFLICT(image_id) DO UPDATE SET {updates}"""
 
     def prune(self, revision):
@@ -261,16 +262,16 @@ class Gallery:
             return self.db.executemany(self.upsert, rows).rowcount
 
     def batch(self, scorer, progress, batch, files=False):
-        items = [item for _, item in batch]
+        items = [item for _, item, _ in batch]
         results = scorer.score(items)
         rows = []
-        for (image_id, item), result in zip(batch, results):
+        for (image_id, item, initial_revision), result in zip(batch, results):
             try:
                 if result.get("error"):
                     raise ValueError(result["error"])
                 if result.get("cache_miss") is True and not files:
                     if self.misses is not None:
-                        self.misses.append(image_id)
+                        self.misses.append((image_id, initial_revision))
                     progress.misses += 1
                     continue
                 if result.get("import_score_mode") not in (None, "", scorer.mode):
@@ -283,7 +284,8 @@ class Gallery:
                     print(f"\n{self.path} image {image_id}: {exc}", file=sys.stderr)
                 continue
             mode = (scorer.mode,) if self.with_mode else ()
-            rows.append((scorer.revision, score, value, color, *mode, image_id, item["sha256"], *self.params))
+            rows.append((scorer.revision, score, value, color, *mode, image_id, item["sha256"],
+                         *self.params, initial_revision))
         saved = self.save(rows)
         progress.saved += saved
         progress.changed += len(rows) - saved
@@ -307,20 +309,21 @@ class Gallery:
             if not page or progress.stopped:
                 break
             last_id = page[-1][0]
-            self.batch(scorer, progress, [(idx, self.item(sha, md5)) for idx, sha, md5 in page])
+            self.batch(scorer, progress,
+                       [(idx, self.item(sha, md5), revision) for idx, sha, md5, revision in page])
             if len(page) < limit:
                 break
 
     def file_pass(self, scorer, progress):
-        # Keep only missed IDs between passes. Re-read paths in bounded pages.
+        # Keep the original revisions across both passes. Re-read paths in bounded pages.
         batch = []
         for start in range(0, len(self.misses), MAX_BATCH):
             if progress.stopped:
                 return
-            ids = self.misses[start:start + MAX_BATCH]
-            query = self.file_query + f" AND i.id IN ({','.join('?' for _ in ids)}) ORDER BY i.id"
-            page = self.db.execute(query, (*self.params, *ids)).fetchall()
-            progress.done += len(ids) - len(page)
+            revisions = dict(self.misses[start:start + MAX_BATCH])
+            query = self.file_query + f" AND i.id IN ({','.join('?' for _ in revisions)}) ORDER BY i.id"
+            page = self.db.execute(query, (*self.params, *revisions)).fetchall()
+            progress.done += len(revisions) - len(page)
             for idx, sha, md5, name in page:
                 if progress.stopped:
                     return
@@ -332,7 +335,7 @@ class Gallery:
                 except (OSError, RuntimeError, ValueError):
                     progress.done += 1
                     continue
-                batch.append((idx, dict(self.item(sha, md5), file=str(path))))
+                batch.append((idx, dict(self.item(sha, md5), file=str(path)), revisions[idx]))
                 if len(batch) == scorer.file_batch:
                     self.batch(scorer, progress, batch, files=True)
                     batch = []

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { statSync } from "node:fs";
 import { join } from "node:path";
 import { digest, HttpError, readJson, Router } from "./http.ts";
 import { Inference, type ModelInfo } from "./inference.ts";
@@ -21,6 +22,42 @@ function postJson(path: string, body: unknown) {
   return new Request("http://localhost/api/" + path, {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
   });
+}
+
+function stubCheckpointCommands() {
+  const Command = Deno.Command;
+  Deno.Command = class extends Command {
+    constructor(command: string | URL, options?: Deno.CommandOptions) {
+      super(command, options);
+      const commandArgs = options?.args ?? [];
+      const script = commandArgs.indexOf("-c");
+      if (script < 0 || !commandArgs[script + 1]?.includes("def revision(s):")) return;
+      const [path, operation, ...args] = commandArgs.slice(script + 2);
+      Object.defineProperty(this, "output", { value: async (): Promise<Deno.CommandOutput> => {
+        const info = statSync(path, { bigint: true, throwIfNoEntry: false });
+        const revision = info && digest(`${info.dev}:${info.ino}:${info.mtimeNs}:${info.size}`, "sha256").slice(0, 24);
+        let response = revision ?? "";
+        if (operation === "copy") {
+          const [target, expected] = args;
+          if (info && revision && (!expected || revision === expected)) {
+            await Deno.copyFile(path, target);
+            await Deno.utime(target, info.atime, info.mtime);
+          } else response = "";
+        } else if (operation === "remove") {
+          if (revision === args[0]) {
+            for (const artifact of [path, ...args.slice(1)]) {
+              await Deno.remove(artifact).catch(error => {
+                if (!(error instanceof Deno.errors.NotFound)) throw error;
+              });
+            }
+          }
+          response = "";
+        }
+        return { success: true, code: 0, signal: null, stdout: new TextEncoder().encode(response), stderr: new Uint8Array() };
+      } });
+    }
+  };
+  return () => { Deno.Command = Command; };
 }
 
 Deno.test("server defaults to loopback and accepts explicit LAN options without env access", {
@@ -186,6 +223,20 @@ Deno.test("API Bearer authentication covers local and LAN requests and preserves
       assert.equal((await app.fetch(new Request(url, { method: "HEAD" }))).status, 401);
       assert.equal((await app.fetch(new Request("http://localhost/api/unknown"))).status, 401);
       assert.equal((await app.fetch(new Request("http://localhost/unknown"))).status, 404);
+      const csv = new URL("/ratings.csv", url);
+      for (const method of ["GET", "HEAD"]) {
+        const denied = await app.fetch(new Request(csv, { method }));
+        assert.equal(denied.status, 401);
+        await denied.body?.cancel();
+        const credentials: HeadersInit[] = [{ authorization }, { cookie: "monlearner_token=test-token" }];
+        for (const headers of credentials) {
+          const allowed = await app.fetch(new Request(csv, { method, headers }));
+          assert.equal(allowed.status, 200);
+          assert.equal(allowed.headers.get("content-type"), "text/csv");
+          if (method === "HEAD") assert.equal(await allowed.text(), "");
+          else assert.match(await allowed.text(), /image_id,md5/);
+        }
+      }
       const ok = await app.fetch(new Request(url, { headers: { authorization } }));
       assert.equal(ok.status, 200);
       assert.equal((await ok.json()).sfw, false);
@@ -473,6 +524,7 @@ Deno.test("import training reports Arena settings for Smooth L1, BCE + BT and BC
 Deno.test("import activation stages the versioned report before reload and keeps both sources until verified", async () => {
   const dir = await Deno.makeTempDir();
   const output = Deno.Command.prototype.output;
+  const restore = stubCheckpointCommands();
   try {
     const settings = options(["--import-checkpoint", join(dir, "import.pt"), "--reviews-db", join(dir, "state.sqlite")]);
     const trained = trainingOutput(settings.importCheckpoint);
@@ -538,6 +590,7 @@ Deno.test("import activation stages the versioned report before reload and keeps
     await stop();
   } finally {
     Deno.Command.prototype.output = output;
+    restore();
     await Deno.remove(dir, { recursive: true });
   }
 });
@@ -578,6 +631,108 @@ Deno.test("training exposes both candidate revisions without active models or a 
     }));
     assert.equal((await result.json()).model_revision, xy.revision);
     assert.equal((await info()).candidate_revision, null);
+    await stop();
+  } finally { await Deno.remove(dir, { recursive: true }); }
+});
+
+Deno.test("training validates candidate revisions and holds the shared heavy-job lock until the trainer finishes", async () => {
+  const dir = await Deno.makeTempDir();
+  const spawn = Deno.Command.prototype.spawn;
+  const restore = stubCheckpointCommands();
+  const heavyJob = { busy: true };
+  const started = Promise.withResolvers<void>();
+  const exit = Promise.withResolvers<Deno.CommandStatus>();
+  const router = new Router(), worker = new Inference(dir, []);
+  const settings = options([
+    "--checkpoint", join(dir, "head.pt"), "--import-checkpoint", join(dir, "import.pt"),
+    "--reviews-db", join(dir, "reviews"),
+  ]);
+  const store = new Ratings(dir);
+  let metadataReads = 0;
+  const normalInfo = () => {
+    metadataReads++;
+    return Promise.resolve({ xy, import: null });
+  };
+  worker.info = normalInfo;
+  const stop = registerRuntime(router, settings, store, worker, () => DEFAULT_SOURCE, undefined, heavyJob);
+  try {
+    Deno.Command.prototype.spawn = () => {
+      started.resolve();
+      const empty = () => new ReadableStream({ start(controller) { controller.close(); } });
+      return { status: exit.promise, stdout: empty(), stderr: empty(), kill() {} } as Deno.ChildProcess;
+    };
+    const staged = trainingOutput(settings.checkpoint);
+    await Deno.mkdir(join(dir, ".trained"));
+    await Deno.writeTextFile(staged, "first");
+    await Deno.writeTextFile(store.csvPath, "image_id,md5,x,y,timestamp,phash\n");
+    const post = (body: unknown, path = "train") => router.respond(postJson(path, body));
+    await assert.rejects(post({}), { status: 409 });
+    assert.equal(metadataReads, 0);
+    heavyJob.busy = false;
+    await assert.rejects(post({ expected_candidate_revision: false }), { status: 400 });
+    await assert.rejects(post({ expected_candidate_revision: null }), { status: 409 });
+    await assert.rejects(post({ expected_candidate_revision: "stale" }, "train-import"), { status: 409 });
+    assert.equal(heavyJob.busy, false);
+    const entered = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+    worker.info = async () => {
+      entered.resolve();
+      await resume.promise;
+      return normalInfo();
+    };
+    const contested = assert.rejects(post({}), { status: 409 });
+    await entered.promise;
+    heavyJob.busy = true;
+    resume.resolve();
+    await contested;
+    assert.equal(heavyJob.busy, true);
+    heavyJob.busy = false;
+    worker.info = normalInfo;
+    const response = await router.respond(new Request("http://localhost/api/training"));
+    const expected = (await response.json()).info.candidate_revision;
+    assert.match(expected, /^[a-f0-9]{24}$/);
+    assert.equal((await post({ expected_candidate_revision: expected })).status, 202);
+    await started.promise;
+    assert.equal(heavyJob.busy, true);
+    await assert.rejects(post({}, "train-import"), { status: 409 });
+    const running = await router.respond(new Request("http://localhost/api/training"));
+    assert.equal((await running.json()).status, "running");
+    exit.resolve({ success: true, code: 0, signal: null });
+    await stop();
+    assert.equal(heavyJob.busy, false);
+  } finally {
+    exit.resolve({ success: true, code: 0, signal: null });
+    await stop();
+    Deno.Command.prototype.spawn = spawn;
+    restore();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("activation preserves a newer candidate published during reload", {
+  ignore: Deno.permissions.querySync({ name: "run" }).state !== "granted",
+}, async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const settings = options(["--checkpoint", join(dir, "head.pt"), "--reviews-db", join(dir, "reviews")]);
+    const staged = trainingOutput(settings.checkpoint);
+    await Deno.mkdir(join(dir, ".trained"));
+    await Deno.writeTextFile(staged, "first");
+    const router = new Router(), worker = new Inference(dir, []);
+    let active = xy;
+    worker.info = () => Promise.resolve({ xy: active, import: null });
+    worker.reload = async (_kinds, candidate) => {
+      assert.equal(await Deno.readTextFile(join(dir, candidate!)), "first");
+      await Deno.rename(join(dir, candidate!), settings.checkpoint);
+      await Deno.writeTextFile(join(dir, "next"), "second");
+      await Deno.rename(join(dir, "next"), staged);
+      active = { ...xy, revision: "first" };
+      return { xy: "loaded", import: "missing" };
+    };
+    const stop = registerRuntime(router, settings, new Ratings(dir), worker, () => DEFAULT_SOURCE);
+    const response = await router.respond(postJson("models/activate", { kind: "xy" }));
+    assert.equal(response.status, 200);
+    assert.equal(await Deno.readTextFile(settings.checkpoint), "first");
+    assert.equal(await Deno.readTextFile(staged), "second");
     await stop();
   } finally { await Deno.remove(dir, { recursive: true }); }
 });
@@ -631,6 +786,7 @@ Deno.test("activation binds both routes to the staged Python revision under the 
 
 Deno.test("activation verifies the worker before consuming the trained checkpoint", async () => {
   const dir = Deno.makeTempDirSync();
+  const restore = stubCheckpointCommands();
   try {
     const settings = options(["--checkpoint", join(dir, "head.pt"), "--reviews-db", join(dir, "state.sqlite")]);
     const trained = trainingOutput(settings.checkpoint);
@@ -679,7 +835,10 @@ Deno.test("activation verifies the worker before consuming the trained checkpoin
     assert.throws(() => Deno.statSync(trained), Deno.errors.NotFound);
     assert.deepEqual(Array.from(Deno.readDirSync(dir)).filter(file => file.name.startsWith(".xy-candidate-")), []);
     await stop();
-  } finally { Deno.removeSync(dir, { recursive: true }); }
+  } finally {
+    restore();
+    Deno.removeSync(dir, { recursive: true });
+  }
 });
 
 Deno.test("loaded revisions require a positive smoke result when provided and current rejects explicit failure", async () => {
@@ -829,6 +988,7 @@ Deno.test("scorer options accept HTTP endpoints and resolve token files", () => 
 Deno.test("deployment verifies both reports and smoke-tests the pair before remote or live changes", async () => {
   const dir = await Deno.makeTempDir();
   const output = Deno.Command.prototype.output, reload = Inference.prototype.reload;
+  const restore = stubCheckpointCommands();
   try {
     const settings = options([
       "--checkpoint", join(dir, "head.pt"), "--import-checkpoint", join(dir, "import.pt"),
@@ -842,7 +1002,7 @@ Deno.test("deployment verifies both reports and smoke-tests the pair before remo
     await Deno.writeTextFile(trainingOutput(settings.importCheckpoint), "new import");
     const worker = new Inference(dir, []), router = new Router();
     const events: string[] = [];
-    let smokeOk = false, promote = ["xy", "import"];
+    let smokeOk = false, local: "failed" | "missing" | "ready" = "failed", promote = ["xy", "import"];
     Deno.Command.prototype.output = () => {
       const resolve = events.length === 0;
       events.push(resolve ? "resolve" : "deploy");
@@ -863,13 +1023,24 @@ Deno.test("deployment verifies both reports and smoke-tests the pair before remo
     };
     const models = { xy: { ...xy }, import: { ...xy } };
     worker.info = () => Promise.resolve(models);
-    worker.reload = ([kind], candidate) => {
-      events.push(kind);
-      const path = join(dir, candidate!);
-      assert.equal(Deno.readTextFileSync(path), "new " + kind);
-      Deno.renameSync(path, kind === "xy" ? settings.checkpoint : settings.importCheckpoint);
-      models[kind] = { ...xy, revision: "new " + kind };
-      return Promise.resolve({ xy: "loaded", import: "loaded" });
+    worker.reload = (kinds, candidate) => {
+      assert.equal(candidate, undefined);
+      if (kinds.length === 1) {
+        assert.deepEqual(kinds, ["xy"]);
+        events.push("restore xy");
+        assert.equal(Deno.readTextFileSync(settings.checkpoint), "old " + settings.checkpoint);
+        models.xy = { ...xy };
+        return Promise.resolve({ xy: "loaded", import: "current" });
+      }
+      events.push("live pair");
+      assert.deepEqual(kinds, ["xy", "import"]);
+      assert.equal(Deno.readTextFileSync(settings.checkpoint), "new xy");
+      assert.equal(Deno.readTextFileSync(settings.importCheckpoint), "new import");
+      if (local === "failed") return Promise.reject(new HttpError(422, "live import smoke failed"));
+      models.xy = { ...xy, revision: "new xy" };
+      if (local === "missing") return Promise.resolve({ xy: "loaded", import: "missing" });
+      models.import = { ...xy, revision: "new import" };
+      return Promise.resolve({ xy: "loaded", import: "current" });
     };
     const stop = registerRuntime(router, settings, new Ratings(dir), worker, () => DEFAULT_SOURCE);
     const deploy = () => {
@@ -896,9 +1067,34 @@ Deno.test("deployment verifies both reports and smoke-tests the pair before remo
     assert.equal(await Deno.readTextFile(trainingOutput(settings.checkpoint)), "new xy");
     assert.equal(await Deno.readTextFile(trainingOutput(settings.importCheckpoint)), "new import");
     smokeOk = true;
+    const activePaths = [settings.checkpoint, settings.importCheckpoint, settings.report];
+    for (const path of activePaths) await Deno.writeTextFile(path, "old " + path);
+    const oldInodes = await Promise.all(activePaths.map(async path => (await Deno.stat(path)).ino));
+    for (const [outcome, message, followup] of [
+      ["failed", "live import smoke failed", []],
+      ["missing", "Не удалось активировать обученный чекпойнт.", ["restore xy"]],
+    ] as const) {
+      local = outcome;
+      await assert.rejects(deploy(), { status: 422, message });
+      assert.deepEqual(events, ["resolve", "smoke", "deploy", "live pair", ...followup]);
+      for (const [index, path] of activePaths.entries()) {
+        assert.equal(await Deno.readTextFile(path), "old " + path);
+        assert.equal((await Deno.stat(path)).ino, oldInodes[index]);
+      }
+      assert.equal(models.xy.revision, xy.revision);
+      assert.equal(models.import.revision, xy.revision);
+      assert.equal(await Deno.readTextFile(trainingOutput(settings.checkpoint)), "new xy");
+      assert.equal(await Deno.readTextFile(trainingOutput(settings.importCheckpoint)), "new import");
+      assert.equal(await Deno.readTextFile(validation), report);
+      assert.equal(await Deno.readTextFile(artifact), report);
+    }
+    local = "ready";
     assert.deepEqual((await (await deploy()).json()).promoted, promote);
-    assert.deepEqual(events, ["resolve", "smoke", "deploy", "xy", "import"]);
+    assert.deepEqual(events, ["resolve", "smoke", "deploy", "live pair"]);
     assert.equal(await Deno.readTextFile(settings.report), report);
+    for (const path of [trainingOutput(settings.checkpoint), trainingOutput(settings.importCheckpoint), validation, artifact]) {
+      await assert.rejects(Deno.stat(path), Deno.errors.NotFound);
+    }
     promote = [];
     await Deno.writeTextFile(join(dir, ".import-reports", sha + ".csv"), "corrupt");
     await assert.rejects(deploy(), { status: 422 });
@@ -906,6 +1102,7 @@ Deno.test("deployment verifies both reports and smoke-tests the pair before remo
     await stop();
   } finally {
     Deno.Command.prototype.output = output;
+    restore();
     Inference.prototype.reload = reload;
     await Deno.remove(dir, { recursive: true });
   }

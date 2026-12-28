@@ -75,21 +75,29 @@ Deno.test("thumbnail rejects unsafe bytes when SFW turns on during fetch", async
 
 Deno.test("search post-filters upstream results at every ceiling, allowing unrated rows outside SFW", async () => {
   const ratings = ["general", " Sensitive ", "questionable", "explicit", null, "", "unknown"];
-  const results = ratings.map((rating, i) => ({ id: i + 1, md5, rating }));
+  const results = [
+    ...ratings.map((rating, i) => ({ id: i + 1, md5, rating })),
+    { id: 8, md5, file_type: "AVIF", tags: [{ category: "rating", name: "general" }] },
+    { id: 9, md5, file_type: "jxl", tags: [{ category: "rating", name: "Explicit" }] },
+    { id: 10, md5, file_type: "mp4", tags: [{ category: "rating", name: "general" }] },
+  ];
   const get = viewer({
     galleryFor: () => "default",
     open: () => Promise.resolve(Response.json({ results, total: results.length })),
   }, () => false);
   for (
     const [max, ids] of Object.entries({
-      general: ["1", "5", "6"],
-      sensitive: ["1", "2", "5", "6"],
-      questionable: ["1", "2", "3", "5", "6"],
-      explicit: ["1", "2", "3", "4", "5", "6"],
+      general: ["1", "5", "6", "8"],
+      sensitive: ["1", "2", "5", "6", "8"],
+      questionable: ["1", "2", "3", "5", "6", "8"],
+      explicit: ["1", "2", "3", "4", "5", "6", "8", "9"],
     })
   ) {
     const data = await (await get(`search?q=cat+OR+dog&max_rating=${max}`)).json();
     assert.deepEqual(data.results.map((row: ImageRow) => row.id), ids);
+    assert.equal(data.results.find((row: ImageRow) => row.id === "8")?.rating, "general");
+    if (max === "explicit") assert.equal(data.results.at(-1)?.rating, "explicit");
+    assert.equal(data.skipped_non_photos, 1);
   }
 });
 

@@ -8,6 +8,7 @@ import SwiftUI
 
 public struct AppShellView: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ViewState private var columnVisibility: NavigationSplitViewVisibility = .all
 
@@ -21,12 +22,6 @@ public struct AppShellView: View {
     public init() {}
 
     public var body: some View {
-        #if os(macOS)
-        let activeNotification = NSApplication.didBecomeActiveNotification
-        #elseif os(iOS)
-        let activeNotification = UIApplication.didBecomeActiveNotification
-        #endif
-
         Group {
             #if os(macOS)
             splitView
@@ -53,8 +48,12 @@ public struct AppShellView: View {
         .task {
             await appState.bootstrap()
         }
-        .onReceive(NotificationCenter.default.publisher(for: activeNotification)) { _ in
-            Task { await appState.refreshSfwIfConnected() }
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
+            while !Task.isCancelled {
+                await appState.refreshSfwIfConnected()
+                do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            }
         }
     }
 
@@ -326,7 +325,7 @@ public struct AppShellView: View {
                         .lineLimit(1)
                     Spacer()
                     switch appState.serverStatus {
-                    case .failed, .disconnected:
+                    case .failed, .authorizationFailed, .disconnected:
                         Button {
                             Task { await appState.reconnect() }
                         } label: {
@@ -378,6 +377,18 @@ public struct AppShellView: View {
                 ProgressView()
                 Text("Подключаюсь к серверу MonLearner…")
                     .foregroundStyle(.secondary)
+            }
+        case .authorizationFailed(let status):
+            ContentUnavailableView {
+                Label("Ошибка авторизации", systemImage: "lock")
+            } description: {
+                Text("Сервер отклонил запрос (HTTP \(status)). Проверьте API-токен в настройках.")
+            } actions: {
+                #if os(macOS)
+                SettingsLink { Text("Открыть настройки") }
+                #elseif os(iOS)
+                Button("Открыть настройки") { showingSettings = true }
+                #endif
             }
         case .failed(let message):
             HIGEmptyState(
@@ -456,7 +467,7 @@ public struct AppShellView: View {
         switch appState.serverStatus {
         case .connected: return .green
         case .starting: return .orange
-        case .disconnected, .failed: return .red
+        case .disconnected, .failed, .authorizationFailed: return .red
         }
     }
 
@@ -472,6 +483,8 @@ public struct AppShellView: View {
             #endif
         case .disconnected:
             return "Отключено"
+        case .authorizationFailed:
+            return "Ошибка авторизации"
         case .failed:
             return "Ошибка подключения"
         }

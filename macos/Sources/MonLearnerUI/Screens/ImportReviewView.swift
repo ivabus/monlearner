@@ -137,6 +137,7 @@ private struct ReviewCard: Decodable, Identifiable, Sendable {
     var key: String { "\(image_id)/\(md5)" }
     var thumbnail: String { "/api/import-review/thumbnail/\(key)?gallery=\(gallery)" }
     var image: String { "/api/import-review/image/\(key)?gallery=\(gallery)" }
+    var original: String { "/api/similar/original/\(key)?gallery=\(gallery)" }
     var rating: String? { tags.first { $0.category == "rating" }?.name }
     var generalOnly: Bool {
         let ratings = tags.filter { $0.category == "rating" }
@@ -146,7 +147,7 @@ private struct ReviewCard: Decodable, Identifiable, Sendable {
     func inspection(score: Double?) -> InspectedImage {
         InspectedImage(
             md5: md5, imageID: image_id, gallery: gallery,
-            previewURL: thumbnail, originalURL: image, pageURL: page,
+            previewURL: thumbnail, originalURL: original, pageURL: page,
             rating: rating, modelScore: score, sfwVerified: generalOnly
         )
     }
@@ -309,6 +310,7 @@ private struct ReviewSession: View {
     @Environment(AppState.self) private var appState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Binding var filters: ReviewFilters
     let client: APIClient
     let nonce: Int
@@ -334,20 +336,31 @@ private struct ReviewSession: View {
     @ViewState private var submitting = false
     @ViewState private var pendingDecision: QueuedDecision?
     @ViewState private var confirmingDelete = false
+    #if os(macOS)
     @ViewState private var loupe = ReviewSetting.loupe.flag()
+    #else
+    private var loupe: Bool { false }
+    #endif
     @AppStorage(ReviewSetting.showFilmstrip.key) private var regularFilmstrip = true
     @AppStorage(ReviewSetting.compactFilmstrip.key) private var compactFilmstrip = false
     @ViewState private var showFilters = false
     @ViewState private var draftFilters = ReviewFilters()
     @ViewState private var swipe = SwipeState()
     @ViewState private var currentImage: CGImage?
+    @ViewState private var currentImageIsOriginal = false
     @ViewState private var expected: ExpectedReview?
     @ViewState private var preparationError: String?
     @ViewState private var retryRevision = 0
     @ViewState private var imports = 0
     @FocusState private var viewerFocused: Bool
 
-    private var compactWidth: Bool { horizontalSizeClass == .compact }
+    private var compactWidth: Bool {
+        #if os(iOS)
+        horizontalSizeClass == .compact || verticalSizeClass == .compact
+        #else
+        horizontalSizeClass == .compact
+        #endif
+    }
     private var showFilmstrip: Bool { compactWidth ? compactFilmstrip : regularFilmstrip }
     private var current: ReviewCard? { cards.indices.contains(index) ? cards[index] : nil }
     private var needsPage: Bool {
@@ -395,7 +408,7 @@ private struct ReviewSession: View {
                 appState.imageCache.prefetch(paths: nextImages, maxPixelSize: 1600)
             }
         }
-        .onChange(of: current?.id, initial: true) { _, _ in
+        .onChange(of: current?.inspection(score: nil).identity, initial: true) { _, _ in
             swipe.reset()
             syncInspector()
         }
@@ -405,9 +418,11 @@ private struct ReviewSession: View {
         }
         .onChange(of: appState.showInspector) { _, _ in syncInspector() }
         .onChange(of: appState.selectedSection) { _, _ in syncInspector() }
+        #if os(macOS)
         .onChange(of: loupe) { _, enabled in
             UserDefaults.standard.set(enabled, forKey: ReviewSetting.loupe.key)
         }
+        #endif
         .onChange(of: showFilmstrip) { _, shown in
             if !shown { stripNearEnd = false }
         }
@@ -682,36 +697,18 @@ private struct ReviewSession: View {
 
     private func viewer(_ card: ReviewCard) -> some View {
         GeometryReader { geometry in
-            ZStack(alignment: .bottom) {
-                SwipeCardStage(swipe: swipe, threshold: Self.swipeThreshold, reduceMotion: reduceMotion) {
-                    if let currentImage {
-                        ZoomableImageView(
-                            cgImage: currentImage,
-                            loupe100: loupe,
-                            onSwipeChanged: canSwipe ? { swipeChanged($0, for: card) } : nil,
-                            onSwipeEnded: canSwipe ? { swipeEnded($0, for: card) } : nil
-                        )
-                        .accessibilityLabel("Изображение №\(card.image_id)")
-                    } else if let preparationError {
-                        HIGEmptyState("Не удалось открыть карточку", symbol: "photo.badge.exclamationmark",
-                                      message: preparationError, actionTitle: "Повторить") {
-                            retryRevision += 1
-                        }
-                    } else {
-                        ProgressView()
-                    }
+            if compactWidth {
+                VStack(spacing: 6) {
+                    imageStage(card)
+                    decisionControls(card, compact: true)
+                        .padding(.bottom, 8)
                 }
-                .task(id: "\(retryRevision)|\(loupe)") { await prepare(card) }
-                .id(card.id)
-
-                Group {
-                    if let pendingDecision {
-                        pendingBar(pendingDecision, for: card)
-                    } else {
-                        decisionBar(card, compact: geometry.size.width < 690)
-                    }
+            } else {
+                ZStack(alignment: .bottom) {
+                    imageStage(card)
+                    decisionControls(card, compact: geometry.size.width < 690)
+                        .padding(.bottom, 14)
                 }
-                .padding(.bottom, 14)
             }
         }
         .focusable()
@@ -758,6 +755,42 @@ private struct ReviewSession: View {
         submit(finalX > 0 ? .accept : .reject, for: card)
     }
 
+    private func imageStage(_ card: ReviewCard) -> some View {
+        SwipeCardStage(swipe: swipe, threshold: Self.swipeThreshold, reduceMotion: reduceMotion) {
+            if let currentImage {
+                ZoomableImageView(
+                    cgImage: currentImage,
+                    loupe100: loupe && currentImageIsOriginal,
+                    onSwipeChanged: canSwipe ? { swipeChanged($0, for: card) } : nil,
+                    onSwipeEnded: canSwipe ? { swipeEnded($0, for: card) } : nil
+                )
+                .accessibilityLabel("Изображение №\(card.image_id)")
+            } else if let preparationError {
+                HIGEmptyState("Не удалось открыть карточку", symbol: "photo.badge.exclamationmark",
+                              message: preparationError, actionTitle: "Повторить") {
+                    retryRevision += 1
+                }
+            } else {
+                ProgressView()
+            }
+        }
+        .task(id: "\(retryRevision)|\(loupe)") { await prepare(card) }
+        .id(card.id)
+    }
+
+    @ViewBuilder private func decisionControls(_ card: ReviewCard, compact: Bool) -> some View {
+        if let pendingDecision {
+            pendingBar(pendingDecision, for: card)
+        } else {
+            VStack(spacing: 2) {
+                if submitting || (currentImage != nil && (expected == nil || !checkedOperations)) {
+                    ProgressView().controlSize(.small)
+                }
+                decisionBar(card, compact: compact)
+            }
+        }
+    }
+
     private func pendingBar(_ request: QueuedDecision, for card: ReviewCard) -> some View {
         let layout = compactWidth ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
         return layout {
@@ -780,7 +813,7 @@ private struct ReviewSession: View {
 
     private func decisionBar(_ card: ReviewCard, compact: Bool) -> some View {
         GlassActionGroup(spacing: 7) {
-            Button("Отклонить", systemImage: "xmark") { submit(.reject, for: card) }
+            Button("Отклонить", systemImage: "xmark", role: .destructive) { submit(.reject, for: card) }
                 .keyboardShortcut("2", modifiers: [])
                 .higGlassButton()
                 .tint(.red)
@@ -810,7 +843,7 @@ private struct ReviewSession: View {
                     Button(ReviewDecision.acceptTraining.title, systemImage: "checkmark") {
                         submit(.acceptTraining, for: card)
                     }
-                    Button(ReviewDecision.rejectTraining.title, systemImage: "xmark") {
+                    Button(ReviewDecision.rejectTraining.title, systemImage: "xmark", role: .destructive) {
                         submit(.rejectTraining, for: card)
                     }
                 }
@@ -850,11 +883,6 @@ private struct ReviewSession: View {
         .labelStyle(DecisionLabelStyle(compact: compact))
         .controlSize(.regular)
         .padding(4)
-        .overlay(alignment: .top) {
-            if submitting || (currentImage != nil && (expected == nil || !checkedOperations)) {
-                ProgressView().controlSize(.small).offset(y: -24)
-            }
-        }
     }
 
     @ViewBuilder private func cardActions(_ card: ReviewCard) -> some View {
@@ -1095,9 +1123,11 @@ private struct ReviewSession: View {
                     scores[card.id] = result?[card.image_id]
                 }
             }
-            if appState.selectedSection == .importReview, appState.showInspector,
-               let card = current, appState.inspectedImage?.id == card.id {
-                appState.inspectedImage = inspection(card)
+            if appState.selectedSection == .importReview, let card = current {
+                let item = inspection(card)
+                if appState.inspectedImage?.identity == item.identity {
+                    appState.inspect(item, openPanel: false)
+                }
             }
         }
         scoreBatches.removeFirst()
@@ -1116,17 +1146,26 @@ private struct ReviewSession: View {
         preparationError = nil
         do {
             async let state = decisionState(for: card)
+            let loadOriginal = loupe
             let decoded: CGImage
             do {
-                decoded = try await appState.imageCache.image(path: card.image, maxPixelSize: loupe ? nil : 1600)
-            } catch where loupe {
-                guard active, !Task.isCancelled, current?.id == card.id else { return }
-                // Restart the image task at display size if the original cannot be decoded.
-                loupe = false
-                appState.showToast("Оригинал недоступен. Лупа выключена.", isError: true)
-                return
+                decoded = try await appState.imageCache.image(
+                    path: loadOriginal ? card.original : card.image,
+                    maxPixelSize: loadOriginal ? nil : 1600
+                )
+            } catch {
+                #if os(macOS)
+                if loadOriginal {
+                    guard active, !Task.isCancelled, current?.id == card.id else { return }
+                    loupe = false
+                    appState.showToast("Оригинал недоступен. Лупа выключена.", isError: true)
+                    return
+                }
+                #endif
+                throw error
             }
             guard active, !Task.isCancelled, current?.id == card.id else { return }
+            currentImageIsOriginal = loadOriginal
             currentImage = decoded
             let flags = try await state
             guard active, !Task.isCancelled, current?.id == card.id else { return }
@@ -1147,7 +1186,7 @@ private struct ReviewSession: View {
     }
 
     private func syncInspector() {
-        guard active, appState.selectedSection == .importReview, appState.showInspector else { return }
+        guard active, appState.selectedSection == .importReview else { return }
         if let current {
             let item = inspection(current)
             if appState.inspectedImage != item { appState.inspect(item, openPanel: false) }
@@ -1166,6 +1205,7 @@ private struct ReviewSession: View {
 
     private func clearSelection() {
         currentImage = nil
+        currentImageIsOriginal = false
         expected = nil
         preparationError = nil
         confirmingDelete = false

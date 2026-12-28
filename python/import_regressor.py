@@ -1,5 +1,6 @@
 import csv
 import math
+import random
 import tempfile
 from collections import Counter
 from datetime import UTC, datetime
@@ -16,7 +17,7 @@ from torch.nn import functional as F
 import arena_data
 import arena_variants
 import monembeddb
-from import_evaluation import _signed_score_metrics, ranking_metrics
+from import_evaluation import _signed_score_metrics, auto_metrics, ranking_metrics
 from import_model import (
     KIND,
     RATINGS,
@@ -36,7 +37,7 @@ from train import (
     REPORT_TRAINING_LOSS,
     TRAINING_PHASH_MAX_BITS,
     grouped_folds,
-    rating_groups,
+    project_groups,
     release_backbones,
     report_training_loss,
     split_groups,
@@ -225,18 +226,7 @@ def _classification_metrics(scores, labels, threshold, band):
     if stats["roc_auc"] is None:
         del result["roc_auc"]
     if band is not None:
-        low, high = band
-        uncertain = (scores >= low) & (scores <= high)
-        confident = labels[~uncertain]
-        positive = scores[~uncertain] > high
-        hits = int(confident[positive].sum())
-        predicted_count, positive_count = int(positive.sum()), int(confident.sum())
-        result.update(
-            uncertain_count=int(uncertain.sum()), uncertain_share=float(uncertain.double().mean()),
-            auto_precision=hits / predicted_count if predicted_count else None,
-            auto_recall=hits / positive_count if positive_count else None,
-            auto_error_rate=float((positive != confident).double().mean()) if len(confident) else None,
-        )
+        result.update(auto_metrics(scores, labels, band))
     return result
 
 
@@ -986,6 +976,30 @@ def _fit_regressor_ensemble_batched(
     return members, best_epoch if adaptive else target_epochs
 
 
+def _calibration_split(groups, labels, seed):
+    """Hold out whole components while keeping both classes on each side."""
+    if labels is None:
+        return None
+    labels = labels.flatten().tolist()
+    candidates = [(group, {labels[i] for i in group} & {0, 1}) for group in groups]
+    remaining = Counter(label for _, classes in candidates for label in classes)
+    if min(remaining[0], remaining[1]) < 2:
+        return None
+    random.Random(seed).shuffle(candidates)
+    train, valid, covered = [], [], set()
+    target = .2 * sum(label in (0, 1) for label in labels)
+    for group, classes in candidates:
+        if (classes and (target > 0 or classes - covered)
+                and all(remaining[label] > 1 for label in classes)):
+            valid.extend(group)
+            target -= sum(labels[i] in (0, 1) for i in group)
+            covered.update(classes)
+            remaining.subtract(classes)
+        else:
+            train.extend(group)
+    return train, valid
+
+
 def fit_regressor_ensemble(
     inputs, ratings, targets, feature_dim, widths=DEFAULT_REGRESSOR_WIDTHS, epochs=None,
     seed=42, device="cpu", lr=DEFAULT_REGRESSOR_LR, *, stage="Итоговая модель",
@@ -1020,8 +1034,14 @@ def fit_regressor_ensemble(
                 epochs_used.append(used)
         return epochs_used
 
-    if epochs is None and groups is not None and len(groups) > 1:
-        train, valid = split_groups(groups, .2, seed)
+    split = None
+    if groups is not None and len(groups) > 1:
+        if epochs is None:
+            split = split_groups(groups, .2, seed)
+        elif on_holdout is not None:
+            split = _calibration_split(groups, binary_labels, seed)
+    if split is not None:
+        train, valid = split
         validation = tuple(tensor[valid] for tensor in data)
         if tuning_partition is None:
             train_targets = targets[train]
@@ -1047,8 +1067,9 @@ def fit_regressor_ensemble(
         if objective == "direct" and not has_train_direct:
             epochs = [min(DEFAULT_REGRESSOR_EPOCHS, DEFAULT_REGRESSOR_DIRECT_FALLBACK_EPOCHS)] * member_count
         else:
+            purpose = "подбор эпох" if epochs is None else "калибровка порога"
             tuned_epochs = fit_members(
-                train_data, None, f"{stage} · подбор эпох", validation=validation, weights=train_weights,
+                train_data, epochs, f"{stage} · {purpose}", validation=validation, weights=train_weights,
                 pair_indices=train_pairs, elo_half_span=train_half_span, binary_labels=train_labels,
                 valid_binary_labels=valid_labels, valid_pairs=valid_pairs,
             )
@@ -1058,10 +1079,11 @@ def fit_regressor_ensemble(
                 # Score the untouched groups before replacing the tuning members with the full refit.
                 on_holdout(model.eval(), valid)
             # Final refit in direct mode uses CosineAnnealingLR (mean LR ~0.525x) + SWA; scale epochs modestly for step budget.
-            epochs = (
-                [min(DEFAULT_REGRESSOR_EPOCHS, max(1, round(count * 1.25))) for count in tuned_epochs]
-                if objective == "direct" and lr > 0 and has_valid_direct else tuned_epochs
-            )
+            if epochs is None:
+                epochs = (
+                    [min(DEFAULT_REGRESSOR_EPOCHS, max(1, round(count * 1.25))) for count in tuned_epochs]
+                    if objective == "direct" and lr > 0 and has_valid_direct else tuned_epochs
+                )
     member_epochs = fit_members(
         data, epochs, stage, weights=weights, pair_indices=pair_indices, elo_half_span=elo_half_span,
         binary_labels=binary_labels,
@@ -1132,7 +1154,7 @@ def arena_import_row(item):
     )
 
 
-def arena_validation_images(directory, dataset=None, source=None, *, samples=None, discover_dataset=True):
+def arena_validation_images(directory, dataset=None, source=None, *, samples=None, discover_dataset=True, bridges=None):
     # An anchor need not be an Arena item. Its pHash can still exclude a whole component.
     if samples is None:
         samples = arena_data.read_arena_validation(directory / arena_data.ARENA_VALIDATION_FILENAME)
@@ -1149,11 +1171,18 @@ def arena_validation_images(directory, dataset=None, source=None, *, samples=Non
     if dataset is not None:
         # Regression reports may contain unlabelled images.
         with dataset.open(encoding="utf-8-sig", newline="") as stream:
-            tagged.extend(
-                ImportImage(int(row["image_id"]), row["gallery"], row["md5"].lower(), row["sha256"],
-                            row["phash"].lower(), None, has_validation_tag=True)
-                for row in csv.DictReader(stream) if row.get("meta_validation") == "1"
-            )
+            for row in csv.DictReader(stream):
+                validation = row.get("meta_validation") == "1" or "meta:validation" in (row.get("tags") or "").split()
+                phash = (row.get("phash") or "").lower()
+                if not validation and (bridges is None or not phash):
+                    continue
+                image = ImportImage(int(row.get("image_id") or 0), row.get("gallery") or "default",
+                                    row["md5"].lower(), row.get("sha256") or "", phash, None,
+                                    has_validation_tag=validation)
+                if validation:
+                    tagged.append(image)
+                else:
+                    bridges.append(image)
     return tagged
 
 
@@ -1210,6 +1239,7 @@ def _print_regression_metrics(name, metrics):
         ))
         line(f"Зона сомнения · {metrics.get('uncertain_count', 'н/д')} изображений", metrics,
              [("доля", "uncertain_share"), ("Auto-Prec", "auto_precision"), ("Auto-Rec", "auto_recall"),
+              ("Auto-Rec от всех", "auto_recall_total"), ("автопокрытие", "auto_coverage"),
               ("доля автоошибок", "auto_error_rate")])
     else:
         print("  Нет бинарной разметки для оценки импорта.")
@@ -1221,7 +1251,7 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
                            rating_mode=None, prior_std=arena_data.BT_PRIOR_STD,
                            group_prior_std=arena_data.BT_GROUP_PRIOR_STD, validation_samples=None,
                            binary_aux_weight: float | None = None, _paths=None):
-    from import_training import import_progress, split_import_datasets, validate_import_training_paths
+    from import_training import import_progress, partition_import_datasets, validate_import_training_paths
 
     validate_oof_options(args)
     paths = _paths or validate_import_training_paths(args, regression=True, offline=source is None)
@@ -1265,9 +1295,13 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
     if not by_md5 or len(by_md5) != len(items):
         raise ValueError("Для обучения нужны изображения Арены с уникальными MD5.")
     rows = [arena_import_row(item) for item in items]
+    bridges = []
     tagged = arena_validation_images(paths.items.parent, paths.dataset, source, samples=validation_samples,
-                                     discover_dataset=False)
-    rows, _, validation_rows = split_import_datasets(rows, [], tagged)
+                                     discover_dataset=False, bridges=bridges)
+    rows, _, validation_rows, components = partition_import_datasets(
+        rows, [], tagged, directory=paths.items.parent, bridges=bridges,
+    )
+    del bridges
     if not rows:
         raise ValueError("Вне групп meta:validation не осталось изображений Арены.")
     import_progress(f"Арена · обучение {len(rows)} · отложенная выборка meta:validation {len(validation_rows)}")
@@ -1328,7 +1362,7 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
         priors.append(arena_data.ArenaItem(item.md5, item.image_id, item.gallery, phash=item.phash,
                                           init_elo=initial, elo=initial))
 
-    groups = rating_groups(rows)
+    groups = project_groups(rows, components)
     group_of = phash_group_ids(groups, n)
 
     def partition(indices):
@@ -1419,6 +1453,9 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
         threshold_source = "oof" if folds else "default"
         tuning_scores, tuning_labels = oof_scores if folds else None, labels[:n]
     tuned = tuning_scores is not None and bool((tuning_labels == 0).any() and (tuning_labels == 1).any())
+    if tuned and threshold_source == "train":
+        import_progress("ВНИМАНИЕ! Нет независимой выборки для калибровки. Порог и зона сомнения "
+                        "подобраны на обучающих данных, метрики могут быть завышены.")
     threshold, band = (choose_regression_threshold(tuning_scores, tuning_labels)
                        if tuning_scores is not None else (0., None))
 

@@ -5,6 +5,25 @@ import { ImportReviews, Ratings } from "./storage.ts";
 
 const MD5 = "19cb9aafeb488168d2613d87480fb5f5";
 
+Deno.test("dashboard counts linked decisions only for the selected source and retains legacy events", () => {
+  const reviews = new ImportReviews(":memory:");
+  try {
+    for (const source of ["one", "two", "two"]) {
+      const id = crypto.randomUUID();
+      reviews.enqueue({ id, source, md5: MD5, image_id: "1", decision: "import", expected: {}, report: null });
+      assert.equal(reviews.claim(source, "worker")?.id, id);
+      reviews.finishOperation(id, "worker", null);
+    }
+    reviews.recordReviewEvent(null, "decision_saved", { md5: MD5 });
+    for (const [source, total] of [["one", 1], ["two", 2], ["other", 0]] as const) {
+      const summary = reviews.dashboardSummary(source, "2000", "2000");
+      assert.equal(summary.saved_total, total);
+      assert.equal(summary.saved_24h, total + 1);
+      assert.equal(Object.values(summary.daily_decisions).reduce((a, b) => a + b, 0), total + 1);
+    }
+  } finally { reviews.close(); }
+});
+
 Deno.test("operation polls retain all unsaved rows and only the ten newest saves in the same source", () => {
   const reviews = new ImportReviews(":memory:");
   try {

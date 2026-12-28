@@ -2,7 +2,9 @@
 """MonLearner release CLI: compare, deploy, and operate the shared scorer."""
 
 import argparse
+from contextlib import ExitStack, contextmanager
 import csv
+import fcntl
 import hashlib
 import inspect
 import io
@@ -35,26 +37,32 @@ ARENA_EXPORT_FILES = (
 STATE_EXPORT_DB = 'dataset.sqlite3'
 STATE_EXPORT_FILES = ('ratings.csv', *ARENA_EXPORT_FILES, STATE_EXPORT_DB)
 
+
+@contextmanager
+def state_locks(ratings, arena_dir):
+    with ExitStack() as stack:
+        for path in (ratings.with_name(ratings.name + '.lock'), arena_dir / 'arena.lock'):
+            if path.is_file():
+                lock = stack.enter_context(path.open('rb'))
+                fcntl.flock(lock.fileno(), fcntl.LOCK_SH)
+        yield
+
+
 STATE_EXPORT_WORKER = r"""
-from contextlib import ExitStack, closing
-import fcntl, os, sqlite3, sys, tarfile
+from contextlib import ExitStack, closing, contextmanager
+import fcntl, sqlite3, sys, tarfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
-
+""" + inspect.getsource(state_locks) + r"""
 state = Path(sys.argv[1]).expanduser()
 ratings = state / 'ratings.csv'
-if not ratings.is_file():
-    raise SystemExit(f'Не найден ratings.csv в {state}')
-files = ['ratings.csv', *(name for name in sys.argv[2:] if (state / name).is_file())]
 db_path = state / 'dataset.sqlite3'
 
 with tarfile.open(fileobj=sys.stdout.buffer, mode='w|') as archive:
-    with ExitStack() as stack:
-        for lock_name in ('ratings.csv.lock', 'arena.lock'):
-            lock_path = state / lock_name
-            if lock_path.is_file():
-                lock_file = stack.enter_context(lock_path.open('rb'))
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_SH)
+    with state_locks(ratings, state):
+        if not ratings.is_file():
+            raise SystemExit(f'Не найден ratings.csv в {state}')
+        files = ['ratings.csv', *(name for name in sys.argv[2:] if (state / name).is_file())]
         for name in files:
             path = state / name
             with path.open('rb') as source:
@@ -444,21 +452,20 @@ def export_csv(args):
         if use_local_state:
             scorer = release.ROOT.parent / 'monscorer'
             ratings = args.ratings or (scorer if scorer.is_dir() else release.ROOT / '.monlearner') / 'ratings.csv'
-            shutil.copyfile(ratings, stage / 'ratings.csv')
-            copied_sources['ratings.csv'] = ratings
-            state_files = ['ratings.csv']
             arena_dir = arena_arg or (args.ratings.parent if args.ratings else release.ROOT / '.monlearner')
-            for name in ARENA_EXPORT_FILES:
-                candidate = arena_dir / name
-                if candidate.is_file():
-                    shutil.copyfile(candidate, stage / name)
-                    copied_sources[name] = candidate
-                    state_files.append(name)
+            with state_locks(ratings, arena_dir):
+                shutil.copyfile(ratings, stage / 'ratings.csv')
+                copied_sources['ratings.csv'] = ratings
+                for name in ARENA_EXPORT_FILES:
+                    candidate = arena_dir / name
+                    if candidate.is_file():
+                        shutil.copyfile(candidate, stage / name)
+                        copied_sources[name] = candidate
             db_candidate = arena_dir / STATE_EXPORT_DB
             if db_candidate.is_file():
                 backup_sqlite(db_candidate, stage / STATE_EXPORT_DB)
                 copied_sources[STATE_EXPORT_DB] = db_candidate
-                state_files.append(STATE_EXPORT_DB)
+            state_files = list(copied_sources)
         else:
             state_files = extract_remote_state(stage, remote_dir)
         with (stage / 'rows').open('w+', encoding='utf-8', newline='') as rows:
@@ -490,6 +497,12 @@ def export_csv(args):
             if source is None or (out / name).resolve() != source.resolve():
                 (stage / name).replace(out / name)
             print(out / name)
+        # A writer may have created a source after we released its lock.
+        if use_local_state and out.resolve() == arena_dir.resolve():
+            return
+        for name in STATE_EXPORT_FILES:
+            if name not in state_files:
+                (out / name).unlink(missing_ok=True)
 
 
 def model_args(parser, *, binary=True):

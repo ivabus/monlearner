@@ -231,11 +231,12 @@ fn cosine(left: &[f32], right: &[f32]) -> f32 {
     let dot = portable_dot(left, right);
     let score = dot.clamp(-1.0, 1.0);
     // Match python/similar.py for near-identical normalized vectors.
-    if score >= 1.0 - 1e-5 { 1.0 } else { score }
+    if score >= 1.0 - 1e-6 { 1.0 } else { score }
 }
 
 #[derive(Default)]
 struct SimilarityIndex {
+    generation: usize,
     keys: Vec<Key>,
     positions: HashMap<Key, usize>,
     sha256: HashMap<Key, String>,
@@ -550,7 +551,7 @@ impl Store {
                 Ok::<_, anyhow::Error>(CommitOrAbort::<_, ()>::Commit((catalog, metadata, published)))
             })?
             .unwrap_commit();
-        Ok(Self {
+        let store = Self {
             meta_env,
             catalog,
             dino,
@@ -558,7 +559,35 @@ impl Store {
             metadata,
             published,
             indexes: Arc::default(),
-        })
+        };
+        store.verify_published()?;
+        Ok(store)
+    }
+
+    fn verify_published(&self) -> Result<()> {
+        let txn = self.meta_env.read_txn()?;
+        let dino = self.dino.env.read_txn()?;
+        let siglip = self.siglip.env.read_txn()?;
+        // Check only published bytes. Interrupted writes can leave unpublished rows.
+        for row in self.published.iter(&txn)? {
+            let (key, models) = row?;
+            let key: Key = key.try_into().context("invalid published MD5 length")?;
+            ensure!(
+                models != 0 && models & !BOTH == 0,
+                "invalid published model mask"
+            );
+            if models & DINO_PRESENT != 0 {
+                self.dino
+                    .bytes(&dino, key)
+                    .with_context(|| format!("{DINO} for {}", hex::encode(key)))?;
+            }
+            if models & SIGLIP_PRESENT != 0 {
+                self.siglip
+                    .bytes(&siglip, key)
+                    .with_context(|| format!("{SIGLIP} for {}", hex::encode(key)))?;
+            }
+        }
+        Ok(())
     }
 
     pub fn fusion_binary(&self, keys: &[Key]) -> Result<Vec<u8>> {
@@ -639,6 +668,7 @@ impl Store {
                 )?;
             }
         }
+        index.generation = txn.id();
         Ok(())
     }
 
@@ -647,16 +677,19 @@ impl Store {
             .indexes
             .read()
             .map_err(|_| anyhow::anyhow!("index lock poisoned"))?;
-        if !guard.contains_key(&search.model) {
+        let current =
+            |index: &SimilarityIndex| index.generation == self.meta_env.info().last_txn_id;
+        if !guard.get(&search.model).is_some_and(current) {
             drop(guard);
             let mut writer = self
                 .indexes
                 .write()
                 .map_err(|_| anyhow::anyhow!("index lock poisoned"))?;
-            if let std::collections::hash_map::Entry::Vacant(slot) = writer.entry(search.model) {
+            if !writer.get(&search.model).is_some_and(current) {
+                writer.remove(&search.model);
                 let mut index = SimilarityIndex::default();
                 self.index_rows(search.model, &mut index, None)?;
-                slot.insert(index);
+                writer.insert(search.model, index);
             }
             guard = RwLockWriteGuard::downgrade(writer);
         }
@@ -839,14 +872,19 @@ impl Store {
                 .indexes
                 .write()
                 .map_err(|_| anyhow::anyhow!("index lock poisoned"))?;
+            let generation = txn.id();
             txn.commit()?;
             indexes.retain(|&model, active| {
+                // A local delta cannot cover an external commit before or after our write.
+                if active.generation + 1 != generation {
+                    return false;
+                }
                 if let Err(error) = self.index_rows(model, active, Some(&changed)) {
                     // The write is durable. Rebuild on the next search instead of serving stale rows.
                     eprintln!("discarding similarity index after refresh failed: {error:#}");
                     return false;
                 }
-                true
+                active.generation == generation
             });
         }
         if published_first {

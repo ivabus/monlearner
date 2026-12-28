@@ -13,7 +13,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -37,6 +37,7 @@ impl HeadSnapshot {
             "idle_scoring": import.is_some(),
             "revision": format!("{:x}", Sha256::digest(data)),
             "rating_revision": head::rating_revision(data)?,
+            "python_checkpoint_sha256": head::python_checkpoint_sha256(data)?,
             "import_score_mode": import.map(|head| head.score_mode),
             "import_threshold": import.map(|head| head.threshold),
             "import_band": import.and_then(|head| head.band),
@@ -124,22 +125,10 @@ impl Drop for ActiveRequest<'_> {
 
 fn score(
     queue: &mpsc::SyncSender<PendingBatch>,
-    active: &AtomicUsize,
     head: &Arc<HeadSnapshot>,
     requests: Vec<Job>,
     idle: bool,
 ) -> Result<Option<Vec<Value>>> {
-    if idle {
-        if active
-            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Ok(None);
-        }
-    } else {
-        active.fetch_add(1, Ordering::AcqRel);
-    }
-    let _request = ActiveRequest(active);
     let (work, responses): (Vec<_>, Vec<_>) = requests.into_iter().map(Work::new).unzip();
     queue
         .send(PendingBatch {
@@ -180,6 +169,53 @@ fn reply(request: Request, status: u16, body: &Value) {
     let _ = request.respond(response);
 }
 
+fn dispatch<'a>(
+    request: Request,
+    fixed_health: &Value,
+    live: &LiveHead,
+    reloads: &mpsc::SyncSender<Request>,
+    compute: &mpsc::SyncSender<(Request, ActiveRequest<'a>)>,
+    active: &'a AtomicUsize,
+) {
+    use mpsc::TrySendError::{Disconnected, Full};
+    match (request.method(), request.url()) {
+        (&Method::Get, "/health") => {
+            let mut health = fixed_health.clone();
+            health
+                .as_object_mut()
+                .unwrap()
+                .extend(current(live).health.as_object().unwrap().clone());
+            reply(request, 200, &health);
+        }
+        (&Method::Post, "/admin/reload-head") => {
+            if let Err(Full(request) | Disconnected(request)) = reloads.try_send(request) {
+                reply(
+                    request,
+                    422,
+                    &json!({"error":"head loader unavailable or busy"}),
+                );
+            }
+        }
+        (&Method::Post, "/score" | "/score-batch" | "/score-idle-batch" | "/v1/embeddings") => {
+            // Only this acceptor admits work. Count queued requests too so idle
+            // batches never wait behind a foreground request, even with one worker.
+            if request.url() == "/score-idle-batch" && active.load(Ordering::Acquire) != 0 {
+                reply(request, 429, &json!({"error":"scorer busy"}));
+                return;
+            }
+            active.fetch_add(1, Ordering::AcqRel);
+            match compute.try_send((request, ActiveRequest(active))) {
+                Ok(()) => {}
+                Err(Full((request, _))) => reply(request, 503, &json!({"error":"scorer busy"})),
+                Err(Disconnected((request, _))) => {
+                    reply(request, 503, &json!({"error":"scorer unavailable"}))
+                }
+            }
+        }
+        _ => reply(request, 404, &json!({"error":"unknown scorer endpoint"})),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn serve(
     address: SocketAddr,
@@ -217,16 +253,25 @@ pub fn serve(
     });
     let (queue, receiver) = mpsc::sync_channel::<PendingBatch>(jobs);
     let active = AtomicUsize::new(0);
+    let (compute, requests) = mpsc::sync_channel::<(Request, ActiveRequest<'_>)>(jobs);
+    let requests = Mutex::new(requests);
     eprintln!(
         "MonLearner HTTP listening on {address}, {jobs} workers, encoder batch {encoder_batch}"
     );
     thread::scope(|scope| {
         // A single loader bounds candidate memory and keeps even a one-worker
         // server available for scoring while a new head is read and warmed.
-        let (reload_queue, reloads) = mpsc::sync_channel::<(Request, Option<PathBuf>)>(1);
+        let (reload_queue, reloads) = mpsc::sync_channel::<Request>(1);
         let loader_head = Arc::clone(&live);
         scope.spawn(move || {
-            for (request, path) in reloads {
+            for mut request in reloads {
+                let path = match reload_path(&mut request) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        reply(request, 400, &json!({"error":format!("{error:#}")}));
+                        continue;
+                    }
+                };
                 match reload(&loader_head, path, architecture, device) {
                     Ok(result) => reply(request, 200, &result),
                     Err(error) => reply(request, 422, &json!({"error": format!("{error:#}")})),
@@ -258,32 +303,14 @@ pub fn serve(
         let workers: Vec<_> = (0..jobs)
             .map(|_| {
                 let queue = queue.clone();
-                let server = &server;
-                let fixed_health = &fixed_health;
+                let requests = &requests;
                 let live = Arc::clone(&live);
-                let reload_queue = reload_queue.clone();
                 scope.spawn(move || {
-                    for mut request in server.incoming_requests() {
-                        if !authorized(&request, &expected) {
-                            reply(request, 401, &json!({"error":"invalid scorer token"}));
-                            continue;
-                        }
+                    loop {
+                        let next = requests.lock().unwrap().recv();
+                        let Ok((mut request, _active)) = next else { break };
                         let head = current(&live);
                         match (request.method(), request.url()) {
-                            (&Method::Get, "/health") => {
-                                let mut health = fixed_health.clone();
-                                health.as_object_mut().unwrap().extend(head.health.as_object().unwrap().clone());
-                                reply(request, 200, &health);
-                            }
-                            (&Method::Post, "/admin/reload-head") => match reload_path(&mut request) {
-                                Ok(path) => {
-                                    use mpsc::TrySendError::{Full, Disconnected};
-                                    if let Err(Full((request, _)) | Disconnected((request, _))) = reload_queue.try_send((request, path)) {
-                                        reply(request, 422, &json!({"error":"head loader unavailable or busy"}));
-                                    }
-                                }
-                                Err(error) => reply(request, 400, &json!({"error":format!("{error:#}")})),
-                            },
                             (&Method::Post, "/v1/embeddings") if architecture.uses_fusion_v03() => {
                                 let mut bytes = Vec::new();
                                 let read = request
@@ -295,7 +322,7 @@ pub fn serve(
                                 } else if read.is_err() || bytes.is_empty() {
                                     reply(request, 400, &json!({"error":"expected image bytes"}));
                                 } else {
-                                    match score(&queue, active, &head, vec![Job::Embedding(bytes)], false)
+                                    match score(&queue, &head, vec![Job::Embedding(bytes)], false)
                                     {
                                         Ok(Some(result)) => {
                                             let item = &result[0];
@@ -344,7 +371,7 @@ pub fn serve(
                                 })();
                                 match input {
                                     Ok(input) => {
-                                        match score(&queue, active, &head, vec![Job::Score(input)], false)
+                                        match score(&queue, &head, vec![Job::Score(input)], false)
                                         {
                                             Ok(Some(result)) => {
                                                 let item = &result[0];
@@ -394,7 +421,6 @@ pub fn serve(
                                     {
                                         match score(
                                             &queue,
-                                            active,
                                             &head,
                                             items.into_iter().map(Job::Score).collect(),
                                             idle,
@@ -434,6 +460,21 @@ pub fn serve(
             })
             .collect();
         drop(queue);
+        for request in server.incoming_requests() {
+            if !authorized(&request, &expected) {
+                reply(request, 401, &json!({"error":"invalid scorer token"}));
+                continue;
+            }
+            dispatch(
+                request,
+                &fixed_health,
+                &live,
+                &reload_queue,
+                &compute,
+                active,
+            );
+        }
+        drop(compute);
         drop(reload_queue);
         for worker in workers {
             worker
@@ -448,6 +489,67 @@ pub fn serve(
 mod tests {
     use super::*;
     use crate::head::tests::head_fixture;
+
+    #[test]
+    fn saturated_compute_queue_preserves_health_reload_and_idle_rejection() -> Result<()> {
+        use std::time::Duration;
+        let mut arch = head::Architecture::embedded("0.6")?;
+        arch.head_hidden = 4;
+        let fingerprint = "cd".repeat(32);
+        let data = head_fixture(&arch, &[("python_checkpoint_sha256", &fingerprint)]);
+        let scoring = vision::ScoringHead::load(&data, &arch, None, &Device::Cpu)?;
+        let head = HeadSnapshot::new(Path::new("head.safetensors"), &data, scoring)?;
+        let live = Arc::new(RwLock::new(Arc::new(head)));
+        let active = AtomicUsize::new(0);
+        let (compute, pending) = mpsc::sync_channel(1);
+        let (reloads, loader) = mpsc::sync_channel(1);
+        let route = |request| {
+            dispatch(
+                request,
+                &json!({"status":"ok"}),
+                &live,
+                &reloads,
+                &compute,
+                &active,
+            )
+        };
+        for path in ["/score", "/admin/reload-head"] {
+            route(
+                tiny_http::TestRequest::new()
+                    .with_method(Method::Post)
+                    .with_path(path)
+                    .into(),
+            );
+        }
+        assert_eq!(loader.try_recv()?.url(), "/admin/reload-head");
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr());
+        let timeout = Duration::from_secs(3);
+        let client = thread::spawn(move || -> Result<Value> {
+            let health = ureq::get(&format!("{base}/health"))
+                .timeout(timeout)
+                .call()?
+                .into_json()?;
+            let idle = ureq::post(&format!("{base}/score-idle-batch"))
+                .timeout(timeout)
+                .send_string("[]");
+            assert!(matches!(idle, Err(ureq::Error::Status(429, _))));
+            Ok(health)
+        });
+        for _ in 0..2 {
+            route(
+                server
+                    .recv_timeout(timeout)?
+                    .context("missing HTTP request")?,
+            );
+        }
+        let health = client.join().unwrap()?;
+        assert_eq!(health["status"], "ok");
+        assert_eq!(health["python_checkpoint_sha256"], fingerprint);
+        assert_eq!(pending.try_recv()?.0.url(), "/score");
+        assert_eq!(active.load(Ordering::Acquire), 0);
+        Ok(())
+    }
 
     #[test]
     fn reload_requires_an_object_and_an_optional_absolute_path() {
@@ -480,6 +582,10 @@ mod tests {
         let (data, spec) = arch.read_head(&initial_path)?;
         let scoring = vision::ScoringHead::load(&data, &arch, spec.as_ref(), cpu)?;
         let initial = Arc::new(HeadSnapshot::new(&initial_path, &data, scoring)?);
+        assert_eq!(
+            initial.health.get("python_checkpoint_sha256"),
+            Some(&Value::Null)
+        );
         let live = Arc::new(RwLock::new(Arc::clone(&initial)));
 
         fs::write(
@@ -489,9 +595,16 @@ mod tests {
         assert!(reload(&live, Some(next_path.clone()), &arch, cpu).is_err());
         assert!(Arc::ptr_eq(&current(&live), &initial));
 
+        let fingerprint = "ab".repeat(32);
         fs::write(
             &next_path,
-            head_fixture(&arch, &[("import_threshold", "2")]),
+            head_fixture(
+                &arch,
+                &[
+                    ("import_threshold", "2"),
+                    ("python_checkpoint_sha256", &fingerprint),
+                ],
+            ),
         )?;
         let reply = reload(&live, Some(next_path.clone()), &arch, cpu)?;
         let updated = current(&live);
@@ -502,6 +615,7 @@ mod tests {
         assert_eq!(reply["rating_revision"], initial.health["rating_revision"]);
         assert_eq!(updated.health["hot_reload"], true);
         assert_eq!(updated.health["import_threshold"], 2.);
+        assert_eq!(updated.health["python_checkpoint_sha256"], fingerprint);
         assert_eq!(initial.scoring.import.as_ref().unwrap().threshold, -2.5);
         assert_eq!(updated.scoring.import.as_ref().unwrap().threshold, 2.);
 
@@ -512,6 +626,10 @@ mod tests {
         let reply = reload(&live, None, &arch, cpu)?;
         assert_eq!(reply["revision"], initial.health["revision"]);
         assert_eq!(current(&live).path, next_path);
+        assert_eq!(
+            current(&live).health.get("python_checkpoint_sha256"),
+            Some(&Value::Null)
+        );
         fs::remove_dir_all(dir)?;
         Ok(())
     }

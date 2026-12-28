@@ -203,8 +203,10 @@ class ConceptTests(unittest.TestCase):
         z, head = signal(600), signal_head()
         ids = keys(len(z))
         artists = {key: f"artist-{(i // 3) % 20}" for i, key in enumerate(ids)}
-        train, test = concepts._tag_split(list(artists.values()))
-        self.assertEqual((len(train), len(test)), (420, 180))
+        variant_hashes = {len(z) - 1: 0, len(z) - 4: 511, len(z) - 7: 1023}
+        phashes = {ids[i]: value for i, value in variant_hashes.items()}
+        train, test = concepts._tag_split(list(artists.values()), image_groups=[list(variant_hashes)])
+        self.assertEqual((len(train), len(test)), (450, 150))
         self.assertFalse({artists[ids[i]] for i in train} & {artists[ids[i]] for i in test})
         heldout = set(test)
         tags = {}
@@ -222,7 +224,6 @@ class ConceptTests(unittest.TestCase):
             if i > 594:
                 entries.extend([{"category": "general", "name": "rare"}] * 10)
             tags[key] = entries
-        phashes = {ids[-1]: "0000000000000000", ids[-4]: "00000000000001ff", ids[-7]: "00000000000003ff"}
         result, _ = concepts.discover_concepts(head, z, ids, artists_by_md5=artists, tags_by_md5=tags, phashes=phashes)
         axis = result["axes"][0]
         self.assertEqual(axis["label_status"], "verified_tags")
@@ -269,6 +270,13 @@ class ConceptTests(unittest.TestCase):
         names, hashes = concepts._metadata(ids, None, dict(zip(ids, artists)))
         examples = concepts._exemplars([1, 0, 2, 3, 4, 5], range(8), range(8), ids, names, hashes)
         self.assertEqual([row["artist"] for row in examples], ["b, a", "d, c", "solo"])
+
+    def test_tag_split_keeps_transitive_phash_variants_with_their_artists(self):
+        artists = ["a", None, "b", ["b", "c"], "c", "solo"]
+        hashes = [0, 511, 1023, None, None, None]
+        groups = concepts._image_groups(keys(len(artists)), hashes)
+        train, held = concepts._tag_split(artists, [4, 0, 5], image_groups=groups)
+        self.assertCountEqual([train, held], [[0, 1], [2]])
 
     def test_degenerate_and_invalid_features(self):
         head = nn.Linear(DIM, 2, bias=False)
@@ -371,6 +379,24 @@ class BlindSpotTests(unittest.TestCase):
         self.assertEqual(concepts.discover_blind_spots(
             z, keys(len(z)), targets, targets + 1, phashes=["0000000000000000"] * len(z),
         ), [])
+
+    def test_replication_requires_five_heldout_phash_groups(self):
+        n = 240
+        rng = random.Random(12)
+        base_hashes = [rng.getrandbits(64) for _ in range(n // 3)]
+        hashes = [h ^ mask for h in base_hashes for mask in (0, 511, 1023)]
+        groups = [list(range(i, i + 3)) for i in range(0, n, 3)]
+        discovery, heldout = split_groups(groups, .35, concepts.SEED)
+        for heldout_groups in (4, 5):
+            with self.subTest(heldout_groups=heldout_groups):
+                affected = discovery[:30] + heldout[:heldout_groups * 3]
+                z = torch.zeros(n, DIM)
+                z[affected, 0] = 1.
+                preds = torch.full((n,), .2)
+                preds[affected] = 4.
+                first = concepts.discover_blind_spots(z, keys(n), torch.zeros(n), preds, phashes=hashes)[0]
+                self.assertEqual(first["eval_mae"], 4.)
+                self.assertEqual(first["replicated"], heldout_groups == 5)
 
 
 def image_bytes(size):

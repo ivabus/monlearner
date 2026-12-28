@@ -103,6 +103,39 @@ class ArenaIntegrationTest(unittest.TestCase):
         write_arena_matches(self.matches, matches)
         return items, matches
 
+    def test_variant_file_preserves_similarity_around_hard_spring_threshold(self):
+        from arena_data import VARIANT_HARD_SIMILARITY, read_arena_variants
+        from arena_variants import ARENA_VARIANTS_FILENAME, write_arena_variants
+
+        a, b, c, d = (row.md5 for row in self.rows)
+        pairs = [(a, b, 0.95996), (a, c, 0.96), (a, d, 0.96004)]
+        path = self.root / ARENA_VARIANTS_FILENAME
+        self.assertEqual(write_arena_variants(path, pairs), pairs)
+        persisted = read_arena_variants(path)
+        self.assertEqual(persisted, pairs)
+        self.assertEqual([sim >= VARIANT_HARD_SIMILARITY for _, _, sim in persisted], [False, True, True])
+
+    def test_sync_arena_variants_keeps_edges_with_missing_embeddings(self):
+        from arena_data import read_arena_variants
+        from arena_variants import ARENA_VARIANTS_FILENAME, write_arena_variants
+
+        items, _ = self.write_arena()
+        a, b, c, d = (item.md5 for item in items)
+        removed = "f" * 32
+        path = self.root / ARENA_VARIANTS_FILENAME
+        write_arena_variants(path, [(a, b, 0.98), (a, c, 0.99), (b, d, 0.95123), (b, removed, 0.99)])
+        cached = {a: torch.tensor([0.0, 1.0]), c: torch.tensor([1.0, 0.0]), d: torch.tensor([1.0, 0.0])}
+        args = ["sync-arena-variants", "--arena-dir", self.root, "--cache", self.root / "cache",
+                "--device", "cpu", "--no-recompute"]
+        with patch("arena_variants._load_local_cached_embeddings", return_value=cached) as load:
+            self.run_cli(*args)
+            self.assertEqual({item.md5 for item in load.call_args.args[0]}, {a, b, c, d})
+            self.assertEqual(read_arena_variants(path), [(a, b, 0.98), (b, d, 0.95123), (c, d, 1.0)])
+
+            cached[b] = cached[a]
+            self.run_cli(*args)
+        self.assertEqual(read_arena_variants(path), [(a, b, 1.0), (c, d, 1.0)])
+
     def regression_checkpoint(self):
         head = ImportRegressorEnsemble(self.dim, (8, 4), 2, .2).eval()
         with torch.no_grad():
@@ -143,7 +176,7 @@ class ArenaIntegrationTest(unittest.TestCase):
                          (cli.DEFAULT_CHECKPOINT, cli.ROOT / ".monlearner/rating-model.pt", cli.ROOT / ".monlearner"))
         self.assertEqual((args.bootstrap_output, args.dataset, args.offline), (None, None, False))
         self.assertEqual((args.hidden_widths, args.dropout, args.weight_decay, args.epochs, args.lr, args.batch_size,
-                          args.clip_z, args.prior_std, args.seed), ((8,), .25, .01, 25, .0003, 32, 3.5, 200., 42))
+                          args.clip_z, args.prior_std, args.seed), ((8,), .25, .01, 25, .0003, 32, 3.5, None, 42))
         recompute = parser.parse_args(["recompute-arena"])
         self.assertEqual((recompute.mode, recompute.prior_std, recompute.arena_dir), ("bt-map", 200., args.arena_dir))
         with self.assertRaises(SystemExit), redirect_stderr(StringIO()):
@@ -169,6 +202,10 @@ class ArenaIntegrationTest(unittest.TestCase):
         self.assertEqual((saved["kind"], saved["hidden_widths"], saved["clip_z"]), (BOOTSTRAP_KIND, [6, 3], 2.))
         self.assertEqual(len(read_arena_items(self.items)), len(self.rows))
         self.assertFalse(self.bootstrap.exists())
+        with (patch("arena_bootstrap.training_images", return_value=self.rows),
+              patch("arena_bootstrap.tagged_validation_images", return_value=[])):
+            self.run_cli("init-arena", *self.common, "--epochs", 1)
+        self.assertEqual(json.loads((self.root / "arena-meta.json").read_text())["prior_std"], 150.)
 
     def test_init_arena_web_offline_dataset_and_default_output(self):
         dataset = self.root / "offline.csv"
@@ -448,6 +485,7 @@ class ArenaIntegrationTest(unittest.TestCase):
         saved = torch.load(self.output, weights_only=True)
         self.assertTrue(saved["oof_skipped"])
         self.assertEqual(saved["threshold_source"], "train")
+        self.assertIn("ВНИМАНИЕ", log)
         self.assertEqual(saved["threshold_selection"]["kind"], "train_balanced_accuracy")
         self.assertEqual(saved["oof_predictions"], {})
         self.assertIsNone(saved["metrics"]["oof"])
@@ -502,7 +540,7 @@ class ArenaIntegrationTest(unittest.TestCase):
             train_import_regressor(args, self.encoder, score, None, items=items, matches=matches, binary_aux_weight=.15)
         saved = torch.load(self.output, weights_only=True)
         self.assertEqual(saved["oof_skipped"], no_oof)
-        self.assertEqual(saved["threshold_source"], "train" if no_oof else "oof")
+        self.assertEqual(saved["threshold_source"], "holdout" if no_oof else "oof")
         expected = ImportRegressorEnsemble(self.dim, (8,), 2)
         expected.load_state_dict(saved["model"], strict=True)
         asset = self.root / "head.safetensors"
@@ -576,6 +614,34 @@ class ArenaIntegrationTest(unittest.TestCase):
               self.assertRaises(ValueError)):
             evaluate_import(args, self.encoder, saved, source, "rev")
         self.assertEqual(self.report.read_text(), "previous")
+
+    def test_evaluate_import_reports_auto_metrics_including_general(self):
+        saved = dict(self.regression_checkpoint(), threshold=0., uncertainty_band=[-1., 1.])
+        args = SimpleNamespace(sample=self.root / "sample.csv", report=self.report, budget=[2])
+        source = SimpleNamespace(url="https://example.test")
+        rows = [replace(row, rating=0 if i < 3 else 3) for i, row in enumerate(self.rows)]
+        with args.sample.open("w", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(SAMPLE_FIELDS)
+            for row in rows:
+                writer.writerow((row.image_id, row.md5, row.sha256, row.label, "", source.url, "rev", "2026-01-01"))
+        with (patch("import_evaluation.gallery_images", return_value=rows),
+              patch("import_evaluation.import_inputs", return_value=(rows, None, None)),
+              patch("import_evaluation.import_scores", return_value=torch.tensor([2., -2., 1., 3.])),
+              redirect_stdout(StringIO())):
+            evaluate_import(args, self.encoder, saved, source, "rev")
+        result = json.loads(self.report.read_text())
+        self.assertEqual(result["uncertainty_band"], [-1., 1.])
+        for metrics in result["variants"].values():
+            self.assertEqual(metrics["auto_coverage"], .75)
+            self.assertEqual(metrics["auto_precision"], .5)
+            general = metrics["by_rating"]["general"]
+            self.assertEqual(general["auto_precision"], 1.)
+            self.assertEqual(general["auto_recall"], 1.)
+            self.assertEqual(general["auto_recall_total"], .5)
+            self.assertEqual(general["auto_coverage"], 2 / 3)
+            self.assertEqual(general["auto_error_rate"], 0.)
+            self.assertIsNone(metrics["by_rating"]["explicit"]["auto_recall_total"])
 
     def test_evaluate_import_signed_scores_and_binary_labels(self):
         # The first two embedding coordinates determine the sign independently of rating.

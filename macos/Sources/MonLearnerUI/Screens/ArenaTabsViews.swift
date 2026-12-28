@@ -212,6 +212,8 @@ private protocol ArenaPage: Decodable, Sendable {
     var rows: [Row] { get set }
     var total: Int { get set }
     var generalOnly: Bool { get }
+    static var tab: ArenaSubTab { get }
+    func item(matching identity: InspectedImage.Identity) -> ArenaItemDTO?
 }
 
 @MainActor
@@ -256,6 +258,17 @@ private final class ArenaFeed<Page: ArenaPage> {
         return result
     }
 
+    private func reconcileInspector(_ appState: AppState) {
+        guard appState.selectedSection == .arena, appState.arenaTab == Page.tab,
+              let selected = appState.inspectedImage else { return }
+        guard let item = page?.item(matching: selected.identity) else {
+            appState.clearInspector()
+            return
+        }
+        let updated = InspectedImage(arena: item)
+        if updated != selected { appState.inspect(updated, openPanel: false) }
+    }
+
     func load(_ appState: AppState, debounce: Bool = false) async {
         guard !Task.isCancelled, !refreshing else { return }
         generation += 1
@@ -276,9 +289,11 @@ private final class ArenaFeed<Page: ArenaPage> {
             }
             result.rows = rows
             page = result
+            if offset == 0 { reconcileInspector(appState) }
         } catch {
             guard current(token, appState) else { return }
             if page == nil {
+                reconcileInspector(appState)
                 failure = error.localizedDescription
             } else {
                 appendFailure = error.localizedDescription
@@ -408,6 +423,11 @@ private struct ArenaResults<Page: ArenaPage, Content: View>: View {
 // MARK: - Leaderboard
 
 private struct LeaderboardPage: ArenaPage {
+    static let tab = ArenaSubTab.leaderboard
+    func item(matching identity: InspectedImage.Identity) -> ArenaItemDTO? {
+        rows.first { InspectedImage(arena: $0).identity == identity }
+    }
+
     private enum CodingKeys: String, CodingKey { case total, rows = "items" }
     var total: Int
     var rows: [ArenaItemDTO]
@@ -510,7 +530,7 @@ private struct LeaderboardCard: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .higContentCard(selected: appState.inspectedImage?.md5 == item.md5)
+        .higContentCard(selected: appState.inspectedImage?.identity == InspectedImage(arena: item).identity)
         .overlay(alignment: .topTrailing) {
             if let count = item.variant_count, count > 1 {
                 Button {
@@ -539,6 +559,11 @@ private struct LeaderboardCard: View {
 // MARK: - Match chains
 
 private struct ChainsPage: ArenaPage {
+    static let tab = ArenaSubTab.chains
+    func item(matching identity: InspectedImage.Identity) -> ArenaItemDTO? {
+        rows.lazy.flatMap(\.preview_items).first { InspectedImage(arena: $0).identity == identity }
+    }
+
     struct Summary: Decodable, Sendable {
         let total_chains, total_nodes, total_matches, largest_size, isolated_pairs: Int
     }
@@ -796,7 +821,7 @@ private struct ChainGraph: View {
     @Environment(AppState.self) private var appState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let layout: ChainGraphLayout
-    @ViewState private var selected: String?
+    @ViewState private var selected: InspectedImage.Identity?
     @ViewState private var scrollX: CGFloat = 0
 
     var body: some View {
@@ -806,9 +831,12 @@ private struct ChainGraph: View {
                 Label("Победа аутсайдера", systemImage: "arrow.right.to.line").foregroundStyle(.orange)
                 Label("Ничья", systemImage: "minus").foregroundStyle(.secondary)
                 if let selected {
-                    let count = layout.links.count { $0.incident(to: selected) }
+                    let count = layout.links.count { $0.incident(to: selected.md5) }
                     Text("Матчей · \(count)").monospacedDigit().contentTransition(.numericText())
-                    Button("Снять выделение") { self.selected = nil }.buttonStyle(.borderless)
+                    Button("Снять выделение") {
+                        self.selected = nil
+                        if appState.inspectedImage?.identity == selected { appState.clearInspector() }
+                    }.buttonStyle(.borderless)
                 }
             }
             .font(.caption)
@@ -843,11 +871,16 @@ private struct ChainGraph: View {
     }
 
     private func chip(_ node: ArenaItemDTO) -> some View {
-        Button {
+        let item = InspectedImage(arena: node)
+        return Button {
             withAnimation(reduceMotion ? nil : HIGMotion.snappy) {
-                selected = selected == node.md5 ? nil : node.md5
+                selected = selected == item.identity ? nil : item.identity
             }
-            appState.inspect(InspectedImage(arena: node))
+            if selected != nil {
+                appState.inspect(item)
+            } else if appState.inspectedImage?.identity == item.identity {
+                appState.clearInspector()
+            }
         } label: {
             VStack(spacing: 2) {
                 Text("#\(node.image_id)").font(.caption.weight(.medium)).lineLimit(1)
@@ -857,12 +890,12 @@ private struct ChainGraph: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .higContentCard(selected: selected == node.md5, cornerRadius: 9)
-        .accessibilityAddTraits(selected == node.md5 ? .isSelected : [])
+        .higContentCard(selected: selected == item.identity, cornerRadius: 9)
+        .accessibilityAddTraits(selected == item.identity ? .isSelected : [])
     }
 
     private func draw(_ link: ChainGraphLayout.Link, in context: inout GraphicsContext) {
-        let active = selected.map { link.incident(to: $0) } ?? false
+        let active = selected.map { link.incident(to: $0.md5) } ?? false
         let draw = link.edge.outcome == .draw
         let color: Color = draw ? .secondary : link.upset ? .orange : .accentColor
         let opacity = active ? 1.0 : selected == nil ? 0.72 : 0.12
@@ -893,6 +926,11 @@ private enum VariantView: String, Decodable, Sendable {
 }
 
 private struct VariantsPage: ArenaPage {
+    static let tab = ArenaSubTab.variants
+    func item(matching identity: InspectedImage.Identity) -> ArenaItemDTO? {
+        rows.lazy.flatMap(\.members).first { InspectedImage(arena: $0).identity == identity }
+    }
+
     struct Summary: Decodable, Sendable {
         let groups_count, grouped_items, candidate_clusters, dismissed_pairs: Int
     }
@@ -1027,11 +1065,13 @@ private extension ArenaFeed where Page == VariantsPage {
             seenMD5s = ids
             appendFailure = nil
             withAnimation(reduceMotion ? nil : HIGMotion.snappy) { page = result }
+            reconcileInspector(appState)
         } catch {
             guard current(token, appState) else { return }
             // The mutation succeeded. Do not offer actions on stale groups.
             seenMD5s.removeAll()
             page = nil
+            reconcileInspector(appState)
             failure = "Не удалось обновить варианты. \(error.localizedDescription)"
         }
     }

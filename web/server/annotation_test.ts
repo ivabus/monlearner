@@ -256,6 +256,135 @@ Deno.test("startup connection is used for queue validation and previous image hi
   }
 });
 
+Deno.test("saved image routes follow the MD5 when the old ID belongs to another image", async () => {
+  const dir = Deno.makeTempDirSync();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  try {
+    const store = new Ratings(dir), sfw = new SfwState(dir), router = new Router();
+    store.configure({ token: "test", gallery: "default" });
+    const bytes = new Uint8Array([9, 8, 7]), md5 = digest(bytes);
+    const original = { image_id: "2", md5, x: -1, y: 4, timestamp: "" };
+    store.saveOne(original);
+    const annotation = new Annotation(store, ["default"], async () => {}, reviews,
+      undefined, undefined, undefined, () => sfw.enabled());
+    const source = annotation.source();
+    const matches: (string | undefined)[] = [];
+    source.matches = (values, field) => {
+      matches.push(field);
+      assert.deepEqual(values, [field === "id" ? original.image_id : md5]);
+      return Promise.resolve(field === "id"
+        ? [{ id: 2, md5: "a".repeat(32), rating: "general" }]
+        : [{ id: 99, md5: md5.toUpperCase(), rating: "general" }]);
+    };
+    source.file = row => {
+      assert.equal(row.id, 99);
+      return Promise.resolve({ bytes, mime: "image/png" });
+    };
+    annotation.source = () => source;
+    annotation.register(router);
+    registerModels(router, new Inference(dir, []), () => source, () => source, sfw);
+    const get = (path: string) => router.respond(new Request("http://localhost/api/" + path));
+    const { sfw_epoch, sfw_version } = await (await get("state")).json();
+    sfw.set(true);
+    const currentScope = `sfw_epoch=${sfw_epoch}&sfw_version=${sfw.version()}`;
+    const paths = ["blind-audit", "previous", `previous/2/${md5}`, `image/2/${md5}`];
+    for (const path of ["blind-audit", "previous"]) {
+      await assert.rejects(router.respond(new Request(
+        `http://localhost/api/${path}?sfw_epoch=${sfw_epoch}&sfw_version=${sfw_version}`,
+        { method: "POST", headers: { "content-type": "application/json" }, body: "{}" },
+      )), { status: 403 });
+    }
+    for (const path of paths) {
+      matches.length = 0;
+      for (const scope of [
+        `sfw_epoch=${sfw_epoch}&sfw_version=${sfw_version}`,
+        `sfw_epoch=old&sfw_version=${sfw.version()}`,
+        `sfw_version=${sfw.version()}`,
+      ]) {
+        await assert.rejects(get(`${path}?${scope}`), { status: 403 });
+      }
+      assert.deepEqual(matches, []);
+      const { headers } = await get(`${path}?${currentScope}`);
+      assert.equal(headers.get("X-SFW-Epoch"), sfw_epoch);
+      assert.equal(headers.get("X-SFW-Version"), String(sfw.version()));
+      assert.equal(headers.get("X-Image-Id"), "99");
+      assert.equal(headers.get("X-Image-MD5"), md5);
+      assert.deepEqual(matches, ["id", "md5"]);
+    }
+    store.remember({ ...original, gallery: "", point: [original.x, original.y] });
+    for (const path of ["previous", "blind-review"]) {
+      assert.equal((await get(path)).headers.get("X-Image-Id"), "99");
+    }
+  } finally {
+    reviews.close();
+    Deno.removeSync(dir, { recursive: true });
+  }
+});
+
+Deno.test("SFW rejects X/Y writes affecting a hidden or unverifiable MD5", async () => {
+  const dir = Deno.makeTempDirSync();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  try {
+    const store = new Ratings(dir), sfw = new SfwState(dir), router = new Router();
+    const allowed = { image_id: "1", md5: "1".repeat(32), x: 1, y: 2, timestamp: "", phash: "1".repeat(16) };
+    const hidden = { ...allowed, image_id: "2", md5: "2".repeat(32) };
+    store.saveOne(allowed);
+    store.saveOne(hidden);
+    const annotation = new Annotation(store, ["default"], async () => {}, reviews);
+    const source = annotation.source();
+    let rows = [
+      { id: 9, md5: allowed.md5, tags: [{ category: "rating", name: "general" }] },
+      { id: 2, md5: hidden.md5, rating: "explicit" },
+    ];
+    let changeDuringLookup = false;
+    source.matches = (hashes, field, query, signal) => {
+      assert.equal(field, "md5");
+      assert.equal(query, "rating:general");
+      assert.ok(signal);
+      if (changeDuringLookup) {
+        sfw.set(false);
+        sfw.set(true);
+      }
+      return Promise.resolve(rows.filter(row => hashes.includes(row.md5)));
+    };
+    annotation.source = () => source;
+    annotation.register(router);
+    registerModels(router, new Inference(dir, []), () => source, () => source, sfw);
+    sfw.set(true);
+    const post = (path: string, body: object) => router.respond(new Request("http://localhost/api/" + path, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    }));
+    const original = store.export();
+    for (const [path, body] of [
+      ["rating", { ...hidden, x: 8 }],
+      ["rating-edit", { entries: [{ ...hidden, changes: { x: 8 } }] }],
+      ["rating-pair", { entries: [allowed, hidden], x: 8 }],
+      ["rating-restore", { ...hidden }],
+      ["rating-restore", { ...allowed, kept: { ...hidden, previous: { ...hidden, x: 8 }, current: hidden } }],
+      ["blind-audit", { ...hidden, review_timestamp: "" }],
+    ] as const) {
+      await assert.rejects(post(path, body), { status: 403 });
+      assert.equal(store.export(), original);
+    }
+    rows = [];
+    await assert.rejects(post("rating", allowed), { status: 403 });
+    assert.equal(store.export(), original);
+    rows = [{ id: 9, md5: allowed.md5, rating: "general" }];
+    changeDuringLookup = true;
+    await assert.rejects(post("rating", { ...allowed, x: 8 }), { status: 403 });
+    assert.equal(store.export(), original);
+    changeDuringLookup = false;
+    assert.equal((await post("rating", { ...allowed, x: 8 })).status, 200);
+    assert.equal(store.getByMd5(allowed.md5)?.x, 8);
+    sfw.set(false);
+    assert.equal((await post("rating", { ...hidden, x: 8 })).status, 200);
+    assert.equal(store.getByMd5(hidden.md5)?.x, 8);
+  } finally {
+    reviews.close();
+    Deno.removeSync(dir, { recursive: true });
+  }
+});
+
 Deno.test("Prefetched images require the same SFW version and server epoch on queue handoff", async () => {
   const dir = Deno.makeTempDirSync();
   try {

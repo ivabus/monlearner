@@ -224,8 +224,9 @@ let busy = false;
 let zoomed = false;
 let running = false;
 let current: Prepared | undefined;
-const pendingVotes = new Map<string, PendingVote>();
-const pendingVote = () => current && pendingVotes.get(current.pair_id);
+// Only one vote can be unconfirmed. Its match_id survives replacement of the displayed pair.
+let pendingVote: { payload: PendingVote; pair?: Prepared } | undefined;
+let filterPending = false;
 let savingVote: Outcome | undefined;
 const MAX_UNDO_HISTORY = 5;
 const undoHistory: Array<{ matchId: string; pair: Prepared }> = [];
@@ -288,7 +289,7 @@ function setZoom(next: boolean) {
 }
 
 function controls() {
-  const pending = pendingVote();
+  const pending = pendingVote?.payload;
   const locked = busy || running || !stats || !!pending;
   const disabled = !canVote() || !!pending;
   for (const vote of voteButtons) vote.disabled = disabled || zoomed;
@@ -297,8 +298,9 @@ function controls() {
   find("[data-pending-vote]").hidden = !savingVote && (busy || !pending);
   retryVote.hidden = !!savingVote;
   if (savingVote) find("[data-pending-text]").textContent = `Сохраняю голос «${outcomeText[savingVote]}»…`;
-  else if (pending) find("[data-pending-text]").textContent =
-    `Нет подтверждения голоса «${outcomeText[pending.outcome]}». Повторите отправку того же голоса.`;
+  else if (pending) find("[data-pending-text]").textContent = pendingVote?.pair
+    ? `Нет подтверждения голоса «${outcomeText[pending.outcome]}». Повторите отправку того же голоса.`
+    : `Нет подтверждения голоса «${outcomeText[pending.outcome]}» за предыдущую пару. Повторите отправку.`;
   retryVote.disabled = busy || !pending;
   skip.disabled = locked || !current;
   scoreOption.hidden = challengerMode();
@@ -308,7 +310,7 @@ function controls() {
   if (offline) offline.disabled = locked;
   ingest.disabled = locked;
   recompute.disabled = locked || !stats?.items_count;
-  for (const field of [filters.source, filters.gallery, filters.label, filterQuery, ingestDefault, matchMode, ratingMode]) {
+  for (const field of [filters.source, filters.gallery, filters.label, filterQuery, ingestDefault, queryOneSide, matchMode, ratingMode]) {
     field.disabled = busy || !!pending;
   }
   filters.rating.disabled = busy || !!pending || isSfw() || savedRatingFilter !== null;
@@ -440,7 +442,7 @@ function renderJob(job: Job) {
     log.textContent = text;
     if (atEnd) log.scrollTop = log.scrollHeight;
   }
-  if (running) pollTimer = window.setTimeout(pollJob, 1500);
+  if (running) pollTimer = globalThis.setTimeout(pollJob, 1500);
   controls();
 }
 
@@ -451,7 +453,7 @@ async function pollJob() {
     else await refresh();
   } catch (error) {
     find("[data-bootstrap-status]").textContent = errorMessage(error);
-    pollTimer = window.setTimeout(pollJob, 1500);
+    pollTimer = globalThis.setTimeout(pollJob, 1500);
   }
 }
 
@@ -547,10 +549,7 @@ function prepare(pair: Pair): Prepared {
     void thumb.decode?.().catch(() => {}); // The load/error handlers also cover decode failures.
     return slot;
   }
-  // Pair IDs are unordered. Keep the retry prompt aligned with the original vote.
-  const pending = pendingVotes.get(pair.pair_id);
-  const { left, right } = pending?.left_md5 === pair.right.md5 ? { left: pair.right, right: pair.left } : pair;
-  return { ...pair, left, right, images: { left: prepareSlot(left), right: prepareSlot(right) } };
+  return { ...pair, images: { left: prepareSlot(pair.left), right: prepareSlot(pair.right) } };
 }
 
 function renderScores() {
@@ -587,7 +586,7 @@ function display(pair?: Prepared) {
       find("[data-source-badge]", card).textContent = sources[item.source];
       const slot = pair.images[side];
       const prompt = find("[data-preview-status]", card);
-      function showImage() {
+      const showImage = () => {
         if (current !== pair) return;
         const element = activeElement(slot);
         const existing = find("img", card);
@@ -602,7 +601,7 @@ function display(pair?: Prepared) {
         const failed = slot.originalFailed && slot.thumbFailed;
         prompt.textContent = failed ? "Изображение недоступно. Пропустите пару." : "Загружаю изображение…";
         controls();
-      }
+      };
       slot.onUpdate = showImage;
       showImage();
     }
@@ -659,6 +658,7 @@ async function fillQueue() {
 }
 
 function resetPairs(pair?: Prepared) {
+  if (pendingVote) pendingVote.pair = undefined;
   cancelPrefetch();
   queue = [];
   display(pair);
@@ -682,6 +682,7 @@ async function perform(task: () => Promise<void>) {
     message(errorMessage(error), true);
   } finally {
     busy = false;
+    if (filterPending && !pendingVote) applyQueryFilter();
     controls();
   }
 }
@@ -738,26 +739,29 @@ function updateRatings(pair: Pair, data: VoteResult) {
   }
 }
 
-function vote(outcome: Outcome, retry = false) {
+function vote(outcome: Outcome) {
   const pair = current;
-  const pending = pendingVote();
-  if (!pair || !canVote() || zoomed || (!!pending !== retry)) return;
+  if (!pair || !canVote() || zoomed || pendingVote) return;
+  submitVote({
+    match_id: crypto.randomUUID(), left_md5: pair.left.md5, right_md5: pair.right.md5,
+    outcome, mode: pair.mode, rating_mode: ratingMode.value as RatingMode,
+  }, pair);
+}
+
+function submitVote(payload: PendingVote, pair?: Prepared) {
+  const { outcome } = payload;
   const revision = sfwRevision;
   void perform(async () => {
-    const payload = pending ?? {
-      match_id: crypto.randomUUID(), left_md5: pair.left.md5, right_md5: pair.right.md5,
-      outcome, mode: pair.mode, rating_mode: ratingMode.value as RatingMode,
-    };
-    pendingVotes.set(pair.pair_id, payload);
+    pendingVote = { payload, pair };
     savingVote = outcome;
     if (scoresVisible()) cancelPrefetch();
     // In blind mode the next image pair can paint while the journal syncs.
     // Keep this pair (including its retry ID) until the server confirms.
-    const next = !scoresVisible() ? queue.shift() : undefined;
+    const next = pair && !scoresVisible() ? queue.shift() : undefined;
     if (next) display(next);
     else {
       controls();
-      for (const side of sides) {
+      if (pair) for (const side of sides) {
         if (outcome === side || outcome === "draw") cards[side].classList.add("arena-voted");
       }
     }
@@ -769,9 +773,9 @@ function vote(outcome: Outcome, retry = false) {
       }
     } catch (error) {
       if (error instanceof HttpError && [400, 403, 404, 409, 422].includes(error.status)) {
-        pendingVotes.delete(pair.pair_id);
+        pendingVote = undefined;
         await loadState();
-      } else if (next && revision === sfwRevision) {
+      } else if (pair && next && revision === sfwRevision) {
         if (!sides.some(side => failedMd5s.has(next[side].md5))) {
           queue.unshift(next);
           if (queue.length > MAX_QUEUE_SIZE) queue.pop();
@@ -783,8 +787,9 @@ function vote(outcome: Outcome, retry = false) {
       savingVote = undefined;
       for (const side of sides) cards[side].classList.remove("arena-voted");
     }
-    pendingVotes.delete(pair.pair_id);
+    pendingVote = undefined;
     if (revision !== sfwRevision) return;
+    if (!pair) return await loadState();
     renderStats(data.state);
     enforceArenaSfw(data.sfw || data.state.sfw);
     if (revision !== sfwRevision) return;
@@ -813,6 +818,7 @@ function vote(outcome: Outcome, retry = false) {
     scores.textContent = `Δ оценки · ${deltas("delta_score", 2)}`;
     scores.title = `Оценки после боя [−10, +10] · ${signed(data.left.score_after)} / ${signed(data.right.score_after)}`;
     result.hidden = false;
+    if (filterPending) return;
     if (scoresVisible()) resetPairs();
     else if (next) void fillQueue();
     else advance();
@@ -1462,7 +1468,7 @@ function setVariantsView(view: VariantsResponse["view"]) {
 
 function saveVariants(action: "confirm" | "dismiss" | "primary" | "ungroup", body: object) {
   return perform(async () => {
-    if (pendingVote()) {
+    if (pendingVote) {
       message("Сначала повторите отправку голоса в разделе «Бой».", true);
       return;
     }
@@ -1675,36 +1681,50 @@ variantsQuery.addEventListener("input", () => {
   variantsRequest?.abort();
   clearTimeout(variantsSearchTimer);
   variantsPrev.disabled = variantsNext.disabled = true;
-  variantsSearchTimer = window.setTimeout(() => loadVariants(), 250);
+  variantsSearchTimer = globalThis.setTimeout(() => loadVariants(), 250);
 });
 variantsPrev.addEventListener("click", () => loadVariants(Math.max(0, variantsOffset - variantsPageSize)));
 variantsNext.addEventListener("click", () => loadVariants(variantsOffset + variantsPageSize));
 button("retry-variants").addEventListener("click", () => loadVariants(variantsOffset));
 
-const tabs = root.querySelectorAll<HTMLButtonElement>("[data-arena-tab]");
+const tabs = [...root.querySelectorAll<HTMLButtonElement>("[data-arena-tab]")];
+const tabHash = (tab: HTMLButtonElement) => tab.dataset.arenaTab === "leaderboard" ? "#ratings" : "#" + tab.dataset.arenaTab;
+
+function selectTab(tab: HTMLButtonElement) {
+  if (tab.getAttribute("aria-pressed") === "true") return;
+  for (const other of tabs) {
+    other.setAttribute("aria-pressed", String(other === tab));
+    other.classList.toggle("g-button_selected", other === tab);
+  }
+  const mode = tab.dataset.arenaTab;
+  stage.hidden = find("[data-battle-controls]").hidden = mode !== "battle";
+  board.hidden = mode !== "leaderboard";
+  chainsSection.hidden = mode !== "chains";
+  variantsSection.hidden = mode !== "variants";
+  find(".arena-query-bar").hidden = !variantsSection.hidden;
+  renderPairBadge();
+  if (board.hidden) boardRequest?.abort();
+  if (chainsSection.hidden) chainsRequest?.abort();
+  if (variantsSection.hidden) variantsRequest?.abort();
+  if (!stats) return;
+  if (mode === "battle") void fillQueue();
+  else if (mode === "leaderboard") void loadBoard();
+  else if (mode === "chains") void loadChains();
+  else if (mode === "variants") void loadVariants();
+}
+
+function selectHashTab() {
+  const tab = tabs.find(item => tabHash(item) === (location.hash || "#battle"));
+  if (tab) selectTab(tab);
+}
+
 for (const tab of tabs) {
   tab.addEventListener("click", () => {
-    if (tab.getAttribute("aria-pressed") === "true") return;
-    for (const other of tabs) {
-      other.setAttribute("aria-pressed", String(other === tab));
-      other.classList.toggle("g-button_selected", other === tab);
-    }
-    const mode = tab.dataset.arenaTab;
-    stage.hidden = find("[data-battle-controls]").hidden = mode !== "battle";
-    board.hidden = mode !== "leaderboard";
-    chainsSection.hidden = mode !== "chains";
-    variantsSection.hidden = mode !== "variants";
-    find(".arena-query-bar").hidden = !variantsSection.hidden;
-    renderPairBadge();
-    if (board.hidden) boardRequest?.abort();
-    if (chainsSection.hidden) chainsRequest?.abort();
-    if (variantsSection.hidden) variantsRequest?.abort();
-    if (mode === "battle") void fillQueue();
-    else if (mode === "leaderboard") void loadBoard();
-    else if (mode === "chains") void loadChains();
-    else if (mode === "variants") void loadVariants();
+    selectTab(tab);
+    history.replaceState(history.state, "", tabHash(tab));
   });
 }
+globalThis.addEventListener("hashchange", selectHashTab);
 
 function retryPairs() {
   failedMd5s.clear();
@@ -1715,6 +1735,8 @@ function retryPairs() {
 let filterQueryTimer: number | undefined;
 function applyQueryFilter() {
   clearTimeout(filterQueryTimer);
+  filterPending = !!pendingVote;
+  if (filterPending) return;
   failedMd5s.clear();
   undoHistory.length = 0;
   resetPairs();
@@ -1728,7 +1750,7 @@ for (const filter of Object.values(filters)) {
 }
 filterQuery.addEventListener("input", () => {
   clearTimeout(filterQueryTimer);
-  filterQueryTimer = window.setTimeout(applyQueryFilter, 350);
+  filterQueryTimer = globalThis.setTimeout(applyQueryFilter, 350);
 });
 filterQuery.addEventListener("search", applyQueryFilter);
 filterQuery.addEventListener("keydown", (event) => {
@@ -1749,7 +1771,7 @@ matchMode.addEventListener("change", () => {
   retryPairs();
 });
 showScores.addEventListener("change", () => {
-  if (scoresVisible() && !pendingVote()) resetPairs();
+  if (scoresVisible() && !pendingVote) resetPairs();
   else renderScores();
 });
 sort.addEventListener("change", () => loadBoard());
@@ -1761,7 +1783,7 @@ query.addEventListener("input", () => {
   offset = 0;
   button("retry-board").hidden = true;
   previous.disabled = next.disabled = true;
-  searchTimer = window.setTimeout(() => loadBoard(), 250);
+  searchTimer = globalThis.setTimeout(() => loadBoard(), 250);
 });
 previous.addEventListener("click", () => loadBoard(Math.max(0, offset - pageSize)));
 next.addEventListener("click", () => loadBoard(offset + pageSize));
@@ -1774,7 +1796,7 @@ chainsQuery.addEventListener("input", () => {
   chainsOffset = 0;
   button("retry-chains").hidden = true;
   chainsPrev.disabled = chainsNext.disabled = true;
-  chainsSearchTimer = window.setTimeout(() => loadChains(0), 250);
+  chainsSearchTimer = globalThis.setTimeout(() => loadChains(0), 250);
 });
 chainsPrev.addEventListener("click", () => loadChains(Math.max(0, chainsOffset - chainsPageSize)));
 chainsNext.addEventListener("click", () => loadChains(chainsOffset + chainsPageSize));
@@ -1785,8 +1807,7 @@ skip.addEventListener("click", advance);
 undo.addEventListener("click", undoVote);
 quickUndo.addEventListener("click", undoVote);
 retryVote.addEventListener("click", () => {
-  const pending = pendingVote();
-  if (pending) vote(pending.outcome, true);
+  if (pendingVote) submitVote(pendingVote.payload, pendingVote.pair);
 });
 loupe.addEventListener("click", () => {
   setZoom(!zoomed);
@@ -1839,4 +1860,5 @@ document.addEventListener("keydown", event => {
 
 syncSfwFilter(isSfw());
 onSfwChange(changeSfw);
+selectHashTab();
 void refresh();

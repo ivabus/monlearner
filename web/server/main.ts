@@ -302,14 +302,14 @@ export function createApp(settings: Options) {
   annotation.register(router);
   recommendations.register(router);
   const importCandidate = trainingOutput(settings.importCheckpoint);
+  const heavyJob = { busy: false };
   const stopArena = registerArena(router, {
+    heavyJob,
     store: arenaStore,
     arenaDir: settings.arenaDir,
     getMonbooru,
     getChallengerScores: challengerScorer(worker, importCandidate),
-    get thresholdElo() {
-      return recommendations.getThresholdElo();
-    },
+    getThresholdElo: () => recommendations.getThresholdElo(),
     getArenaSignals: () => recommendations.getArenaSignals(),
     getModelScores: () => recommendations.getModelScoreMap(),
     scoreBootstrap: async (items, signal) =>
@@ -346,7 +346,7 @@ export function createApp(settings: Options) {
     xy: trainingOutput(settings.checkpoint),
     import: importCandidate,
   });
-  const stopRuntime = registerRuntime(router, settings, store, worker, source, envMonEmbedDB);
+  const stopRuntime = registerRuntime(router, settings, store, worker, source, envMonEmbedDB, heavyJob);
   for (const page of PAGES) {
     router.get(
       page === "index" ? "/" : `/${page}`,
@@ -410,19 +410,19 @@ export function createApp(settings: Options) {
     async fetch(request: Request) {
       let response: Response;
       const url = new URL(request.url);
+      const protectedPath = url.pathname.startsWith("/api/") || url.pathname === "/ratings.csv";
       try {
         const host = request.headers.get("host") ?? url.host;
         if (!isAllowedHost(host, Boolean(settings.lan), publicHosts)) {
           throw new HttpError(400, "Недопустимый адрес сервера.");
         }
-        if (authorization && url.pathname.startsWith("/api/") && !isAuthorized(request)) {
+        if (authorization && protectedPath && !isAuthorized(request)) {
           throw new HttpError(401, "Требуется действительный токен API.");
         }
         const fetchSite = request.headers.get("sec-fetch-site");
         if (
           fetchSite && fetchSite !== "same-origin" && fetchSite !== "none" &&
-          (url.pathname.startsWith("/api/") ||
-            (request.method !== "GET" && request.method !== "HEAD"))
+          (protectedPath || (request.method !== "GET" && request.method !== "HEAD"))
         ) {
           throw new HttpError(403, "Запрос с другого сайта отклонён.");
         }
@@ -455,7 +455,7 @@ export function createApp(settings: Options) {
       headers.set("X-Content-Type-Options", "nosniff");
       headers.set("X-Frame-Options", "DENY");
       headers.set("Cross-Origin-Resource-Policy", "same-origin");
-      if (url.pathname.startsWith("/api/") && !headers.has("Cache-Control")) {
+      if (protectedPath && !headers.has("Cache-Control")) {
         headers.set("Cache-Control", "no-store");
       }
       return response;

@@ -5,6 +5,7 @@ import {
   compareScores,
   explainScore,
   formatImportScore,
+  GlobalSfw,
   groupDecision,
   type Image,
   Monbooru,
@@ -72,26 +73,61 @@ Deno.test("expiryTime enforces tiered retention and all 5 protected meta tags", 
     tags: [],
   };
   const ingested = Date.parse(base.ingested_at!);
-  if (expiryTime(base, "rejected") !== ingested + 2 * day) {
-    throw new Error("rejected should expire in 2 days");
-  }
-  if (expiryTime(base, "recommended") !== ingested + 5 * day) {
-    throw new Error("recommended should expire in 5 days");
-  }
-  if (expiryTime(base, "uncertain") !== ingested + 5 * day) {
-    throw new Error("uncertain should expire in 5 days");
-  }
-  if (expiryTime(base, "unavailable") !== undefined) {
-    throw new Error("unscored images should not expire");
-  }
+  assert.equal(
+    expiryTime({ ...base, recommended: "false" }),
+    ingested + 2 * day,
+  );
+  assert.equal(
+    expiryTime({ ...base, recommended: "true" }),
+    ingested + 5 * day,
+  );
+  assert.equal(
+    expiryTime({ ...base, recommended: "maybe" }),
+    ingested + 5 * day,
+  );
+  assert.equal(expiryTime(base), undefined);
+  assert.equal(expiryTime({ ...base, recommended: null }), undefined);
+  assert.equal(expiryTime({ ...base, recommended: "unknown" }), undefined);
   for (
     const name of ["train", "import", "no_import", "train_import", "validation"]
   ) {
-    const protectedImg = { ...base, tags: [{ category: "meta", name }] };
-    if (expiryTime(protectedImg, "rejected") !== undefined) {
-      throw new Error(`meta:${name} should protect from expiry`);
-    }
+    const protectedImg = {
+      ...base,
+      recommended: "false",
+      tags: [{ category: "meta", name }],
+    };
+    assert.equal(expiryTime(protectedImg), undefined, `meta:${name}`);
   }
+});
+
+Deno.test("global SFW caches briefly and retries failed refreshes", async () => {
+  let now = 0;
+  let calls = 0;
+  let value: unknown = false;
+  const sfw = new GlobalSfw("https://example.test/", "test", (input, init) => {
+    assert.equal(input, "https://example.test/api/sfw");
+    assert.equal(
+      new Headers(init?.headers).get("Authorization"),
+      "Bearer test",
+    );
+    assert.equal(init?.redirect, "error");
+    calls++;
+    return Promise.resolve(Response.json({ sfw: value }));
+  }, () => now);
+  assert.deepEqual(await Promise.all([sfw.enabled(), sfw.enabled()]), [
+    false,
+    false,
+  ]);
+  assert.equal(calls, 1);
+  value = true;
+  now = 4_999;
+  assert.equal(await sfw.enabled(), false);
+  now = 5_000;
+  value = "invalid";
+  await assert.rejects(() => sfw.enabled(), /MonLearner SFW/);
+  value = true;
+  assert.equal(await sfw.enabled(), true);
+  assert.equal(calls, 3);
 });
 
 function fixture(id: number): Image {
@@ -121,6 +157,39 @@ function galleryMock(
       ),
   );
 }
+
+Deno.test("expiry inbox uses saved categories and surfaces incomplete fetches", async () => {
+  let fail = false;
+  const dates = fixture(1);
+  const seen: string[] = [];
+  const gallery = galleryMock(({ searchParams }) => {
+    assert.equal(searchParams.get("sort"), "id");
+    const query = searchParams.get("q")!;
+    assert.match(query, /rating:general/);
+    const category = /recommended:(true|maybe|false)/.exec(query)![1];
+    seen.push(category);
+    if (fail && category === "maybe") {
+      return new Response(null, { status: 503 });
+    }
+    return Response.json({
+      results: category === "false"
+        ? [dates, {
+          ...fixture(2),
+          tags: [{ category: "rating", name: "explicit" }],
+        }]
+        : [],
+    });
+  });
+  assert.deepEqual(await Array.fromAsync(gallery.expiryInbox("general")), [
+    { ...dates, recommended: "false" },
+  ]);
+  assert.deepEqual(seen, ["true", "maybe", "false"]);
+  fail = true;
+  await assert.rejects(
+    () => Array.fromAsync(gallery.expiryInbox("general")),
+    /HTTP 503/,
+  );
+});
 
 Deno.test("Explain uses the card's scores, signed margin, band and ensemble spread", () => {
   const image = fixture(1);
@@ -248,6 +317,36 @@ Deno.test("rest and bulk rejection never relabel a retained source or its approv
     const results = await Array.fromAsync(applyGroupDecisions(gallery, plan));
     assert.deepEqual(results.map((result) => result.outcome), ["stale"]);
     assert.deepEqual(writes, []);
+  }
+});
+
+Deno.test("single rejection preserves a retained source and its approved default copy", async () => {
+  const image = fixture(1);
+  const copy = { ...image, id: 2, canonical_path: "/default/1.jpg" };
+  const tag = { category: "meta", name: "import" };
+  for (const approval of ["source", "search", "detail"]) {
+    const gallery = galleryMock(({ pathname }, init, name) => {
+      assert.equal(init.method ?? "GET", "GET");
+      if (name === "streaming") {
+        return Response.json(
+          approval === "source"
+            ? { ...image, tags: [...image.tags, tag] }
+            : image,
+        );
+      }
+      if (pathname.endsWith("/search")) {
+        return Response.json({
+          results: [approval === "search" ? { ...copy, tags: [tag] } : copy],
+        });
+      }
+      assert.equal(approval, "detail");
+      return Response.json({ ...copy, tags: [tag] });
+    });
+    for (const action of ["reject", "reject_train"] as const) {
+      assert.deepEqual(await gallery.decide(image, action), {
+        outcome: "stale",
+      });
+    }
   }
 });
 

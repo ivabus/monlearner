@@ -32,6 +32,7 @@ import {
 import {
   boundedText,
   checksum,
+  type Context,
   HttpError,
   identity,
   IMAGE_MIMES,
@@ -45,7 +46,7 @@ import {
 import { base64 } from "./inference.ts";
 import { type ImageRow, type Monbooru, monbooruEndpoint, searchQuery } from "./monbooru.ts";
 import { ROOT } from "./options.ts";
-import { routerSfw } from "./predict.ts";
+import { captureSfw, guardSfwRoutes, routerSfw } from "./predict.ts";
 import { assertSfwAllowed, isGeneralRating, withSfwQuery } from "./sfw.ts";
 import { exists } from "./storage.ts";
 
@@ -70,6 +71,7 @@ export interface ArenaDeps {
   uncertaintyByMd5?: ReadonlyMap<string, number>;
   disagreementByMd5?: ReadonlyMap<string, number>;
   thresholdElo?: number;
+  getThresholdElo?: () => Promise<number | undefined>;
   store: ArenaStore;
   arenaDir: string;
   getMonbooru: () => Monbooru;
@@ -86,6 +88,7 @@ export interface ArenaDeps {
   monbooruForward?: { source: string; port: number };
   reportPath?: string;
   importDataset?: string;
+  heavyJob?: { busy: boolean };
 }
 
 interface PairOptions extends ArenaFilters {
@@ -1336,6 +1339,7 @@ class BootstrapJob {
   private child?: Deno.ChildProcess;
   private finished = Promise.resolve();
   private closed = false;
+  private starting = false;
 
   constructor(private onSuccess: () => void) {}
 
@@ -1378,10 +1382,25 @@ class BootstrapJob {
     }
   }
 
-  start(deps: ArenaDeps, body: Record<string, unknown>) {
-    if (this.closed || this.child) {
+  async start(deps: ArenaDeps, request: Request) {
+    if (this.closed || this.starting || this.child) {
       throw new HttpError(409, "Инициализация Арены уже идёт или сервер остановлен.");
     }
+    const heavyJob = deps.heavyJob;
+    if (heavyJob?.busy) throw new HttpError(409, "Дождитесь завершения текущего обучения.");
+    this.starting = true;
+    if (heavyJob) heavyJob.busy = true;
+    try {
+      const body = await readJson(request);
+      if (this.closed) throw new HttpError(409, "Сервер остановлен.");
+      return this.spawn(deps, body);
+    } finally {
+      this.starting = false;
+      if (heavyJob && !this.child) heavyJob.busy = false;
+    }
+  }
+
+  private spawn(deps: ArenaDeps, body: Record<string, unknown>) {
     for (const key of ["offline", "external_embeddings"]) {
       if (body[key] !== undefined && typeof body[key] !== "boolean") {
         throw new HttpError(400, `Проверьте поле ${key}.`);
@@ -1437,7 +1456,9 @@ class BootstrapJob {
       this.state.message = "Не удалось запустить инициализацию Арены.";
       throw new HttpError(502, this.state.message);
     }
-    this.finished = this.monitor(this.child, token);
+    this.finished = this.monitor(this.child, token).finally(() => {
+      if (deps.heavyJob) deps.heavyJob.busy = false;
+    });
     return this.state;
   }
 
@@ -1458,7 +1479,8 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
     }
   }
   const sfw = () => deps.isSfw?.() ?? routerSfw.get(router)?.enabled() ?? false;
-  const sfwVersion = () => routerSfw.get(router)?.version();
+  const sfwVersion = () => routerSfw.get(router)?.version() ?? 0;
+  const guard = guardSfwRoutes(sfw, sfwVersion);
   const job = new BootstrapJob(() => store.flush());
   const queryCache = new Map<string, { at: number; md5s: ReadonlySet<string>; scannedDefault: boolean }>();
   const pendingDefaultItems = new Map<string, ArenaItem>();
@@ -1479,7 +1501,7 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
     const galleries = gallery && gallery !== "all" ? [gallery] : [...GALLERIES];
     const shouldScanDefault = ingestDefault && galleries.includes("default");
     const cacheKey = JSON.stringify([
-      source.config.url, source.config.token, version ?? "", enabled, galleries.join(","), trimmed,
+      source.config.url, source.config.token, version, enabled, galleries.join(","), trimmed,
     ]);
     const cached = queryCache.get(cacheKey);
     const collectPending = (md5s: ReadonlySet<string>) => {
@@ -1596,16 +1618,17 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
     const needsSignals = mode === "smart" || mode === "mixed";
     const signals = needsSignals ? await deps.getArenaSignals?.() : undefined;
     const modelScores = mode === "top" ? await getModelScores() : undefined;
+    const thresholdElo = needsSignals ? await deps.getThresholdElo?.() : undefined;
     const sfwNow = sfw();
     const effectiveFilter = sfwNow ? { ...filter, rating: "general" as const } : filter;
     const safeExtraItems = sfwNow ? extraItems.filter((item) => item.rating === "general") : extraItems;
     const { items, matches, validationMd5s, centerElo, priorStd } = store.readSnapshot({
       withValidation: mode === "challenger" || includeValidation === "0",
+      extraItems: safeExtraItems,
     });
     const variantPairs = store.readVariants();
     const { groups: variantGroups, dismissed: dismissedPairs } = store.readVariantGroups();
-    const pool = safeExtraItems.length ? [...items, ...safeExtraItems] : items;
-    const pairs = selectPairs(pool, matches, {
+    const pairs = selectPairs(items, matches, {
       ...effectiveFilter,
       allowedMd5s: queryOneSide && allowedMd5s ? undefined : allowedMd5s,
       anchorMd5s: queryOneSide && allowedMd5s ? allowedMd5s : undefined,
@@ -1616,7 +1639,7 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
       rng: deps.rng,
       validationMd5s,
       priorStd,
-      thresholdElo: deps.thresholdElo ?? centerElo,
+      thresholdElo: thresholdElo ?? deps.thresholdElo ?? centerElo,
       uncertaintyByMd5: signals?.uncertaintyByMd5 ?? (needsSignals ? deps.uncertaintyByMd5 : undefined),
       disagreementByMd5: signals?.disagreementByMd5 ?? (needsSignals ? deps.disagreementByMd5 : undefined),
       mode,
@@ -1648,20 +1671,7 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
     const toInsert: ArenaItem[] = [];
     for (const md5 of [leftMd5, rightMd5]) {
       const pending = pendingDefaultItems.get(md5);
-      if (!pending || store.itemByMd5(md5)) continue;
-      if (sfwEnabled && pending.rating !== "general") {
-        throw new HttpError(403, "Изображение скрыто глобальным режимом SFW.");
-      }
-      toInsert.push(pending);
-    }
-    let poolAdded = 0;
-    if (toInsert.length) {
-      poolAdded = store.upsertItems(toInsert, options.ratingMode, {
-        insertOnly: true,
-        priorStd: options.priorStd,
-        groupPriorStd: options.groupPriorStd,
-      }).added;
-      for (const row of toInsert) pendingDefaultItems.delete(row.md5);
+      if (pending) toInsert.push(pending);
     }
     const result = store.recordVote({
       matchId: optionalId(body.match_id),
@@ -1670,8 +1680,10 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
       sfw: sfwEnabled,
       outcome: choice(body.outcome, OUTCOMES, "outcome"),
       mode,
+      pendingItems: toInsert,
       ...options,
     });
+    for (const row of toInsert) pendingDefaultItems.delete(row.md5);
     const trainImportTagged: string[] = [];
     let trainImportWarning: string | undefined;
     for (const md5 of [leftMd5, rightMd5]) {
@@ -1688,7 +1700,6 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
     }
     return json({
       ...result,
-      ...(poolAdded ? { pool_added: poolAdded } : {}),
       ...(trainImportTagged.length ? { train_import_tagged: trainImportTagged } : {}),
       ...(trainImportWarning ? { train_import_warning: trainImportWarning } : {}),
     });
@@ -1826,10 +1837,9 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
     const body = await readJson(request);
     return json(store.setVariantPrimary(variantGroupId(body.group_id), checksum(body.primary_md5), sfw()));
   });
-  router.get("/api/arena/chains", async ({ url, request }) => {
+  router.get("/api/arena/chains", guard(async ({ url, request }, enabled) => {
     const params = url.searchParams;
     const modelScores = await getModelScores();
-    const enabled = sfw();
     const filter = filters(params, enabled);
     const { allowedMd5s } = await resolveQueryFilter(
       params.get("monbooru_query") ?? "", filter.gallery, false, request.signal,
@@ -1852,10 +1862,9 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
         preview_items: chain.preview_items.map((item) => scoredCard(item, source, modelScores)),
       })),
     });
-  });
-  router.get("/api/arena/chain", async ({ url }) => {
-    const id = url.searchParams.get("id") ?? "";
-    const enabled = sfw();
+  }));
+  const chainDetail = guard(async ({ url, params }: Context, enabled) => {
+    const id = params.id ?? url.searchParams.get("id") ?? "";
     const rating = enabled ? "general" : choice(url.searchParams.get("rating") ?? "all", ["all", ...RATINGS], "rating");
     const modelScores = await getModelScores();
     const detail = store.chainDetail(id, { sfw: enabled || rating === "general" });
@@ -1869,13 +1878,17 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
       })),
     });
   });
+  router.get("/api/arena/chain/:id", chainDetail);
+  router.get("/api/arena/chain", chainDetail);
   router.post("/api/arena/ingest", async ({ request }) => {
+    const { sfw: enabled, checkSfw } = captureSfw(sfw, sfwVersion);
     const body = await readJson(request);
     const { ratingMode, priorStd, groupPriorStd } = ratingOptions(body);
     if (body.overwrite !== undefined && typeof body.overwrite !== "boolean") {
       throw new HttpError(400, "Проверьте поле overwrite.");
     }
-    const enabled = sfw(), version = sfwVersion();
+    const insertOnly = body.from !== undefined || body.overwrite !== true;
+    let skipped = 0;
     let rows: Metadata[];
     if (body.from === "inbox" && body.items === undefined) {
       rows = await inbox(deps, Math.min(50, Math.max(1, integer(body.limit, 20))), request.signal, enabled);
@@ -1893,23 +1906,52 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
         }
         ratings.set(md5, rating);
       }
+      if (enabled) {
+        const existing = new Map(store.readItems().map((row) => [row.md5, row.rating]));
+        if (insertOnly) {
+          rows = rows.filter((row) => {
+            if (!existing.has(row.md5)) return true;
+            skipped++;
+            return false;
+          });
+        }
+        for (const row of rows) {
+          assertSfwAllowed((!existing.has(row.md5) || existing.get(row.md5) === "general") &&
+            (row.rating === "unknown" || row.rating === "general"), enabled);
+        }
+        if (rows.length) {
+          const source = deps.getMonbooru();
+          for (const row of rows) {
+            const response = await source.open(`images/${row.image_id}`, row.gallery, {}, { signal: request.signal });
+            const meta: ImageRow = await response.json();
+            checkSfw();
+            assertSfwAllowed(Boolean(
+              meta && !meta.is_missing && String(meta.id) === row.image_id &&
+              meta.md5?.toLowerCase() === row.md5 && (!meta.gallery || meta.gallery === row.gallery) &&
+              isGeneralRating(meta),
+            ), enabled);
+            row.rating = "general";
+          }
+        }
+      }
     } else throw new HttpError(400, "Укажите изображения или выберите загрузку из ленты.");
+    checkSfw();
     const scored = await initialRatings(deps, rows, request.signal);
-    if ((body.from === "inbox" || body.from === "default") && (sfw() !== enabled || sfwVersion() !== version)) {
-      throw new HttpError(403, "Режим SFW изменился во время запроса — повторите запрос");
-    }
+    checkSfw();
     queryCache.clear();
-    return json(store.upsertItems(scored, ratingMode, {
-      insertOnly: body.from === "inbox" || body.from === "default",
+    const result = store.upsertItems(scored, ratingMode, {
+      insertOnly,
       overwrite: body.overwrite === true,
       priorStd,
       groupPriorStd,
-    }));
+      sfw: enabled,
+    });
+    return json({ ...result, skipped: result.skipped + skipped });
   });
   router.get("/api/arena/bootstrap", () => json(job.state));
   router.post(
     "/api/arena/bootstrap",
-    async ({ request }) => json(job.start(deps, await readJson(request)), 202),
+    async ({ request }) => json(await job.start(deps, request), 202),
   );
   return async () => {
     try {

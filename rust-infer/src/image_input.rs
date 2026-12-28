@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, anyhow, ensure};
 use candle_core::{Device, Tensor};
+use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Rgb, RgbImage, RgbaImage};
 use std::{
     collections::{HashMap, VecDeque},
@@ -18,10 +19,10 @@ pub fn decode(bytes: &[u8]) -> Result<RgbImage> {
     if bytes.starts_with(b"\xff\x0a") || bytes.starts_with(b"\0\0\0\x0cJXL \r\n\x87\n") {
         let decoder = jxl_oxide::integration::JxlDecoder::new(Cursor::new(bytes))
             .context("read JPEG XL header")?;
-        return decode_standard(decoder);
+        return decode_standard(decoder, false);
     }
     let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
-    if reader.format() == Some(ImageFormat::Avif) || bytes.get(4..12) == Some(b"ftypavis") {
+    if reader.format() == Some(ImageFormat::Avif) || is_avif(bytes) {
         validate_avif_headers(bytes)?;
         let image = std::panic::catch_unwind(|| soundkit_avif::decode_avif(bytes, Some(8)))
             .map_err(|_| anyhow!("AVIF decoder panicked"))?
@@ -35,11 +36,13 @@ pub fn decode(bytes: &[u8]) -> Result<RgbImage> {
         // soundkit applies the primary item's transforms in association order.
         return Ok(composite(DynamicImage::ImageRgba8(rgba)));
     }
-    decode_standard(reader.into_decoder().context("read image header")?)
+    let jpeg = reader.format() == Some(ImageFormat::Jpeg);
+    decode_standard(reader.into_decoder().context("read image header")?, jpeg)
 }
 
 const MAX_AVIF_GRID_TILES: u16 = 1024;
 const MAX_AVIF_GRID_DEPTH: usize = 64;
+const MAX_AVIF_GRID_EVALUATIONS: usize = 4096;
 
 fn validate_avif_grids(grids: &HashMap<u32, Vec<u32>>) -> Result<()> {
     // Topologically visit derived items. Soundkit recursively decodes their tiles,
@@ -54,12 +57,22 @@ fn validate_avif_grids(grids: &HashMap<u32, Vec<u32>>) -> Result<()> {
         .iter()
         .filter_map(|(&id, &count)| (count == 0).then_some((id, 1)))
         .collect();
+    // A shared grid is decoded once per incoming path, including duplicate edges.
+    let mut paths = HashMap::<u32, usize>::new();
+    let mut evaluations = 0;
     let mut visited = 0;
     while let Some((id, depth)) = ready.pop_front() {
         ensure!(depth <= MAX_AVIF_GRID_DEPTH, "AVIF grid nesting too deep");
         visited += 1;
+        let multiplicity = paths.get(&id).copied().unwrap_or(1);
         for tile in &grids[&id] {
+            evaluations += multiplicity;
+            ensure!(
+                evaluations <= MAX_AVIF_GRID_EVALUATIONS,
+                "too many AVIF grid tile evaluations"
+            );
             if let Some(count) = incoming.get_mut(tile) {
+                *paths.entry(*tile).or_default() += multiplicity;
                 *count -= 1;
                 if *count == 0 {
                     ready.push_back((*tile, depth + 1));
@@ -71,30 +84,55 @@ fn validate_avif_grids(grids: &HashMap<u32, Vec<u32>>) -> Result<()> {
     Ok(())
 }
 
+fn is_avif(bytes: &[u8]) -> bool {
+    if bytes.get(4..8) != Some(b"ftyp") {
+        return false;
+    }
+    let Ok((_, body, _)) = isobmff_box(bytes) else {
+        return false;
+    };
+    match body.get(..4) {
+        Some(b"avif" | b"avis") => true,
+        Some(b"mif1" | b"msf1") => body.get(8..).is_some_and(|brands| {
+            brands
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|brand| matches!(brand, b"avif" | b"avis"))
+        }),
+        _ => false,
+    }
+}
+
+fn isobmff_box(data: &[u8]) -> Result<([u8; 4], &[u8], &[u8])> {
+    ensure!(data.len() >= 8, "truncated ISOBMFF box header");
+    let size32 = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+    let kind = [data[4], data[5], data[6], data[7]];
+    let (header, total) = match size32 {
+        0 => (8usize, data.len()),
+        1 => {
+            ensure!(data.len() >= 16, "truncated extended ISOBMFF box header");
+            let size64 = u64::from_be_bytes(data[8..16].try_into().unwrap());
+            let total = usize::try_from(size64).context("ISOBMFF box size overflow")?;
+            (16usize, total)
+        }
+        size => (8usize, size as usize),
+    };
+    ensure!(
+        total >= header && total <= data.len(),
+        "invalid ISOBMFF box size"
+    );
+    Ok((kind, &data[header..total], &data[total..]))
+}
+
 fn walk_isobmff_boxes<'a>(
     mut data: &'a [u8],
     mut visit: impl FnMut([u8; 4], &'a [u8]) -> Result<()>,
 ) -> Result<()> {
     while !data.is_empty() {
-        ensure!(data.len() >= 8, "truncated ISOBMFF box header");
-        let size32 = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
-        let kind = [data[4], data[5], data[6], data[7]];
-        let (header, total) = match size32 {
-            0 => (8usize, data.len()),
-            1 => {
-                ensure!(data.len() >= 16, "truncated extended ISOBMFF box header");
-                let size64 = u64::from_be_bytes(data[8..16].try_into().unwrap());
-                let total = usize::try_from(size64).context("ISOBMFF box size overflow")?;
-                (16usize, total)
-            }
-            size => (8usize, size as usize),
-        };
-        ensure!(
-            total >= header && total <= data.len(),
-            "invalid ISOBMFF box size"
-        );
-        visit(kind, &data[header..total])?;
-        data = &data[total..];
+        let (kind, body, rest) = isobmff_box(data)?;
+        visit(kind, body)?;
+        data = rest;
     }
     Ok(())
 }
@@ -180,15 +218,48 @@ fn check_size(width: u32, height: u32) -> Result<()> {
     Ok(())
 }
 
-fn decode_standard(mut decoder: impl ImageDecoder) -> Result<RgbImage> {
+fn xmp_orientation(xmp: &[u8]) -> Option<Orientation> {
+    const TAG: &[u8] = b"tiff:Orientation";
+    xmp.windows(TAG.len())
+        .enumerate()
+        .find_map(|(offset, window)| {
+            if window != TAG {
+                return None;
+            }
+            let digit = match &xmp[offset + TAG.len()..] {
+                [b'=', b'"', digit, ..] | [b'>', digit, ..] => *digit,
+                _ => return None,
+            };
+            Orientation::from_exif(digit.checked_sub(b'0')?)
+        })
+}
+
+fn decode_standard(mut decoder: impl ImageDecoder, jpeg: bool) -> Result<RgbImage> {
     let (width, height) = decoder.dimensions();
     check_size(width, height)?;
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(512 * 1024 * 1024);
     decoder.set_limits(limits)?;
-    let orientation = decoder
-        .orientation()
-        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let orientation = if jpeg {
+        // orientation() collapses a missing tag and explicit EXIF 1 into the same value.
+        decoder
+            .exif_metadata()
+            .ok()
+            .flatten()
+            .as_deref()
+            .and_then(Orientation::from_exif_chunk)
+            .or_else(|| {
+                decoder
+                    .xmp_metadata()
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    .and_then(xmp_orientation)
+            })
+    } else {
+        decoder.orientation().ok()
+    }
+    .unwrap_or(Orientation::NoTransforms);
     let mut image = DynamicImage::from_decoder(decoder).context("decode image")?;
     image.apply_orientation(orientation);
     Ok(composite(image))
@@ -352,6 +423,66 @@ mod tests {
     }
 
     #[test]
+    fn jpeg_uses_xmp_only_without_exif_orientation() {
+        fn jpeg(xmp: &str, exif: Option<&str>) -> Vec<u8> {
+            let mut image = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new(&mut image)
+                .encode(&[128; 24], 4, 2, image::ExtendedColorType::Rgb8)
+                .unwrap();
+            let mut app1 = |payload: &[u8]| {
+                let length = ((payload.len() + 2) as u16).to_be_bytes();
+                image.splice(2..2, [b"\xff\xe1".as_slice(), &length, payload].concat());
+            };
+            app1(format!("http://ns.adobe.com/xap/1.0/\0{xmp}").as_bytes());
+            if let Some(tiff) = exif {
+                app1(&[b"Exif\0\0".as_slice(), &hex::decode(tiff).unwrap()].concat());
+            }
+            image
+        }
+        let attribute = r#"<rdf:Description tiff:Orientation="6"/>"#;
+        let element = "<tiff:Orientation>8</tiff:Orientation>";
+        let no_tag = "49492a0008000000000000000000";
+        let normal = "49492a0008000000010012010300010000000100000000000000";
+        assert_eq!(decode(&jpeg(attribute, None)).unwrap().dimensions(), (2, 4));
+        assert_eq!(
+            decode(&jpeg(element, Some(no_tag))).unwrap().dimensions(),
+            (2, 4)
+        );
+        assert_eq!(
+            decode(&jpeg(attribute, Some(normal))).unwrap().dimensions(),
+            (4, 2)
+        );
+        assert_eq!(
+            decode(&jpeg("tiff:Orientation>9", None))
+                .unwrap()
+                .dimensions(),
+            (4, 2)
+        );
+    }
+
+    #[test]
+    fn avif_compatible_brands_are_scoped_to_ftyp() {
+        for (major, compatible) in [(b"mif1", b"avif"), (b"msf1", b"avis")] {
+            let mut bytes = minimal_avif(MAX_AXIS + 1, 1, &[]);
+            bytes[8..12].copy_from_slice(major);
+            bytes[20..24].copy_from_slice(compatible);
+            assert!(decode(&bytes).unwrap_err().to_string().contains("per axis"));
+            bytes[20..24].copy_from_slice(b"heic");
+            bytes.extend_from_slice(compatible);
+            assert!(!super::is_avif(&bytes));
+        }
+    }
+
+    #[test]
+    fn avif_limits_cumulative_grid_evaluations() {
+        let refs: Vec<_> = (1..=16)
+            .flat_map(|id| grid_refs(0, id, &[id + 1, id + 1]))
+            .collect();
+        let err = decode(&minimal_avif(4, 2, &refs)).unwrap_err();
+        assert!(err.to_string().contains("tile evaluations"));
+    }
+
+    #[test]
     fn avif_applies_primary_orientation_once() {
         // 4x2 AVIF with a white left half, black right half and a 90° CW irot.
         let mut bytes = hex::decode(concat!(
@@ -369,6 +500,8 @@ mod tests {
         let rotated = decode(&bytes).unwrap();
         assert_eq!(rotated.dimensions(), (2, 4));
         assert!(rotated[(0, 0)][0] > rotated[(0, 3)][0]);
+        bytes[8..12].copy_from_slice(b"mif1");
+        assert_eq!(decode(&bytes).unwrap(), rotated);
         bytes[248..253].copy_from_slice(b"imir\x01");
         let mirrored = decode(&bytes).unwrap();
         assert_eq!(mirrored.dimensions(), (4, 2));

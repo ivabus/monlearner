@@ -307,13 +307,20 @@ async fn search_matches_portable_cosine_and_snaps_dense_identical_vectors() {
             (actual - expected).abs() < 1e-6,
             "{model}: {actual} vs {expected}"
         );
-        // This perturbation puts the cosine about 5e-6 below 1.0.
-        let mut near = a.to_vec();
-        near[0] += (dot(a, a) * 1e-5).sqrt() as f32;
-        let snapped = svc
-            .search(json!({"model":model,"vector":near,"min_similarity":1.0,"candidate_md5s":[q]}))
-            .await;
-        assert_eq!(snapped["results"], json!([{"md5":q,"similarity":1.0}]));
+        // Cosines about 0.5e-6 and 2e-6 below 1.0 straddle the Python cutoff.
+        for (offset, expected) in [
+            (0.001, json!([{"md5":q,"similarity":1.0}])),
+            (0.002, json!([])),
+        ] {
+            let mut near = a.to_vec();
+            near[0] += (dot(a, a).sqrt() * offset) as f32;
+            let reply = svc
+                .search(
+                    json!({"model":model,"vector":near,"min_similarity":1.0,"candidate_md5s":[q]}),
+                )
+                .await;
+            assert_eq!(reply["results"], expected, "{model} offset {offset}");
+        }
     }
 }
 
@@ -369,6 +376,50 @@ async fn search_tracks_new_pairs_and_cache_hit_metadata_without_replacing_vector
         Service::start(tmp.path()).search(json!({"md5":q})).await,
         updated
     );
+}
+
+#[tokio::test]
+async fn cached_indexes_follow_external_publications_even_across_a_local_write() {
+    let tmp = tempdir().unwrap();
+    let svc = Service::start(tmp.path());
+    let external = Service::start(tmp.path());
+    let [query, a, b] = [1, 2, 3].map(|i| format!("{i:032x}"));
+    svc.batch(
+        Method::PUT,
+        "embeddings",
+        json!([{"md5":query,"embeddings":pair(1.,1.)}]),
+    )
+    .await;
+    for model in ["fusion", DINO, SIGLIP] {
+        assert_eq!(
+            svc.search(json!({"model":model,"md5":query})).await["indexed"],
+            1
+        );
+    }
+    external
+        .batch(
+            Method::PUT,
+            "embeddings",
+            json!([{"md5":a,"embeddings":pair(1.,1.)}]),
+        )
+        .await;
+    assert_eq!(
+        svc.search(json!({"md5":query})).await["results"][0]["md5"],
+        a
+    );
+    // Both single-model indexes still predate the external write.
+    svc.batch(
+        Method::PUT,
+        "embeddings",
+        json!([{"md5":b,"embeddings":pair(1.,1.)}]),
+    )
+    .await;
+    for model in ["fusion", DINO, SIGLIP] {
+        let reply = svc.search(json!({"model":model,"md5":query})).await;
+        assert_eq!(reply["indexed"], 3);
+        assert_eq!(reply["results"][0]["md5"], a);
+        assert_eq!(reply["results"][1]["md5"], b);
+    }
 }
 
 #[tokio::test]
@@ -599,7 +650,7 @@ async fn compact_lookup_distinguishes_complete_partial_and_missing_in_request_or
     assert_eq!(reply.bytes().await.unwrap().as_ref(), expected.as_slice());
 }
 
-// Corrupt the temporary database through LMDB while the service is stopped.
+// Inject corruption through a separate LMDB writer.
 fn replace_vectors(root: &Path, model: &str, records: Vec<(u8, Vec<u8>)>) {
     use heed::{CommitOrAbort, EnvOpenOptions, types::Bytes};
     let env = unsafe { EnvOpenOptions::new().open(root.join(model)) }.unwrap();
@@ -652,7 +703,7 @@ async fn malformed_published_vectors_fail_json_binary_and_index_reads() {
         .collect();
     let svc = Service::start(tmp.path());
     svc.batch(Method::PUT, "embeddings", json!(rows)).await;
-    drop(svc);
+    // Bad lengths now prevent startup. Exercise read-time checks after startup.
     for (model, records) in [
         (
             DINO,
@@ -672,7 +723,6 @@ async fn malformed_published_vectors_fail_json_binary_and_index_reads() {
     ] {
         replace_vectors(tmp.path(), model, records);
     }
-    let svc = Service::start(tmp.path());
     for key in &keys {
         for accept in [FUSION_F32, "application/json"] {
             let response = svc
@@ -781,6 +831,39 @@ async fn interrupted_first_publication_stays_hidden_until_retry() {
 }
 
 #[tokio::test]
+async fn startup_rejects_missing_or_malformed_published_model_rows() {
+    for (model, dim) in [(DINO, 768), (SIGLIP, 1024)] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let svc = Service::start(root);
+        svc.batch(
+            Method::PUT,
+            "embeddings",
+            json!([{"md5":hex::encode([1;16]),"embeddings":pair(1.,2.)}]),
+        )
+        .await;
+        drop(svc);
+        // A different model snapshot can have the correct count but the wrong key.
+        fs::rename(root.join(model), root.join("original")).unwrap();
+        fs::create_dir(root.join(model)).unwrap();
+        replace_vectors(root, model, vec![(2, vec![0; dim * 4])]);
+        let error = open_error(root, 32);
+        assert!(
+            error.contains(model) && error.contains("published embedding is missing"),
+            "{error}"
+        );
+        for len in [dim * 4 - 1, dim * 4 + 1] {
+            replace_vectors(root, model, vec![(1, vec![0; len])]);
+            let error = open_error(root, 32);
+            assert!(
+                error.contains(model) && error.contains("invalid stored vector length"),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn startup_rejects_truncated_metadata_with_either_vector_store_populated() {
     for (model, dim) in [(DINO, 768), (SIGLIP, 1024)] {
         let tmp = tempdir().unwrap();
@@ -871,6 +954,77 @@ async fn full_size_batches_preserve_order() {
     assert_eq!(reply["results"][1]["md5"], "0".repeat(32));
 }
 
+fn write_metal_cache(path: &Path, images: &[&[u8]]) {
+    let mut bytes =
+        hex::decode("68c0eae53260e4dbd49abc23e938cdf66e6898c867cf01bdf64695468057767b").unwrap();
+    for image in images {
+        bytes.extend(Sha256::digest(image));
+        bytes.extend(1.25f32.to_le_bytes().repeat(768));
+        bytes.extend((-0.25f32).to_le_bytes().repeat(1024));
+    }
+    fs::write(path, bytes).unwrap();
+}
+
+#[tokio::test]
+async fn legacy_migration_skips_empty_md5_and_ignores_unwanted_mappings() {
+    use axum::{Json, Router, extract::Query, routing::get};
+    use std::collections::HashMap;
+
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let cache = root.join("cache.bin");
+    write_metal_cache(&cache, &[b"missing", b"test"]);
+    let key = "098f6bcd4621d373cade4e832627b4f6";
+    let sha = hex::encode(Sha256::digest(b"test"));
+    let rows = json!([
+        {"id":1,"md5":"","sha256":hex::encode(Sha256::digest(b"missing")),"is_missing":false},
+        {"id":2,"md5":"invalid","sha256":"0".repeat(64),"is_missing":false},
+        {"id":3,"md5":key.to_uppercase(),"sha256":sha.to_uppercase(),"is_missing":false}
+    ]);
+    let app = Router::new()
+        .route(
+            "/api/v1/galleries",
+            get(|| async { Json(json!([{"name":"test"}])) }),
+        )
+        .route(
+            "/api/v1/images/search",
+            get(
+                move |Query(params): Query<HashMap<String, String>>| async move {
+                    let results = if params["q"].is_empty() {
+                        rows
+                    } else {
+                        json!([])
+                    };
+                    Json(json!({"results":results}))
+                },
+            ),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let config = root.join("config");
+    fs::write(&config, json!({"url":url,"token":"unused"}).to_string()).unwrap();
+    let mut command = Command::new(BIN);
+    command
+        .env("MONEMBEDDB_DIR", root)
+        .env("MONEMBEDDB_MAP_MIB", "32")
+        .env("NO_PROXY", "127.0.0.1")
+        .arg("import-legacy")
+        .arg(config)
+        .arg(cache);
+    let out = tokio::task::spawn_blocking(move || command.output().unwrap())
+        .await
+        .unwrap();
+    server.abort();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains("1 skipped with empty MD5"), "{stderr}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 skipped without MD5"));
+    let svc = Service::start(root);
+    let reply = svc.batch(Method::POST, "embeddings", json!([key])).await;
+    assert_eq!(reply["results"][0]["sha256"], sha);
+}
+
 #[tokio::test]
 async fn offline_migration_skips_until_md5_is_known() {
     let tmp = tempdir().unwrap();
@@ -879,12 +1033,7 @@ async fn offline_migration_skips_until_md5_is_known() {
     let manifest = root.join("mappings");
     let cache = root.join("cache.bin");
     fs::write(&manifest, b"").unwrap();
-    let mut bytes =
-        hex::decode("68c0eae53260e4dbd49abc23e938cdf66e6898c867cf01bdf64695468057767b").unwrap();
-    bytes.extend(Sha256::digest(b"test"));
-    bytes.extend(1.25f32.to_le_bytes().repeat(768));
-    bytes.extend((-0.25f32).to_le_bytes().repeat(1024));
-    fs::write(&cache, bytes).unwrap();
+    write_metal_cache(&cache, &[b"test"]);
     let import = || {
         Command::new(BIN)
             .env("MONEMBEDDB_DIR", &dir)

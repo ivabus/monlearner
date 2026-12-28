@@ -128,7 +128,7 @@ function setupHeatmap(head: HTMLSelectElement) {
     signal.throwIfAborted();
     const response = await request("/api/inference/heatmap", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ...payload, head: target, expected_revision: revision }), signal,
+      body: JSON.stringify({ ...payload, head: target, subpixel: 2, expected_revision: revision }), signal,
     });
     const result: PatchHeatmapResult = await response.json();
     if (!result.available) throw new Error(result.problem || "Карта влияния недоступна.");
@@ -419,7 +419,7 @@ function clearIfForbidden(error: unknown) {
   return true;
 }
 
-window.addEventListener("pagehide", clearPrediction);
+globalThis.addEventListener("pagehide", clearPrediction);
 onSfwChange(sfw => {
   clearPrediction();
   status.textContent = sfw

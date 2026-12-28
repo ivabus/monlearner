@@ -70,7 +70,11 @@ public final class ImageCache: @unchecked Sendable {
     private var diskDirectory: URL?
     private var isPruning = false
     private let diskLimitBytes: Int
-    private var writesSincePrune: Int = 0
+    private var writesSincePrune = 0
+    private var bytesSincePrune = 0
+    private var pruneDue: Bool {
+        writesSincePrune >= 40 || bytesSincePrune >= min(16 * 1024 * 1024, diskLimitBytes / 8)
+    }
 
     public init(
         client: APIClient,
@@ -140,6 +144,7 @@ public final class ImageCache: @unchecked Sendable {
             let retired = diskDirectory
             diskDirectory = baseDiskDirectory.map(Self.freshDirectory)
             writesSincePrune = 0
+            bytesSincePrune = 0
             return (active, retired)
         }
         for task in tasks { task.cancel() }
@@ -186,11 +191,11 @@ public final class ImageCache: @unchecked Sendable {
                 }
 
                 try Task.checkCancellation()
-                let (data, _) = try await client.getData(path)
+                let (data, meta) = try await client.getData(path)
                 guard let image = try await self.decodeLimited(data, maxPixelSize: maxPixelSize) else {
                     throw APIError(status: 200, message: "Не удалось декодировать изображение.")
                 }
-                if let file {
+                if let file, Self.allowsDiskStorage(meta) {
                     self.writeDiskCache(data, to: file, expectedGen: currentGen)
                 }
                 guard self.storeIfCurrent(image, forKey: key, expectedGen: currentGen) else {
@@ -245,8 +250,13 @@ public final class ImageCache: @unchecked Sendable {
         return directory.appendingPathComponent(hex)
     }
 
+    static func allowsDiskStorage(_ meta: HTTPResponseMeta) -> Bool {
+        let directives = meta.header("Cache-Control")?.split(separator: ",") ?? []
+        return !directives.contains { $0.trimmingCharacters(in: .whitespaces).lowercased() == "no-store" }
+    }
+
     private func writeDiskCache(_ data: Data, to file: URL, expectedGen: UInt64) {
-        guard !data.isEmpty, data.count <= 24 * 1024 * 1024,
+        guard !data.isEmpty, data.count <= min(diskLimitBytes, 24 * 1024 * 1024),
               currentGeneration() == expectedGen else { return }
         let directory = file.deletingLastPathComponent()
         do {
@@ -263,9 +273,11 @@ public final class ImageCache: @unchecked Sendable {
         let shouldPrune = lock.withLock {
             guard generation == expectedGen else { return false }
             writesSincePrune += 1
-            guard writesSincePrune >= 40, !isPruning else { return false }
+            bytesSincePrune += data.count
+            guard pruneDue, !isPruning else { return false }
             isPruning = true
             writesSincePrune = 0
+            bytesSincePrune = 0
             return true
         }
         if shouldPrune {
@@ -280,8 +292,9 @@ public final class ImageCache: @unchecked Sendable {
         while let current = pending {
             pruneDiskCacheIfNeeded(in: current)
             pending = lock.withLock {
-                if writesSincePrune >= 40 {
+                if pruneDue {
                     writesSincePrune = 0
+                    bytesSincePrune = 0
                     return diskDirectory
                 }
                 isPruning = false

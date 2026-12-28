@@ -176,13 +176,24 @@ def apply(args):
     if 'delete' not in spec['paths'].get('/images/{id}/guarded', {}):
         raise ValueError('guarded DELETE required')
     counts = Counter()
-    done = set()
-    if args.journal.exists():
-        for line in args.journal.read_text().splitlines():
-            event = json.loads(line)
+    with args.journal.open('a+b') as journal:
+        done = set()
+        journal.seek(0)
+        offset = 0
+        for line in journal:
+            try:
+                event = json.loads(line)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                if line.endswith(b'\n'):
+                    raise
+                # An interrupted write left a partial final record. Retry that pair.
+                journal.truncate(offset)
+                break
             if event['status'] in {'deleted', 'already_absent', 'deleted_row_but_changed_files_remain'}:
                 done.add((event['streaming'], event['sha256']))
-    with args.journal.open('a', buffering=1) as journal:
+            if not line.endswith(b'\n'):
+                journal.write(b'\n')
+            offset += len(line)
         errors = 0
         for row in map(json.loads, args.plan.read_text().splitlines()):
             if row['reason'] != 'eligible' or (row['streaming'], row['sha256']) in done:
@@ -202,7 +213,8 @@ def apply(args):
                 status = type(exc).__name__
                 errors += 1
             counts[status] += 1
-            journal.write(json.dumps({**row, 'status': status, 'added': added}) + '\n')
+            journal.write((json.dumps({**row, 'status': status, 'added': added}) + '\n').encode())
+            journal.flush()
             if errors >= 3:
                 sys.exit(f'Stopped after consecutive errors: {dict(counts)}')
             if sum(counts.values()) % 50 == 0:

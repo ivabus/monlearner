@@ -1190,6 +1190,21 @@ class ArenaBootstrapTest(unittest.TestCase):
         self.assertCountEqual(read_arena_validation(self.root / ARENA_VALIDATION_FILENAME),
                               [(r.md5, r.phash) for r in (held_out, unlabelled)])
 
+    def test_oof_keeps_unlabelled_bridges_and_confirmed_variants_together(self):
+        rows = [replace(row, phash=h) for row, h in zip(self.rows, ("0" * 16, "0" * 12 + "ffff", "", ""))]
+        bridge = replace(rows[0], image_id=5, md5=item(5).md5, phash="0" * 14 + "ff", label=None)
+        (self.root / "arena-variant-groups.json").write_text(json.dumps({
+            "version": 1, "dismissed": [], "groups": [{
+                "id": "siblings", "primary_md5": rows[1].md5, "members": [rows[1].md5, rows[2].md5],
+            }],
+        }))
+        with (patch("arena_bootstrap.import_inputs", return_value=(rows, self.inputs, self.xy)) as inputs,
+              patch("arena_bootstrap._fit_bootstrap", wraps=arena_bootstrap._fit_bootstrap) as fit):
+            train_arena_bootstrap(self.args, self.encoder, {}, None, rows=[*rows, bridge], progress=lambda _: None)
+        self.assertEqual(inputs.call_args.args[1], rows)
+        self.assertCountEqual([call.args[0].tolist() for call in fit.call_args_list[:-1]],
+                              [self.inputs[:3].tolist(), self.inputs[3:].tolist()])
+
     def test_grouped_training_preserves_matches_and_predicts_inbox_elo(self):
         inbox = replace(item(5), source="inbox", gallery="streaming")
         items_path, matches_path = self.root / ARENA_ITEMS_FILENAME, self.root / ARENA_MATCHES_FILENAME

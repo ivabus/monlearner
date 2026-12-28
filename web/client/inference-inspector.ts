@@ -150,6 +150,7 @@ export function setupInspector() {
   let selection: { node: ModelGraphNode; name: string } | undefined;
   let weights: ModelWeights | undefined;
   let result: InferenceResult | null = null;
+  let requestedRevision = "";
   let loading = false;
   let pending = false;
   let problem = "";
@@ -242,6 +243,7 @@ export function setupInspector() {
 
   async function loadWeights() {
     if (loading) return;
+    const revision = requestedRevision;
     loading = true;
     problem = "";
     render();
@@ -251,7 +253,8 @@ export function setupInspector() {
       problem = errorMessage(error);
     } finally {
       loading = false;
-      render();
+      if (requestedRevision && requestedRevision !== revision) void loadWeights();
+      else render();
     }
   }
 
@@ -277,6 +280,7 @@ export function setupInspector() {
   void loadWeights();
   return (prediction: InferenceResult | null, calculating = false) => {
     result = prediction;
+    requestedRevision = prediction ? `${prediction.model_revision}:${prediction.recommendation?.revision ?? ""}` : "";
     pending = calculating;
     render();
     if (prediction && (!modelWeights("xy") || (prediction.recommendation && !modelWeights("import")))) {

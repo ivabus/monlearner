@@ -404,8 +404,9 @@ export function registerMaps(
     return json({ ...data, ratings: data.ratings.map(publicRow) });
   }));
 
-  router.post("/api/map/ratings", guard(async ({ request }, _sfw, checkSfw) => {
+  router.post("/api/map/ratings", guard(async ({ request }, sfw, checkSfw) => {
     const changes = parseChanges((await readJson(request)).entries);
+    if (sfw) await annotation.assertRatingTargetsVisible(changes, request.signal);
     checkSfw();
     annotation.store.update(ratings => annotation.store.change(ratings, changes));
     return json({ saved: changes.length });

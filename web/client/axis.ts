@@ -216,7 +216,7 @@ export function createAxisView({ json, count, ratingsSaved, setNavigationBusy }:
     const width = canvas.clientWidth;
     const height = canvas.clientHeight;
     if (width <= plotInset * 2 || height < 90) return;
-    const ratio = window.devicePixelRatio || 1;
+    const ratio = globalThis.devicePixelRatio || 1;
     const pixelWidth = Math.round(width * ratio);
     const pixelHeight = Math.round(height * ratio);
     if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
@@ -439,10 +439,13 @@ export function createAxisView({ json, count, ratingsSaved, setNavigationBusy }:
     if (!rating) return;
     if (edit) {
       const { x, y } = rating;
-      const nextX = edit.x === edit.previous.x ? x : edit.x;
-      const nextY = edit.y === edit.previous.y ? y : edit.y;
+      const changedX = edit.x !== edit.previous.x;
+      const changedY = edit.y !== edit.previous.y;
+      const nextX = changedX ? edit.x : x;
+      const nextY = changedY ? edit.y : y;
       if (nextX !== x || nextY !== y) {
-        draft.set(id, { ...edit, previous: { x, y }, x: nextX, y: nextY });
+        const previous = { x: changedX ? edit.previous.x : x, y: changedY ? edit.previous.y : y };
+        draft.set(id, { ...edit, previous, x: nextX, y: nextY });
         return;
       }
     }
@@ -737,7 +740,7 @@ export function createAxisView({ json, count, ratingsSaved, setNavigationBusy }:
   get("axis-zoom-in", "button").addEventListener("click", () => zoomBy(1.65));
   get("axis-reset-zoom", "button").addEventListener("click", () => setCamera(min, max - min));
   get("axis-discard", "button").addEventListener("click", () => {
-    if (draft.size && !window.confirm(`Сбросить правки для ${draft.size} изображений?`)) return;
+    if (draft.size && !globalThis.confirm(`Сбросить правки для ${draft.size} изображений?`)) return;
     draft.clear();
     undo.length = redo.length = 0;
     status("");
@@ -745,9 +748,9 @@ export function createAxisView({ json, count, ratingsSaved, setNavigationBusy }:
   });
   saveButton.addEventListener("click", save);
   reload.addEventListener("click", () => {
-    if (!draft.size || window.confirm("Обновить сохранённые значения и оставить черновик для проверки?")) open(true);
+    if (!draft.size || globalThis.confirm("Обновить сохранённые значения и оставить черновик для проверки?")) open(true);
   });
-  window.addEventListener("beforeunload", event => {
+  globalThis.addEventListener("beforeunload", event => {
     if (draft.size) event.preventDefault();
   });
   new ResizeObserver(redraw).observe(canvas);

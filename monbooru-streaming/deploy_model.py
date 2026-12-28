@@ -41,7 +41,7 @@ def sha256(path):
 def read_header(file):
     size = int.from_bytes(file.read(8), "little")
     if not 0 < size <= 1024 * 1024:
-        raise SystemExit(f"Invalid Safetensors header: {file.name}")
+        raise RuntimeError(f"Invalid Safetensors header: {file.name}")
     return json.loads(file.read(size))
 
 
@@ -335,8 +335,7 @@ def install(expected_digest="", head_size="", binary_digest="", expects_image_ra
         pending.unlink()
         sync_dir(release_root)
 
-    def rollback(restart_downstream=True):
-        release = resolve_release(pending)
+    def restore_release(release, restart_downstream=True):
         digest = sha256(release / "head.safetensors")
         point(current, release)
         restart(scorer, lambda: scorer_ready(digest))
@@ -344,8 +343,19 @@ def install(expected_digest="", head_size="", binary_digest="", expects_image_ra
         if restart_downstream:
             restart(MONBOORU, monbooru_ready)
             kick_monstream()
+
+    def rollback(restart_downstream=True):
+        release = resolve_release(pending)
+        restore_release(release, restart_downstream)
         finish()
         print(f"Restored {release.name}.", flush=True)
+
+    def restore_fallback(restart_downstream=True):
+        if pending.is_symlink():
+            try:
+                rollback(restart_downstream)
+            except Exception as error:
+                raise RuntimeError("Rollback failed; release and pending pointer retained. Retry --rollback.") from error
 
     # Serialize release operations, not the independent importer/SQLite cycle.
     lock = release_root / ".scorer-release.lock"
@@ -494,12 +504,22 @@ def install(expected_digest="", head_size="", binary_digest="", expects_image_ra
                 raise RuntimeError("Recover the pending component deployment first")
             if not expected_digest:
                 require_monstream_restart()
-                if not pending.is_symlink():
-                    target = resolve_release(previous)
-                    if target == resolve_release(current):
-                        raise RuntimeError("Previous release is already active")
-                    point(pending, target)
-                rollback()
+                if pending.is_symlink():
+                    rollback()
+                    return
+                target = resolve_release(previous)
+                active = resolve_release(current)
+                if target == active:
+                    raise RuntimeError("Previous release is already active")
+                point(pending, active)
+                try:
+                    restore_release(target)
+                    point(previous, active)
+                    finish()
+                except (Exception, KeyboardInterrupt):
+                    restore_fallback()
+                    raise
+                print(f"Restored {target.name}.", flush=True)
                 return
             if pending.is_symlink():
                 raise RuntimeError("Unfinished deployment; run deploy_model.py --rollback first")
@@ -511,7 +531,9 @@ def install(expected_digest="", head_size="", binary_digest="", expects_image_ra
                     required_arch = "0.5"
                 if required_arch in ("0.5", "0.6"):
                     try:
-                        info = json.loads(subprocess.check_output([old / "scorer", "--model-info"], timeout=30))
+                        info = json.loads(subprocess.check_output(
+                            [old / "scorer", "--architecture", required_arch, "--model-info"], timeout=30,
+                        ))
                         on_disk_arch = info.get("architecture")
                     except (OSError, ValueError, subprocess.SubprocessError):
                         on_disk_arch = health(url, headers).get("architecture")
@@ -582,11 +604,7 @@ def install(expected_digest="", head_size="", binary_digest="", expects_image_ra
                     point(previous, old)
                     finish()
             except (Exception, KeyboardInterrupt):
-                if pending.is_symlink():
-                    try:
-                        rollback(restart_downstream=head_changed)
-                    except Exception as rollback_error:
-                        raise RuntimeError("Rollback failed; release and pending pointer retained. Retry --rollback.") from rollback_error
+                restore_fallback(restart_downstream=head_changed)
                 raise
 
     actions = "; scorer head hot-reloaded" if reloaded else "; scorer restarted"

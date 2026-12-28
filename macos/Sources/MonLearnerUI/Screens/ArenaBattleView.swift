@@ -1,5 +1,6 @@
 import Foundation
 import MonLearnerCore
+import Observation
 import SwiftUI
 
 public struct ArenaBattleView: View {
@@ -18,7 +19,11 @@ public struct ArenaBattleView: View {
     @ViewState private var filters = BattleFilters.restored()
     @ViewState private var filtersPresented = false
     @ViewState private var showScores = ArenaSubTab.battle.savedValue("showScores", default: false)
+    #if os(macOS)
     @ViewState private var loupeEnabled = ArenaSubTab.battle.savedValue("loupeEnabled", default: false)
+    #else
+    private var loupeEnabled: Bool { false }
+    #endif
 
     @ViewState private var stats: ArenaStatsDTO?
     @ViewState private var summary: ChallengerSummaryDTO?
@@ -28,12 +33,8 @@ public struct ArenaBattleView: View {
     @ViewState private var failedMD5s: Set<String> = []
     @ViewState private var leftImage: CGImage?
     @ViewState private var rightImage: CGImage?
-    @ViewState private var undoHistory: [PlayedPair] = []
     @ViewState private var lastResult: VoteResult?
     @ViewState private var ratings: [String: RatingChange] = [:]
-    @ViewState private var pendingVote: QueuedVote?
-    @ViewState private var voteQueue: [QueuedVote] = []
-    @ViewState private var voteTask: Task<Void, Never>?
     @ViewState private var inspectedSide: Outcome = .left
     @ViewState private var highlight: Outcome?
     @ViewState private var hoveredSide: Outcome?
@@ -52,11 +53,16 @@ public struct ArenaBattleView: View {
         preferredRatingMode ?? BattleRatingMode(rawValue: stats?.rating_mode ?? "") ?? .bradleyTerry
     }
 
+    private var votes: ArenaVoteCoordinator { appState.arenaVotes }
+    private var pendingVote: QueuedVote? { votes.pendingVote }
     private var isCurrent: Bool { activeNonce == appState.sfwNonce }
     private var locked: Bool { operation != nil || pendingVote != nil || !isCurrent || appState.isTogglingSfw }
     private var canVote: Bool { !locked && currentPair != nil && leftImage != nil && rightImage != nil }
     private var canUndo: Bool {
-        !locked && ((stats?.can_undo == true && stats?.last_match != nil) || !voteQueue.isEmpty || voteTask != nil)
+        guard !locked else { return false }
+        if votes.worker != nil { return true }
+        guard let id = votes.lastConfirmed?.request.match_id else { return false }
+        return stats?.can_undo == true && stats?.last_match?.match_id == id
     }
 
     private var isPhoneLandscape: Bool {
@@ -100,7 +106,25 @@ public struct ArenaBattleView: View {
             }
         }
         .defaultFocus($stageFocused, true)
+        #if os(macOS)
         .onChange(of: loupeEnabled) { ArenaSubTab.battle.save(loupeEnabled, for: "loupeEnabled") }
+        #endif
+        .onChange(of: votes.reservedPairIDs) { _, _ in
+            if currentPair == nil, !appState.isTogglingSfw { refill() }
+        }
+        .onChange(of: votes.lastResult?.match?.match_id) { _, _ in
+            guard isCurrent, appState.selectedSection == .arena, appState.arenaTab == .battle,
+                  let result = votes.lastResult else { return }
+            updateStats(result.state)
+            guard isCurrent else { return }
+            if result.match?.undone == true {
+                resetPairs()
+            } else {
+                lastResult = result
+                updateRatings(result)
+            }
+            appState.refreshInspector()
+        }
         .onChange(of: showScores) { ArenaSubTab.battle.save(showScores, for: "showScores") }
         .onChange(of: mode) { _, _ in
             ArenaSubTab.battle.save(mode, for: "mode")
@@ -113,54 +137,67 @@ public struct ArenaBattleView: View {
         }
         .onChange(of: appState.selectedSection) { _, _ in syncInspector() }
         .onChange(of: appState.arenaTab) { _, _ in syncInspector() }
+        .onChange(of: appState.isTogglingSfw) { _, toggling in
+            if !toggling { syncInspector() }
+        }
         .task(id: appState.sfwNonce) { synchronizeSession() }
         .onDisappear { clearSession() }
     }
 
     @ViewBuilder
     private var pendingVoteBar: some View {
-        if let pendingVote, operation == nil, voteTask == nil, isCurrent {
-            HStack {
-                Text("Голос не подтверждён · \(pendingVote.request.outcome.title)")
-                Button("Повторить") { retryPendingVote() }
-                Button("Обновить") {
-                    self.pendingVote = nil
-                    voteQueue.removeAll()
-                    clearPairs()
-                    reload()
+        if let pendingVote, operation == nil, votes.worker == nil, isCurrent {
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    Text("Голос не подтверждён · \(pendingVote.request.outcome.title)")
+                    pendingVoteActions
                 }
-                .help("Сверить состояние с сервером без повторной отправки")
+                VStack(spacing: 4) {
+                    Text("Голос не подтверждён · \(pendingVote.request.outcome.title)")
+                    pendingVoteActions
+                }
             }
             .font(.callout)
+            .help(votes.pendingError ?? "")
         }
     }
 
-    private func phoneLayout(proxy: GeometryProxy) -> some View {
-        ZStack(alignment: .bottom) {
-            VStack(spacing: isPhoneLandscape ? 4 : 6) {
-                if !isPhoneLandscape {
-                    phoneCompactHeader
-                }
-                if mode == "challenger" { challengerBanner }
-                stage(size: proxy.size, overlayCards: true)
-                pendingVoteBar
+    private var pendingVoteActions: some View {
+        HStack {
+            Button("Повторить") { votes.retry(appState: appState) }
+            Button("Пропустить голос") {
+                votes.skip(appState: appState)
+                refill()
             }
-            .padding(.horizontal, isPhoneLandscape ? 6 : 6)
-            .padding(.top, isPhoneLandscape ? 2 : 4)
-            .padding(.bottom, isPhoneLandscape ? 4 : 6)
-            .frame(width: proxy.size.width, height: proxy.size.height)
+        }
+        .disabled(appState.isTogglingSfw)
+    }
 
-            // Floating translucent Liquid Glass pill over the bottom edge — zero wasted vertical strip!
-            phoneFloatingBar
-                .padding(.bottom, isPhoneLandscape ? 6 : 8)
-        }
-        .overlay(alignment: .topTrailing) {
+    private func phoneLayout(proxy: GeometryProxy) -> some View {
+        VStack(spacing: isPhoneLandscape ? 4 : 6) {
+            if !isPhoneLandscape {
+                phoneCompactHeader
+            }
+            if mode == "challenger" { challengerBanner }
+            GeometryReader { stageProxy in
+                stage(size: stageProxy.size, overlayCards: true)
+            }
+            pendingVoteBar
             if isPhoneLandscape {
-                phoneLandscapeCornerControls
-                    .padding(.top, 4)
-                    .padding(.trailing, 8)
+                HStack {
+                    Spacer()
+                    phoneFloatingBar
+                    Spacer()
+                    phoneLandscapeCornerControls
+                }
+            } else {
+                phoneFloatingBar
             }
         }
+        .padding(.horizontal, 6)
+        .padding(.top, isPhoneLandscape ? 2 : 4)
+        .padding(.bottom, isPhoneLandscape ? 6 : 8)
+        .frame(width: proxy.size.width, height: proxy.size.height)
     }
 
     private var phoneCompactHeader: some View {
@@ -669,18 +706,19 @@ public struct ArenaBattleView: View {
 
     private func syncInspector(onlyIfEmpty: Bool = false) {
         guard isCurrent, !appState.isTogglingSfw,
-              appState.selectedSection == .arena, appState.arenaTab == .battle,
-              appState.showInspector else { return }
+              appState.selectedSection == .arena, appState.arenaTab == .battle else { return }
         guard let pair = currentPair, allowed(pair) else {
             appState.clearInspector()
             return
         }
-        if onlyIfEmpty, let existing = appState.inspectedImage,
-           existing.md5 == pair.left.md5 || existing.md5 == pair.right.md5 {
+        let hideScores = mode == "challenger"
+        let left = InspectedImage(arena: pair.left, hideScores: hideScores)
+        let right = InspectedImage(arena: pair.right, hideScores: hideScores)
+        if onlyIfEmpty, let existing = appState.inspectedImage, existing.hideScores == hideScores,
+           existing.identity == left.identity || existing.identity == right.identity {
             return
         }
-        let item = inspectedSide == .right ? pair.right : pair.left
-        let inspected = InspectedImage(arena: item, hideScores: mode == "challenger")
+        let inspected = inspectedSide == .right ? right : left
         if appState.inspectedImage != inspected {
             appState.inspect(inspected, openPanel: false)
         }
@@ -806,7 +844,9 @@ public struct ArenaBattleView: View {
         case "s", .downArrow: vote(.draw)
         case "n", .space: advance()
         case "z": undo()
+        #if os(macOS)
         case "l" where currentPair != nil: loupeEnabled.toggle()
+        #endif
         default: return .ignored
         }
         return .handled
@@ -856,10 +896,6 @@ private extension ArenaBattleView {
         stats = nil
         summary = nil
         summaryError = nil
-        pendingVote = nil
-        if appState.sfwNonce != activeNonce {
-            voteQueue.removeAll()
-        }
         highlight = nil
         failedMD5s.removeAll()
         clearPairs()
@@ -912,7 +948,6 @@ private extension ArenaBattleView {
 
     func clearPairs() {
         resetQueue()
-        undoHistory.removeAll()
         ratings.removeAll()
         display(nil)
     }
@@ -979,7 +1014,7 @@ private extension ArenaBattleView {
 
     func refill() {
         guard isCurrent, pairTask == nil, queue.count <= 5 else { return }
-        let reserved = [currentPair?.id].compactMap { $0 } + queue.map(\.id)
+        let reserved = [currentPair?.id].compactMap { $0 } + queue.map(\.id) + votes.reservedPairIDs
         var query = filters.parameters(mode: mode, sfw: appState.sfw, excluding: reserved)
         if !failedMD5s.isEmpty {
             query.append(URLQueryItem(name: "exclude_md5", value: failedMD5s.sorted().joined(separator: ",")))
@@ -990,7 +1025,8 @@ private extension ArenaBattleView {
                 let response: ArenaPairsResponseDTO = try await appState.client.get("/api/arena/pairs", query: query)
                 try checkSession()
                 pairTask = nil
-                var seen = Set(reserved)
+                var seen = Set(reserved + votes.reservedPairIDs + queue.map(\.id))
+                if let currentPair { seen.insert(currentPair.id) }
                 for pair in response.pairs where allowed(pair) && !failedMD5s.contains(pair.left.md5)
                     && !failedMD5s.contains(pair.right.md5) && seen.insert(pair.id).inserted {
                     queue.append(pair)
@@ -998,8 +1034,7 @@ private extension ArenaBattleView {
                 if currentPair == nil {
                     if !queue.isEmpty {
                         displayNext()
-                    } else if !reserved.isEmpty {
-                        // The last reserved pair was consumed while this request was in flight.
+                    } else if Set(reserved) != Set(votes.reservedPairIDs) {
                         refill()
                     }
                 } else {
@@ -1037,7 +1072,6 @@ private extension ArenaBattleView {
                 if currentPair == nil { pairError = error.localizedDescription }
                 appState.showToast(error.localizedDescription, isError: true)
                 if let apiError = error as? APIError, [400, 403, 404, 409, 422].contains(apiError.status) {
-                    pendingVote = nil
                     if reconcileConflict && [403, 404, 409].contains(apiError.status) {
                         clearPairs()
                         stats = nil
@@ -1064,75 +1098,8 @@ private extension ArenaBattleView {
             mode: pair.mode,
             rating_mode: ratingMode.rawValue
         )
-        // Optimistically advance to the prefetched next pair immediately (0 ms perceived latency),
-        // while committing votes strictly in FIFO order in the background.
-        undoHistory.append(PlayedPair(id: request.match_id, pair: pair))
-        if undoHistory.count > 10 { undoHistory.removeFirst() }
-        voteQueue.append(QueuedVote(request: request, pair: pair))
+        votes.enqueue(QueuedVote(request: request, pair: pair), appState: appState)
         displayNext()
-        startVoteWorkerIfNeeded()
-    }
-
-    func retryPendingVote() {
-        guard let failed = pendingVote, isCurrent, operation == nil else { return }
-        pendingVote = nil
-        voteQueue.insert(failed, at: 0)
-        startVoteWorkerIfNeeded()
-    }
-
-    func startVoteWorkerIfNeeded() {
-        guard voteTask == nil, !voteQueue.isEmpty, pendingVote == nil else { return }
-        let expectedNonce = appState.sfwNonce
-        let client = appState.client
-        voteTask = Task {
-            defer { voteTask = nil }
-            while !voteQueue.isEmpty {
-                guard pendingVote == nil, appState.sfwNonce == expectedNonce else { break }
-                let item = voteQueue.removeFirst()
-                do {
-                    let result: VoteResult = try await client.post("/api/arena/vote", body: item.request)
-                    guard result.match?.match_id == item.request.match_id,
-                          result.left.md5 == item.pair.left.md5, result.right.md5 == item.pair.right.md5 else {
-                        throw APIError(status: 200, message: "Сервер не подтвердил запись боя.")
-                    }
-                    guard isCurrent, appState.sfwNonce == expectedNonce else { continue }
-                    updateStats(result.state)
-                    guard isCurrent else { continue }
-                    if result.match?.undone == true {
-                        resetPairs()
-                        appState.showToast("Этот бой уже отменён.")
-                        continue
-                    }
-                    lastResult = result
-                    updateRatings(result)
-
-                    var notes: [String] = []
-                    if let added = result.pool_added, added > 0 { notes.append("В пул Арены +\(added)") }
-                    if let tagged = result.train_import_tagged, !tagged.isEmpty {
-                        notes.append("meta:train_import · +\(tagged.count)")
-                    }
-                    if let warning = result.train_import_warning { notes.append(warning) }
-                    if !notes.isEmpty {
-                        appState.showToast(notes.joined(separator: " · "), isError: result.train_import_warning != nil)
-                    }
-                } catch {
-                    guard isCurrent, appState.sfwNonce == expectedNonce else { break }
-                    appState.showToast(error.localizedDescription, isError: true)
-                    if let apiError = error as? APIError, [400, 403, 404, 409, 422].contains(apiError.status) {
-                        voteQueue.removeAll()
-                        pendingVote = nil
-                        if [403, 404, 409].contains(apiError.status) {
-                            clearPairs()
-                            stats = nil
-                            reload()
-                        }
-                    } else {
-                        pendingVote = item
-                    }
-                    break
-                }
-            }
-        }
     }
 
     func updateRatings(_ result: VoteResult) {
@@ -1145,25 +1112,27 @@ private extension ArenaBattleView {
     }
 
     func undo() {
-        guard canUndo else { return }
+        guard canUndo, let previous = votes.undoTarget else { return }
+        let id = previous.request.match_id
         HIGHaptics.notify(.warning)
         perform(reconcileConflict: true) {
             // Wait for any in-flight optimistic vote to commit so undo always targets the true latest match.
-            if let activeVote = voteTask { await activeVote.value }
+            if let activeVote = votes.worker { await activeVote.value }
             try checkSession()
-            guard pendingVote == nil, let id = stats?.last_match?.match_id else { return }
+            guard pendingVote == nil, votes.lastConfirmed?.request.match_id == id else { return }
             let request = UndoRequest(expected_match_id: id, rating_mode: ratingMode.rawValue)
             let result: VoteResult = try await appState.client.post("/api/arena/undo", body: request)
             try checkSession()
             guard result.undone_match_id == id else {
                 throw APIError(status: 409, message: "Сервер отменил другой бой. Обновляю данные.")
             }
+            votes.confirmUndo(id)
             updateStats(result.state)
             guard isCurrent else { return }
+            lastResult = nil
             undoPulse += 1
-            if let previous = undoHistory.last, previous.id == id, allowed(previous.pair),
-               previous.pair.left.md5 == result.left.md5, previous.pair.right.md5 == result.right.md5 {
-                undoHistory.removeLast()
+            if allowed(previous.pair), previous.pair.left.md5 == result.left.md5,
+               previous.pair.right.md5 == result.right.md5 {
                 resetQueue()
                 ratings.removeAll()
                 updateRatings(result)
@@ -1172,6 +1141,7 @@ private extension ArenaBattleView {
             } else {
                 resetPairs()
             }
+            appState.refreshInspector()
             appState.showToast("Последний бой отменён.")
         }
     }
@@ -1184,8 +1154,9 @@ private extension ArenaBattleView {
     func ingest() {
         let request = IngestRequest(rating_mode: ratingMode.rawValue)
         perform {
-            if let activeVote = voteTask { await activeVote.value }
+            if let activeVote = votes.worker { await activeVote.value }
             try checkSession()
+            guard pendingVote == nil else { return }
             let result: IngestResult = try await appState.client.post("/api/arena/ingest", body: request)
             try checkSession()
             appState.showToast("Добавлено из ленты · \(result.added)")
@@ -1195,8 +1166,9 @@ private extension ArenaBattleView {
 
     func recompute() {
         perform {
-            if let activeVote = voteTask { await activeVote.value }
+            if let activeVote = votes.worker { await activeVote.value }
             try checkSession()
+            guard pendingVote == nil else { return }
             let result: RecomputeResult = try await appState.client.post(
                 "/api/arena/recompute", body: RecomputeRequest(rating_mode: BattleRatingMode.bradleyTerry.rawValue)
             )
@@ -1205,6 +1177,107 @@ private extension ArenaBattleView {
             updateStats(result.state)
             resetPairs()
             appState.showToast("Рейтинг Bradley–Terry пересчитан.")
+        }
+    }
+}
+
+@Observable @MainActor
+final class ArenaVoteCoordinator {
+    private var queue: [QueuedVote] = []
+    private var history: [QueuedVote] = []
+    fileprivate var worker: Task<Void, Never>?
+    fileprivate var pendingError: String?
+    fileprivate var lastResult: VoteResult?
+
+    fileprivate var pendingVote: QueuedVote? { pendingError == nil ? nil : queue.first }
+    fileprivate var lastConfirmed: QueuedVote? { history.last }
+    fileprivate var undoTarget: QueuedVote? { queue.last ?? lastConfirmed }
+    fileprivate var reservedPairIDs: [String] { queue.map { $0.pair.id } }
+
+    func reset() {
+        worker?.cancel()
+        worker = nil
+        queue.removeAll()
+        history.removeAll()
+        pendingError = nil
+        lastResult = nil
+    }
+
+    fileprivate func enqueue(_ vote: QueuedVote, appState: AppState) {
+        queue.append(vote)
+        start(appState: appState)
+    }
+
+    fileprivate func retry(appState: AppState) {
+        guard pendingVote != nil, worker == nil else { return }
+        pendingError = nil
+        start(appState: appState)
+    }
+
+    fileprivate func skip(appState: AppState) {
+        guard pendingVote != nil, worker == nil else { return }
+        queue.removeFirst()
+        pendingError = nil
+        start(appState: appState)
+    }
+
+    fileprivate func confirmUndo(_ id: String) {
+        history.removeAll { $0.request.match_id == id }
+        if lastResult?.match?.match_id == id { lastResult = nil }
+    }
+
+    private func start(appState: AppState) {
+        guard worker == nil, !queue.isEmpty, pendingError == nil else { return }
+        let nonce = appState.sfwNonce
+        let client = appState.client
+        worker = Task { [weak appState, weak self] in
+            defer {
+                if !Task.isCancelled { self?.worker = nil }
+            }
+            // Keep the head reserved until the server confirms the exact match ID.
+            while !Task.isCancelled, let vote = self?.queue.first {
+                do {
+                    let result: VoteResult = try await client.post("/api/arena/vote", body: vote.request)
+                    guard !Task.isCancelled, let self, let appState, nonce == appState.sfwNonce else { return }
+                    guard let match = result.match, match.match_id == vote.request.match_id,
+                          result.left.md5 == vote.pair.left.md5, result.right.md5 == vote.pair.right.md5 else {
+                        throw APIError(status: 200, message: "Сервер не подтвердил запись боя.")
+                    }
+                    if result.state.sfw == true && !appState.sfw {
+                        appState.applySfwState(enabled: true, version: appState.sfwVersion, epoch: appState.sfwEpoch)
+                        if Task.isCancelled { return }
+                    }
+
+                    self.queue.removeFirst()
+                    self.lastResult = result
+                    if match.undone {
+                        appState.showToast("Этот бой уже отменён.")
+                        continue
+                    }
+                    if appState.arenaTab != .battle || appState.selectedSection != .arena,
+                       let selected = appState.inspectedImage,
+                       selected.md5 == result.left.md5 || selected.md5 == result.right.md5 {
+                        appState.refreshInspector()
+                    }
+                    self.history.append(vote)
+                    if self.history.count > 10 { self.history.removeFirst() }
+
+                    var notes: [String] = []
+                    if let added = result.pool_added, added > 0 { notes.append("В пул Арены +\(added)") }
+                    if let tagged = result.train_import_tagged, !tagged.isEmpty {
+                        notes.append("meta:train_import · +\(tagged.count)")
+                    }
+                    if let warning = result.train_import_warning { notes.append(warning) }
+                    if !notes.isEmpty {
+                        appState.showToast(notes.joined(separator: " · "), isError: result.train_import_warning != nil)
+                    }
+                } catch {
+                    guard !Task.isCancelled, let appState, nonce == appState.sfwNonce else { return }
+                    self?.pendingError = error.localizedDescription
+                    appState.showToast(error.localizedDescription, isError: true)
+                    return
+                }
+            }
         }
     }
 }
@@ -1422,11 +1495,6 @@ private enum Outcome: String, Codable, Sendable {
         case .right: "B лучше (D или →)"
         }
     }
-}
-
-private struct PlayedPair {
-    let id: String
-    let pair: ArenaPairDTO
 }
 
 private struct QueuedVote {

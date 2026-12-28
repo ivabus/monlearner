@@ -24,6 +24,7 @@ if __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import dedup_galleries
+import deploy_component
 import deploy_model
 from deploy_model import INSTALL
 from import_danbooru import (
@@ -640,7 +641,6 @@ class PipelineTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(process.await_args.args[3], [({'id': 3}, 0, False)])
 
     def test_deploy_component_tail_lines_and_record_preserve_previous(self):
-        import deploy_component
         # Extract tail_lines and record from REMOTE snippet in an isolated namespace.
         ns = {}
         with patch.object(sys, 'argv', ['x', 'monstream', 'status', '', '0']):
@@ -670,6 +670,52 @@ class PipelineTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(saved['components']['monstream']['previous_sha256'], 'prev_hash_123')
 
 
+class ComponentReleaseTest(unittest.TestCase):
+    def test_recover_after_recording_candidate_keeps_original_previous(self):
+        home = Path(self.enterContext(TemporaryDirectory()))
+        definitions, body = deploy_component.REMOTE.split("with (root / '.scorer-release.lock')", 1)
+        transaction = compile("with (root / '.scorer-release.lock')" + body, '<remote>', 'exec')
+        candidate = b'print("candidate")\n'
+        candidate_sha = hashlib.sha256(candidate).hexdigest()
+        ns = {}
+        with patch.object(Path, 'home', return_value=home), \
+                patch.object(sys, 'argv', ['x', 'monstream', 'deploy', candidate_sha, str(len(candidate))]):
+            exec(compile(definitions, '<remote>', 'exec'), ns)
+        ns['root'].mkdir(parents=True)
+        target = ns['targets']['monstream']
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b'print("active")\n')
+        original_sha = ns['digest'](target)
+        previous_artifact = b'print("previous")\n'
+        previous_sha = hashlib.sha256(previous_artifact).hexdigest()
+        previous_backup = target.with_name('.deploy-backup-' + previous_sha)
+        previous_backup.write_bytes(previous_artifact)
+        record = ns['record']
+        record('monstream', target, 'verified', previous=previous_sha)
+        original_record = ns['get_manifest']()['components']['monstream']
+
+        def stop_after_record(*args, **kwargs):
+            record(*args, **kwargs)
+            raise SystemExit
+
+        ns.update(record=stop_after_record, launch=Mock(return_value='verified'),
+                  sys=SimpleNamespace(stdin=SimpleNamespace(buffer=io.BytesIO(candidate))))
+        with patch.object(subprocess, 'run'), self.assertRaises(SystemExit):
+            exec(transaction, ns)
+        self.assertEqual(json.loads(ns['journal'].read_text())['previous_record'], original_record)
+        self.assertEqual(ns['get_manifest']()['components']['monstream']['previous_sha256'], original_sha)
+        self.assertEqual(ns['digest'](target), candidate_sha)
+
+        ns.update(action='recover', record=record)
+        exec(transaction, ns)
+        restored = ns['get_manifest']()['components']['monstream']
+        self.assertEqual(restored['sha256'], original_sha)
+        self.assertEqual(restored['previous_sha256'], previous_sha)
+        self.assertTrue(previous_backup.is_file())
+        self.assertEqual(ns['digest'](target), original_sha)
+        self.assertFalse(ns['journal'].exists())
+
+
 class RetentionTest(unittest.TestCase):
     def setUp(self):
         config = Path(self.enterContext(TemporaryDirectory())) / 'config.json'
@@ -696,6 +742,47 @@ class RetentionTest(unittest.TestCase):
         tags.append({'category': 'quality', 'name': '2'})
         self.assertEqual(self.source.upload(job), (8, 'merged'))
         self.source.write_json.assert_called_once_with('images/8/tags', {'tags': ['quality:3']}, method='DELETE')
+
+    def test_created_image_requires_both_scores(self):
+        job = Job({"id": 7}, 0, self.root / "file.jpg", scores=(1, 2))
+        job.path.touch()
+        tags = [{"category": "meta", "name": "streaming"}, {"category": "style", "name": "1"}]
+        self.source.write_json = Mock()
+        self.source.request = Mock(return_value=(201, {"image": {"id": 8, "tags": tags}}))
+        with self.assertRaisesRegex(RetryPost, "both new scores"):
+            self.source.upload(job)
+        tags.append({"category": "quality", "name": "2"})
+        self.assertEqual(self.source.upload(job), (8, "imported"))
+        self.source.write_json.assert_not_called()
+
+    def test_dedup_repairs_incomplete_last_journal_line(self):
+        config = self.root / "galleries.toml"
+        for name in ("default", "streaming"):
+            (self.root / name).mkdir()
+        config.write_text("".join(
+            f'[[galleries]]\nname = "{name}"\ngallery_path = "{self.root / name}"\n'
+            for name in ("default", "streaming")
+        ))
+        args = SimpleNamespace(api_config=None, gallery_config=config, journal=self.root / "journal.jsonl",
+                               plan=self.root / "plan.jsonl", limit=0)
+        rows = [dict(streaming=i, default=i + 2, sha256=f"{i:064x}", reason="eligible") for i in (1, 2)]
+        args.plan.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        completed = json.dumps({**rows[0], "status": "deleted", "added": []}).encode()
+        for tail in (b'\n{"streaming": 2, "status": "', b""):
+            with self.subTest(tail=tail), \
+                    patch.object(dedup_galleries, "API") as api, \
+                    patch.object(dedup_galleries, "dedup", return_value=("already_absent", [])) as dedup, \
+                    patch.object(dedup_galleries.time, "sleep"), redirect_stdout(io.StringIO()):
+                api.return_value.request.return_value = {"paths": {"/images/{id}/guarded": {"delete": {}}}}
+                args.journal.write_bytes(completed + tail)
+                dedup_galleries.apply(args)
+                dedup_galleries.apply(args)
+                dedup.assert_called_once()
+                self.assertEqual(dedup.call_args.args[1], rows[1])
+                self.assertEqual([json.loads(line) for line in args.journal.read_text().splitlines()], [
+                    {**rows[0], "status": "deleted", "added": []},
+                    {**rows[1], "status": "already_absent", "added": []},
+                ])
 
     def test_dedup_needs_confirmed_streaming_tag_on_destination(self):
         roots = {gallery: self.root / gallery for gallery in ('streaming', 'default')}
@@ -731,10 +818,11 @@ class RetentionTest(unittest.TestCase):
         }], []])
         now = datetime(2026, 12, 8, 12, 34, 56, tzinfo=timezone.utc)
         self.assertEqual(cleanup_streaming(source, now.timestamp()), {'deleted': 1})
+        excluded = '-meta:import -meta:no_import -meta:train -meta:train_import -meta:validation'
         self.assertEqual(source.search_images.call_args_list[0].kwargs['q'],
-                         'id:>0 recommended:false date:<=2026-12-06 -meta:import -meta:no_import -meta:train -meta:train_import -meta:validation OR '
-                         'id:>0 recommended:true date:<=2026-12-03 -meta:import -meta:no_import -meta:train -meta:train_import -meta:validation OR '
-                         'id:>0 recommended:maybe date:<=2026-12-03 -meta:import -meta:no_import -meta:train -meta:train_import -meta:validation')
+                         f'id:>0 recommended:false date:<=2026-12-06T23:59:59Z {excluded} OR '
+                         f'id:>0 recommended:true date:<=2026-12-03T23:59:59Z {excluded} OR '
+                         f'id:>0 recommended:maybe date:<=2026-12-03T23:59:59Z {excluded}')
         source.write_json.assert_called_once_with('images/1/guarded', {
             'sha256': 'a' * 64, 'tag_category': 'meta', 'tag_name': 'train',
             'protected_tag_names': ['import', 'no_import', 'train_import', 'validation'],
@@ -817,14 +905,13 @@ class RetentionTest(unittest.TestCase):
 
 class CliTest(unittest.TestCase):
     def test_ssh_multiplexing_for_deploy_component_and_export(self):
-        import deploy_component
-
         def run(command, **kwargs):
             if command[-1] == 'python3 -':
                 kwargs['stdout'].write(','.join(monctl.export_gallery.FIELDS) + '\n')
             return subprocess.CompletedProcess(command, 0)
 
         with TemporaryDirectory() as directory, patch.object(subprocess, 'run', side_effect=run) as ssh, \
+                patch.dict('os.environ', MONLEARNER_FORCE_SSH='1'), \
                 patch.object(sys, 'argv', ['deploy_component.py', 'status']), redirect_stdout(io.StringIO()):
             deploy_model.deploy(INSTALL, ('status',), subprocess.DEVNULL)
             deploy_component.main()
@@ -837,6 +924,15 @@ class CliTest(unittest.TestCase):
             for option in ('BatchMode=yes', 'ConnectTimeout=5', 'ControlMaster=auto',
                            'ControlPersist=120', 'ControlPath=~/.ssh/mon-%C'):
                 self.assertEqual(command[command.index(option) - 1], '-o')
+
+    def test_component_status_runs_locally_on_deploy_host(self):
+        with patch.dict('os.environ', MONLEARNER_LOCAL_HOST='0', MONLEARNER_FORCE_SSH='0'), \
+                patch.object(deploy_model.socket, 'gethostname', return_value=deploy_model.HOST), \
+                patch.object(sys, 'argv', ['deploy_component.py', 'status']), \
+                patch.object(subprocess, 'run') as run:
+            deploy_component.main()
+        self.assertEqual(run.call_args.args[0],
+                         [sys.executable, '-c', deploy_component.REMOTE, '', 'status', '', '0'])
 
     def test_binary_deploy_checks_device_before_encoder_sync_or_upload(self):
         remote = dict(binary_sha256='old', expected_device='metal')
@@ -1033,6 +1129,21 @@ class ReleaseTest(unittest.TestCase):
         self.ns['restart'].assert_not_called()
         self.assertFalse(self.pending.is_symlink())
 
+    def test_head_only_asks_active_binary_about_requested_architecture(self):
+        for architecture, default in [('0.6', '0.5'), ('0.5', '0.6')]:
+            with self.subTest(architecture=architecture):
+                requested = ['--architecture', architecture]
+                active = self.current.resolve()
+                self.model_info.side_effect = lambda command, **_: json.dumps({
+                    'architecture': architecture if command[1:3] == requested else default,
+                }).encode()
+                live = {'architecture': architecture, 'embedding_store': True,
+                        'import_score_mode': 'regression' if architecture == '0.6' else 'classification'}
+                self.ns['health'] = Mock(return_value=live)
+                self.publish(architecture=architecture)
+                self.model_info.assert_called_with([active / 'scorer', *requested, '--model-info'], timeout=30)
+                self.assertNotEqual(self.current.resolve(), active)
+
     def test_regressor_rollback_on_missing_or_wrong_health_mode(self):
         for live in ({'architecture': '0.6'}, {'architecture': '0.6', 'import_score_mode': 'classification'},
                      {'architecture': '0.5', 'import_score_mode': 'regression'}):
@@ -1128,12 +1239,52 @@ class ReleaseTest(unittest.TestCase):
 
     def test_activate_and_rollback(self):
         self.publish(b'new binary')
+        active = self.current.resolve()
         self.assertEqual((self.current / 'head.safetensors').read_bytes(), head(b'new'))
         self.assertEqual((self.current / 'scorer').read_bytes(), b'new binary')
         self.assertEqual(self.previous.resolve(), self.old)
         self.assertFalse(self.pending.is_symlink())
         self.ns['install']()
         self.assertEqual(self.current.resolve(), self.old)
+        self.assertEqual(self.previous.resolve(), active)
+        self.assertFalse(self.pending.is_symlink())
+
+    def test_failed_manual_rollback_restores_active_release(self):
+        self.publish()
+        active = self.current.resolve()
+        for failed_step in ('restart', 'smoke_image_rating'):
+            with self.subTest(failed_step=failed_step):
+                def fail_on_previous(*args, **kwargs):
+                    if self.current.resolve() == self.old:
+                        self.assertEqual(self.pending.resolve(), active)
+                        raise RuntimeError(f'{failed_step} failed')
+
+                with patch.dict(self.ns, {failed_step: Mock(side_effect=fail_on_previous)}), \
+                        self.assertRaisesRegex(RuntimeError, f'{failed_step} failed'):
+                    self.ns['install']()
+                self.assertEqual(self.current.resolve(), active)
+                self.assertEqual(self.previous.resolve(), self.old)
+                self.assertFalse(self.pending.is_symlink())
+
+        (self.old / 'head.safetensors').write_bytes(b'')
+        with self.assertRaisesRegex(RuntimeError, 'Invalid Safetensors header'):
+            self.ns['install']()
+        self.assertEqual(self.current.resolve(), active)
+        self.assertFalse(self.pending.is_symlink())
+
+    def test_interrupted_manual_rollback_leaves_active_release_as_fallback(self):
+        self.publish()
+        active = self.current.resolve()
+        self.ns['smoke_image_rating'].side_effect = SystemExit
+        with self.assertRaises(SystemExit):
+            self.ns['install']()
+        self.assertEqual(self.current.resolve(), self.old)
+        self.assertEqual(self.pending.resolve(), active)
+
+        self.ns['smoke_image_rating'].side_effect = None
+        self.ns['install']()
+        self.assertEqual(self.current.resolve(), active)
+        self.assertFalse(self.pending.is_symlink())
 
     def test_smoke_failure_rolls_back(self):
         self.ns['smoke_image_rating'].side_effect = [RuntimeError('bad scores'), None]
