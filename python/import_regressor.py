@@ -465,6 +465,57 @@ def subset_pairs(pair_indices, indices, size):
     return (left[keep], right[keep], targets[keep]) if keep.any() else None
 
 
+def cross_subset_pairs(pair_indices, train_indices, valid_indices, size):
+    """Return matches with one unseen validation endpoint and one training anchor.
+
+    These matches are excluded from train_pairs (which require both endpoints in train),
+    yet give ~8x more held-out ranking signal for early stopping on sparse Arena graphs.
+    Returns (valid_local_idx, anchor_compact_idx, valid_won_target, anchor_train_indices).
+    """
+    if pair_indices is None:
+        return None
+    train_local = torch.full((size,), -1, dtype=torch.long)
+    train_local[train_indices] = torch.arange(len(train_indices))
+    valid_local = torch.full((size,), -1, dtype=torch.long)
+    valid_local[valid_indices] = torch.arange(len(valid_indices))
+    left, right, targets = pair_indices
+    l_v, r_v = valid_local[left], valid_local[right]
+    l_t, r_t = train_local[left], train_local[right]
+    left_is_val = (l_v >= 0) & (r_t >= 0)
+    right_is_val = (r_v >= 0) & (l_t >= 0)
+    if not (left_is_val.any() or right_is_val.any()):
+        return None
+    val_idx = torch.cat((l_v[left_is_val], r_v[right_is_val]))
+    anchor_in_train = torch.cat((r_t[left_is_val], l_t[right_is_val]))
+    val_won = torch.cat((targets[left_is_val], 1.0 - targets[right_is_val]))
+    unique_anchors, compact_anchor = torch.unique(anchor_in_train, return_inverse=True)
+    return val_idx, compact_anchor, val_won, unique_anchors
+
+
+def _pair_degree_weights(left: torch.Tensor, right: torch.Tensor, n: int) -> torch.Tensor:
+    """Mild inverse-degree damping (mean=1.0) so high-degree hubs do not drown out 1-match items."""
+    if len(left) == 0:
+        return torch.empty(0, dtype=torch.float32, device=left.device)
+    deg = torch.zeros(n, dtype=torch.float64, device="cpu")
+    ones = torch.ones(len(left), dtype=torch.float64)
+    deg.scatter_add_(0, left.detach().cpu().long(), ones)
+    deg.scatter_add_(0, right.detach().cpu().long(), ones)
+    l_deg = deg[left.detach().cpu().long()].clamp_min(1.0)
+    r_deg = deg[right.detach().cpu().long()].clamp_min(1.0)
+    weights = (l_deg * r_deg).pow(-0.25)
+    mean = weights.mean()
+    if mean > 0:
+        weights = weights / mean
+    return weights.to(device=left.device, dtype=torch.float32)
+
+
+def _smooth_pair_targets(outcomes: torch.Tensor, label_smoothing: float) -> torch.Tensor:
+    """Apply label smoothing to pairwise BT targets (preserves 0.5 draws exactly)."""
+    if label_smoothing <= 0:
+        return outcomes
+    return outcomes * (1.0 - label_smoothing) + 0.5 * label_smoothing
+
+
 def _training_batches(n, batch_size, pair_total, generator, device):
     batches = torch.randperm(n, generator=generator).to(device, non_blocking=True).split(batch_size)
     pair_order = torch.randperm(pair_total, generator=generator).to(device, non_blocking=True) if pair_total else None
@@ -559,7 +610,10 @@ def _drop_visual_features(xb, feature_dim: int, p: float):
     return torch.cat((F.dropout(xb[:, :feature_dim], p=p, training=True), xb[:, feature_dim:]), dim=1)
 
 
-def _direct_validation_metric(u_val, val_labels, val_pairs, pairwise_weight, scale_param, bias_param):
+def _direct_validation_metric(
+    u_val, val_labels, val_pairs, pairwise_weight, scale_param, bias_param,
+    *, cross_pairs=None, u_anchors=None,
+):
     """Scale-invariant ranking error for direct BCE+BT early stopping (falls back to NLL on degenerate splits)."""
     u_cpu = u_val.detach().cpu().double()
     if not torch.isfinite(u_cpu).all():
@@ -584,35 +638,52 @@ def _direct_validation_metric(u_val, val_labels, val_pairs, pairwise_weight, sca
                 auc = float((avg_ranks[sorted_targets == 1].sum().item() - pos * (pos + 1) / 2.0) / (pos * neg))
                 bin_err = 1.0 - auc
     pair_err = None
-    n_decisive = 0
+    weighted_correct = 0.0
+    weighted_total = 0.0
     if val_pairs is not None:
         vl, vr, vo = val_pairs
         diff = (u_val[vl] - u_val[vr]).detach().cpu().double()
         out = vo.detach().cpu().double()
         decisive = out != 0.5
-        n_decisive = int(decisive.sum())
-        if n_decisive > 0:
+        if decisive.any():
             d = diff[decisive]
             y = out[decisive] > 0.5
             correct = ((d > 0) & y) | ((d < 0) & ~y)
             ties = d == 0
-            pair_acc = float((correct.double() + 0.5 * ties.double()).mean().item())
-            pair_err = 1.0 - pair_acc
+            weighted_correct += float((correct.double() + 0.5 * ties.double()).sum().item())
+            weighted_total += float(int(decisive.sum()))
+    if cross_pairs is not None and u_anchors is not None:
+        cv, ca, co = cross_pairs
+        diff = (u_val[cv] - u_anchors[ca]).detach().cpu().double()
+        out = co.detach().cpu().double()
+        decisive = out != 0.5
+        if decisive.any():
+            d = diff[decisive]
+            y = out[decisive] > 0.5
+            correct = ((d > 0) & y) | ((d < 0) & ~y)
+            ties = d == 0
+            # Cross-split pairs (one unseen vs one anchor) get half weight relative to both-unseen pairs.
+            weighted_correct += 0.5 * float((correct.double() + 0.5 * ties.double()).sum().item())
+            weighted_total += 0.5 * float(int(decisive.sum()))
+    if weighted_total > 0:
+        pair_err = 1.0 - weighted_correct / weighted_total
     if bin_err is not None and pair_err is not None:
-        # Scale pair contribution by sample size so sparse ~150 holdout pairs cannot drown out thousands of binary labels.
-        pair_share = min(0.25, n_decisive / 1000.0) * min(1.0, pairwise_weight)
-        return bin_err + pair_share * pair_err
+        # Scale proportionally to pairwise_weight without capping >1.0, damped only when very few pairs exist.
+        pw_ratio = pairwise_weight / (1.0 + pairwise_weight) if pairwise_weight > 0 else 0.0
+        pair_share = pw_ratio * min(1.0, weighted_total / 400.0)
+        return (1.0 - pair_share) * bin_err + pair_share * pair_err
     if bin_err is not None:
         return bin_err
     if pair_err is not None:
-        vl, vr, vo = val_pairs
-        u_std = u_cpu.std(unbiased=False)
-        if u_std > 0:
-            u_norm = (u_cpu - u_cpu.mean()) / u_std
-            smooth_bt = float(F.binary_cross_entropy_with_logits(
-                u_norm[vl.cpu()] - u_norm[vr.cpu()], vo.detach().cpu().double(),
-            ).item())
-            return pair_err + 0.05 * smooth_bt
+        if val_pairs is not None:
+            vl, vr, vo = val_pairs
+            u_std = u_cpu.std(unbiased=False)
+            if u_std > 0:
+                u_norm = (u_cpu - u_cpu.mean()) / u_std
+                smooth_bt = float(F.binary_cross_entropy_with_logits(
+                    u_norm[vl.cpu()] - u_norm[vr.cpu()], vo.detach().cpu().double(),
+                ).item())
+                return pair_err + 0.05 * smooth_bt
         return pair_err
     val_loss = u_val.new_zeros(())
     if val_labels is not None:
@@ -635,7 +706,7 @@ def fit_regressor_member(
     binary_labels=None, binary_aux_weight: float = 0.0, weight_decay: float = DEFAULT_REGRESSOR_WEIGHT_DECAY,
     objective: str = "smooth_l1", label_smoothing: float = DEFAULT_REGRESSOR_LABEL_SMOOTHING,
     logit_l2: float = DEFAULT_REGRESSOR_LOGIT_L2, input_dropout: float = DEFAULT_REGRESSOR_INPUT_DROPOUT,
-    valid_binary_labels=None, valid_pairs=None,
+    valid_binary_labels=None, valid_pairs=None, valid_cross_pairs=None,
 ):
     """Fit on signed Arena scores or directly on binary labels + pairwise Arena matches."""
     if objective not in ("smooth_l1", "direct"):
@@ -680,20 +751,29 @@ def fit_regressor_member(
     targets = normalize(targets.flatten().float()).to(device)
     generator = torch.Generator().manual_seed(seed)
     pair_total = 0
+    pair_weights = None
     if use_pairs:
         left, right, outcomes = (tensor.to(device) for tensor in pair_indices)
         pair_total = len(left)
+        if direct:
+            pair_weights = _pair_degree_weights(left, right, len(inputs))
     pair_scale = min(1.0, pair_total / len(inputs)) if has_point_weights else 1.0
     adaptive = epochs is None and validation is not None
     val_labels_d = None
     val_pairs_d = None
+    val_cross_d = None
+    anchor_idx_d = None
     if adaptive:
         valid_inputs, valid_ratings, valid_targets = (tensor.to(device) for tensor in validation)
         if direct:
             val_labels_d = _binary_targets(valid_binary_labels, 1.0, len(valid_inputs), device)
             if pairwise_weight > 0 and valid_pairs is not None and len(valid_pairs[0]) > 0:
                 val_pairs_d = tuple(tensor.to(device) for tensor in valid_pairs)
-            if val_labels_d is None and val_pairs_d is None:
+            if pairwise_weight > 0 and valid_cross_pairs is not None and len(valid_cross_pairs[0]) > 0:
+                cv, ca, co, anchor_train = valid_cross_pairs
+                val_cross_d = (cv.to(device), ca.to(device), co.to(device))
+                anchor_idx_d = anchor_train.to(device)
+            if val_labels_d is None and val_pairs_d is None and val_cross_d is None:
                 # Never silently fall back to Tiny MLP / Arena target MAE in direct mode.
                 adaptive = False
     fallback_epochs = (
@@ -737,9 +817,16 @@ def fit_regressor_member(
                     )
                 if selected is not None:
                     count = len(selected)
-                    loss = loss + pairwise_weight * F.binary_cross_entropy_with_logits(
-                        raw_u[b_len:b_len + count] - raw_u[b_len + count:], outcomes[selected],
+                    bt_targets = _smooth_pair_targets(outcomes[selected], label_smoothing)
+                    bt_per_pair = F.binary_cross_entropy_with_logits(
+                        raw_u[b_len:b_len + count] - raw_u[b_len + count:], bt_targets, reduction="none",
                     )
+                    if pair_weights is not None:
+                        pw_batch = pair_weights[selected]
+                        bt_loss = (bt_per_pair * pw_batch).sum() / pw_batch.sum().clamp_min(1e-8)
+                    else:
+                        bt_loss = bt_per_pair.mean()
+                    loss = loss + pairwise_weight * bt_loss
                 if logit_l2 > 0:
                     loss = loss + logit_l2 * raw_u[:b_len].square().mean()
             else:
@@ -770,10 +857,15 @@ def fit_regressor_member(
         if adaptive and epoch >= MIN_REGRESSOR_EPOCHS:
             member.eval()
             with torch.inference_mode():
-                if direct and (val_labels_d is not None or val_pairs_d is not None):
+                if direct and (val_labels_d is not None or val_pairs_d is not None or val_cross_d is not None):
                     u_val = logits_net(member.features(valid_inputs, valid_ratings)).squeeze(1)
+                    u_anchors = (
+                        logits_net(member.features(inputs[anchor_idx_d], ratings[anchor_idx_d])).squeeze(1)
+                        if anchor_idx_d is not None else None
+                    )
                     metric = _direct_validation_metric(
                         u_val, val_labels_d, val_pairs_d, pairwise_weight, scale_param, bias_param,
+                        cross_pairs=val_cross_d, u_anchors=u_anchors,
                     )
                 else:
                     scores = denormalize(member(valid_inputs, valid_ratings)).flatten()
@@ -831,7 +923,7 @@ def _fit_regressor_ensemble_batched(
     binary_labels=None, binary_aux_weight: float = 0.0, weight_decay: float = DEFAULT_REGRESSOR_WEIGHT_DECAY,
     objective: str = "smooth_l1", label_smoothing: float = DEFAULT_REGRESSOR_LABEL_SMOOTHING,
     logit_l2: float = DEFAULT_REGRESSOR_LOGIT_L2, input_dropout: float = DEFAULT_REGRESSOR_INPUT_DROPOUT,
-    valid_binary_labels=None, valid_pairs=None,
+    valid_binary_labels=None, valid_pairs=None, valid_cross_pairs=None,
 ):
     """Train all ensemble members simultaneously with batched matrix multiplications."""
     if objective not in ("smooth_l1", "direct"):
@@ -896,13 +988,18 @@ def _fit_regressor_ensemble_batched(
     targets = normalize(targets.flatten().float()).to(device)
     generator = torch.Generator().manual_seed(seed)
     pair_total = 0
+    pair_weights = None
     if use_pairs:
         left, right, outcomes = (tensor.to(device) for tensor in pair_indices)
         pair_total = len(left)
+        if direct:
+            pair_weights = _pair_degree_weights(left, right, len(inputs))
     pair_scale = min(1.0, pair_total / len(inputs)) if has_point_weights else 1.0
     adaptive = epochs is None and validation is not None
     val_labels_d = None
     val_pairs_d = None
+    val_cross_d = None
+    anchor_idx_d = None
     if adaptive:
         valid_inputs, valid_ratings = pack_features(*validation[:2])
         valid_targets = validation[2].flatten().float().to(device)
@@ -910,7 +1007,11 @@ def _fit_regressor_ensemble_batched(
             val_labels_d = _binary_targets(valid_binary_labels, 1.0, len(valid_inputs), device)
             if pairwise_weight > 0 and valid_pairs is not None and len(valid_pairs[0]) > 0:
                 val_pairs_d = tuple(tensor.to(device) for tensor in valid_pairs)
-            if val_labels_d is None and val_pairs_d is None:
+            if pairwise_weight > 0 and valid_cross_pairs is not None and len(valid_cross_pairs[0]) > 0:
+                cv, ca, co, anchor_train = valid_cross_pairs
+                val_cross_d = (cv.to(device), ca.to(device), co.to(device))
+                anchor_idx_d = anchor_train.to(device)
+            if val_labels_d is None and val_pairs_d is None and val_cross_d is None:
                 adaptive = False
     if isinstance(epochs, (list, tuple)):
         target_epochs = [int(value) for value in epochs]
@@ -982,10 +1083,17 @@ def _fit_regressor_ensemble_batched(
                 if selected is not None:
                     count = len(selected)
                     u_pairs = raw_u[:, b_len:]
-                    bt_targets = outcomes[selected].unsqueeze(0).expand(member_count, -1).to(u_pairs.dtype)
-                    bt_losses = F.binary_cross_entropy_with_logits(
+                    bt_targets = _smooth_pair_targets(outcomes[selected], label_smoothing).unsqueeze(0).expand(
+                        member_count, -1
+                    ).to(u_pairs.dtype)
+                    bt_per_pair = F.binary_cross_entropy_with_logits(
                         u_pairs[:, :count] - u_pairs[:, count:], bt_targets, reduction="none",
-                    ).mean(dim=1)
+                    )
+                    if pair_weights is not None:
+                        pw_batch = pair_weights[selected].to(u_pairs.dtype).unsqueeze(0)
+                        bt_losses = (bt_per_pair * pw_batch).sum(dim=1) / pw_batch.sum(dim=1).clamp_min(1e-8)
+                    else:
+                        bt_losses = bt_per_pair.mean(dim=1)
                     member_losses = member_losses + pairwise_weight * bt_losses
                 if logit_l2 > 0:
                     member_losses = member_losses + logit_l2 * raw_u[:, :b_len].square().mean(dim=1)
@@ -1017,11 +1125,17 @@ def _fit_regressor_ensemble_batched(
             if epoch >= MIN_REGRESSOR_EPOCHS:
                 with torch.inference_mode():
                     predictions, raw_u, _ = forward_batch(valid_inputs, valid_ratings, training=False)
-                    if direct and (val_labels_d is not None or val_pairs_d is not None):
+                    if direct and (val_labels_d is not None or val_pairs_d is not None or val_cross_d is not None):
+                        raw_u_anchors = (
+                            forward_batch(inputs[anchor_idx_d], ratings[anchor_idx_d], training=False)[1]
+                            if anchor_idx_d is not None else None
+                        )
                         metrics = [
                             _direct_validation_metric(
                                 raw_u[m], val_labels_d, val_pairs_d, pairwise_weight,
                                 scale_p[m].squeeze(0), bias_p[m].squeeze(0),
+                                cross_pairs=val_cross_d,
+                                u_anchors=raw_u_anchors[m] if raw_u_anchors is not None else None,
                             )
                             for m in range(member_count)
                         ]
@@ -1157,6 +1271,10 @@ def fit_regressor_ensemble(
         train_data = inputs[train], ratings[train], train_targets
         train_pairs = subset_pairs(pair_indices, train, len(inputs))
         valid_pairs = subset_pairs(pair_indices, valid, len(inputs))
+        valid_cross_pairs = (
+            cross_subset_pairs(pair_indices, train, valid, len(inputs))
+            if objective == "direct" and epochs is None else None
+        )
         train_labels = binary_labels[train] if binary_labels is not None else None
         valid_labels = binary_labels[valid] if binary_labels is not None else None
         has_train_direct = (
@@ -1165,7 +1283,10 @@ def fit_regressor_ensemble(
         )
         has_valid_direct = (
             (valid_labels is not None and bool(((valid_labels == 0) | (valid_labels == 1)).any())) or
-            (pairwise_weight > 0 and valid_pairs is not None and len(valid_pairs[0]) > 0)
+            (pairwise_weight > 0 and (
+                (valid_pairs is not None and len(valid_pairs[0]) > 0) or
+                (valid_cross_pairs is not None and len(valid_cross_pairs[0]) > 0)
+            ))
         )
         if objective == "direct" and not has_train_direct:
             epochs = [min(DEFAULT_REGRESSOR_EPOCHS, DEFAULT_REGRESSOR_DIRECT_FALLBACK_EPOCHS)] * member_count
@@ -1175,6 +1296,7 @@ def fit_regressor_ensemble(
                 train_data, epochs, f"{stage} · {purpose}", validation=validation, weights=train_weights,
                 pair_indices=train_pairs, elo_half_span=train_half_span, binary_labels=train_labels,
                 valid_binary_labels=valid_labels, valid_pairs=valid_pairs,
+                valid_cross_pairs=valid_cross_pairs,
             )
             train_has_binary = train_labels is not None and bool(((train_labels == 0) | (train_labels == 1)).any())
             full_has_binary = binary_labels is not None and bool(((binary_labels == 0) | (binary_labels == 1)).any())

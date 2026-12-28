@@ -1447,3 +1447,53 @@ class ArenaTrainingTest(unittest.TestCase):
         pos = pairwise_match_accuracy(scores, matches, allowed_md5s={md5s[4], md5s[5], md5s[6], md5s[7]})
         self.assertEqual(pos["matches"], 2)
         self.assertAlmostEqual(pos["accuracy"], 0.5)
+
+    def test_cross_subset_pairs_degree_weights_and_smoothing(self):
+        from import_regressor import (
+            _direct_validation_metric,
+            _pair_degree_weights,
+            _smooth_pair_targets,
+            cross_subset_pairs,
+        )
+
+        # Nodes 0,1,2 in train; 3,4 in valid.
+        pairs = (
+            torch.tensor([0, 3, 1, 3, 2]),
+            torch.tensor([1, 0, 4, 4, 3]),
+            torch.tensor([1.0, 1.0, 1.0, 0.0, 0.5]),
+        )
+        cross = cross_subset_pairs(pairs, train_indices=[0, 1, 2], valid_indices=[3, 4], size=5)
+        self.assertIsNotNone(cross)
+        val_idx, compact_anchor, val_won, unique_anchors = cross
+        # Expected cross matches: (3 vs 0 -> val 0 won=1.0), (1 vs 4 -> val 1 won=0.0), (2 vs 3 -> val 0 won=0.5).
+        self.assertEqual(len(val_idx), 3)
+        decoded = sorted(
+            (int(val_idx[i]), int(unique_anchors[compact_anchor[i]]), round(float(val_won[i]), 3))
+            for i in range(len(val_idx))
+        )
+        self.assertEqual(decoded, [(0, 0, 1.0), (0, 2, 0.5), (1, 1, 0.0)])
+
+        # Degree weights: hub node 0 appears 6 times, leaves appear once; mean must be 1.0.
+        left = torch.tensor([0, 0, 0, 0, 0, 0, 7])
+        right = torch.tensor([1, 2, 3, 4, 5, 6, 8])
+        w = _pair_degree_weights(left, right, 9)
+        self.assertAlmostEqual(float(w.mean().item()), 1.0, places=5)
+        self.assertGreater(float(w[6].item()), float(w[0].item()))
+
+        # Pair target smoothing preserves 0.5 draws exactly.
+        smoothed = _smooth_pair_targets(torch.tensor([0.0, 0.5, 1.0]), 0.05)
+        torch.testing.assert_close(smoothed, torch.tensor([0.025, 0.5, 0.975]))
+
+        # Early stopping metric with cross_pairs is scale/shift invariant and responds to pairwise_weight > 1.
+        u_val = torch.tensor([-1.0, 2.0, -0.5, 1.5])
+        u_anc = torch.tensor([0.0, 1.0])
+        labels = torch.tensor([0.0, 1.0, 0.0, 1.0])  # perfect bin_err = 0.0
+        cp = (torch.tensor([0, 1]), torch.tensor([0, 1]), torch.tensor([1.0, 0.0]))  # both wrong -> pair_err = 1.0
+        s, b = torch.tensor(0.0), torch.tensor(0.0)
+        m_pw1 = _direct_validation_metric(u_val, labels, None, 1.0, s, b, cross_pairs=cp, u_anchors=u_anc)
+        m_pw1_scaled = _direct_validation_metric(
+            u_val * 7.0 - 3.0, labels, None, 1.0, s, b, cross_pairs=cp, u_anchors=u_anc * 7.0 - 3.0,
+        )
+        m_pw3 = _direct_validation_metric(u_val, labels, None, 3.0, s, b, cross_pairs=cp, u_anchors=u_anc)
+        self.assertAlmostEqual(m_pw1, m_pw1_scaled, places=12)
+        self.assertGreater(m_pw3, m_pw1)
