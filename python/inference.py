@@ -32,10 +32,13 @@ from arena_bootstrap import load_bootstrap_model, logits_to_init_elo
 from arena_data import ARENA_BOOTSTRAP_FILENAME
 from images import MAX_BYTES, ImageError, decode_image, md5_bytes
 from import_model import (
-    ENSEMBLE_SIZE, KIND, LEGACY_HIDDEN_WIDTHS, RATING_ENSEMBLE, RATINGS, ImportMapHead,
+    ENSEMBLE_SIZE, KIND, LEGACY_HIDDEN_WIDTHS, RATING_ENSEMBLE, RATINGS, TWO_HEAD_REGRESSOR_ARCH, ImportMapHead,
     KernelRidgeImportHead, import_features, is_regression_checkpoint, resolve_import_threshold, runtime_embeddings,
 )
-from import_regressor import DEFAULT_REGRESSOR_ENSEMBLE, DEFAULT_REGRESSOR_WIDTHS, ImportRegressorEnsemble
+from import_regressor import (
+    DEFAULT_META_WIDTHS, DEFAULT_REGRESSOR_ENSEMBLE, DEFAULT_REGRESSOR_WIDTHS,
+    ImportRegressorEnsemble, TwoHeadRegressorEnsemble,
+)
 from inference_graph import model_graphs
 from inference_inspection import activation_view, capture_head, connection_matrix, weight_tensors, weight_views
 from model import (
@@ -297,14 +300,20 @@ class LoadedModel:
         }
         if self.kind == "import":
             regression = is_regression_checkpoint(self.saved)
+            has_rank = bool(
+                self.saved.get("has_rank")
+                or self.saved.get("import_architecture") == TWO_HEAD_REGRESSOR_ARCH
+            )
             info.update({
                 "import_mode": "regression" if regression else "classification",
+                "has_rank": has_rank,
                 "score_range": list(self.saved.get("score_range") or ([-10.0, 10.0] if regression else [0.0, 1.0])),
                 "elo_scale": self.saved.get("elo_scale"),
                 "import_regressor": {
                     "members": int(self.saved.get("ensemble_size", DEFAULT_REGRESSOR_ENSEMBLE)),
                     "hidden_widths": list(self.saved.get("hidden_widths", DEFAULT_REGRESSOR_WIDTHS)),
                     "pairwise_weight": self.saved.get("pairwise_weight"),
+                    **({"meta_widths": list(self.saved.get("meta_widths", DEFAULT_META_WIDTHS))} if has_rank else {}),
                     **({"objective": self.saved["training_objective"]} if "training_objective" in self.saved else {}),
                 } if regression else None,
             })
@@ -336,6 +345,18 @@ class LoadedModel:
 
     def predict_batch(self, features):
         regressor = getattr(getattr(self, "head", None), "regressor", None)
+        if isinstance(regressor, TwoHeadRegressorEnsemble):
+            embeddings = features.to(self.encoder.device, dtype=torch.float32)
+            inputs = import_features(embeddings, self.head.score_head(embeddings))
+            imp_members, rank_members = regressor.member_both_scores(inputs)
+            scores = denormalize(imp_members.mean(dim=0)).flatten().tolist()
+            stds = denormalize(imp_members).std(dim=0, unbiased=False).flatten().tolist()
+            ranks = denormalize(rank_members.mean(dim=0)).flatten().tolist()
+            rank_stds = denormalize(rank_members).std(dim=0, unbiased=False).flatten().tolist()
+            return [
+                {"score": score, "std": std, "rank": rank, "rank_std": rank_std}
+                for score, std, rank, rank_std in zip(scores, stds, ranks, rank_stds, strict=True)
+            ]
         if not isinstance(regressor, ImportRegressorEnsemble):
             return self.evaluate(features)
         embeddings = features.to(self.encoder.device, dtype=torch.float32)

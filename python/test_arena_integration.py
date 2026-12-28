@@ -36,8 +36,8 @@ from import_model import (
     default_import_dataset, is_regression_checkpoint, load_import_regressor, resolve_import_threshold,
 )
 from import_regressor import (
-    IMPORT_REGRESSOR_ARCH, ImportRegressorEnsemble, choose_regression_threshold, fit_regressor_ensemble,
-    train_import_regressor,
+    IMPORT_REGRESSOR_ARCH, TWO_HEAD_REGRESSOR_ARCH, ImportRegressorEnsemble, TwoHeadRegressorEnsemble,
+    choose_regression_threshold, fit_regressor_ensemble, fit_two_head_ensemble, train_import_regressor,
 )
 from inference import Inference, LoadedModel
 from inference_graph import model_graphs
@@ -377,7 +377,7 @@ class ArenaIntegrationTest(unittest.TestCase):
         self.assertEqual((defaults.architecture, defaults.epochs, defaults.lr, defaults.hidden_widths),
                          ("mlp", None, None, None))
         self.assertEqual((defaults.ensemble_size, defaults.dropout, defaults.pairwise_weight, defaults.match_weight_alpha,
-                          defaults.recompute_arena), (1, .3, .5, 2., "bt-map"))
+                          defaults.recompute_arena), (1, .3, 1., 2., "bt-map"))
         self.assertIsNone(defaults.batch_size)
         self.assertIsNone(defaults.binary_aux_weight)
         self.assertIsNone(defaults.label_smoothing)
@@ -425,7 +425,8 @@ class ArenaIntegrationTest(unittest.TestCase):
                 self.assertEqual((saved["dropout"], saved["pairwise_weight"], saved["match_weight_alpha"]), (.05, .4, .75))
                 self.assertEqual((saved["batch_size"], saved["played_weight"], saved["unplayed_weight"]), (512, 4., 1.))
                 self.assertEqual(saved["xy_checkpoint_sha256"], hashlib.sha256(self.xy.read_bytes()).hexdigest())
-                self.assertEqual(saved["import_architecture"], IMPORT_REGRESSOR_ARCH)
+                self.assertEqual(saved["import_architecture"], TWO_HEAD_REGRESSOR_ARCH)
+                self.assertTrue(saved["has_rank"])
                 expected, _ = recompute_arena_ratings(items, matches)
                 self.assertEqual(read_arena_items(self.items), expected)
                 # The online run holds out the last item for validation.
@@ -490,7 +491,7 @@ class ArenaIntegrationTest(unittest.TestCase):
         items, _ = self.write_arena()
         with (patch("import_regressor.tagged_validation_images", return_value=self.rows[2:]),
               patch("import_regressor.grouped_folds", side_effect=AssertionError("unexpected OOF")),
-              patch("import_regressor.fit_regressor_ensemble", wraps=fit_regressor_ensemble) as fit,
+              patch("import_regressor.fit_two_head_ensemble", wraps=fit_two_head_ensemble) as fit,
               patch("import_regressor.choose_regression_threshold", wraps=choose_regression_threshold) as choose):
             log = self.run_cli(*self.train, "--architecture", "regressor", "--no-oof", "--epochs", 1,
                                "--ensemble-size", 2, "--hidden-widths", 5)
@@ -555,13 +556,14 @@ class ArenaIntegrationTest(unittest.TestCase):
         saved = torch.load(self.output, weights_only=True)
         self.assertEqual(saved["oof_skipped"], no_oof)
         self.assertEqual(saved["threshold_source"], "holdout" if no_oof else "oof")
-        expected = ImportRegressorEnsemble(self.dim, (8,), 2)
+        expected = TwoHeadRegressorEnsemble(self.dim, (8,), 2)
         expected.load_state_dict(saved["model"], strict=True)
         asset = self.root / "head.safetensors"
         subprocess.run([sys.executable, rust / "export_head.py", "--architecture", "0.6",
                         "--import-checkpoint", self.output, "--output", asset], check=True, stdout=subprocess.PIPE)
         with safe_open(asset, framework="pt") as exported:
             self.assertEqual(exported.metadata()["import_score_mode"], "regression")
+            self.assertEqual(exported.metadata()["import_rating"], TWO_HEAD_REGRESSOR_ARCH)
             self.assertEqual(json.loads(exported.metadata()["import_threshold"]), saved["threshold"])
             self.assertEqual(json.loads(exported.metadata().get("import_band", "null")), saved["uncertainty_band"])
             self.assertEqual({key for key in exported.keys() if key.startswith("import.")},

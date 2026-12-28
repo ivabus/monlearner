@@ -661,6 +661,12 @@ impl Scorer<'_> {
             if let Some(std) = score.std {
                 result["import_std"] = std.into();
             }
+            if let Some(rank) = score.rank {
+                result["rank"] = rank.into();
+            }
+            if let Some(rank_std) = score.rank_std {
+                result["rank_std"] = rank_std.into();
+            }
             let _ = hit.work.reply.send(result);
         }
     }

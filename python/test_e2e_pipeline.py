@@ -156,7 +156,8 @@ class PipelineTest(unittest.TestCase):
         self.assertTrue(self.output.is_file())
         saved = load(self.output)
         self.assertEqual(saved["score_mode"], "regression")
-        self.assertEqual(saved["import_architecture"], "xy-style-import-regressor-v1")
+        self.assertEqual(saved["import_architecture"], "two-head-import-regressor-v1")
+        self.assertTrue(saved["has_rank"])
         self.assertEqual(saved["played_weight"], 4.0)
         self.assertEqual(saved["pairwise_weight"], 0.25)
         self.assertEqual(saved["ensemble_size"], 2)
@@ -176,8 +177,10 @@ class PipelineTest(unittest.TestCase):
         for row in rows:
             item = by_md5[row["md5"]]
             score, target = float(row["import_score"]), float(row["target_score"])
+            rank = float(row["rank"])
             self.assertEqual(row["score_mode"], "regression")
             self.assertTrue(-10 <= score <= 10)
+            self.assertTrue(-10 <= rank <= 10)
             self.assertAlmostEqual(target, item.score, places=5)
             self.assertEqual(float(row["elo"]), item.elo)
             self.assertEqual(int(row["matches"]), item.matches)
@@ -185,12 +188,14 @@ class PipelineTest(unittest.TestCase):
                 self.assertEqual(row["meta_validation"], "0")
                 self.assertGreater(int(row["oof_fold"]), 0)
                 self.assertEqual(score, saved["oof_predictions"][item.md5])
-                errors["oof"].append(score - target)
+                self.assertEqual(rank, saved["oof_rank_predictions"][item.md5])
+                errors["oof"].append(rank - target)
             else:
                 self.assertEqual(row["meta_validation"], "1")
                 self.assertEqual(row["oof_fold"], "")
                 self.assertEqual(score, float(row["train_import_score"]))
-                errors["validation"].append(score - target)
+                self.assertEqual(rank, float(row["train_rank"]))
+                errors["validation"].append(rank - target)
         for split, values in errors.items():
             metrics = saved["metrics"][split]
             self.assertEqual(metrics["images"], len(values))
@@ -220,7 +225,7 @@ class PipelineTest(unittest.TestCase):
 
         candidate = self.root / ".import-candidate-nan"
         corrupt = load(self.output)
-        corrupt["model"]["members.0.head.1.weight"].fill_(float("nan"))
+        corrupt["model"]["members.0.trunk.1.weight"].fill_(float("nan"))
         atomic_save(corrupt, candidate)
         # A bad report or candidate name would also return "failed" before running the smoke test.
         broken = LoadedModel(candidate, "import")
@@ -243,6 +248,8 @@ class PipelineTest(unittest.TestCase):
             predicted = predictions["values"][row["md5"]]
             self.assertAlmostEqual(predicted["score"], float(row["train_import_score"]), delta=1e-5)
             self.assertAlmostEqual(predicted["std"], float(row["train_import_std"]), delta=1e-5)
+            self.assertAlmostEqual(predicted["rank"], float(row["train_rank"]), delta=1e-5)
+            self.assertAlmostEqual(predicted["rank_std"], float(row["train_rank_std"]), delta=1e-5)
         with torch.inference_mode():
             actual = worker.predict_arena_init({"rows": request, "bootstrap_path": str(self.bootstrap)})
             features = self.features[:22]

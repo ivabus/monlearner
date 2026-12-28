@@ -44,6 +44,7 @@ CALIBRATED_VISUAL_MOE = "calibrated-visual-moe-v1"
 EMBEDDING_RATING_MLP = "embedding-rating-mlp-v1"
 KERNEL_RIDGE_IMPORT = "kernel-ridge-import-v1"
 IMPORT_REGRESSOR_ARCH = "xy-style-import-regressor-v1"
+TWO_HEAD_REGRESSOR_ARCH = "two-head-import-regressor-v1"
 RATINGS = ("general", "sensitive", "questionable", "explicit", "unknown")
 IMPORT_DATASET_FIELDS = {"gallery", "image_id", "md5", "sha256", "phash", "label", "rating"}
 ENSEMBLE_SIZE = 3
@@ -526,7 +527,10 @@ class KernelRidgeImportHead(RatingImportHead):
 
 
 def is_regression_checkpoint(saved) -> bool:
-    return saved.get("score_mode") == "regression" or saved.get("import_architecture") == IMPORT_REGRESSOR_ARCH
+    return (
+        saved.get("score_mode") == "regression"
+        or saved.get("import_architecture") in (IMPORT_REGRESSOR_ARCH, TWO_HEAD_REGRESSOR_ARCH)
+    )
 
 
 def resolve_import_threshold(saved, override=None):
@@ -541,6 +545,17 @@ def resolve_import_threshold(saved, override=None):
 
 
 def build_import_regressor(saved, feature_dim):
+    if saved.get("import_architecture") == TWO_HEAD_REGRESSOR_ARCH:
+        from import_regressor import (
+            DEFAULT_META_WIDTHS, DEFAULT_REGRESSOR_DROPOUT, DEFAULT_REGRESSOR_ENSEMBLE,
+            DEFAULT_REGRESSOR_WIDTHS, TwoHeadRegressorEnsemble,
+        )
+
+        return TwoHeadRegressorEnsemble(
+            feature_dim, saved.get("hidden_widths", DEFAULT_REGRESSOR_WIDTHS),
+            saved.get("ensemble_size", DEFAULT_REGRESSOR_ENSEMBLE), saved.get("dropout", DEFAULT_REGRESSOR_DROPOUT),
+            meta_widths=tuple(saved.get("meta_widths", DEFAULT_META_WIDTHS)),
+        )
     if saved.get("import_architecture") == IMPORT_REGRESSOR_ARCH:
         from import_regressor import (
             DEFAULT_REGRESSOR_DROPOUT, DEFAULT_REGRESSOR_ENSEMBLE, DEFAULT_REGRESSOR_WIDTHS, ImportRegressorEnsemble,

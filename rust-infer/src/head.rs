@@ -42,6 +42,7 @@ impl ScoreMode {
 
 pub struct RegressorSpec {
     pub members: usize,
+    pub meta_widths: Option<Vec<usize>>,
 }
 
 pub struct ImportSpec {
@@ -153,8 +154,11 @@ impl Architecture {
         let mode = metadata.get("import_score_mode").map(String::as_str);
         let score_mode = if self.version == "0.6" {
             ensure!(
-                import_rating == Some("xy-style-import-regressor-v1") && mode == Some("regression"),
-                "v0.6 requires an xy-style import regressor with regression score mode"
+                matches!(
+                    import_rating,
+                    Some("xy-style-import-regressor-v1" | "two-head-import-regressor-v1")
+                ) && mode == Some("regression"),
+                "v0.6 requires an xy-style or two-head import regressor with regression score mode"
             );
             ScoreMode::Regression
         } else {
@@ -249,7 +253,9 @@ impl Architecture {
                 let (rating, stacked, calibrated) = match import_rating {
                     None => (false, false, false),
                     Some("rating-ensemble-v1" | "kernel-ridge-import-v1") => (true, false, false),
-                    Some("xy-style-import-regressor-v1") if score_mode == ScoreMode::Regression => {
+                    Some("xy-style-import-regressor-v1" | "two-head-import-regressor-v1")
+                        if score_mode == ScoreMode::Regression =>
+                    {
                         (true, false, false)
                     }
                     Some("stacked-visual-moe-v1") => (true, true, false),
@@ -299,7 +305,28 @@ impl Architecture {
                         "invalid regressor member count"
                     );
                     ensure!(!widths.is_empty(), "missing import regressor hidden layers");
-                    Some(RegressorSpec { members })
+                    let meta_widths = if import_rating == Some("two-head-import-regressor-v1") {
+                        let raw = metadata
+                            .get("import_meta_widths")
+                            .context("missing two-head import_meta_widths")?;
+                        let parsed: Vec<usize> =
+                            serde_json::from_str(raw).context("read import_meta_widths")?;
+                        ensure!(
+                            !parsed.is_empty() && parsed.iter().all(|w| *w > 0),
+                            "invalid two-head import_meta_widths"
+                        );
+                        Some(parsed)
+                    } else {
+                        ensure!(
+                            !metadata.contains_key("import_meta_widths"),
+                            "unexpected import_meta_widths"
+                        );
+                        None
+                    };
+                    Some(RegressorSpec {
+                        members,
+                        meta_widths,
+                    })
                 } else {
                     None
                 };
@@ -353,13 +380,38 @@ impl Architecture {
                         validate_tensor(&tensors, &format!("{prefix}.rating.weight"), &[5, 4])?;
                         extra_tensors += 1;
                         let mut inputs = self.head_inputs + 2 + 5 + 4;
-                        for (index, outputs) in widths.iter().copied().chain([1]).enumerate() {
-                            linears.push((
-                                format!("{prefix}.head.{}", index * 3 + 1),
-                                inputs,
-                                outputs,
-                            ));
-                            inputs = outputs;
+                        if let Some(meta_widths) = &spec.meta_widths {
+                            for (index, outputs) in widths.iter().copied().enumerate() {
+                                linears.push((
+                                    format!("{prefix}.trunk.{}", index * 3 + 1),
+                                    inputs,
+                                    outputs,
+                                ));
+                                inputs = outputs;
+                            }
+                            let trunk_out = *widths.last().unwrap();
+                            linears.push((format!("{prefix}.rank_head"), trunk_out, 1));
+                            let mut meta_in = 2 + 1 + 5;
+                            for (index, outputs) in
+                                meta_widths.iter().copied().chain([1]).enumerate()
+                            {
+                                linears.push((
+                                    format!("{prefix}.meta_head.{}", index * 3 + 1),
+                                    meta_in,
+                                    outputs,
+                                ));
+                                meta_in = outputs;
+                            }
+                            linears.push((format!("{prefix}.import_residual"), trunk_out, 1));
+                        } else {
+                            for (index, outputs) in widths.iter().copied().chain([1]).enumerate() {
+                                linears.push((
+                                    format!("{prefix}.head.{}", index * 3 + 1),
+                                    inputs,
+                                    outputs,
+                                ));
+                                inputs = outputs;
+                            }
                         }
                     }
                 } else {

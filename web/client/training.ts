@@ -71,12 +71,17 @@ function renderMetrics(summary: HTMLDetailsElement, metrics: TrainingInfo["metri
     ["NDCG@50 (≥3 боёв)", "reliable_ndcg_at_k"],
     ["Top-10% overlap", "top10_overlap", percent],
     ["Spearman внутри импорта", "pos_compared_spearman"],
+    ["Spearman ≥3 внутри импорта", "pos_reliable_spearman"],
     ["Парная точность", "pairwise_accuracy", percent],
     ["Парная против якорей (Val)", "anchor_pairwise_accuracy", percent],
     ["Парная внутри фолда (OOF)", "within_fold_pairwise_accuracy", percent],
     ["Парная уверенные (|ΔElo|≥100)", "confident_pairwise_accuracy", percent],
     ["Парная внутри импорта", "pos_pairwise_accuracy", percent],
     ["Грубые инверсии (≥20% ранга)", "severe_inversion_rate", percent],
+    ["Корреляция Rank ↔ Import (Spearman)", "rank_import_spearman"],
+    ["Корреляция Rank ↔ Import (Pearson)", "rank_import_pearson"],
+    ["Rank ↔ Import внутри импорта", "rank_import_pos_spearman"],
+    ["Rank ↔ Import среди сыгравших", "rank_import_played_spearman"],
     ["ROC-AUC", "roc_auc"], ["AP", "average_precision"], ["BalAcc", "balanced_accuracy"],
     ["F1", "f1"], ["Precision", "precision"], ["Recall", "recall"],
   );
@@ -98,6 +103,11 @@ function renderMetrics(summary: HTMLDetailsElement, metrics: TrainingInfo["metri
   }
   for (const [label, key, formatter] of rows) {
     const cells = splits.map(({ values }) => {
+      if (key.startsWith("rank_import_")) {
+        const corr = record(values.rank_import_correlation);
+        const sub = key.slice("rank_import_".length);
+        return format(corr?.[sub], formatter);
+      }
       if (key === "severe_inversion_rate") {
         const directPairs = record(values.pairwise_accuracy);
         const anchorPairs = record(values.anchor_pairwise_accuracy);

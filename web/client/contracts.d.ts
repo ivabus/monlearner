@@ -90,6 +90,8 @@ export interface InferenceResult extends Point {
     mode?: ImportMode;
     score: number;
     std?: number | null;
+    rank?: number | null;
+    rank_std?: number | null;
     calibrated: boolean;
     threshold: number | null;
     category: ImportCategory;
@@ -412,6 +414,8 @@ export interface ExplainNeighbor {
   x?: number | null;
   y?: number | null;
   import_score?: number | null;
+  rank?: number | null;
+  rank_std?: number | null;
   preview_url?: string | null;
   page?: string | null;
 }
@@ -443,6 +447,8 @@ export interface ExplainResult {
   arena?: ExplainArenaInfo | null;
   import_score?: number | null;
   import_std?: number | null;
+  rank?: number | null;
+  rank_std?: number | null;
   x?: number | null;
   y?: number | null;
   neighbors: ExplainNeighbor[];

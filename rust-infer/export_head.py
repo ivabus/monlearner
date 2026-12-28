@@ -40,8 +40,11 @@ def main():
     if recommendation is not None:
         if recommendation.get("kind") != "streaming-import-v1":
             parser.error("Provide a checkpoint created by train-import.")
-        if args.architecture == "0.6" and recommendation.get("import_architecture") != "xy-style-import-regressor-v1":
-            parser.error("v0.6 requires an xy-style-import-regressor-v1 checkpoint.")
+        if args.architecture == "0.6" and recommendation.get("import_architecture") not in (
+            "xy-style-import-regressor-v1",
+            "two-head-import-regressor-v1",
+        ):
+            parser.error("v0.6 requires an xy-style-import-regressor-v1 or two-head-import-regressor-v1 checkpoint.")
         saved = recommendation["score_model"]
     if (
         saved.get("encoder") != spec["encoder_signature"]
@@ -138,17 +141,45 @@ def main():
         state = recommendation.get("model")
         if not isinstance(state, dict):
             parser.error("Missing import regressor weights.")
-        for member in range(members):
-            prefix = f"members.{member}"
-            store_tensor(state, f"{prefix}.rating.weight", f"import.{prefix}.rating.weight", (5, 4))
-            for i, (n_in, n_out) in enumerate(zip([inputs + 2 + 5 + 4, *widths], [*widths, 1], strict=True)):
-                layer = f"{prefix}.head.{i * 3 + 1}"
-                store_layer(state, layer, f"import.{layer}", n_in, n_out)
-        if set(state) != {key.removeprefix("import.") for key in tensors if key.startswith("import.")}:
-            parser.error("Import regressor weights do not match ensemble_size and hidden_widths.")
-        metadata.update(import_widths=json.dumps(widths),
-                        import_rating="xy-style-import-regressor-v1", import_score_mode="regression",
-                        import_regressor_members=str(members), image_rating_widths=json.dumps(rating_widths))
+        arch_name = recommendation.get("import_architecture")
+        if arch_name == "two-head-import-regressor-v1":
+            meta_widths = recommendation.get("meta_widths")
+            if not isinstance(meta_widths, list) or not meta_widths or any(type(w) is not int or w < 1 for w in meta_widths):
+                parser.error("Invalid two-head meta_widths.")
+            for member in range(members):
+                prefix = f"members.{member}"
+                store_tensor(state, f"{prefix}.rating.weight", f"import.{prefix}.rating.weight", (5, 4))
+                trunk_in = inputs + 2 + 5 + 4
+                for i, (n_in, n_out) in enumerate(zip([trunk_in, *widths[:-1]], widths, strict=True)):
+                    layer = f"{prefix}.trunk.{i * 3 + 1}"
+                    store_layer(state, layer, f"import.{layer}", n_in, n_out)
+                store_layer(state, f"{prefix}.rank_head", f"import.{prefix}.rank_head", widths[-1], 1)
+                for i, (n_in, n_out) in enumerate(zip([2 + 1 + 5, *meta_widths], [*meta_widths, 1], strict=True)):
+                    layer = f"{prefix}.meta_head.{i * 3 + 1}"
+                    store_layer(state, layer, f"import.{layer}", n_in, n_out)
+                store_layer(state, f"{prefix}.import_residual", f"import.{prefix}.import_residual", widths[-1], 1)
+            if set(state) != {key.removeprefix("import.") for key in tensors if key.startswith("import.")}:
+                parser.error("Two-head regressor weights do not match ensemble_size, hidden_widths and meta_widths.")
+            metadata.update(
+                import_widths=json.dumps(widths),
+                import_meta_widths=json.dumps(meta_widths),
+                import_rating="two-head-import-regressor-v1",
+                import_score_mode="regression",
+                import_regressor_members=str(members),
+                image_rating_widths=json.dumps(rating_widths),
+            )
+        else:
+            for member in range(members):
+                prefix = f"members.{member}"
+                store_tensor(state, f"{prefix}.rating.weight", f"import.{prefix}.rating.weight", (5, 4))
+                for i, (n_in, n_out) in enumerate(zip([inputs + 2 + 5 + 4, *widths], [*widths, 1], strict=True)):
+                    layer = f"{prefix}.head.{i * 3 + 1}"
+                    store_layer(state, layer, f"import.{layer}", n_in, n_out)
+            if set(state) != {key.removeprefix("import.") for key in tensors if key.startswith("import.")}:
+                parser.error("Import regressor weights do not match ensemble_size and hidden_widths.")
+            metadata.update(import_widths=json.dumps(widths),
+                            import_rating="xy-style-import-regressor-v1", import_score_mode="regression",
+                            import_regressor_members=str(members), image_rating_widths=json.dumps(rating_widths))
     elif recommendation is not None and args.architecture == "0.5":
         if recommendation.get("import_architecture") != "kernel-ridge-import-v1":
             parser.error("v0.5 requires a kernel-ridge import checkpoint.")

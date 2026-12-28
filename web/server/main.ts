@@ -313,7 +313,7 @@ export function createApp(settings: Options) {
     getChallengerScores: challengerScorer(worker, importCandidate),
     getThresholdElo: () => recommendations.getThresholdElo(),
     getArenaSignals: () => recommendations.getArenaSignals(),
-    getModelScores: () => recommendations.getModelScoreMap(),
+    getModelScores: () => recommendations.getRankScoreMap(),
     getXyRatings: () => {
       // Refresh the cached snapshot before comparing its revision.
       if (store.size === 0 || xyRevision !== store.snapshotRevision) {

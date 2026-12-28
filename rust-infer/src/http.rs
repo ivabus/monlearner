@@ -39,6 +39,7 @@ impl HeadSnapshot {
             "rating_revision": head::rating_revision(data)?,
             "python_checkpoint_sha256": head::python_checkpoint_sha256(data)?,
             "import_score_mode": import.map(|head| head.score_mode),
+            "has_rank": import.is_some_and(vision::ImportHead::has_rank),
             "import_threshold": import.map(|head| head.threshold),
             "import_band": import.and_then(|head| head.band),
             "import_rating": import.is_some_and(|head| head.rating),

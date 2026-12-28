@@ -558,7 +558,7 @@ private struct LaunchSettings: Codable, Equatable {
     var epochs = ""
     var epochsX = ""
     var epochsY = ""
-    var pairwiseWeight = "0.5"
+    var pairwiseWeight = "1.0"
     var dropout = "0.3"
     var batchSize = "512"
     var noOOF = UserDefaults.standard.object(forKey: "monlearner.training.import.noOOF") as? Bool ?? false
@@ -711,6 +711,15 @@ private struct Metric {
     }
 
     func formatted(_ values: MetricValues) -> String {
+        if key.hasPrefix("rank_import_") {
+            let subKey = String(key.dropFirst("rank_import_".count))
+            guard case let .object(corr) = values["rank_import_correlation"],
+                  let raw = corr[subKey],
+                  let value = JSONValue(raw).doubleValue, value.isFinite else {
+                return "—"
+            }
+            return value.formatted(.number.precision(.fractionLength(0...3)))
+        }
         if key == "severe_inversion_rate" {
             let directPairs: JSONValue.AnySendable? = {
                 if case let .object(obj) = values["pairwise_accuracy"] { return obj["severe_inversion_rate"] }
@@ -750,12 +759,17 @@ private struct Metric {
         Metric("NDCG@50 (≥3 боёв)", "reliable_ndcg_at_k"),
         Metric("Top-10% overlap", "top10_overlap", percent: true),
         Metric("Spearman внутри импорта", "pos_compared_spearman"),
+        Metric("Spearman ≥3 внутри импорта", "pos_reliable_spearman"),
         Metric("Парная точность", "pairwise_accuracy", percent: true),
         Metric("Парная против якорей (Val)", "anchor_pairwise_accuracy", percent: true),
         Metric("Парная внутри фолда (OOF)", "within_fold_pairwise_accuracy", percent: true),
         Metric("Парная уверенные (|ΔElo|≥100)", "confident_pairwise_accuracy", percent: true),
         Metric("Парная внутри импорта", "pos_pairwise_accuracy", percent: true),
         Metric("Грубые инверсии (≥20% ранга)", "severe_inversion_rate", percent: true),
+        Metric("Корреляция Rank ↔ Import (Spearman)", "rank_import_spearman"),
+        Metric("Корреляция Rank ↔ Import (Pearson)", "rank_import_pearson"),
+        Metric("Rank ↔ Import внутри импорта", "rank_import_pos_spearman"),
+        Metric("Rank ↔ Import среди сыгравших", "rank_import_played_spearman"),
         Metric("ROC-AUC", "roc_auc"), Metric("AP", "average_precision"), Metric("BalAcc", "balanced_accuracy"),
         Metric("F1", "f1"), Metric("Precision", "precision"), Metric("Recall", "recall"),
         Metric("Специфичность", "specificity"),

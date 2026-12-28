@@ -50,7 +50,11 @@ from train import (
 )
 
 IMPORT_REGRESSOR_ARCH = "xy-style-import-regressor-v1"
+TWO_HEAD_REGRESSOR_ARCH = "two-head-import-regressor-v1"
 DEFAULT_REGRESSOR_WIDTHS = (256, 256)
+DEFAULT_META_WIDTHS = (32, 32)
+DEFAULT_META_DROPOUT = 0.10
+DEFAULT_RESIDUAL_L2 = 0.02
 DEFAULT_REGRESSOR_ENSEMBLE = 1
 DEFAULT_REGRESSOR_DROPOUT = 0.30
 DEFAULT_REGRESSOR_INPUT_DROPOUT = 0.25
@@ -67,7 +71,7 @@ DEFAULT_REGRESSOR_EPOCHS = 100
 DEFAULT_REGRESSOR_FOLDS = 5
 MIN_REGRESSOR_EPOCHS = 10
 REGRESSOR_PATIENCE = 12
-DEFAULT_PAIRWISE_WEIGHT = 0.5
+DEFAULT_PAIRWISE_WEIGHT = 1.0
 DEFAULT_PLAYED_WEIGHT = 4.0
 DEFAULT_UNPLAYED_WEIGHT = 1.0
 DEFAULT_MATCH_WEIGHT_ALPHA = 2.0
@@ -98,11 +102,128 @@ class ImportRegressorEnsemble(RatingImportHead):
         ratings = self.rating_codes(inputs, ratings)
         return torch.stack([member(inputs, ratings) for member in self.members])
 
+    def member_std(self, inputs, ratings=None):
+        return denormalize(self.member_scores(inputs, ratings)).std(dim=0, unbiased=False)
+
     def normalized_scores(self, inputs, ratings=None):
         return self.member_scores(inputs, ratings).mean(dim=0)
 
     def forward(self, inputs, ratings=None):
         return denormalize(self.normalized_scores(inputs, ratings))
+
+
+def _bare_mlp_layers(in_dim, widths, dropout, *, output_dim=None):
+    layers = [nn.LayerNorm(in_dim, elementwise_affine=False)]
+    prev = in_dim
+    for width in widths:
+        layers.extend((nn.Linear(prev, width), nn.GELU(), nn.Dropout(dropout)))
+        prev = width
+    if output_dim is not None:
+        layers.append(nn.Linear(prev, output_dim))
+        prev = output_dim
+    return nn.Sequential(*layers), prev
+
+
+class TwoHeadRegressorMember(nn.Module):
+    """Shared trunk with isolated BT rank head and Meta+residual import head."""
+
+    def __init__(self, feature_dim, widths=DEFAULT_REGRESSOR_WIDTHS, dropout=DEFAULT_REGRESSOR_DROPOUT,
+                 meta_widths=DEFAULT_META_WIDTHS, meta_dropout=DEFAULT_META_DROPOUT):
+        super().__init__()
+        self.rating = nn.Embedding(len(RATINGS), 4)
+        in_dim = feature_dim + 2 + len(RATINGS) + 4
+        self.trunk, trunk_out = _bare_mlp_layers(in_dim, widths, dropout)
+        self.rank_head = nn.Linear(trunk_out, 1)
+        meta_in = 2 + 1 + len(RATINGS)
+        self.meta_head, _ = _bare_mlp_layers(meta_in, meta_widths, meta_dropout, output_dim=1)
+        self.import_residual = nn.Linear(trunk_out, 1)
+
+    def encode(self, inputs, ratings):
+        codes = F.one_hot(ratings, len(RATINGS)).to(inputs.dtype)
+        features = torch.cat((inputs, codes, self.rating(ratings)), dim=1)
+        return self.trunk(features), codes
+
+    def forward_logits(self, inputs, ratings):
+        h, codes = self.encode(inputs, ratings)
+        rank_logit = self.rank_head(h)
+        meta_in = torch.cat((inputs[:, -2:], rank_logit.detach(), codes), dim=1)
+        import_logit = self.meta_head(meta_in) + self.import_residual(h)
+        return import_logit, rank_logit
+
+    def forward(self, inputs, ratings):
+        import_logit, _ = self.forward_logits(inputs, ratings)
+        return import_logit.sigmoid()
+
+
+class TwoHeadRegressorEnsemble(RatingImportHead):
+    """Ensemble predicting both signed import score ([-10, 10]) and Arena rank score ([-10, 10])."""
+
+    def __init__(self, feature_dim, widths=DEFAULT_REGRESSOR_WIDTHS, member_count=DEFAULT_REGRESSOR_ENSEMBLE,
+                 dropout=DEFAULT_REGRESSOR_DROPOUT, meta_widths=DEFAULT_META_WIDTHS,
+                 meta_dropout=DEFAULT_META_DROPOUT):
+        super().__init__()
+        self.meta_widths = tuple(meta_widths)
+        self.members = nn.ModuleList(
+            TwoHeadRegressorMember(feature_dim, widths, dropout, meta_widths, meta_dropout)
+            for _ in range(member_count)
+        )
+
+    def member_both_scores(self, inputs, ratings=None):
+        ratings = self.rating_codes(inputs, ratings)
+        imp_list, rank_list = [], []
+        for member in self.members:
+            imp_logit, rank_logit = member.forward_logits(inputs, ratings)
+            imp_list.append(imp_logit.sigmoid())
+            rank_list.append(rank_logit.sigmoid())
+        return torch.stack(imp_list), torch.stack(rank_list)
+
+    def member_scores(self, inputs, ratings=None):
+        imp_scores, _ = self.member_both_scores(inputs, ratings)
+        return imp_scores
+
+    def member_std(self, inputs, ratings=None):
+        return denormalize(self.member_scores(inputs, ratings)).std(dim=0, unbiased=False)
+
+    def rank_member_std(self, inputs, ratings=None):
+        _, rank_scores = self.member_both_scores(inputs, ratings)
+        return denormalize(rank_scores).std(dim=0, unbiased=False)
+
+    def normalized_scores(self, inputs, ratings=None):
+        return self.member_scores(inputs, ratings).mean(dim=0)
+
+    def forward(self, inputs, ratings=None):
+        return denormalize(self.normalized_scores(inputs, ratings))
+
+    def rank_scores(self, inputs, ratings=None):
+        _, rank_members = self.member_both_scores(inputs, ratings)
+        return denormalize(rank_members.mean(dim=0))
+
+
+@torch.inference_mode()
+def _two_head_predictions(model: TwoHeadRegressorEnsemble, features, codes, device, tag_codes=None):
+    imp_batches, rank_batches = [], []
+    for start in range(0, len(features), 256):
+        rows = slice(start, start + 256)
+        batch = features[rows].to(device)
+        imp_p, rank_p = model.member_both_scores(batch, codes[rows].to(device))
+        imp_cols = [denormalize(imp_p.mean(dim=0)), denormalize(imp_p).std(dim=0, unbiased=False)]
+        rank_cols = [denormalize(rank_p.mean(dim=0)), denormalize(rank_p).std(dim=0, unbiased=False)]
+        if tag_codes is not None:
+            t_imp, t_rank = model.member_both_scores(batch, tag_codes[rows].to(device))
+            imp_cols.append(denormalize(t_imp.mean(dim=0)))
+            rank_cols.append(denormalize(t_rank.mean(dim=0)))
+        imp_batches.append(torch.cat(imp_cols, dim=1))
+        rank_batches.append(torch.cat(rank_cols, dim=1))
+    imp_pred = torch.cat(imp_batches).cpu()
+    rank_pred = torch.cat(rank_batches).cpu()
+    if not torch.isfinite(imp_pred).all() or not torch.isfinite(rank_pred).all():
+        raise ValueError("Не удалось получить конечные прогнозы двухголового регрессора.")
+    imp_s, imp_std, *imp_tag = imp_pred.unbind(dim=1)
+    rank_s, rank_std, *rank_tag = rank_pred.unbind(dim=1)
+    return (
+        (imp_s, imp_tag[0] if imp_tag else imp_s, imp_std),
+        (rank_s, rank_tag[0] if rank_tag else rank_s, rank_std),
+    )
 
     def member_std(self, inputs, ratings=None):
         return denormalize(self.member_scores(inputs, ratings)).std(dim=0, unbiased=False)
@@ -302,27 +423,63 @@ def _classification_metrics(scores, labels, threshold, band):
     return result
 
 
+def _pearson_correlation(a: torch.Tensor, b: torch.Tensor) -> float | None:
+    if len(a) < 2:
+        return None
+    da = a - a.mean()
+    db = b - b.mean()
+    denom = da.norm() * db.norm()
+    return float(da.dot(db) / denom) if denom > 0 else None
+
+
+def rank_import_correlation(rank_scores: torch.Tensor, import_scores: torch.Tensor, *,
+                            binary_labels=None, matches_counts=None) -> dict:
+    r = rank_scores.detach().flatten().cpu().double()
+    imp = import_scores.detach().flatten().cpu().double()
+    result = {
+        "spearman": spearman_rank_correlation(r, imp) if len(r) >= 2 else None,
+        "pearson": _pearson_correlation(r, imp),
+    }
+    if binary_labels is not None:
+        bl = binary_labels.flatten().cpu()
+        pos = bl == 1
+        result["pos_spearman"] = spearman_rank_correlation(r[pos], imp[pos]) if int(pos.sum()) >= 2 else None
+        result["pos_pearson"] = _pearson_correlation(r[pos], imp[pos]) if int(pos.sum()) >= 2 else None
+    if matches_counts is not None:
+        played = matches_counts.flatten().cpu() > 0
+        result["played_spearman"] = spearman_rank_correlation(r[played], imp[played]) if int(played.sum()) >= 2 else None
+        result["played_pearson"] = _pearson_correlation(r[played], imp[played]) if int(played.sum()) >= 2 else None
+    return result
+
+
 def regression_metrics(preds_10: torch.Tensor, targets_10: torch.Tensor, *, matches_counts=None,
-                       binary_labels=None, threshold=None, member_stds=None, band=None, ratings=None, xy=None) -> dict:
+                       binary_labels=None, threshold=None, member_stds=None, band=None, ratings=None, xy=None,
+                       rank_preds_10: torch.Tensor | None = None) -> dict:
     scores, targets = (tensor.detach().flatten().cpu().double() for tensor in (preds_10, targets_10))
-    errors = scores - targets
+    rank_scores = scores if rank_preds_10 is None else rank_preds_10.detach().flatten().cpu().double()
+    errors = rank_scores - targets
     absolute = errors.abs()
     total = float((targets - targets.mean()).square().sum()) if len(targets) else 0.
     # Even constant float64 targets can differ slightly from their rounded mean.
     variance_floor = 1e-12 * max(1., float(targets.square().sum()))
-    median_ae, p90_ae = absolute.quantile(absolute.new_tensor([.5, .9])).tolist() if len(scores) else (None, None)
+    median_ae, p90_ae = absolute.quantile(absolute.new_tensor([.5, .9])).tolist() if len(rank_scores) else (None, None)
     metrics = {
         "images": len(scores),
-        "mae": float(absolute.mean()) if len(scores) else None,
-        "rmse": float(errors.square().mean().sqrt()) if len(scores) else None,
+        "mae": float(absolute.mean()) if len(rank_scores) else None,
+        "rmse": float(errors.square().mean().sqrt()) if len(rank_scores) else None,
         "median_ae": median_ae, "p90_ae": p90_ae,
         "r2": 1 - float(errors.square().sum()) / total if total > variance_floor else None,
-        "bias": float(errors.mean()) if len(scores) else None,
+        "bias": float(errors.mean()) if len(rank_scores) else None,
         "score_std": float(scores.std(unbiased=False)) if len(scores) else None,
         "target_std": float(targets.std(unbiased=False)) if len(scores) else None,
-        "spearman": spearman_rank_correlation(scores, targets),
-        "kendall": kendall_tau_b(scores, targets),
+        "spearman": spearman_rank_correlation(rank_scores, targets),
+        "kendall": kendall_tau_b(rank_scores, targets),
     }
+    if rank_preds_10 is not None:
+        metrics["rank_std"] = float(rank_scores.std(unbiased=False)) if len(rank_scores) else None
+        metrics["rank_import_correlation"] = rank_import_correlation(
+            rank_scores, scores, binary_labels=binary_labels, matches_counts=matches_counts,
+        )
     if member_stds is not None:
         stds = member_stds.detach().flatten().cpu().double()
         metrics.update(mean_member_std=float(stds.mean()) if len(stds) else None,
@@ -338,14 +495,14 @@ def regression_metrics(preds_10: torch.Tensor, targets_10: torch.Tensor, *, matc
             compared_images=count,
             compared_mae=float(absolute[compared].mean()) if count else None,
             compared_bias=float(errors[compared].mean()) if count else None,
-            compared_spearman=spearman_rank_correlation(scores[compared], targets[compared]) if count else None,
-            compared_kendall=kendall_tau_b(scores[compared], targets[compared]) if count else None,
+            compared_spearman=spearman_rank_correlation(rank_scores[compared], targets[compared]) if count else None,
+            compared_kendall=kendall_tau_b(rank_scores[compared], targets[compared]) if count else None,
             reliable_images=reliable_count,
-            reliable_spearman=spearman_rank_correlation(scores[reliable], targets[reliable]) if reliable_count else None,
-            reliable_kendall=kendall_tau_b(scores[reliable], targets[reliable]) if reliable_count else None,
-            reliable_ndcg_at_k=continuous_ndcg_at_k(scores[reliable], targets[reliable], budgets=(20, 50, 100))
+            reliable_spearman=spearman_rank_correlation(rank_scores[reliable], targets[reliable]) if reliable_count else None,
+            reliable_kendall=kendall_tau_b(rank_scores[reliable], targets[reliable]) if reliable_count else None,
+            reliable_ndcg_at_k=continuous_ndcg_at_k(rank_scores[reliable], targets[reliable], budgets=(20, 50, 100))
             if reliable_count >= 2 else {},
-            top10_overlap=top_quantile_overlap(scores[top_mask], targets[top_mask], fraction=0.10)
+            top10_overlap=top_quantile_overlap(rank_scores[top_mask], targets[top_mask], fraction=0.10)
             if int(top_mask.sum()) >= 10 else None,
         )
     if binary_labels is not None:
@@ -359,12 +516,12 @@ def regression_metrics(preds_10: torch.Tensor, targets_10: torch.Tensor, *, matc
             pos_rel_count = int(pos_reliable.sum())
             metrics.update(
                 pos_compared_images=pos_comp_count,
-                pos_compared_spearman=spearman_rank_correlation(scores[pos_compared], targets[pos_compared])
+                pos_compared_spearman=spearman_rank_correlation(rank_scores[pos_compared], targets[pos_compared])
                 if pos_comp_count >= 2 else None,
-                pos_compared_kendall=kendall_tau_b(scores[pos_compared], targets[pos_compared])
+                pos_compared_kendall=kendall_tau_b(rank_scores[pos_compared], targets[pos_compared])
                 if pos_comp_count >= 2 else None,
                 pos_reliable_images=pos_rel_count,
-                pos_reliable_spearman=spearman_rank_correlation(scores[pos_reliable], targets[pos_reliable])
+                pos_reliable_spearman=spearman_rank_correlation(rank_scores[pos_reliable], targets[pos_reliable])
                 if pos_rel_count >= 2 else None,
             )
 
@@ -1316,11 +1473,290 @@ def fit_regressor_ensemble(
     return model.eval(), member_epochs
 
 
+def _two_head_validation_metric(
+    imp_val: torch.Tensor, rank_val: torch.Tensor, val_labels, val_pairs, pairwise_weight: float,
+    *, cross_pairs=None, rank_anchors=None,
+) -> float:
+    bin_err = None
+    if val_labels is not None:
+        known = val_labels >= 0
+        if known.any():
+            scores = imp_val[known].detach().cpu().double()
+            targets = val_labels[known].detach().cpu()
+            pos = int((targets == 1).sum())
+            neg = int((targets == 0).sum())
+            if pos > 0 and neg > 0:
+                order = scores.argsort()
+                sorted_scores = scores[order]
+                sorted_targets = targets[order]
+                _, counts = torch.unique_consecutive(sorted_scores, return_counts=True)
+                counts_f = counts.double()
+                ends = counts_f.cumsum(0)
+                avg_ranks = (ends - (counts_f - 1.0) / 2.0).repeat_interleave(counts)
+                auc = float((avg_ranks[sorted_targets == 1].sum().item() - pos * (pos + 1) / 2.0) / (pos * neg))
+                bin_err = 1.0 - auc
+    pair_err = None
+    weighted_correct = 0.0
+    weighted_total = 0.0
+    if val_pairs is not None:
+        vl, vr, vo = val_pairs
+        diff = (rank_val[vl] - rank_val[vr]).detach().cpu().double()
+        out = vo.detach().cpu().double()
+        decisive = out != 0.5
+        if decisive.any():
+            d = diff[decisive]
+            y = out[decisive] > 0.5
+            correct = ((d > 0) & y) | ((d < 0) & ~y)
+            ties = d == 0
+            weighted_correct += float((correct.double() + 0.5 * ties.double()).sum().item())
+            weighted_total += float(int(decisive.sum()))
+    if cross_pairs is not None and rank_anchors is not None:
+        cv, ca, co = cross_pairs
+        diff = (rank_val[cv] - rank_anchors[ca]).detach().cpu().double()
+        out = co.detach().cpu().double()
+        decisive = out != 0.5
+        if decisive.any():
+            d = diff[decisive]
+            y = out[decisive] > 0.5
+            correct = ((d > 0) & y) | ((d < 0) & ~y)
+            ties = d == 0
+            weighted_correct += 0.5 * float((correct.double() + 0.5 * ties.double()).sum().item())
+            weighted_total += 0.5 * float(int(decisive.sum()))
+    if weighted_total > 0:
+        pair_err = 1.0 - weighted_correct / weighted_total
+    if bin_err is not None and pair_err is not None:
+        pw_ratio = pairwise_weight / (1.0 + pairwise_weight) if pairwise_weight > 0 else 0.0
+        pair_share = pw_ratio * min(1.0, weighted_total / 400.0)
+        return (1.0 - pair_share) * bin_err + pair_share * pair_err
+    if bin_err is not None:
+        return bin_err
+    if pair_err is not None:
+        return pair_err
+    val_loss = imp_val.new_zeros(())
+    if val_labels is not None:
+        val_loss = val_loss + _binary_aux_loss(imp_val, val_labels, label_smoothing=0.0)
+    if val_pairs is not None:
+        vl, vr, vo = val_pairs
+        val_loss = val_loss + pairwise_weight * F.binary_cross_entropy_with_logits(
+            rank_val[vl] - rank_val[vr], vo,
+        )
+    return float(val_loss.item())
+
+
+def fit_two_head_member(
+    data, feature_dim, widths, epochs, seed, device, lr, series, validation=None, *,
+    dropout=DEFAULT_REGRESSOR_DROPOUT, meta_widths=DEFAULT_META_WIDTHS, meta_dropout=DEFAULT_META_DROPOUT,
+    batch_size=DEFAULT_REGRESSOR_BATCH_SIZE, pair_indices=None, pairwise_weight=DEFAULT_PAIRWISE_WEIGHT,
+    binary_labels=None, weight_decay=DEFAULT_REGRESSOR_WEIGHT_DECAY,
+    label_smoothing=DEFAULT_REGRESSOR_LABEL_SMOOTHING, logit_l2=DEFAULT_REGRESSOR_LOGIT_L2,
+    residual_l2=DEFAULT_RESIDUAL_L2, input_dropout=DEFAULT_REGRESSOR_INPUT_DROPOUT,
+    valid_binary_labels=None, valid_pairs=None, valid_cross_pairs=None,
+):
+    _validate_label_smoothing(label_smoothing)
+    _validate_logit_l2(logit_l2)
+    inputs, ratings, _ = data
+    labels = _binary_targets(binary_labels, 1.0, len(inputs), device)
+    use_pairs = pairwise_weight > 0 and pair_indices is not None and len(pair_indices[0]) > 0
+    if labels is None and not use_pairs:
+        raise ValueError("Для двухголового обучения BCE+BT нужны бинарные метки и парные матчи Арены.")
+    torch.manual_seed(seed)
+    member = TwoHeadRegressorMember(feature_dim, widths, dropout, meta_widths, meta_dropout).to(device)
+    optimizer = _regressor_optimizer(list(member.parameters()), lr, device, weight_decay=weight_decay)
+    inputs, ratings = inputs.to(device), ratings.to(device)
+    generator = torch.Generator().manual_seed(seed)
+    pair_total = 0
+    pair_weights = None
+    if use_pairs:
+        left, right, outcomes = (tensor.to(device) for tensor in pair_indices)
+        pair_total = len(left)
+        pair_weights = _pair_degree_weights(left, right, len(inputs))
+    adaptive = epochs is None and validation is not None
+    val_labels_d = val_pairs_d = val_cross_d = anchor_idx_d = None
+    if adaptive:
+        valid_inputs, valid_ratings = validation[0].to(device), validation[1].to(device)
+        val_labels_d = _binary_targets(valid_binary_labels, 1.0, len(valid_inputs), device)
+        if pairwise_weight > 0 and valid_pairs is not None and len(valid_pairs[0]) > 0:
+            val_pairs_d = tuple(tensor.to(device) for tensor in valid_pairs)
+        if pairwise_weight > 0 and valid_cross_pairs is not None and len(valid_cross_pairs[0]) > 0:
+            cv, ca, co, anchor_train = valid_cross_pairs
+            val_cross_d = (cv.to(device), ca.to(device), co.to(device))
+            anchor_idx_d = anchor_train.to(device)
+        if val_labels_d is None and val_pairs_d is None and val_cross_d is None:
+            adaptive = False
+    planned_epochs = (
+        (DEFAULT_REGRESSOR_EPOCHS if adaptive else min(DEFAULT_REGRESSOR_EPOCHS, DEFAULT_REGRESSOR_DIRECT_FALLBACK_EPOCHS))
+        if epochs is None else epochs
+    )
+    scheduler = (
+        torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=planned_epochs, eta_min=lr * 0.05)
+        if not adaptive and planned_epochs > 1 else None
+    )
+    swa_window = 0 if adaptive else _swa_window(planned_epochs)
+    swa_sum, swa_count = None, 0
+    best_metric, best_epoch, best_state = math.inf, 0, None
+    pos_weight = _auto_pos_weight(labels)
+    for epoch in range(1, planned_epochs + 1):
+        member.train()
+        loss_sum = torch.zeros((), device=device) if REPORT_TRAINING_LOSS and series is not None else None
+        for batch, selected in _training_batches(len(inputs), batch_size, pair_total, generator, device):
+            if labels is None and selected is None and logit_l2 == 0:
+                continue
+            optimizer.zero_grad(set_to_none=True)
+            indices = batch if selected is None else torch.cat((batch, left[selected], right[selected]))
+            b_len = len(batch)
+            xb = _drop_visual_features(inputs[indices], feature_dim, input_dropout)
+            imp_logit, rank_logit = member.forward_logits(xb, ratings[indices])
+            imp_logit = imp_logit.squeeze(1)
+            rank_logit = rank_logit.squeeze(1)
+            loss = imp_logit.new_zeros(())
+            if labels is not None:
+                loss = loss + _binary_aux_loss(
+                    imp_logit[:b_len], labels[batch], label_smoothing=label_smoothing, pos_weight=pos_weight,
+                )
+            if selected is not None:
+                count = len(selected)
+                bt_targets = _smooth_pair_targets(outcomes[selected], label_smoothing)
+                bt_per_pair = F.binary_cross_entropy_with_logits(
+                    rank_logit[b_len:b_len + count] - rank_logit[b_len + count:], bt_targets, reduction="none",
+                )
+                pw_batch = pair_weights[selected]
+                bt_loss = (bt_per_pair * pw_batch).sum() / pw_batch.sum().clamp_min(1e-8)
+                loss = loss + pairwise_weight * bt_loss
+            if logit_l2 > 0:
+                loss = loss + logit_l2 * rank_logit[:b_len].square().mean()
+            if residual_l2 > 0:
+                loss = loss + residual_l2 * member.import_residual.weight.square().sum()
+            loss.backward()
+            optimizer.step()
+            if loss_sum is not None:
+                loss_sum.add_(loss.detach(), alpha=b_len)
+        if scheduler is not None:
+            scheduler.step()
+        if loss_sum is not None:
+            report_training_loss(series, "Two-Head BCE + BT", epoch, loss_sum.item() / len(inputs), planned_epochs)
+        if adaptive and epoch >= MIN_REGRESSOR_EPOCHS:
+            member.eval()
+            with torch.inference_mode():
+                imp_v, rank_v = member.forward_logits(valid_inputs, valid_ratings)
+                imp_v, rank_v = imp_v.squeeze(1), rank_v.squeeze(1)
+                rank_anc = (
+                    member.forward_logits(inputs[anchor_idx_d], ratings[anchor_idx_d])[1].squeeze(1)
+                    if anchor_idx_d is not None else None
+                )
+                metric = _two_head_validation_metric(
+                    imp_v, rank_v, val_labels_d, val_pairs_d, pairwise_weight,
+                    cross_pairs=val_cross_d, rank_anchors=rank_anc,
+                )
+            if not math.isfinite(metric):
+                raise ValueError(f"{series}: не удалось получить конечную метрику на валидации.")
+            if metric < best_metric:
+                best_metric, best_epoch = metric, epoch
+                best_state = {key: value.detach().clone() for key, value in member.state_dict().items()}
+            elif epoch - best_epoch >= REGRESSOR_PATIENCE:
+                break
+        elif swa_window > 0 and epoch > planned_epochs - swa_window:
+            current = {key: value.detach().clone() for key, value in member.state_dict().items()}
+            if swa_sum is None:
+                swa_sum = current
+            else:
+                for key in swa_sum:
+                    swa_sum[key].add_(current[key])
+            swa_count += 1
+    if best_state is not None:
+        member.load_state_dict(best_state)
+    elif swa_sum is not None and swa_count > 0:
+        member.load_state_dict({key: value / swa_count for key, value in swa_sum.items()})
+    if not (ratings == len(RATINGS) - 1).any():
+        with torch.no_grad():
+            member.rating.weight[-1].zero_()
+    return member.eval(), best_epoch if adaptive else planned_epochs
+
+
+def fit_two_head_ensemble(
+    inputs, ratings, targets, feature_dim, widths=DEFAULT_REGRESSOR_WIDTHS, epochs=None,
+    seed=42, device="cpu", lr=DEFAULT_REGRESSOR_LR, *, stage="Итоговая модель",
+    member_count=DEFAULT_REGRESSOR_ENSEMBLE, dropout=DEFAULT_REGRESSOR_DROPOUT,
+    meta_widths=DEFAULT_META_WIDTHS, meta_dropout=DEFAULT_META_DROPOUT,
+    batch_size=DEFAULT_REGRESSOR_BATCH_SIZE, pair_indices=None, pairwise_weight=DEFAULT_PAIRWISE_WEIGHT,
+    groups=None, on_holdout=None, binary_labels=None,
+    label_smoothing=DEFAULT_REGRESSOR_LABEL_SMOOTHING, logit_l2=DEFAULT_REGRESSOR_LOGIT_L2,
+    residual_l2=DEFAULT_RESIDUAL_L2, input_dropout=DEFAULT_REGRESSOR_INPUT_DROPOUT,
+):
+    model = TwoHeadRegressorEnsemble(feature_dim, widths, member_count, dropout, meta_widths, meta_dropout)
+    data = (inputs, ratings, targets)
+
+    def fit_members(rows, counts, series, **options):
+        options.update(feature_dim=feature_dim, widths=widths, device=device, lr=lr, dropout=dropout,
+                       meta_widths=meta_widths, meta_dropout=meta_dropout, batch_size=batch_size,
+                       pairwise_weight=pairwise_weight, label_smoothing=label_smoothing, logit_l2=logit_l2,
+                       residual_l2=residual_l2, input_dropout=input_dropout)
+        epochs_used = []
+        for index in range(member_count):
+            count = counts[index] if isinstance(counts, (list, tuple)) else counts
+            model.members[index], used = fit_two_head_member(
+                rows, epochs=count, series=f"{series} · MLP {index + 1}/{member_count}", seed=seed + index, **options,
+            )
+            epochs_used.append(used)
+        return epochs_used
+
+    split = None
+    if groups is not None and len(groups) > 1:
+        if epochs is None:
+            split = split_groups(groups, .2, seed)
+        elif on_holdout is not None:
+            split = _calibration_split(groups, binary_labels, seed)
+    if split is not None:
+        train, valid = split
+        validation = tuple(tensor[valid] for tensor in data)
+        train_data = inputs[train], ratings[train], targets[train]
+        train_pairs = subset_pairs(pair_indices, train, len(inputs))
+        valid_pairs = subset_pairs(pair_indices, valid, len(inputs))
+        valid_cross_pairs = cross_subset_pairs(pair_indices, train, valid, len(inputs)) if epochs is None else None
+        train_labels = binary_labels[train] if binary_labels is not None else None
+        valid_labels = binary_labels[valid] if binary_labels is not None else None
+        has_train = (
+            (train_labels is not None and bool(((train_labels == 0) | (train_labels == 1)).any())) or
+            (pairwise_weight > 0 and train_pairs is not None and len(train_pairs[0]) > 0)
+        )
+        has_valid = (
+            (valid_labels is not None and bool(((valid_labels == 0) | (valid_labels == 1)).any())) or
+            (pairwise_weight > 0 and (
+                (valid_pairs is not None and len(valid_pairs[0]) > 0) or
+                (valid_cross_pairs is not None and len(valid_cross_pairs[0]) > 0)
+            ))
+        )
+        if not has_train:
+            epochs = [min(DEFAULT_REGRESSOR_EPOCHS, DEFAULT_REGRESSOR_DIRECT_FALLBACK_EPOCHS)] * member_count
+        else:
+            purpose = "подбор эпох" if epochs is None else "калибровка порога"
+            tuned_epochs = fit_members(
+                train_data, epochs, f"{stage} · {purpose}", validation=validation,
+                pair_indices=train_pairs, binary_labels=train_labels,
+                valid_binary_labels=valid_labels, valid_pairs=valid_pairs,
+                valid_cross_pairs=valid_cross_pairs,
+            )
+            train_has_binary = train_labels is not None and bool(((train_labels == 0) | (train_labels == 1)).any())
+            full_has_binary = binary_labels is not None and bool(((binary_labels == 0) | (binary_labels == 1)).any())
+            if on_holdout is not None and not (full_has_binary and not train_has_binary):
+                on_holdout(model.eval(), valid)
+            if epochs is None:
+                epochs = (
+                    [min(DEFAULT_REGRESSOR_EPOCHS, max(1, round(count * 1.25))) for count in tuned_epochs]
+                    if lr > 0 and has_valid else tuned_epochs
+                )
+    member_epochs = fit_members(
+        data, epochs, stage, pair_indices=pair_indices, binary_labels=binary_labels,
+    )
+    return model.eval(), member_epochs
+
+
 def write_regression_report(path, rows, scores, coordinates, threshold, *, train_scores=None, fold_numbers=None,
                             band=None, tag_scores=None, target_scores=None, elos=None, match_counts=None,
-                            import_std=None, train_import_std=None):
+                            import_std=None, train_import_std=None, rank_scores=None, train_rank_scores=None,
+                            rank_std=None, train_rank_std=None, tag_rank_scores=None):
     validate_report_values(scores, coordinates, threshold, train_scores, band, tag_scores, target_scores, elos,
-                           import_std, train_import_std)
+                           import_std, train_import_std, rank_scores, train_rank_scores, rank_std,
+                           train_rank_std, tag_rank_scores)
     for field, column in (("score", target_scores), ("elo", elos)):
         if column is None:
             for row in rows:
@@ -1332,6 +1768,7 @@ def write_regression_report(path, rows, scores, coordinates, threshold, *, train
         "train_import_score", "oof_fold", "sha256", "phash", "rating", "threshold", "uncertain_low", "uncertain_high",
         "tag_import_score", "ingested_at", "meta_train", "meta_train_import", "meta_validation",
         "score_mode", "target_score", "elo", "matches", "import_std", "train_import_std",
+        "rank", "train_rank", "rank_std", "train_rank_std", "tag_rank",
     ]
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
@@ -1361,6 +1798,11 @@ def write_regression_report(path, rows, scores, coordinates, threshold, *, train
                     int(match_counts[i]) if match_counts is not None else getattr(row, "matches", ""),
                     float(import_std[i]) if import_std is not None else "",
                     float(train_import_std[i]) if train_import_std is not None else "",
+                    float(rank_scores[i]) if rank_scores is not None else "",
+                    float(train_rank_scores[i]) if train_rank_scores is not None else "",
+                    float(rank_std[i]) if rank_std is not None else "",
+                    float(train_rank_std[i]) if train_rank_std is not None else "",
+                    float(tag_rank_scores[i]) if tag_rank_scores is not None else "",
                 ])
         temporary.replace(path)
     finally:
@@ -1491,6 +1933,14 @@ def _print_regression_metrics(name, metrics):
             f"  Бои против якорей (one-unseen) · "
             f"точность {value(anchor_pairs.get('accuracy'))} ({anchor_pairs.get('correct')}/{anchor_pairs.get('matches')}) · "
             f"грубые инверсии {value(anchor_pairs.get('severe_inversion_rate'))}"
+        )
+    corr = metrics.get("rank_import_correlation") or {}
+    if corr:
+        print(
+            f"  Корреляция Rank ↔ Import · Spearman {value(corr.get('spearman'))} · "
+            f"Pearson {value(corr.get('pearson'))} · "
+            f"внутри import=1 {value(corr.get('pos_spearman'))} · "
+            f"среди сыгравших {value(corr.get('played_spearman'))}"
         )
     classification = [("ROC-AUC", "roc_auc"), ("BalAcc", "balanced_accuracy"), ("Prec", "precision"), ("Rec", "recall")]
     if "tp" in metrics:
@@ -1648,14 +2098,21 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
     pairs = training_pairs(rows, matches) if pairwise_weight > 0 else None
     has_binary = bool(((labels[:n] == 0) | (labels[:n] == 1)).any())
     objective = "direct" if (has_binary or pairs is not None) else "smooth_l1"
+    use_two_head = objective == "direct" and has_binary and pairs is not None
     folds = [] if no_oof else grouped_folds(groups, args.seed, fold_count=DEFAULT_REGRESSOR_FOLDS)
     fold_numbers = [None] * len(all_rows) if folds else None
     if folds:
         oof_scores, oof_tag, oof_std = torch.empty(n), torch.empty(n), torch.empty(n)
-    elif no_oof:
-        import_progress("OOF-фолды пропущены · итоговое обучение на всей обучающей выборке")
+        oof_rank = torch.empty(n) if use_two_head else None
+        oof_tag_rank = torch.empty(n) if use_two_head else None
+        oof_rank_std = torch.empty(n) if use_two_head else None
     else:
-        import_progress("OOF-фолды пропущены · меньше двух независимых групп pHash")
+        oof_rank = oof_tag_rank = oof_rank_std = None
+    if not folds:
+        if no_oof:
+            import_progress("OOF-фолды пропущены · итоговое обучение на всей обучающей выборке")
+        else:
+            import_progress("OOF-фолды пропущены · меньше двух независимых групп pHash")
     outer_epochs = []
     holdout = None
 
@@ -1666,13 +2123,27 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
             nonlocal holdout
             # The inner split uses positions within the grouped (possibly reordered) training rows.
             held_out = [indices[i] for i in valid]
-            scores, _, _ = _regressor_predictions(model, inputs[held_out], visual[held_out], device)
+            if isinstance(model, TwoHeadRegressorEnsemble):
+                (scores, _, _), _ = _two_head_predictions(model, inputs[held_out], visual[held_out], device)
+            else:
+                scores, _, _ = _regressor_predictions(model, inputs[held_out], visual[held_out], device)
             holdout = scores, labels[held_out]
 
         import_progress(f"{stage} · обучение {len(indices)} изображений · {member_count} MLP · {device}")
         local_groups, (local_targets, weights, scale) = partition(indices)
         fold_pairs = subset_pairs(pairs, indices, n)
         fold_has_binary = bool(((labels[indices] == 0) | (labels[indices] == 1)).any())
+        if use_two_head and fold_has_binary and fold_pairs is not None:
+            model, member_epochs = fit_two_head_ensemble(
+                inputs[indices], ratings[indices], local_targets, inputs.shape[1] - 2, widths, target_epochs, args.seed,
+                device, lr, stage=stage, member_count=member_count, dropout=dropout,
+                meta_widths=DEFAULT_META_WIDTHS, batch_size=batch_size, pair_indices=fold_pairs,
+                pairwise_weight=pairwise_weight, binary_labels=labels[indices],
+                label_smoothing=label_smoothing, logit_l2=DEFAULT_REGRESSOR_LOGIT_L2,
+                residual_l2=DEFAULT_RESIDUAL_L2, groups=local_groups,
+                on_holdout=capture_holdout if no_oof else None,
+            )
+            return model, member_epochs, scale
         fold_objective = "direct" if (objective == "direct" and (fold_has_binary or fold_pairs is not None)) else "smooth_l1"
         model, member_epochs = fit_regressor_ensemble(
             inputs[indices], ratings[indices], local_targets, inputs.shape[1] - 2, widths, target_epochs, args.seed,
@@ -1689,7 +2160,10 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
 
     def predict(model, indices):
         tag_codes = ratings[indices] if classifier is not None else None
-        return _regressor_predictions(model, inputs[indices], visual[indices], device, tag_codes)
+        if isinstance(model, TwoHeadRegressorEnsemble):
+            return _two_head_predictions(model, inputs[indices], visual[indices], device, tag_codes)
+        imp = _regressor_predictions(model, inputs[indices], visual[indices], device, tag_codes)
+        return imp, None
 
     for number, fold in enumerate(folds):
         train = list(chain.from_iterable(folds[:number] + folds[number + 1:]))
@@ -1697,28 +2171,36 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
         stage = f"OOF, фолд {number + 1}/{len(folds)}"
         model, fold_epochs, _ = fit(train, stage, target_epochs=epochs)
         outer_epochs.append(fold_epochs)
-        oof_scores[valid], oof_tag[valid], oof_std[valid] = predict(model, valid)
+        (oof_scores[valid], oof_tag[valid], oof_std[valid]), fold_rank_tuple = predict(model, valid)
+        if use_two_head:
+            if fold_rank_tuple is not None:
+                oof_rank[valid], oof_tag_rank[valid], oof_rank_std[valid] = fold_rank_tuple
+            else:
+                oof_rank[valid], oof_tag_rank[valid], oof_rank_std[valid] = oof_scores[valid], oof_tag[valid], oof_std[valid]
         del model
         for i in valid:
             fold_numbers[i] = number + 1
-        fold_lookup = dict(zip((rows[i].md5 for i in valid), oof_scores[valid].tolist(), strict=True))
+        rank_for_fold = oof_rank[valid] if oof_rank is not None else oof_scores[valid]
+        fold_lookup = dict(zip((rows[i].md5 for i in valid), rank_for_fold.tolist(), strict=True))
         fold_pairs_stats = pairwise_match_accuracy(fold_lookup, matches)
         fold_compared = counts[valid] > 0
-        fold_rho = spearman_rank_correlation(oof_scores[valid][fold_compared], targets[valid][fold_compared]) if fold_compared.any() else None
+        fold_rho = spearman_rank_correlation(rank_for_fold[fold_compared], targets[valid][fold_compared]) if fold_compared.any() else None
         parts = []
         if fold_rho is not None:
             parts.append(f"Spearman ≥1 {fold_rho:.3f}")
         if fold_pairs_stats["accuracy"] is not None:
             parts.append(f"парная {fold_pairs_stats['accuracy']:.1%} ({fold_pairs_stats['matches']})")
         if objective != "direct" or not parts:
-            parts.append(f"MAE {float((oof_scores[valid] - targets[valid]).abs().mean()):.3f}")
+            parts.append(f"MAE {float((rank_for_fold - targets[valid]).abs().mean()):.3f}")
         import_progress(f"✓ {stage} · " + " · ".join(parts))
     # Only the final refit can use choices from other folds.
     final_epochs = epochs
     if epochs is None and outer_epochs:
         final_epochs = [round(median(counts)) for counts in zip(*outer_epochs, strict=True)]
     model, member_epochs, elo_scale = fit(groups, "Итоговая модель", target_epochs=final_epochs)
-    final_scores, final_tag, final_std = predict(model, slice(None))
+    (final_scores, final_tag, final_std), final_rank_tuple = predict(model, slice(None))
+    final_rank, final_tag_rank, final_rank_std = final_rank_tuple if final_rank_tuple is not None else (None, None, None)
+    is_two_head = isinstance(model, TwoHeadRegressorEnsemble)
     if holdout is not None:
         threshold_source = "holdout"
         tuning_scores, tuning_labels = holdout
@@ -1741,15 +2223,19 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
         {row.md5: fold_id for row, fold_id in zip(rows, fold_numbers[:n], strict=True) if fold_id is not None}
         if fold_numbers is not None else None
     )
-    full_final_lookup = dict(zip((row.md5 for row in all_rows), final_scores.tolist(), strict=True))
-    full_tag_lookup = None if classifier is None else dict(zip((row.md5 for row in all_rows), final_tag.tolist(), strict=True))
+    rank_full_source = final_rank if final_rank is not None else final_scores
+    rank_tag_full_source = final_tag_rank if final_tag_rank is not None else final_tag
+    full_final_lookup = dict(zip((row.md5 for row in all_rows), rank_full_source.tolist(), strict=True))
+    full_tag_lookup = None if classifier is None else dict(zip((row.md5 for row in all_rows), rank_tag_full_source.tolist(), strict=True))
     val_md5_set = {row.md5 for row in validation_rows}
 
-    def evaluate(scores, partition, member_stds=None, *, full_lookup=None, split_fold_map=None, anchor_md5s=None):
+    def evaluate(scores, partition, member_stds=None, *, rank_scores=None, full_lookup=None, split_fold_map=None, anchor_md5s=None):
         result = regression_metrics(scores, targets[partition], matches_counts=counts[partition],
                                     binary_labels=labels[partition], threshold=threshold, band=band,
-                                    member_stds=member_stds, ratings=ratings[partition], xy=coordinates[partition])
-        lookup = dict(zip((row.md5 for row in all_rows[partition]), scores.tolist(), strict=True))
+                                    member_stds=member_stds, ratings=ratings[partition], xy=coordinates[partition],
+                                    rank_preds_10=rank_scores)
+        rank_eval = rank_scores if rank_scores is not None else scores
+        lookup = dict(zip((row.md5 for row in all_rows[partition]), rank_eval.tolist(), strict=True))
         result["pairwise_accuracy"] = pairwise_match_accuracy(lookup, matches)
         result["confident_pairwise_accuracy"] = pairwise_match_accuracy(
             lookup, matches, elo_by_md5=elo_lookup, min_elo_gap=CONFIDENT_ELO_GAP,
@@ -1772,22 +2258,31 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
         return result
 
     metrics = {
-        "train": evaluate(final_scores[:n], slice(n), final_std[:n]),
-        "oof": evaluate(oof_scores, slice(n), oof_std, split_fold_map=fold_map) if folds else None,
+        "train": evaluate(final_scores[:n], slice(n), final_std[:n],
+                          rank_scores=final_rank[:n] if final_rank is not None else None),
+        "oof": evaluate(oof_scores, slice(n), oof_std,
+                        rank_scores=oof_rank if oof_rank is not None else None,
+                        split_fold_map=fold_map) if folds else None,
     }
-    metrics["tag_train"] = metrics["train"] if classifier is None else evaluate(final_tag[:n], slice(n))
+    metrics["tag_train"] = metrics["train"] if classifier is None else evaluate(
+        final_tag[:n], slice(n), rank_scores=final_tag_rank[:n] if final_tag_rank is not None else None,
+    )
     metrics["tag_oof"] = (
         metrics["oof"] if classifier is None or not folds
-        else evaluate(oof_tag, slice(n), split_fold_map=fold_map)
+        else evaluate(oof_tag, slice(n),
+                      rank_scores=oof_tag_rank if oof_tag_rank is not None else None,
+                      split_fold_map=fold_map)
     )
     if validation_rows:
         metrics["validation"] = evaluate(
             final_scores[n:], slice(n, None), final_std[n:],
+            rank_scores=final_rank[n:] if final_rank is not None else None,
             full_lookup=full_final_lookup, anchor_md5s=val_md5_set,
         )
         metrics["tag_validation"] = (
             metrics["validation"] if classifier is None else evaluate(
                 final_tag[n:], slice(n, None),
+                rank_scores=final_tag_rank[n:] if final_tag_rank is not None else None,
                 full_lookup=full_tag_lookup, anchor_md5s=val_md5_set,
             )
         )
@@ -1799,12 +2294,14 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
     )
     checkpoint = {
         "kind": KIND,
-        "import_architecture": IMPORT_REGRESSOR_ARCH,
+        "import_architecture": TWO_HEAD_REGRESSOR_ARCH if is_two_head else IMPORT_REGRESSOR_ARCH,
+        "has_rank": is_two_head,
         "score_mode": "regression",
         "score_range": [float(SCORE_MIN), float(SCORE_MAX)],
         "elo_scale": elo_scale,
         "model": state,
         "hidden_widths": list(widths),
+        **({"meta_widths": list(DEFAULT_META_WIDTHS), "residual_l2": DEFAULT_RESIDUAL_L2} if is_two_head else {}),
         "ensemble_size": member_count,
         "epochs": epochs,
         "ensemble_epochs": member_epochs,
@@ -1815,7 +2312,8 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
         "weight_decay": DEFAULT_REGRESSOR_WEIGHT_DECAY,
         "binary_aux_weight": binary_aux_weight,
         "training_objective": (
-            ("direct_bce_bt" if pairs is not None else "direct_bce") if objective == "direct" else "smooth_l1"
+            "two_head_bce_bt" if is_two_head else
+            (("direct_bce_bt" if pairs is not None else "direct_bce") if objective == "direct" else "smooth_l1")
         ),
         "label_smoothing": label_smoothing,
         "logit_l2": DEFAULT_REGRESSOR_LOGIT_L2,
@@ -1841,6 +2339,7 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
             (md5, "") for md5 in (score_model.get("oof_predictions") or {})
         ],
         "oof_predictions": dict(zip((row.md5 for row in rows), oof_scores.tolist(), strict=True)) if folds else {},
+        **({"oof_rank_predictions": dict(zip((row.md5 for row in rows), oof_rank.tolist(), strict=True))} if (folds and oof_rank is not None) else {}),
         "metrics": metrics,
         "train_images": n,
         "validation_images": len(validation_rows),
@@ -1850,12 +2349,26 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
             "oof_threshold_tuned_on_same_predictions": bool(folds and tuned), "phash_max_bits": TRAINING_PHASH_MAX_BITS,
         },
     }
+    report_rank = (
+        (torch.cat((oof_rank, final_rank[n:])) if (folds and oof_rank is not None) else final_rank)
+        if final_rank is not None else None
+    )
+    report_rank_std = (
+        (torch.cat((oof_rank_std, final_rank_std[n:])) if (folds and oof_rank_std is not None) else final_rank_std)
+        if final_rank_std is not None else None
+    )
+    report_tag_rank = (
+        (torch.cat((oof_tag_rank, final_tag_rank[n:])) if (folds and oof_tag_rank is not None) else final_tag_rank)
+        if final_tag_rank is not None else None
+    )
     with validation_artifact(
         args, write_regression_report, all_rows, torch.cat((oof_scores, final_scores[n:])) if folds else final_scores,
         coordinates, threshold, train_scores=final_scores, fold_numbers=fold_numbers, band=band,
         import_std=torch.cat((oof_std, final_std[n:])) if folds else final_std, train_import_std=final_std,
         tag_scores=torch.cat((oof_tag, final_tag[n:])) if folds else final_tag, target_scores=targets,
         elos=[item.elo for item in available], match_counts=counts,
+        rank_scores=report_rank, train_rank_scores=final_rank,
+        rank_std=report_rank_std, train_rank_std=final_rank_std, tag_rank_scores=report_tag_rank,
     ) as revision:
         checkpoint["validation_report_sha256"] = revision
         atomic_save(checkpoint, args.output)

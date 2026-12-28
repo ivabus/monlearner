@@ -70,6 +70,10 @@ struct Prediction<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     import_std: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    rank: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rank_std: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     import_score_mode: Option<head::ScoreMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     import_threshold: Option<f64>,
@@ -182,6 +186,8 @@ fn predict<'a>(
         y: f64::from(scores[1] * 20.0 - 10.0),
         import_score: import_score.map(|s| s.score),
         import_std: import_score.and_then(|s| s.std),
+        rank: import_score.and_then(|s| s.rank),
+        rank_std: import_score.and_then(|s| s.rank_std),
         import_score_mode: import.map(|head| head.score_mode),
         import_threshold: import.map(|head| head.threshold),
         import_band: import.and_then(|head| head.band),

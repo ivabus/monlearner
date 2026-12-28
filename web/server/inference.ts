@@ -24,11 +24,13 @@ export interface ModelInfo {
   oof_available: boolean;
   threshold: number | null;
   import_mode?: ImportMode;
+  has_rank?: boolean;
   score_range?: [number, number];
   elo_scale?: { center: number; std: number; sigma_span?: number } | null;
   import_regressor?: {
     members: number;
     hidden_widths: number[];
+    meta_widths?: number[];
     pairwise_weight?: number | null;
     objective?: string | null;
   } | null;
@@ -53,6 +55,8 @@ export interface ModelInput {
 export interface Prediction<T> {
   values: Record<string, T>;
   std?: Record<string, number>;
+  rank?: Record<string, number>;
+  rank_std?: Record<string, number>;
   problem: string | null;
 }
 interface ScorerSettings {
@@ -67,6 +71,7 @@ interface ScorerHealth {
   rating_revision: string;
   python_checkpoint_sha256?: string;
   import_score_mode?: ImportMode;
+  has_rank?: boolean;
   cache_batch_limit?: number;
   embedding_store?: boolean;
 }
@@ -79,6 +84,8 @@ interface ScorerItem extends Point {
   import_score: number;
   import_score_mode?: ImportMode;
   import_std?: number;
+  rank?: number;
+  rank_std?: number;
 }
 interface SemanticQuery {
   query: string;
@@ -154,6 +161,12 @@ function normalizeImport<T extends Prediction<unknown>>(result: T): T {
     result.values[md5] = value.score;
     if ("std" in value && typeof value.std === "number" && Number.isFinite(value.std) && value.std >= 0) {
       (result.std ??= {})[md5] = value.std;
+    }
+    if ("rank" in value && typeof value.rank === "number" && Number.isFinite(value.rank)) {
+      (result.rank ??= {})[md5] = value.rank;
+    }
+    if ("rank_std" in value && typeof value.rank_std === "number" && Number.isFinite(value.rank_std) && value.rank_std >= 0) {
+      (result.rank_std ??= {})[md5] = value.rank_std;
     }
   }
   return result;
@@ -556,6 +569,12 @@ export class Inference {
           if (regression && item.import_std !== undefined && Number.isFinite(item.import_std) && item.import_std >= 0) {
             (hits.std ??= {})[md5] = item.import_std;
           }
+          if (regression && item.rank !== undefined && Number.isFinite(item.rank) && Math.abs(item.rank) <= 10) {
+            (hits.rank ??= {})[md5] = item.rank;
+          }
+          if (regression && item.rank_std !== undefined && Number.isFinite(item.rank_std) && item.rank_std >= 0) {
+            (hits.rank_std ??= {})[md5] = item.rank_std;
+          }
         }
       }
     }
@@ -582,6 +601,8 @@ export class Inference {
     if (hits) {
       Object.assign(local.values, hits.values);
       if (hits.std) Object.assign(local.std ??= {}, hits.std);
+      if (hits.rank) Object.assign(local.rank ??= {}, hits.rank);
+      if (hits.rank_std) Object.assign(local.rank_std ??= {}, hits.rank_std);
     }
     return local;
   }

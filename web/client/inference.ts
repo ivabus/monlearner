@@ -223,12 +223,17 @@ function recommendationText(recommendation: NonNullable<InferenceResult["recomme
   const { mode, category, calibrated, threshold } = recommendation;
   const regression = mode === "regression";
   const format = (value: number) => regression ? score.format(value).replace("-", "−") : percent.format(value);
-  const label = !regression && calibrated ? "вероятность" : "оценка";
+  const label = !regression && calibrated ? "вероятность" : "Import";
   const cutoff = threshold != null && (regression || calibrated) ? ` (порог ${format(threshold)})` : "";
   const std = recommendation.std;
   const uncertainty = std != null && Number.isFinite(std)
     ? ` ± ${std.toLocaleString("ru", { maximumFractionDigits: 3 })}` : "";
-  return `${labels[category]} · ${label} ${format(recommendation.score)}${uncertainty}${cutoff}`;
+  const rank = recommendation.rank;
+  const rankStd = recommendation.rank_std;
+  const rankPart = rank != null && Number.isFinite(rank)
+    ? ` · Rank ${format(rank)}${rankStd != null && Number.isFinite(rankStd) ? ` ± ${rankStd.toLocaleString("ru", { maximumFractionDigits: 3 })}` : ""}`
+    : "";
+  return `${labels[category]} · ${label} ${format(recommendation.score)}${uncertainty}${cutoff}${rankPart}`;
 }
 
 function resetExplanation(md5: string | null) {
@@ -288,7 +293,8 @@ explanation.addEventListener("toggle", async () => {
       const details = [
         item.label == null ? "" : item.label ? "Импорт" : "Отклонено",
         item.x != null && item.y != null ? `X/Y ${score.format(item.x)} / ${score.format(item.y)}` : "",
-        item.import_score != null ? `Прогноз ${score.format(item.import_score)}` : "",
+        item.import_score != null ? `Import ${score.format(item.import_score)}` : "",
+        item.rank != null ? `Rank ${score.format(item.rank)}` : "",
       ].filter(Boolean);
       if (details.length) info.append(document.createElement("br"), details.join(" · "));
       row.append(info);

@@ -298,6 +298,8 @@ public struct ExplainNeighborDTO: Codable, Sendable, Identifiable, Equatable {
     public let x: Double?
     public let y: Double?
     public let import_score: Double?
+    public let rank: Double?
+    public let rank_std: Double?
     public let preview_url: String?
     public let page: String?
 }
@@ -328,6 +330,8 @@ public struct ExplainResultDTO: Codable, Sendable, Equatable {
     public let arena: ExplainArenaDTO?
     public let import_score: Double?
     public let import_std: Double?
+    public let rank: Double?
+    public let rank_std: Double?
     public let x: Double?
     public let y: Double?
     public let neighbors: [ExplainNeighborDTO]

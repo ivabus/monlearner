@@ -44,7 +44,7 @@ private struct Prediction: Decodable, Sendable {
     struct Recommendation: Decodable, Sendable {
         let mode: String?
         let score: Double
-        let threshold, std: Double?
+        let threshold, std, rank, rank_std: Double?
         let calibrated: Bool
         let category, revision: String
         let import_architecture: String?
@@ -1279,7 +1279,7 @@ private struct PredictionSummary: View {
                            monospaced: false)
             }
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(recommendation.calibrated && recommendation.mode != "regression" ? "Вероятность" : "Оценка")
+                Text(recommendation.calibrated && recommendation.mode != "regression" ? "Вероятность" : "Import")
                     .foregroundStyle(.secondary)
                 Text(recommendation.format(recommendation.score)).font(.title3.weight(.semibold))
                 if let std = recommendation.std {
@@ -1292,6 +1292,17 @@ private struct PredictionSummary: View {
                 }
             }
             .monospacedDigit()
+            if let rank = recommendation.rank {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("Rank").foregroundStyle(.secondary)
+                    Text(recommendation.format(rank)).font(.title3.weight(.semibold)).foregroundStyle(.purple)
+                    if let rankStd = recommendation.rank_std {
+                        Text("± \(decimal(rankStd))").foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .monospacedDigit()
+            }
         }
         .padding(12)
         .higContentCard()

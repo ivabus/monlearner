@@ -32,7 +32,9 @@ from import_regressor import (
     IMPORT_REGRESSOR_ARCH,
     MIN_REGRESSOR_EPOCHS,
     REGRESSOR_PATIENCE,
+    TWO_HEAD_REGRESSOR_ARCH,
     ImportRegressorEnsemble,
+    TwoHeadRegressorEnsemble,
     _calibration_split,
     _fit_regressor_ensemble_batched,
     _regressor_predictions,
@@ -40,9 +42,12 @@ from import_regressor import (
     choose_regression_threshold,
     fit_regressor_ensemble,
     fit_regressor_member,
+    fit_two_head_ensemble,
+    fit_two_head_member,
     kendall_tau_b,
     pairwise_bt_loss,
     pairwise_match_accuracy,
+    rank_import_correlation,
     regression_metrics,
     spearman_rank_correlation,
     suppress_unplayed_group_clones,
@@ -882,22 +887,19 @@ class ArenaTrainingTest(unittest.TestCase):
             inputs, ratings, targets = data
             ids = inputs[:, 0].long()
             self.assertTrue(set(ids.tolist()) <= training)
-            expected, local_scale = recompute_arena_ratings([priors[i] for i in ids.tolist()], matches)
+            expected, _ = recompute_arena_ratings([priors[i] for i in ids.tolist()], matches)
             torch.testing.assert_close(targets, torch.tensor([item.score for item in expected]))
-            torch.testing.assert_close(options["weights"], torch.full_like(targets, 4 + .5 * math.log(len(ids)),
-                                                                           dtype=torch.float64))
             torch.testing.assert_close(ratings, ids % 4)
-            self.assertEqual(options["elo_half_span"], local_scale["std"] * local_scale["sigma_span"])
             left, right, outcomes = options["pair_indices"]
             actual = list(zip(ids[left].tolist(), ids[right].tolist(), strict=True))
             self.assertCountEqual(actual, combinations(sorted(ids.tolist()), 2))
             self.assertTrue((outcomes == 0).all())
             fits.append(set(ids.tolist()))
-            return fit_regressor_member(data, **options)
+            return fit_two_head_member(data, **options)
 
         with (patch("import_regressor.import_inputs", side_effect=self.inputs),
               patch("import_regressor.tagged_validation_images", return_value=[tagged]),
-              patch("import_regressor.fit_regressor_member", side_effect=observe),
+              patch("import_regressor.fit_two_head_member", side_effect=observe),
               redirect_stdout(StringIO())):
             train_import_regressor(self.args, self.encoder, {"encoder": "test"}, object(),
                                    items=items, matches=matches, elo_scale=scale)
@@ -910,7 +912,8 @@ class ArenaTrainingTest(unittest.TestCase):
         self.assertNotEqual(saved["elo_scale"], scale)
         self.assertEqual(saved["rating_mode"], "visual")
         self.assertEqual((saved["played_weight"], saved["unplayed_weight"]), (4., 1.))
-        self.assertEqual(saved["import_architecture"], IMPORT_REGRESSOR_ARCH)
+        self.assertEqual(saved["import_architecture"], TWO_HEAD_REGRESSOR_ARCH)
+        self.assertTrue(saved["has_rank"])
         self.assertEqual(saved["ensemble_epochs"], [3, 3])
         self.assertEqual(saved["ensemble_seeds"], [4, 5])
         self.assertEqual(saved["train_images"], 8)
@@ -919,14 +922,18 @@ class ArenaTrainingTest(unittest.TestCase):
         self.assertEqual(saved["xy_checkpoint_sha256"], "xy-test")
         self.assertEqual(saved["score_model"], {"encoder": "test"})
         oof = saved["oof_predictions"]
+        oof_rank = saved["oof_rank_predictions"]
         self.assertEqual(set(oof), {f"{i:032x}" for i in training})
+        self.assertEqual(set(oof_rank), set(oof))
         self.assertEqual(set(dict(saved["training_samples"])), set(oof))
         self.assertTrue(all(-10 < value < 10 for value in oof.values()))
+        self.assertTrue(all(-10 < value < 10 for value in oof_rank.values()))
         for name in ("train", "oof", "validation"):
             metrics = saved["metrics"][name]
             for key in ("mae", "rmse", "spearman", "kendall", "roc_auc", "average_precision"):
                 self.assertTrue(math.isfinite(metrics[key]))
-        self.assertEqual(saved["metrics"]["oof"]["pairwise_accuracy"], pairwise_match_accuracy(oof, matches))
+            self.assertIn("rank_import_correlation", metrics)
+        self.assertEqual(saved["metrics"]["oof"]["pairwise_accuracy"], pairwise_match_accuracy(oof_rank, matches))
         self.assertEqual(saved["metrics"]["oof"]["pairwise_accuracy"]["matches"], 28)
         self.assertEqual(saved["metrics"]["validation"]["pairwise_accuracy"]["matches"], 1)
         digest = hashlib.sha256(self.args.report.read_bytes()).hexdigest()
@@ -953,12 +960,18 @@ class ArenaTrainingTest(unittest.TestCase):
                 self.assertEqual(float(row["import_score"]), oof[row["md5"]])
             else:
                 self.assertEqual(row["oof_fold"], "")
-        model = ImportRegressorEnsemble(6, saved["hidden_widths"], saved["ensemble_size"], saved["dropout"])
+        model = TwoHeadRegressorEnsemble(
+            6, saved["hidden_widths"], saved["ensemble_size"], saved["dropout"],
+            meta_widths=tuple(saved["meta_widths"]),
+        )
         model.load_state_dict(saved["model"])
         model.image_rating = image_rating_model(saved["image_rating"], self.encoder.signature, 6)
         ids = [*sorted(training), 1, 4]
         predictions = import_scores(model.eval(), self.features[ids], self.encoder.device)
         self.assertEqual(predictions.tolist(), [float(report[i]["train_import_score"]) for i in ids])
+        ranks = model.rank_scores(self.features[ids]).flatten().tolist()
+        for actual, expected in zip(ranks, [float(report[i]["train_rank"]) for i in ids], strict=True):
+            self.assertAlmostEqual(actual, expected, places=5)
 
     def test_validation_match_cannot_change_any_fit(self):
         priors = [ArenaItem(f"{i:032x}", i, "default", init_elo=1420. + 17 * i, elo=1420. + 17 * i)

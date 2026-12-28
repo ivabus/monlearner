@@ -417,8 +417,8 @@ export function registerMaps(
     if (!model) return json(importFrame(null));
     checkSfw();
     const { ratings } = await manual(sfw, url.searchParams);
-    const { values, problem, std } = await predictions.run("import", ratings, request.signal, model, checkSfw);
-    return json(importFrame(model, values, problem, std));
+    const { values, problem, std, rank, rank_std } = await predictions.run("import", ratings, request.signal, model, checkSfw);
+    return json(importFrame(model, values, problem, std, rank, rank_std));
   }));
 
   for (const collection of ["recommender", "default"]) {

@@ -242,12 +242,15 @@ export function importFrame(
   scores: Record<string, number> = {},
   problem: string | null = null,
   std?: Record<string, number>,
+  rank?: Record<string, number>,
+  rankStd?: Record<string, number>,
 ): {
   available: boolean;
   model_revision: string;
   mode?: ModelInfo["import_mode"];
+  has_rank?: boolean;
   score_range?: [number, number];
-  predictions: Record<string, { score: number; std?: number; category: string }>;
+  predictions: Record<string, { score: number; std?: number; rank?: number; rank_std?: number; category: string }>;
   threshold?: number | null;
   uncertainty?: [number, number] | null;
   problem?: string | null;
@@ -257,6 +260,7 @@ export function importFrame(
     available: true,
     model_revision: model.revision,
     mode: model.import_mode ?? "classification",
+    ...(model.has_rank ? { has_rank: true } : {}),
     score_range: model.score_range ?? (model.import_mode === "regression" ? [-10, 10] : [0, 1]),
     threshold: importThreshold(model),
     uncertainty: model.uncertainty,
@@ -264,7 +268,13 @@ export function importFrame(
     predictions: Object.fromEntries(
       Object.entries(scores).map((
         [md5, score],
-      ) => [md5, { score, category: importCategory(score, model), ...(std?.[md5] != null && { std: std[md5] }) }]),
+      ) => [md5, {
+        score,
+        category: importCategory(score, model),
+        ...(std?.[md5] != null && { std: std[md5] }),
+        ...(rank?.[md5] != null && { rank: rank[md5] }),
+        ...(rankStd?.[md5] != null && { rank_std: rankStd[md5] }),
+      }]),
     ),
   };
 }
@@ -295,7 +305,7 @@ export async function* recommendationUpdates(
   ) {
     checkSfw?.();
     yield {
-      ...importFrame(model, batch.values, batch.problem, batch.std),
+      ...importFrame(model, batch.values, batch.problem, batch.std, batch.rank, batch.rank_std),
       pending: batch.pending,
       total,
     };

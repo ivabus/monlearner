@@ -782,6 +782,7 @@ def checkpoints_compatible(checkpoint, import_checkpoint):
     arch = {
         "kernel-ridge-import-v1": "0.5",
         "xy-style-import-regressor-v1": "0.6",
+        "two-head-import-regressor-v1": "0.6",
     }.get(saved.get("import_architecture"), ARCHITECTURE)
     if arch == "0.6":
         compatible = compatible and all(

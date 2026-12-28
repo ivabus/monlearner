@@ -320,12 +320,14 @@ public struct ImageInspectorView: View {
             let yVal = explain?.y
             let modelScore = item.modelScore ?? explain?.import_score
             let modelStd = explain?.import_std
+            let rankScore = explain?.rank
+            let rankStd = explain?.rank_std
             let arena = explain?.arena
             let elo = arena?.elo ?? item.elo
             let arenaScore = arena?.score ?? item.score
             let matches = arena?.matches ?? item.matches
 
-            if xVal != nil || yVal != nil || modelScore != nil || elo != nil || arenaScore != nil {
+            if xVal != nil || yVal != nil || modelScore != nil || rankScore != nil || elo != nil || arenaScore != nil {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Оценки и модель")
                         .font(.subheadline.weight(.semibold))
@@ -340,11 +342,21 @@ public struct ImageInspectorView: View {
                         if let modelScore {
                             let subtitle = modelStd.map { String(format: "±%.2f", $0) }
                             bipolarGauge(
-                                title: "Модель импорта",
+                                title: "Import",
                                 value: modelScore,
                                 subtitle: subtitle,
                                 threshold: threshold,
                                 tint: HIGScoreColor.forScore(modelScore, threshold: threshold)
+                            )
+                        }
+                        if let rankScore {
+                            let subtitle = rankStd.map { String(format: "±%.2f", $0) }
+                            bipolarGauge(
+                                title: "Rank",
+                                value: rankScore,
+                                subtitle: subtitle,
+                                threshold: 0,
+                                tint: .purple
                             )
                         }
                         if let arenaScore {

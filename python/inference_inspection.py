@@ -7,7 +7,7 @@ from torch import nn
 
 from inference_graph import score_layer_shared
 from import_model import EmbeddingRatingImportHead
-from import_regressor import ImportRegressorEnsemble
+from import_regressor import ImportRegressorEnsemble, TwoHeadRegressorEnsemble
 from model import SeparateMLPHead
 
 
@@ -151,7 +151,7 @@ def capture_head(kind, head):
 
     try:
         if kind == "import":
-            regression = isinstance(head.regressor, ImportRegressorEnsemble)
+            regression = isinstance(head.regressor, (ImportRegressorEnsemble, TwoHeadRegressorEnsemble))
             if not isinstance(head.regressor, EmbeddingRatingImportHead):
                 handles.append(head.regressor.register_forward_pre_hook(capture_context))
             for name, module in head.regressor.named_modules():

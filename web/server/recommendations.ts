@@ -302,6 +302,7 @@ async function readReport(path: string, sha256: string | null, model: ModelInfo 
   };
   const items = [];
   const modelScores = new Map<string, number>();
+  const rankScores = new Map<string, number>();
   const hidden = new Set<string>();
   let total = 0, unlabelled = 0;
   for (const cells of rows) {
@@ -317,8 +318,10 @@ async function readReport(path: string, sha256: string | null, model: ModelInfo 
       const unlabelledArena = row.label === "" && mode === "regression";
       if (!unlabelledArena && row.label !== "0" && row.label !== "1") continue;
       const final = score(row.train_import_score || (!fold ? row.import_score : ""));
+      const finalRank = score(row.train_rank || (!fold ? row.rank : ""));
       // Cache final scores even for Arena items without a binary label to review.
       if (mode === "regression" && final !== null && Number.isFinite(final)) modelScores.set(id.md5, final);
+      if (mode === "regression" && finalRank !== null && Number.isFinite(finalRank)) rankScores.set(id.md5, finalRank);
       if (unlabelledArena) {
         unlabelled++;
         continue;
@@ -328,7 +331,7 @@ async function readReport(path: string, sha256: string | null, model: ModelInfo 
         oof: fold ? score(row.import_score) : null, final });
     } catch { /* Skip a malformed identity, as for other invalid rows. */ }
   }
-  return { mode, ...limits, total, skipped: total - items.length - unlabelled, items, hidden, modelScores };
+  return { mode, ...limits, total, skipped: total - items.length - unlabelled, items, hidden, modelScores, rankScores };
 }
 
 export function galleryName(value: unknown): Gallery {
@@ -442,6 +445,19 @@ export class Recommendations {
     try {
       const report = await this.reportData(model, this.scope(model), sfw);
       return this.isSfw() === sfw ? report.modelScores : new Map();
+    } catch {
+      return new Map();
+    }
+  }
+
+  async getRankScoreMap(): Promise<ReadonlyMap<string, number>> {
+    const sfw = this.isSfw();
+    const model = await this.arenaModel();
+    if (model?.import_mode !== "regression") return new Map();
+    try {
+      const report = await this.reportData(model, this.scope(model), sfw);
+      if (this.isSfw() !== sfw) return new Map();
+      return report.rankScores.size ? report.rankScores : report.modelScores;
     } catch {
       return new Map();
     }
@@ -1385,10 +1401,14 @@ export class Recommendations {
     const details = (hash: string, row?: ReviewImage) => {
       const point = this.ratings?.getByMd5(hash) ?? coordinates(row?.tags) ?? points?.values[hash];
       const score = scores?.values[hash];
+      const rank = scores?.rank?.[hash];
+      const rankStd = scores?.rank_std?.[hash];
       return {
         x: point?.x, y: point?.y,
         import_score: score ?? row?.import_score,
         import_std: score === undefined ? row?.import_std : scores?.std?.[hash],
+        ...(rank !== undefined ? { rank } : {}),
+        ...(rankStd !== undefined ? { rank_std: rankStd } : {}),
       };
     };
     const neighbors: ExplainNeighbor[] = visible.map(hit => {

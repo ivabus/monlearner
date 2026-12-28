@@ -105,10 +105,14 @@ export function registerModels(
           // The activation trace can use a scalar-only forward pass. Ask the
           // regressor for member dispersion using the already cached features.
           let std = trace.std?.[md5];
-          if (std === undefined && recommender.import_mode === "regression") {
+          let rank = trace.rank?.[md5];
+          let rank_std = trace.rank_std?.[md5];
+          if ((std === undefined || (recommender.has_rank && rank === undefined)) && recommender.import_mode === "regression") {
             try {
               const prediction = await model.predictImport([{ md5, sha256 }], recommender.revision, { signal });
-              std = prediction.std?.[md5];
+              std ??= prediction.std?.[md5];
+              rank ??= prediction.rank?.[md5];
+              rank_std ??= prediction.rank_std?.[md5];
             } catch (error) {
               signal.throwIfAborted();
               if (!(error instanceof HttpError) || error.status === 409) throw error;
@@ -117,6 +121,8 @@ export function registerModels(
           recommendation = {
             score,
             std,
+            ...(rank !== undefined ? { rank } : {}),
+            ...(rank_std !== undefined ? { rank_std } : {}),
             mode: recommender.import_mode ?? "classification",
             calibrated: recommender.import_calibrated === true,
             threshold: recommender.threshold,

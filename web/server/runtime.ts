@@ -800,12 +800,16 @@ export function registerRuntime(
     const stack = model?.import_stack;
     const ensemble = model?.import_ensemble;
     const reg = model?.import_regressor;
-    const directObjective = reg?.objective === "direct_bce_bt" ? "BCE + BT"
+    const directObjective = reg?.objective === "two_head_bce_bt" ? "BCE + BT"
+      : reg?.objective === "direct_bce_bt" ? "BCE + BT"
       : reg?.objective === "direct_bce" ? "BCE" : null;
     const supportsSampleWeights = kind === "import" && !directObjective;
+    const isTwoHead = model?.import_architecture === "two-head-import-regressor-v1";
     const info = {
       model_type: kind === "xy" ? "Регрессор X/Y [−10…+10]"
-        : !model ? null : model.import_mode === "regression" ? "Регрессор [−10…+10]" : "Классификатор [0…1]",
+        : !model ? null
+        : isTwoHead ? "Import + Rank [−10…+10]"
+        : model.import_mode === "regression" ? "Регрессор [−10…+10]" : "Классификатор [0…1]",
       revision: model?.revision ?? null,
       trained_at: model?.trained_at ?? null,
       activated_at: model?.activated_at ?? null,
@@ -815,9 +819,9 @@ export function registerRuntime(
         ? basename(settings.importCheckpoint)
         : null,
       encoder: model?.encoder_name ?? null,
-      architecture: model?.import_architecture === "xy-style-import-regressor-v1"
+      architecture: (isTwoHead || model?.import_architecture === "xy-style-import-regressor-v1")
         ? [
-          "Регрессор импорта (−10…+10)",
+          isTwoHead ? "Двухголовый Import + Rank (−10…+10)" : "Регрессор импорта (−10…+10)",
           ...(reg
             ? [reg.members === 1
               ? `MLP ${reg.hidden_widths.join(" → ")}`
