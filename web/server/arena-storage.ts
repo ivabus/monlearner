@@ -33,6 +33,7 @@ export const OUTCOMES = ["left", "right", "draw"] as const;
 export const RATING_MODES = ["bt-map", "elo-replay"] as const;
 export const MATCH_MODES = [
   "mixed", "balanced", "random", "explore", "inbox", "smart", "bridge", "top", "variants", "challenger",
+  "placement", "gauntlet", "cold_spots", "disputes", "redemption", "same_artist",
 ] as const;
 
 export type ArenaGallery = typeof GALLERIES[number];

@@ -57,12 +57,18 @@ function ArenaControls() {
       <div className="actions arena-modes" data-battle-controls="">
         <SelectField aria-label="Подбор пары" data-match-mode="">
           <option value="mixed">Смешанный (умные, равные и случайные пары)</option>
+          <option value="balanced">Близкий Elo</option>
+          <option value="random">Случайный</option>
           <option value="smart">Умный (мосты, порог и сомнения модели)</option>
           <option value="bridge">Сшивание цепей (связать оторванные)</option>
           <option value="top">Топы / Грандмастера (верхний эшелон)</option>
-          <option value="balanced">Близкий Elo</option>
-          <option value="random">Случайный</option>
           <option value="challenger">Турнир моделей (Active vs .trained/)</option>
+          <option value="placement">Калибровка новичка (4 боя по якорям)</option>
+          <option value="gauntlet">Прокат · Царь горы (победитель остаётся)</option>
+          <option value="cold_spots">Белые пятна (редкие визуальные области)</option>
+          <option value="disputes">Спорные · Трибунал (апсеты, циклы, конфликт с Z)</option>
+          <option value="redemption">Реабилитация (низкий Z/Elo против середнячков)</option>
+          <option value="same_artist">Внутри художника (разные работы одного автора)</option>
         </SelectField>
         <SelectField aria-label="Расчёт рейтинга" data-rating-mode="">
           <option value="bt-map">Bradley-Terry онлайн</option>
@@ -104,6 +110,7 @@ function BattleStage() {
         <strong data-challenger-tally=""></strong>
         <span data-challenger-rate="" title="Среди боёв без ничьей"></span>
       </div>
+      <span className="arena-badge" data-mode-context="" role="status" hidden></span>
       <div className="arena-placeholder" data-pair-placeholder="">
         <p role="status" data-pair-status="">Подбираю пару…</p>
         <Action type="button" data-retry-pairs="" hidden>Повторить подбор</Action>

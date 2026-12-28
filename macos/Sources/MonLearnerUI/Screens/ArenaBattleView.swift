@@ -3,6 +3,37 @@ import MonLearnerCore
 import Observation
 import SwiftUI
 
+private struct BattleMode: Identifiable {
+    let id: String
+    let title: String
+    let help: String
+
+    init(_ id: String, _ title: String, _ help: String? = nil) {
+        self.id = id
+        self.title = title
+        self.help = help ?? title
+    }
+}
+
+private let knownModes: [BattleMode] = [
+    .init("mixed", "Смешанный"),
+    .init("balanced", "Близкий Elo"),
+    .init("random", "Случайный"),
+    .init("explore", "Исследование"),
+    .init("inbox", "Из ленты"),
+    .init("smart", "Умный"),
+    .init("bridge", "Связать цепи"),
+    .init("top", "Топ"),
+    .init("variants", "Варианты"),
+    .init("challenger", "Турнир моделей"),
+    .init("placement", "Калибровка новичка", "Калибровка новичка (4 боя по якорям)"),
+    .init("gauntlet", "Прокат (Царь горы)", "Прокат · Царь горы (победитель остаётся)"),
+    .init("cold_spots", "Белые пятна", "Белые пятна (редкие визуальные области)"),
+    .init("disputes", "Спорные (Трибунал)", "Спорные · Трибунал (апсеты, циклы, конфликт с Z)"),
+    .init("redemption", "Реабилитация", "Реабилитация (низкий Z/Elo против середнячков)"),
+    .init("same_artist", "Внутри художника", "Внутри художника (разные работы одного автора)"),
+]
+
 public struct ArenaBattleView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -10,9 +41,9 @@ public struct ArenaBattleView: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @FocusState private var stageFocused: Bool
 
-    @ViewState private var mode = ArenaSubTab.battle.savedValue("mode", default: "mixed", allowed: [
-        "mixed", "smart", "bridge", "top", "balanced", "random", "challenger",
-    ])
+    @ViewState private var mode = ArenaSubTab.battle.savedValue(
+        "mode", default: "mixed", allowed: knownModes.map(\.id)
+    )
     @ViewState private var preferredRatingMode = BattleRatingMode(
         rawValue: ArenaSubTab.battle.savedValue("ratingMode", default: "")
     )
@@ -30,6 +61,11 @@ public struct ArenaBattleView: View {
     @ViewState private var summaryError: String?
     @ViewState private var currentPair: ArenaPairDTO?
     @ViewState private var queue: [ArenaPairDTO] = []
+    @ViewState private var placement: ArenaPlacementSeries?
+    @ViewState private var finishedPlacementMD5s: Set<String> = []
+    @ViewState private var gauntlet = ArenaGauntletSeries()
+    @ViewState private var skippedGauntletPairs: [String] = []
+    @ViewState private var waitingForChallenger = false
     @ViewState private var failedMD5s: Set<String> = []
     @ViewState private var leftImage: CGImage?
     @ViewState private var rightImage: CGImage?
@@ -57,7 +93,7 @@ public struct ArenaBattleView: View {
     private var pendingVote: QueuedVote? { votes.pendingVote }
     private var isCurrent: Bool { activeNonce == appState.sfwNonce }
     private var locked: Bool { operation != nil || pendingVote != nil || !isCurrent || appState.isTogglingSfw }
-    private var canVote: Bool { !locked && currentPair != nil && leftImage != nil && rightImage != nil }
+    private var canVote: Bool { !locked && !waitingForChallenger && currentPair != nil && leftImage != nil && rightImage != nil }
     private var canUndo: Bool {
         guard !locked else { return false }
         if votes.worker != nil { return true }
@@ -93,6 +129,7 @@ public struct ArenaBattleView: View {
                         statusRow(stats, width: proxy.size.width)
                     }
                     if mode == "challenger" { challengerBanner }
+                    modeContextBadge
                     stage(size: proxy.size, overlayCards: false)
                     pendingVoteBar
                     ViewThatFits(in: .horizontal) {
@@ -167,7 +204,8 @@ public struct ArenaBattleView: View {
             Button("Повторить") { votes.retry(appState: appState) }
             Button("Пропустить голос") {
                 votes.skip(appState: appState)
-                refill()
+                if mode == "placement" || mode == "gauntlet" { resetPairs() }
+                else { refill() }
             }
         }
         .disabled(appState.isTogglingSfw)
@@ -179,6 +217,7 @@ public struct ArenaBattleView: View {
                 phoneCompactHeader
             }
             if mode == "challenger" { challengerBanner }
+            modeContextBadge
             GeometryReader { stageProxy in
                 stage(size: stageProxy.size, overlayCards: true)
             }
@@ -202,17 +241,9 @@ public struct ArenaBattleView: View {
 
     private var phoneCompactHeader: some View {
         HStack(spacing: 6) {
-            Picker("Подбор пары", selection: $mode) {
-                Text("Смешанный").tag("mixed")
-                Text("Умный").tag("smart")
-                Text("Связать цепи").tag("bridge")
-                Text("Топ").tag("top")
-                Text("Близкий Elo").tag("balanced")
-                Text("Случайный").tag("random")
-                Text("Турнир моделей").tag("challenger")
-            }
-            .labelsHidden()
-            .fixedSize()
+            modePicker
+                .labelsHidden()
+                .lineLimit(1)
 
             if let stats, isCurrent {
                 let reached = stats.today_matches >= stats.daily_goal
@@ -286,15 +317,7 @@ public struct ArenaBattleView: View {
                     }
                 }
                 Divider()
-                Picker("Подбор пары", selection: $mode) {
-                    Text("Смешанный").tag("mixed")
-                    Text("Умный").tag("smart")
-                    Text("Связать цепи").tag("bridge")
-                    Text("Топ").tag("top")
-                    Text("Близкий Elo").tag("balanced")
-                    Text("Случайный").tag("random")
-                    Text("Турнир моделей").tag("challenger")
-                }
+                modePicker
                 Toggle("Показывать оценки", isOn: mode == "challenger" ? .constant(false) : $showScores)
                     .disabled(mode == "challenger")
                 Divider()
@@ -358,18 +381,9 @@ public struct ArenaBattleView: View {
 
     private func controls(compact: Bool, narrow: Bool) -> some View {
         HStack(spacing: 8) {
-            Picker("Подбор пары", selection: $mode) {
-                Text("Смешанный").tag("mixed")
-                Text("Умный").tag("smart")
-                Text("Связать цепи").tag("bridge")
-                Text("Топ").tag("top")
-                Text("Близкий Elo").tag("balanced")
-                Text("Случайный").tag("random")
-                Text("Турнир моделей").tag("challenger")
-            }
-            .labelsHidden()
-            .frame(maxWidth: 165)
-            .help("Подбор пары")
+            modePicker
+                .labelsHidden()
+                .frame(maxWidth: 200)
 
             if !narrow {
                 ratingPicker
@@ -432,6 +446,48 @@ public struct ArenaBattleView: View {
         }
         .controlSize(.small)
         .disabled(locked || stats == nil)
+    }
+
+    private var modePicker: some View {
+        Picker("Подбор пары", selection: $mode) {
+            ForEach(knownModes) { option in
+                Text(option.title).tag(option.id).help(option.help)
+            }
+        }
+        .help(knownModes.first { $0.id == mode }?.help ?? "Подбор пары")
+    }
+
+    @ViewBuilder private var modeContextBadge: some View {
+        if isCurrent, !appState.isTogglingSfw, let pair = currentPair, allowed(pair),
+           let context = modeContext(for: pair) {
+            MetricPill(context, tint: .accentColor)
+                .lineLimit(1)
+                .help(context)
+        }
+    }
+
+    private func modeContext(for pair: ArenaPairDTO) -> String? {
+        switch mode {
+        case "placement":
+            guard let placement else { return nil }
+            let side = pair.left.md5 == placement.focusMD5 ? "A" : "B"
+            return "Калибровка · \(placement.step)/\(ArenaPlacementSeries.steps) · \(side)"
+        case "gauntlet":
+            return "Царь горы · \(gauntlet.streak)/\(ArenaGauntletSeries.maxStreak)"
+        case "cold_spots":
+            return pair.cold_similarity.map { String(format: "Похожесть %.2f", $0) } ?? "Белые пятна"
+        case "same_artist": return pair.artist ?? "Внутри художника"
+        case "redemption": return "Реабилитация"
+        case "disputes":
+            switch pair.reason {
+            case "upset": return "Апсет"
+            case "cycle": return "Цикл графа"
+            case "draw": return "Ничья"
+            case "model_clash": return "Арена ≠ Z"
+            default: return "Спорные (Трибунал)"
+            }
+        default: return nil
+        }
     }
 
     private var ratingPicker: some View {
@@ -524,6 +580,8 @@ public struct ArenaBattleView: View {
         // Landscape is always side-by-side. In portrait iPhone, pick whichever arrangement maximizes
         // total visible artwork area (portrait anime art fits 2x larger side-by-side; wide art fits better stacked).
         guard horizontalSizeClass == .compact, size.height > size.width * 1.15 else { return false }
+        // A new challenger's aspect ratio must never move the reigning champion.
+        if mode == "gauntlet" { return size.height > size.width * 1.5 }
         let aAspect = leftImage.map { CGFloat($0.width) / max(1, CGFloat($0.height)) } ?? 0.72
         let bAspect = rightImage.map { CGFloat($0.width) / max(1, CGFloat($0.height)) } ?? 0.72
         let hBox = CGSize(width: max(1, (size.width - 6) / 2), height: max(1, size.height))
@@ -542,8 +600,16 @@ public struct ArenaBattleView: View {
         return ZStack {
             if isCurrent, !appState.isTogglingSfw, let pair = currentPair, allowed(pair) {
                 layout {
-                    card(pair.left, side: .left, image: $leftImage, overlayChrome: overlayCards)
-                    card(pair.right, side: .right, image: $rightImage, overlayChrome: overlayCards)
+                    if waitingForChallenger && gauntlet.side == .right {
+                        challengerProgress
+                    } else {
+                        card(pair.left, side: .left, image: $leftImage, overlayChrome: overlayCards)
+                    }
+                    if waitingForChallenger && gauntlet.side == .left {
+                        challengerProgress
+                    } else {
+                        card(pair.right, side: .right, image: $rightImage, overlayChrome: overlayCards)
+                    }
                 }
                 .onDisappear { hoveredSide = nil }
             } else if !isCurrent || operation != nil || pairTask != nil || appState.isTogglingSfw {
@@ -563,6 +629,11 @@ public struct ArenaBattleView: View {
         .focusEffectDisabled()
         .focused($stageFocused)
         .onKeyPress(phases: .down, action: handleKey)
+    }
+
+    private var challengerProgress: some View {
+        ProgressView("Подбираю соперника…")
+            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
     }
 
     private func card(_ item: ArenaItemDTO, side: Outcome, image: Binding<CGImage?>, overlayChrome: Bool) -> some View {
@@ -957,6 +1028,11 @@ private extension ArenaBattleView {
         pairTask = nil
         pairError = nil
         queue.removeAll()
+        placement = nil
+        finishedPlacementMD5s.removeAll()
+        gauntlet = ArenaGauntletSeries()
+        skippedGauntletPairs.removeAll()
+        waitingForChallenger = false
         lastResult = nil
     }
 
@@ -966,13 +1042,20 @@ private extension ArenaBattleView {
     }
 
     func display(_ pair: ArenaPairDTO?) {
+        let previous = currentPair
         currentPair = pair
-        leftImage = pair.flatMap { cachedBitmap($0.left) }
-        rightImage = pair.flatMap { cachedBitmap($0.right) }
+        waitingForChallenger = false
+        // Keep the live bitmap even if its cache entry has already been evicted.
+        if pair == nil || previous?.left.md5 != pair?.left.md5 {
+            leftImage = pair.flatMap { cachedBitmap($0.left) }
+        }
+        if pair == nil || previous?.right.md5 != pair?.right.md5 {
+            rightImage = pair.flatMap { cachedBitmap($0.right) }
+        }
         syncInspector()
         guard let pair else { return }
         appState.imageCache.prefetch(
-            paths: [pair.left.original_url, pair.right.original_url],
+            paths: [pair.left, pair.right].filter { $0.md5 != gauntlet.champion?.md5 }.map(\.original_url),
             maxPixelSize: BattleBitmap.displaySize
         )
         prefetchPreviews()
@@ -985,8 +1068,11 @@ private extension ArenaBattleView {
     }
 
     func prefetchPreviews() {
-        let upcomingOriginals = queue.prefix(3).flatMap { [$0.left.original_url, $0.right.original_url] }
-        let upcomingPreviews = queue.prefix(6).flatMap { [$0.left.preview_url, $0.right.preview_url] }
+        // Anchor batches repeat one card. Reserve the cache budget for unseen opponents.
+        var seen = Set([currentPair?.left.md5, currentPair?.right.md5].compactMap { $0 })
+        let upcoming = queue.prefix(12).flatMap { [$0.left, $0.right] }.filter { seen.insert($0.md5).inserted }
+        let upcomingOriginals = upcoming.prefix(6).map(\.original_url)
+        let upcomingPreviews = upcoming.prefix(12).map(\.preview_url)
         appState.imageCache.prefetch(paths: upcomingPreviews, maxPixelSize: BattleBitmap.previewSize)
         appState.imageCache.prefetch(paths: upcomingOriginals, maxPixelSize: BattleBitmap.displaySize)
     }
@@ -1002,22 +1088,117 @@ private extension ArenaBattleView {
     }
 
     func advance() {
-        guard !locked, currentPair != nil else { return }
+        guard !locked, let currentPair else { return }
         HIGHaptics.selection()
+        if mode == "gauntlet" {
+            skippedGauntletPairs.append(currentPair.id)
+            if skippedGauntletPairs.count > 200 { skippedGauntletPairs.removeFirst() }
+            resetGauntlet()
+        }
         displayNext()
     }
 
-    func displayNext() {
-        display(queue.isEmpty ? nil : queue.removeFirst())
+    func finishPlacement() {
+        guard let focus = placement?.focusMD5 else { return }
+        finishedPlacementMD5s.insert(focus)
+        queue.removeAll { $0.focus_md5 == focus }
+        placement = nil
+    }
+
+    func nextPlacementPair() -> ArenaPairDTO? {
+        if let pair = placement?.takeNext(from: &queue) { return pair }
+        finishPlacement()
+        guard let focus = queue.first?.placementItems?.focus else { return nil }
+        placement = ArenaPlacementSeries(focus: focus)
+        return placement?.takeNext(from: &queue)
+    }
+
+    func resetGauntlet() {
+        gauntlet = ArenaGauntletSeries()
+        pairTask?.cancel()
+        pairTask = nil
+        waitingForChallenger = false
+        if let pair = currentPair {
+            let previous = [pair.left.md5, pair.right.md5]
+            queue.removeAll { previous.contains($0.left.md5) || previous.contains($0.right.md5) }
+        }
+    }
+
+    func advanceAfterVote(_ outcome: Outcome, in pair: ArenaPairDTO) {
+        if mode == "placement", let series = placement {
+            if series.step == ArenaPlacementSeries.steps {
+                finishPlacement()
+                appState.showToast("Калибровка завершена · 4/4")
+            } else {
+                let winner = outcome == .left ? pair.left : pair.right
+                placement?.recordVote(winnerMD5: outcome == .draw ? nil : winner.md5)
+            }
+        } else if mode == "gauntlet", pair.mode == "gauntlet" {
+            if outcome == .draw {
+                resetGauntlet()
+            } else {
+                gauntlet.recordWin(in: pair, side: outcome == .left ? .left : .right)
+                if gauntlet.streak == ArenaGauntletSeries.maxStreak {
+                    appState.showToast("Царь горы · 5 побед подряд!")
+                    resetGauntlet()
+                }
+            }
+        }
+        displayNext()
+    }
+
+    var gauntletCooldown: Set<String> {
+        votes.cooldownPairIDs.union(skippedGauntletPairs)
+    }
+
+    func displayNext(requestedChampion: String? = nil) {
+        if mode == "placement" {
+            display(nextPlacementPair())
+        } else if mode == "gauntlet", gauntlet.champion != nil {
+            let anchored = filters.queryOneSide && !filters.query.isEmpty
+            if let next = gauntlet.takeNext(from: &queue, excluding: gauntletCooldown, requireChampion: anchored),
+               allowed(next) {
+                display(next)
+            } else if requestedChampion == gauntlet.champion?.md5 {
+                resetGauntlet()
+                display(nil)
+            } else {
+                // Leave the winner mounted until a replenished buffer supplies a challenger.
+                waitingForChallenger = true
+            }
+        } else {
+            if mode == "gauntlet" {
+                let cooldown = gauntletCooldown
+                queue.removeAll { cooldown.contains($0.id) }
+            }
+            display(queue.isEmpty ? nil : queue.removeFirst())
+        }
         refill()
     }
 
-    func refill() {
-        guard isCurrent, pairTask == nil, queue.count <= 5 else { return }
+    func refill(focusMD5: String? = nil) {
+        guard isCurrent, pairTask == nil else { return }
+        var excluded = failedMD5s
+        if mode == "placement" {
+            excluded.formUnion(finishedPlacementMD5s)
+            // Each response is one anchor batch. Prefetch the next newcomer during this series.
+            if let focus = placement?.focusMD5, focusMD5 == nil {
+                guard !queue.contains(where: { $0.focus_md5 != focus }) else { return }
+                excluded.insert(focus)
+            }
+        } else if queue.count > 5 { return }
+        let requestedChampion = gauntlet.champion?.md5
+        if requestedChampion != nil { excluded.formUnion(gauntlet.faced) }
         let reserved = [currentPair?.id].compactMap { $0 } + queue.map(\.id) + votes.reservedPairIDs
         var query = filters.parameters(mode: mode, sfw: appState.sfw, excluding: reserved)
-        if !failedMD5s.isEmpty {
-            query.append(URLQueryItem(name: "exclude_md5", value: failedMD5s.sorted().joined(separator: ",")))
+        if !excluded.isEmpty {
+            query.append(URLQueryItem(name: "exclude_md5", value: excluded.sorted().joined(separator: ",")))
+        }
+        if let focusMD5 {
+            query.append(URLQueryItem(name: "focus_md5", value: focusMD5))
+        }
+        if let requestedChampion {
+            query.append(URLQueryItem(name: "champion_md5", value: requestedChampion))
         }
         pairError = nil
         pairTask = Task {
@@ -1026,12 +1207,19 @@ private extension ArenaBattleView {
                 try checkSession()
                 pairTask = nil
                 var seen = Set(reserved + votes.reservedPairIDs + queue.map(\.id))
+                if mode == "gauntlet" { seen.formUnion(gauntletCooldown) }
                 if let currentPair { seen.insert(currentPair.id) }
-                for pair in response.pairs where allowed(pair) && !failedMD5s.contains(pair.left.md5)
-                    && !failedMD5s.contains(pair.right.md5) && seen.insert(pair.id).inserted {
+                for pair in response.pairs where allowed(pair) && !excluded.contains(pair.left.md5)
+                    && !excluded.contains(pair.right.md5) && seen.insert(pair.id).inserted {
+                    if mode == "placement" {
+                        guard let focus = pair.placementItems?.focus,
+                              !finishedPlacementMD5s.contains(focus.md5) else { continue }
+                    }
                     queue.append(pair)
                 }
-                if currentPair == nil {
+                if waitingForChallenger {
+                    displayNext(requestedChampion: requestedChampion)
+                } else if currentPair == nil {
                     if !queue.isEmpty {
                         displayNext()
                     } else if Set(reserved) != Set(votes.reservedPairIDs) {
@@ -1039,10 +1227,15 @@ private extension ArenaBattleView {
                     }
                 } else {
                     prefetchPreviews()
+                    if focusMD5 != nil { refill() }
                 }
             } catch {
                 guard !Task.isCancelled, isCurrent else { return }
                 pairTask = nil
+                if waitingForChallenger {
+                    resetGauntlet()
+                    display(nil)
+                }
                 pairError = error.localizedDescription
             }
         }
@@ -1099,7 +1292,7 @@ private extension ArenaBattleView {
             rating_mode: ratingMode.rawValue
         )
         votes.enqueue(QueuedVote(request: request, pair: pair), appState: appState)
-        displayNext()
+        advanceAfterVote(outcome, in: pair)
     }
 
     func updateRatings(_ result: VoteResult) {
@@ -1136,8 +1329,11 @@ private extension ArenaBattleView {
                 resetQueue()
                 ratings.removeAll()
                 updateRatings(result)
+                if mode == "placement", let focus = previous.pair.placementItems?.focus {
+                    placement = ArenaPlacementSeries(focus: focus)
+                }
                 display(previous.pair)
-                refill()
+                refill(focusMD5: placement?.focusMD5)
             } else {
                 resetPairs()
             }
@@ -1185,6 +1381,7 @@ private extension ArenaBattleView {
 final class ArenaVoteCoordinator {
     private var queue: [QueuedVote] = []
     private var history: [QueuedVote] = []
+    private var recentPairIDs: [String] = []
     fileprivate var worker: Task<Void, Never>?
     fileprivate var pendingError: String?
     fileprivate var lastResult: VoteResult?
@@ -1193,12 +1390,14 @@ final class ArenaVoteCoordinator {
     fileprivate var lastConfirmed: QueuedVote? { history.last }
     fileprivate var undoTarget: QueuedVote? { queue.last ?? lastConfirmed }
     fileprivate var reservedPairIDs: [String] { queue.map { $0.pair.id } }
+    fileprivate var cooldownPairIDs: Set<String> { Set(recentPairIDs + reservedPairIDs) }
 
     func reset() {
         worker?.cancel()
         worker = nil
         queue.removeAll()
         history.removeAll()
+        recentPairIDs.removeAll()
         pendingError = nil
         lastResult = nil
     }
@@ -1222,6 +1421,7 @@ final class ArenaVoteCoordinator {
     }
 
     fileprivate func confirmUndo(_ id: String) {
+        if history.last?.request.match_id == id { _ = recentPairIDs.popLast() }
         history.removeAll { $0.request.match_id == id }
         if lastResult?.match?.match_id == id { lastResult = nil }
     }
@@ -1261,6 +1461,9 @@ final class ArenaVoteCoordinator {
                     }
                     self.history.append(vote)
                     if self.history.count > 10 { self.history.removeFirst() }
+                    // Locally composed gauntlet pairs need the same 200-match cooldown as the server.
+                    self.recentPairIDs.append(vote.pair.id)
+                    if self.recentPairIDs.count > 200 { self.recentPairIDs.removeFirst() }
 
                     var notes: [String] = []
                     if let added = result.pool_added, added > 0 { notes.append("В пул Арены +\(added)") }
@@ -1408,7 +1611,7 @@ private struct BattleFilters: Equatable {
             URLQueryItem(name: "query", value: query),
             URLQueryItem(name: "ingest_default", value: ingestDefault ? "1" : "0"),
             URLQueryItem(name: "query_one_side", value: queryOneSide ? "1" : "0"),
-            URLQueryItem(name: "count", value: "8"),
+            URLQueryItem(name: "count", value: mode == "placement" ? "7" : "8"),
             URLQueryItem(name: "exclude", value: ids.joined(separator: ","))
         ]
     }

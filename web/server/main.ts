@@ -303,6 +303,8 @@ export function createApp(settings: Options) {
   recommendations.register(router);
   const importCandidate = trainingOutput(settings.importCheckpoint);
   const heavyJob = { busy: false };
+  let xyRevision: string | undefined;
+  const xyRatings = new Map<string, { x: number; y: number }>();
   const stopArena = registerArena(router, {
     heavyJob,
     store: arenaStore,
@@ -312,6 +314,15 @@ export function createApp(settings: Options) {
     getThresholdElo: () => recommendations.getThresholdElo(),
     getArenaSignals: () => recommendations.getArenaSignals(),
     getModelScores: () => recommendations.getModelScoreMap(),
+    getXyRatings: () => {
+      // Refresh the cached snapshot before comparing its revision.
+      if (store.size === 0 || xyRevision !== store.snapshotRevision) {
+        xyRatings.clear();
+        for (const { md5, x, y } of store.read().values()) xyRatings.set(md5.toLowerCase(), { x, y });
+        xyRevision = store.snapshotRevision;
+      }
+      return xyRatings;
+    },
     scoreBootstrap: async (items, signal) =>
       (await worker.predictArenaInit(items, settings.arenaBootstrap, { signal })).values,
     bootstrapCheckpointPath: settings.arenaBootstrap,

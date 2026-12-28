@@ -43,6 +43,9 @@ import { routerSfw } from "./predict.ts";
 import { isGeneralRating, SfwState } from "./sfw.ts";
 import { DEFAULT_SOURCE } from "./storage.ts";
 
+const extendedModes = ["placement", "gauntlet", "cold_spots", "disputes", "redemption", "same_artist"] as const;
+const testArtists = new Map([1, 2, 3, 4].map(id => [item(id).md5, ["test"]]));
+
 function item(id: number, init_elo = ELO_CENTER): ArenaItem {
   return {
     md5: id.toString(16).padStart(32, "0"),
@@ -633,7 +636,7 @@ Deno.test("Arena excludes embedding pairs at or above 0.96 from normal matches a
   const [a, b] = pool.map((row) => row.md5);
   for (const mode of MATCH_MODES) {
     if (mode === "variants") continue;
-    const options = { mode, rng: () => 0.5, challengerScores: comparison([0, 1], [1, 0]) };
+    const options = { mode, artistsByMd5: testArtists, rng: () => 0.5, challengerScores: comparison([0, 1], [1, 0]) };
     for (const sim of [0.96, 0.99]) {
       const variantPairs: VariantPair[] = [[b, a, sim]];
       assert.deepEqual(selectPairs(pool, [], { ...options, variantPairs }), [], mode);
@@ -654,7 +657,7 @@ Deno.test("Battle chooses one visible group representative, respecting primary, 
   const challengerScores = comparison([1, 4], [2, 3], [3, 2], [4, 1]);
   for (const mode of MATCH_MODES) {
     if (mode === "variants") continue;
-    const options = { mode, variantGroups, challengerScores, rng: () => 0.5 };
+    const options = { mode, variantGroups, challengerScores, artistsByMd5: testArtists, rng: () => 0.5 };
     const ids = (extra: { anchorMd5s?: Set<string>; exclude_md5?: string; validationMd5s?: Set<string> }) =>
       selectPairs(pool, [], { ...options, ...extra }).map(pair => pair.pair_id);
     assert.deepEqual(ids({}), [`${a}:${d}`], mode);
@@ -672,12 +675,14 @@ Deno.test("Dismissed pairs can fight even inside an identical pHash pool, except
     for (const mode of MATCH_MODES) {
       if (mode === "variants") continue;
       const options = {
-        mode, variantPairs: [[a, b, 0.96]] as VariantPair[], dismissedPairs: [[b, a]] as [string, string][],
+        mode, artistsByMd5: testArtists,
+        variantPairs: [[a, b, 0.96]] as VariantPair[], dismissedPairs: [[b, a]] as [string, string][],
         challengerScores: comparison([0, 1], [1, 0]), rng: () => 0.5,
       };
       assert.equal(selectPairs(pool, [], options).length, 1, mode);
       assert.deepEqual(selectPairs(pool, [], { ...options, exclude: [[a, b]] }), [], mode);
-      if (mode !== "challenger") assert.equal(selectPairs(pool, [match(1, 2)], options).length, 1, mode);
+      const strict = mode === "challenger" || extendedModes.some(name => name === mode);
+      assert.equal(selectPairs(pool, [match(1, 2)], options).length, strict ? 0 : 1, mode);
     }
   }
 });
@@ -794,7 +799,10 @@ Deno.test("Arena flips each mode at the 50% boundary without changing the select
   const pool = [{ ...item(1), source: "inbox" as const }, item(2), item(3)];
   const variantPairs: VariantPair[] = [[pool[0].md5, pool[1].md5, 0.95]];
   for (const mode of MATCH_MODES) {
-    const options = { mode, count: 1, variantPairs, challengerScores: comparison([0, 2], [1, 1], [2, 0]) };
+    const options = {
+      mode, count: 1, variantPairs, challengerScores: comparison([0, 2], [1, 1], [2, 0]),
+      artistsByMd5: testArtists, exclude_md5: mode === "placement" ? pool[2].md5 : undefined,
+    };
     let draws = 0;
     const [first] = selectPairs(pool, [], { ...options, rng: () => {
       draws++;
@@ -815,6 +823,8 @@ Deno.test("Arena relaxes cooldown oldest first after exhausting fresh pairs and 
   const recent = [match(2, 1), match(1, 3), match(1, 2), match(3, 2), match(3, 1, "draw", true)];
   const variantPairs: VariantPair[] = [[a, b, 0.95], [a, c, 0.95], [b, c, 0.95], [a, d, 0.95]];
   for (const mode of MATCH_MODES) {
+    // Series and targeted modes have a strict cooldown, tested separately below.
+    if (extendedModes.some(name => name === mode)) continue;
     const options = { mode, variantPairs, challengerScores: comparison([1, 3], [2, 2], [3, 1]) };
     const pairs = selectPairs(pool, recent, { ...options, exclude_md5: d, exclude: [[b, c]] });
     assert.deepEqual(pairs.map((pair) => pair.pair_id), mode === "challenger" ? [] : [`${a}:${c}`, `${a}:${b}`]);
@@ -826,6 +836,206 @@ Deno.test("Arena relaxes cooldown oldest first after exhausting fresh pairs and 
     );
   }
   assert.deepEqual(selectPairs([item(1), item(2, 1800)], recent, { mode: "balanced" }), []);
+});
+
+const pairId = (a: ArenaItem, b: ArenaItem) => [a.md5, b.md5].sort().join(":");
+
+Deno.test("Arena mode order matches the shared contract", () => {
+  assert.deepEqual(MATCH_MODES, [
+    "mixed", "balanced", "random", "explore", "inbox", "smart", "bridge", "top", "variants", "challenger",
+    ...extendedModes,
+  ]);
+});
+
+Deno.test("Placement gives the newest inbox item seven ordered anchors and allows explicit focus", () => {
+  const anchors = [0, 180, -180, 90, -90, 270, -270].map((offset, index) => ({
+    ...item(index + 1, ELO_CENTER + offset),
+    matches: 3,
+  }));
+  const oldInbox = { ...item(20), source: "inbox" as const, updated_at: "2026-01-01" };
+  const newInbox = { ...item(21), source: "inbox" as const, updated_at: "2026-01-02" };
+  const unplayed = item(22);
+  const pool = [oldInbox, newInbox, unplayed, ...anchors];
+  const options = { mode: "placement", count: 1, rng: () => 0.5 } as const;
+
+  const pairs = selectPairs(pool, [], options);
+  assert.deepEqual(pairs.map((pair) => pair.pair_id), anchors.map((anchor) => pairId(newInbox, anchor)));
+  for (const pair of pairs) {
+    assert.equal(pair.focus_md5, newInbox.md5);
+    assert.equal(pair.reason, "placement");
+  }
+  const focused = selectPairs(pool, [match(1, 22)], { ...options, focusMd5: unplayed.md5 });
+  const focusedIds = new Set(focused.map((pair) => pair.pair_id));
+  assert(!focusedIds.has(pairId(unplayed, anchors[0])));
+  assert(anchors.slice(1).every((anchor) => focusedIds.has(pairId(unplayed, anchor))));
+  assert(focused.every((pair) => pair.focus_md5 === unplayed.md5));
+});
+
+Deno.test("Gauntlet prioritizes inbox cards and reuses only an explicit champion", () => {
+  const inbox = [1, 2].map((id) => ({ ...item(id), source: "inbox" as const }));
+  const pool = [...inbox, ...Array.from({ length: 5 }, (_, i) => item(i + 3))];
+  const options = { mode: "gauntlet", count: 6, rng: () => 0.5 } as const;
+  const pairs = selectPairs(pool, [], options);
+  assert.equal(pairs.length, 3);
+  assert.equal(new Set(pairs.flatMap(({ left, right }) => [left.md5, right.md5])).size, 6);
+  assert(pairs.every((pair) => pair.reason === "gauntlet"));
+  assert(pairs.slice(0, 2).some(({ left, right }) => left.source === "inbox" || right.source === "inbox"));
+
+  const champion = pool[2];
+  const challenge = selectPairs(pool, [match(3, 7)], { ...options, championMd5: champion.md5 });
+  assert.equal(challenge.length, 5);
+  assert(challenge.every(({ left, right }) => [left.md5, right.md5].includes(champion.md5)));
+  assert.equal(new Set(challenge.map((pair) => pair.pair_id)).size, 5);
+  assert(challenge.slice(0, 2).every(({ left, right }) => left.source === "inbox" || right.source === "inbox"));
+});
+
+Deno.test("Cold spots prefer embedding novelty and fall back to Elo distance from played cards", () => {
+  const played = { ...item(1), matches: 4, phash: "0000000000000000" };
+  const byEmbedding = item(2, 1600);
+  const byElo = item(3, 1900);
+  const phashTwin = { ...item(4, 2000), phash: "0000000000000001" };
+  const variant = item(5, 2100);
+  const pool = [played, byEmbedding, byElo, phashTwin, variant];
+  const options = {
+    mode: "cold_spots",
+    count: 1,
+    rng: () => 0.5,
+    variantPairs: [[played.md5, variant.md5, 0.98] as VariantPair],
+  } as const;
+  const [semantic] = selectPairs(pool, [], {
+    ...options,
+    coldScoresByMd5: new Map([[byEmbedding.md5, 0.81], [byElo.md5, 0.62]]),
+  });
+  assert.equal(semantic.reason, "cold_spot");
+  assert(Math.abs(semantic.cold_similarity! - 0.19) < 1e-12);
+  assert([semantic.left.md5, semantic.right.md5].includes(byEmbedding.md5));
+
+  const [fallback] = selectPairs(pool, [], options);
+  assert.equal(fallback.reason, "cold_spot");
+  assert([fallback.left.md5, fallback.right.md5].includes(byElo.md5));
+  assert.equal(fallback.cold_similarity, undefined);
+});
+
+Deno.test("Disputes surface old upsets, cycles, draws and model clashes outside cooldown", () => {
+  const a = { ...item(1, 1200), matches: 4 }, b = { ...item(2, 1800), matches: 4 };
+  const c = { ...item(3, 1500), matches: 4 };
+  const cooldown = Array.from({ length: 12 }, (_, i) => match(i + 10, i + 30));
+  const options = { mode: "disputes", count: 1, rng: () => 0.5 } as const;
+
+  const upset = { ...match(1, 2, "left"), left_elo_before: 1200, right_elo_before: 1800 };
+  const draw = match(1, 2, "draw");
+  for (const [history, reason] of [[[upset], "upset"], [[draw], "draw"]] as const) {
+    const [pair] = selectPairs([a, b], [...history, ...cooldown], options);
+    assert.equal(pair.reason, reason);
+    assert.equal(pair.pair_id, pairId(a, b));
+    assert.deepEqual(selectPairs([a, b], [...cooldown, ...history], options), []);
+    assert.deepEqual(selectPairs([a, b], [...history, ...cooldown], { ...options, exclude: pairId(a, b) }), []);
+    assert.deepEqual(selectPairs([a, b], [...history, ...cooldown.slice(1), match(9, 8, "draw", true)], options), []);
+  }
+
+  const cycle = [match(1, 2), match(2, 3), match(3, 1)];
+  const edges = selectPairs([a, b, c], [...cycle, ...cooldown], { ...options, count: 6 });
+  assert.equal(edges.length, 3);
+  assert(edges.every(pair => pair.reason === "cycle"));
+  assert.equal(selectPairs([a, b], [], {
+    ...options,
+    modelScores: new Map([[a.md5, 6], [b.md5, -6]]),
+  })[0].reason, "model_clash");
+  assert.equal(selectPairs([a, { ...b, elo: a.elo + 20 }], [], options)[0].mode, "disputes");
+});
+
+Deno.test("Redemption uses low Elo, low Z, rejected labels and X/Y boosts against the middle", () => {
+  const pool = Array.from({ length: 10 }, (_, i) => ({
+    ...item(i + 1, 1300 + i * 40),
+    matches: i === 5 ? 2 : 0,
+    label: i === 9 ? 0 as const : null,
+  }));
+  const lowZ = pool[8], rejected = pool[9];
+  const options = {
+    mode: "redemption",
+    count: 1,
+    modelScores: new Map([[lowZ.md5, -10]]),
+  } as const;
+
+  for (const [rated, xy, expected] of [
+    [lowZ, { x: 1.99, y: 1.99 }, pool[2]],
+    [lowZ, { x: 2, y: -3 }, lowZ],
+    [rejected, { x: 0, y: 4.99 }, pool[2]],
+    [rejected, { x: 0, y: 5 }, rejected],
+  ] as const) {
+    const draws = [0.3, 0.3, 0.3, 0.32, 0.38];
+    const [pair] = selectPairs(pool, [], {
+      ...options,
+      rng: () => draws.shift() ?? 0.5,
+      xyRatingsByMd5: new Map([[rated.md5, xy]]),
+    });
+    assert.equal(pair.reason, "redemption");
+    assert.equal(pair.pair_id, pairId(expected, pool[5]));
+  }
+});
+
+Deno.test("Same artist pairs only shared artists and excludes pHash and embedding variants", () => {
+  const a = { ...item(1), phash: "0000000000000000" };
+  const twin = { ...item(2), phash: "0000000000000001" };
+  const variant = item(3);
+  const collaborator = item(4);
+  const other = item(5);
+  const pool = [a, twin, variant, collaborator, other];
+  const options = {
+    mode: "same_artist",
+    count: 12,
+    rng: () => 0.5,
+    anchorMd5s: new Set([a.md5]),
+    variantPairs: [[a.md5, variant.md5, 0.99] as VariantPair],
+    artistsByMd5: new Map([
+      [a.md5, ["shared", "solo"]],
+      [twin.md5, ["shared"]],
+      [variant.md5, ["solo"]],
+      [collaborator.md5, ["another", "shared"]],
+      [other.md5, ["different"]],
+    ]),
+  } as const;
+
+  const [pair, unexpected] = selectPairs(pool, [], options);
+  assert.equal(unexpected, undefined);
+  assert.equal(pair.pair_id, pairId(a, collaborator));
+  assert.equal(pair.artist, "shared");
+  assert.equal(pair.reason, "same_artist");
+  assert.deepEqual(selectPairs(pool, [], { ...options, artistsByMd5: undefined }), []);
+  const generic = new Map(pool.map(row => [row.md5, [" ", "unknown_artist", "artist_request", "anonymous"]]));
+  assert.deepEqual(selectPairs(pool, [], { ...options, artistsByMd5: generic }), []);
+});
+
+Deno.test("Extended Arena modes honor SFW, hard pairs, failed previews and strict cooldown", () => {
+  const a = { ...item(1, 1400), source: "inbox" as const, label: 0 as const };
+  const b = { ...item(2, 1500), matches: 3 };
+  const c = { ...item(3, 1500), matches: 3, rating: "explicit" as const };
+  const pool = [a, b, c];
+  const artistsByMd5 = new Map(pool.map((row) => [row.md5, ["test"]]));
+  for (const mode of extendedModes) {
+    const options = {
+      mode,
+      rng: () => 0.5,
+      count: 1,
+      rating: "general",
+      focusMd5: a.md5,
+      championMd5: a.md5,
+      artistsByMd5,
+    } as const;
+    const [pair] = selectPairs(pool, [], options);
+    const [flipped] = selectPairs(pool, [], { ...options, rng: () => 0.499999 });
+    assert.equal(pair.pair_id, pairId(a, b), mode);
+    assert.equal(pair.pair_id, flipped.pair_id, mode);
+    assert.equal(pair.left, flipped.right, mode);
+    assert.equal(pair.right, flipped.left, mode);
+    assert.deepEqual(selectPairs(pool, [match(1, 2)], options), [], mode);
+    assert.deepEqual(selectPairs(pool, [match(1, 2, "left", true)], options).map((pair) => pair.pair_id), [pairId(a, b)], mode);
+    assert.deepEqual(selectPairs(pool, [], { ...options, exclude_md5: b.md5 }), [], mode);
+    assert.deepEqual(selectPairs(pool, [], { ...options, exclude: [[b.md5, a.md5]] }), [], mode);
+    assert.deepEqual(selectPairs(pool, [], { ...options, variantPairs: [[a.md5, b.md5, 0.96]] }), [], mode);
+    assert.deepEqual(selectPairs(pool, [], { ...options, validationMd5s: new Set([b.md5]) }), [], mode);
+    assert.deepEqual(selectPairs([{ ...a, phash: "0000000000000000" }, { ...b, phash: "0000000000000001" }, c], [], options), [], mode);
+  }
 });
 
 function seededRandom() {
@@ -1255,6 +1465,199 @@ Deno.test("Arena HTTP loads arena-variants.json for both modes and isolates SFW 
   assert.deepEqual((await client.request("pairs?mode=random")).pairs, []);
 });
 
+for (const mode of extendedModes) {
+  Deno.test(`Arena HTTP serves and records ${mode} pairs under global SFW`, async () => {
+    using temp = temporaryStore();
+    const focus = { ...item(1, 1250), source: "inbox" as const, label: 0 as const };
+    const hidden = { ...item(12), rating: "explicit" as const };
+    const pool = [focus, ...Array.from({ length: 10 }, (_, i) => item(i + 2, 1350 + i * 35)), hidden];
+    temp.store.upsertItems(pool);
+    for (let i = 2; i < 10; i += 2) {
+      for (let trial = 0; trial < 3; trial++) {
+        temp.store.recordVote({
+          leftMd5: item(i).md5,
+          rightMd5: item(i + 1).md5,
+          outcome: "draw",
+          mode: "random",
+        });
+      }
+    }
+
+    const source = new Monbooru({ ...DEFAULT_SOURCE, token: "test" }, ["default"]);
+    const rows = pool.map((row) => ({
+      id: row.image_id, gallery: row.gallery, md5: row.md5, sha256: row.sha256,
+      tags: [{ category: "rating", name: row.rating }, { category: "artist", name: "test" }],
+    }));
+    const artistsQueried: string[] = [];
+    const seedRequests: { values: string[]; query: string }[] = [];
+    source.matches = (values, _field, query = "") => {
+      seedRequests.push({ values, query });
+      return Promise.resolve(rows.filter((row) => values.includes(row.md5)));
+    };
+    source.search = (_gallery, query) => {
+      artistsQueried.push(query);
+      // Include a stale remote result to exercise the stored SFW filter.
+      return Promise.resolve({ results: rows, rawCount: rows.length, total: rows.length });
+    };
+
+    let modelReads = 0, xyReads = 0;
+    await using client = api(temp, {
+      isSfw: () => true, getMonbooru: () => source,
+      getModelScores: () => {
+        modelReads++;
+        return Promise.resolve(new Map(pool.map((row, i) => [row.md5, -i])));
+      },
+      getXyRatings: () => {
+        xyReads++;
+        return new Map([[focus.md5, { x: 7, y: 1 }]]);
+      },
+    });
+    const params = new URLSearchParams({ mode, count: "1", rating: "explicit" });
+    const selected = pool[5].md5;
+    if (mode === "placement") params.set("focus_md5", selected);
+    if (mode === "gauntlet") params.set("champion_md5", selected);
+    const { pairs } = await client.request(`pairs?${params}`);
+    assert(pairs.length > 0, mode);
+    assert.equal(modelReads, Number(mode === "disputes" || mode === "redemption"));
+    assert.equal(xyReads, Number(mode === "redemption"));
+    const reasons = {
+      placement: "placement", gauntlet: "gauntlet", cold_spots: "cold_spot",
+      redemption: "redemption", same_artist: "same_artist",
+    } as const;
+    for (const pair of pairs) {
+      assert.equal(pair.mode, mode);
+      assert.equal(pair.left.rating, "general");
+      assert.equal(pair.right.rating, "general");
+      assert(![pair.left.md5, pair.right.md5].includes(hidden.md5));
+      if (mode !== "disputes") assert.equal(pair.reason, reasons[mode]);
+      else assert.equal(pair.reason, "model_clash");
+      if (mode === "placement") assert.equal(pair.focus_md5, selected);
+      if (mode === "gauntlet") assert([pair.left.md5, pair.right.md5].includes(selected));
+      if (mode === "same_artist") assert.equal(pair.artist, "test");
+    }
+    if (mode === "same_artist") {
+      assert.equal(seedRequests.length, 1);
+      assert.equal(seedRequests[0].values.length, 8);
+      assert(!seedRequests[0].values.includes(hidden.md5));
+      assert.match(seedRequests[0].query, /rating:general/);
+      assert.equal(artistsQueried.length, 1);
+      assert.match(artistsQueried[0], /artist:test/);
+      assert.match(artistsQueried[0], /rating:general/);
+      await client.request(`pairs?${params}`);
+      assert.equal(seedRequests.length, 1);
+      assert.equal(artistsQueried.length, 1);
+    }
+
+    const [pair] = pairs;
+    const vote = { mode, left_md5: pair.left.md5, right_md5: pair.right.md5, outcome: "draw" };
+    await assert.rejects(client.request("vote", { ...vote, right_md5: hidden.md5 }), { status: 403 });
+    const { match: recorded } = await client.request("vote", vote);
+    assert.equal(recorded.mode, mode);
+    assert.equal(recorded.left_md5, vote.left_md5);
+    assert.equal(recorded.right_md5, vote.right_md5);
+    assert.equal(new ArenaStore(temp.dir).readMatches().at(-1)?.mode, mode);
+    const next = await client.request(`pairs?${params}`);
+    assert(!next.pairs.some((row: { pair_id: string }) => row.pair_id === pair.pair_id));
+  });
+}
+
+Deno.test("Arena HTTP validates optional focus and champion MD5s and needs a token for artist pairs", async () => {
+  using temp = temporaryStore();
+  temp.store.upsertItems([item(1), item(2)]);
+  await using client = api(temp);
+  for (const [mode, param] of [["placement", "focus_md5"], ["gauntlet", "champion_md5"]]) {
+    for (const value of ["", "12", "f".repeat(33), "z".repeat(32)]) {
+      await assert.rejects(client.request(`pairs?mode=${mode}&${param}=${value}`), { status: 400 });
+    }
+  }
+  assert.deepEqual((await client.request("pairs?mode=same_artist")).pairs, []);
+});
+
+Deno.test("Cold spots bound fusion searches, cache by SFW and played set, and survive outages", async () => {
+  using temp = temporaryStore();
+  const rows = Array.from({ length: 41 }, (_, i) => item(i + 1));
+  rows[2].rating = rows[3].rating = "explicit";
+  temp.store.upsertItems(rows);
+  const play = (a: number, b: number) => temp.store.recordVote({
+    leftMd5: item(a).md5, rightMd5: item(b).md5, outcome: "draw", mode: "random",
+  });
+  play(1, 2);
+  play(2, 3);
+  writeVariants(temp.dir, [[item(1).md5, item(5).md5, 0.94]]);
+  let sfw = true, offline = false, inFlight = 0, peak = 0;
+  const calls: { md5: string; candidate_md5s: string[]; model: string; limit: number }[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    if (offline) throw new TypeError("offline");
+    if (String(input) !== "http://embed.test/v1/embeddings/search" || init?.method !== "POST") {
+      throw new Error("Unexpected request");
+    }
+    const body = JSON.parse(String(init.body));
+    calls.push(body);
+    peak = Math.max(peak, ++inFlight);
+    await Promise.resolve();
+    inFlight--;
+    return Response.json({ results: [{ similarity: body.md5 === item(6).md5 ? 0.25 : 0.75 }] });
+  };
+  try {
+    await using client = api(temp, {
+      isSfw: () => sfw, monembeddb: () => ({ url: "http://embed.test/" }), rng: () => 0,
+    });
+    const path = "pairs?mode=cold_spots&count=1";
+    const [pair] = (await client.request(path)).pairs;
+    assert.equal(calls.length, 32);
+    assert.equal(peak, 8);
+    assert.equal(new Set(calls.map(call => call.md5)).size, 32);
+    for (const call of calls) {
+      assert.equal(call.model, "fusion");
+      assert.equal(call.limit, 1);
+      assert.deepEqual(call.candidate_md5s.toSorted(), [item(1).md5, item(2).md5]);
+      assert(!rows.slice(0, 5).some(row => row.md5 === call.md5));
+    }
+    assert.equal(pair.cold_similarity, 0.25);
+    assert([pair.left.md5, pair.right.md5].includes(item(6).md5));
+    await client.request(path);
+    assert.equal(calls.length, 32);
+    sfw = false;
+    await client.request(path);
+    assert.equal(calls.length, 64);
+    assert(calls.at(-1)!.candidate_md5s.includes(item(3).md5));
+    play(6, 7);
+    offline = true;
+    const [fallback] = (await client.request(path)).pairs;
+    assert.equal(fallback.reason, "cold_spot");
+    assert.equal(fallback.cold_similarity, undefined);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+Deno.test("Cold spots support the bundled MonEmbedDB search API and reject in-flight SFW changes", async () => {
+  using temp = temporaryStore();
+  temp.store.upsertItems([item(1), item(2), item(3)]);
+  temp.store.recordVote({ leftMd5: item(1).md5, rightMd5: item(2).md5, outcome: "draw", mode: "random" });
+  let sfw = false, switchSfw = false;
+  const originalFetch = globalThis.fetch;
+  const urls: string[] = [];
+  globalThis.fetch = (input, init) => {
+    urls.push(String(input));
+    if (String(input).endsWith("/embeddings/search")) return Promise.resolve(new Response(null, { status: 405 }));
+    if (switchSfw) sfw = true;
+    const { top_k } = JSON.parse(String(init?.body));
+    return Promise.resolve(Response.json({ results: [{ similarity: top_k === 1 ? 0.125 : 0.9 }] }));
+  };
+  try {
+    await using client = api(temp, { isSfw: () => sfw, monembeddb: () => ({ url: "http://embed.test" }) });
+    const path = "pairs?mode=cold_spots";
+    assert.equal((await client.request(path)).pairs[0].cold_similarity, 0.125);
+    assert.deepEqual(urls, ["http://embed.test/v1/embeddings/search", "http://embed.test/v1/search/similar"]);
+    switchSfw = true;
+    await assert.rejects(client.request(path + "&exclude_md5=" + item(2).md5), { status: 403 });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 function writeVariants(dir: string, pairs: VariantPair[]) {
   Deno.writeTextFileSync(join(dir, ARENA_VARIANTS_FILENAME), JSON.stringify({ version: 1, pairs }));
 }
@@ -1628,7 +2031,11 @@ Deno.test("Arena excludes validation MD5s and pHash groups unless opted in and k
   }));
   for (const mode of MATCH_MODES) {
     const { pairs } = await client.request(`pairs?mode=${mode}`);
-    assert.equal(pairs.length, 1);
+    if (mode === "same_artist") {
+      assert.deepEqual(pairs, []); // No connected Monbooru.
+      continue;
+    }
+    assert.equal(pairs.length, 1, mode);
     assert.equal(pairs[0].pair_id, onlyPair);
   }
   const blind = await client.request("pairs?mode=challenger&include_validation=1&rating=explicit");
@@ -2429,7 +2836,7 @@ Deno.test("pHash cutoff and failed-preview exclusions apply in every pairing mod
   assert.equal(phashDistance("", a.phash), null);
   assert.equal(phashDistance("x".repeat(16), a.phash), null);
   for (const mode of MATCH_MODES) {
-    const options = { mode, challengerScores: comparison([1, 3], [2, 2], [3, 1]) };
+    const options = { mode, artistsByMd5: testArtists, challengerScores: comparison([1, 3], [2, 2], [3, 1]) };
     for (let distance = 0; distance <= 10; distance++) {
       const phash = ((1n << BigInt(distance)) - 1n).toString(16).padStart(16, "0");
       const b = { ...item(2), phash };
@@ -2438,7 +2845,8 @@ Deno.test("pHash cutoff and failed-preview exclusions apply in every pairing mod
       assert.equal(selectPairs([a, b], [], options).length, Number(mode === "variants" ? close : !close));
     }
     const b = { ...item(2), phash: "0000000000000001" }, c = item(3);
-    assert.equal(selectPairs([a, b, c], [], options).length, mode === "variants" ? 1 : 2);
+    const single = ["variants", "placement", "gauntlet", "redemption"].includes(mode);
+    assert.equal(selectPairs([a, b, c], [], options).length, single ? 1 : 2, mode);
     const failed = mode === "variants" ? a : c;
     assert.deepEqual(selectPairs([a, b, c], [], { ...options, exclude_md5: new Set([failed.md5]) }), []);
   }

@@ -13,7 +13,7 @@ if __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from arena_data import (
-    ARENA_ITEMS_FILENAME, ARENA_MATCHES_FILENAME, ArenaItem, ArenaMatch,
+    ARENA_ITEMS_FILENAME, ARENA_MATCHES_FILENAME, MATCH_MODES, ArenaItem, ArenaMatch,
     read_arena_snapshot, recompute_arena_ratings, write_arena_items, write_arena_matches,
 )
 
@@ -135,6 +135,16 @@ class CrossParityTest(unittest.TestCase):
         for field in ("center", "std", "sigma_span"):
             self.assertAlmostEqual(scale[field], deno["scale"][field], delta=delta, msg=field)
         return rows
+
+    def test_bt_map_all_matchmaking_modes_match_deno(self):
+        items = [item(i) for i in range(1, len(MATCH_MODES) + 2)]
+        matches = [
+            replace(match(i, items[0], items[i], "left"), mode=mode)
+            for i, mode in enumerate(MATCH_MODES, 1)
+        ]
+        result, = deno_ratings([(items, matches)], "bt-map")
+        rows = self.assert_ratings(items, matches, result, "bt-map", 1e-5)
+        self.assertEqual(rows[0].wins, len(MATCH_MODES))
 
     def test_randomized_bt_map_and_normalization(self):
         rng = random.Random(20261225)

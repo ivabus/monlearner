@@ -51,6 +51,128 @@ import Testing
     #expect(item2.image_id == "12003")
 }
 
+@Test func decodeArenaPairWithMetadata() throws {
+    let json = """
+    {
+      "pair_id": "a:b", "mode": "placement",
+      "left": {"md5": "a"}, "right": {"md5": "b"},
+      "focus_md5": "b", "reason": "placement", "artist": "artist_name", "cold_similarity": 0.54
+    }
+    """
+    let pair = try JSONDecoder().decode(ArenaPairDTO.self, from: Data(json.utf8))
+    #expect(pair.focus_md5 == "b")
+    #expect(pair.reason == "placement")
+    #expect(pair.artist == "artist_name")
+    #expect(pair.cold_similarity == 0.54)
+    let encoded = try JSONEncoder().encode(pair)
+    #expect(try JSONDecoder().decode(ArenaPairDTO.self, from: encoded) == pair)
+}
+
+@Test func decodeArenaPairWithMissingOrNullMetadata() throws {
+    let json = """
+    {"pairs": [
+      {"pair_id": "a:b", "mode": "mixed", "left": {"md5": "a"}, "right": {"md5": "b"}},
+      {"pair_id": "a:b", "mode": "mixed", "left": {"md5": "a"}, "right": {"md5": "b"},
+       "focus_md5": null, "reason": null, "artist": null, "cold_similarity": null}
+    ]}
+    """
+    let response = try JSONDecoder().decode(ArenaPairsResponseDTO.self, from: Data(json.utf8))
+    #expect(response.pairs.count == 2)
+    for pair in response.pairs {
+        #expect(pair.focus_md5 == nil)
+        #expect(pair.reason == nil)
+        #expect(pair.artist == nil)
+        #expect(pair.cold_similarity == nil)
+        #expect(pair == ArenaPairDTO(pair_id: "a:b", mode: "mixed", left: pair.left, right: pair.right))
+    }
+}
+
+private func battleItem(_ md5: String, elo: Int = 1500) throws -> ArenaItemDTO {
+    let json = #"{"md5":"\#(md5)", "elo":\#(elo)}"#
+    return try JSONDecoder().decode(ArenaItemDTO.self, from: Data(json.utf8))
+}
+
+@Test func placementChoosesClosestUnusedAnchorOnEitherSide() throws {
+    let focus = try battleItem("f")
+    var queue = try [180, -180, 90, -90, 270, -270, 0, 0].map { offset in
+        let anchor = try battleItem("a\(offset)", elo: 1500 + offset)
+        return ArenaPairDTO(pair_id: "\(anchor.md5):f", mode: "placement",
+                            left: offset > 0 ? focus : anchor, right: offset > 0 ? anchor : focus, focus_md5: "f")
+    }
+    queue.insert(ArenaPairDTO(pair_id: "a:b", mode: "placement", left: try battleItem("a"),
+                              right: try battleItem("b"), focus_md5: "a"), at: 0)
+    var series = ArenaPlacementSeries(focus: focus)
+    for (index, elo) in [1500, 1680, 1590, 1770].enumerated() {
+        let next = series.takeNext(from: &queue)
+        let pair = try #require(next)
+        #expect(pair.placementItems?.anchor.elo == Double(elo))
+        #expect(series.step == index + 1)
+        if index < 3 { series.recordVote(winnerMD5: index == 1 ? "a180" : "f") }
+    }
+    #expect(series.targetElo == 1635)
+    #expect(queue.first?.focus_md5 == "a")
+}
+
+@Test func placementDrawKeepsTargetAndExhaustedBatchDoesNotReuseAnchor() throws {
+    let focus = try battleItem("f", elo: 1600)
+    let anchor = try battleItem("a", elo: 1420)
+    let pair = ArenaPairDTO(pair_id: "a:f", mode: "placement", left: focus, right: anchor, focus_md5: "f")
+    var queue = [pair, pair]
+    var series = ArenaPlacementSeries(focus: focus)
+    series.recordVote(winnerMD5: "b")
+    #expect(series.targetElo == 1420)
+    let next = series.takeNext(from: &queue)
+    #expect(next == pair)
+    series.recordVote(winnerMD5: nil)
+    #expect(series.step == 3)
+    #expect(series.targetElo == 1420)
+    let exhausted = series.takeNext(from: &queue)
+    #expect(exhausted == nil)
+}
+
+@Test func gauntletKeepsWinnerSideAndRejectsRematches() throws {
+    let a = try battleItem("a"), b = try battleItem("b"), c = try battleItem("c")
+    let first = ArenaPairDTO(pair_id: "a:b", mode: "gauntlet", left: a, right: b)
+    var queue = [
+        first,
+        ArenaPairDTO(pair_id: "c:d", mode: "gauntlet", left: c, right: try battleItem("d")),
+        ArenaPairDTO(pair_id: "a:c", mode: "gauntlet", left: a, right: c),
+    ]
+    var series = ArenaGauntletSeries()
+    series.recordWin(in: first, side: .right)
+    let second = try #require(series.takeNext(from: &queue, excluding: ["b:c"]))
+    #expect(second.id == "b:d")
+    #expect(second.right == b)
+    series.recordWin(in: second, side: .left)
+    #expect(series.streak == 1)
+    let third = try #require(series.takeNext(from: &queue, excluding: []))
+    #expect(third.left.md5 == "d")
+    #expect(third.right == a)
+    #expect(third.id == "a:d")
+    series.recordWin(in: third, side: .left)
+    for md5 in ["e", "f", "g"] {
+        let next = ArenaPairDTO(pair_id: "d:\(md5)", mode: "gauntlet", left: third.left, right: try battleItem(md5))
+        series.recordWin(in: next, side: .left)
+    }
+    queue = [first]
+    #expect(series.streak == ArenaGauntletSeries.maxStreak)
+    #expect(series.takeNext(from: &queue, excluding: []) == nil)
+}
+
+@Test func gauntletPreservesOneSidedQueryWhenReorderingCards() throws {
+    let a = try battleItem("a"), b = try battleItem("b"), c = try battleItem("c"), d = try battleItem("d")
+    let first = ArenaPairDTO(pair_id: "a:b", mode: "gauntlet", left: a, right: b)
+    var queue = [
+        ArenaPairDTO(pair_id: "c:d", mode: "gauntlet", left: c, right: d),
+        ArenaPairDTO(pair_id: "a:d", mode: "gauntlet", left: d, right: a),
+    ]
+    var series = ArenaGauntletSeries()
+    series.recordWin(in: first, side: .left)
+    let next = series.takeNext(from: &queue, excluding: [], requireChampion: true)
+    #expect(next?.left == a)
+    #expect(next?.right == d)
+}
+
 @Test func imageCacheDecodesPNGAndPurgesCleanly() {
     let colorSpace = CGColorSpace(name: CGColorSpace.displayP3)!
     let ctx = CGContext(

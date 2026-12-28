@@ -27,7 +27,12 @@ interface Item extends ImageKey {
 
 interface Pair {
   pair_id: string;
-  mode: "mixed" | "balanced" | "random" | "explore" | "inbox" | "smart" | "bridge" | "top" | "variants" | "challenger";
+  mode: "mixed" | "balanced" | "random" | "explore" | "inbox" | "smart" | "bridge" | "top" | "variants" | "challenger"
+    | "placement" | "gauntlet" | "cold_spots" | "disputes" | "redemption" | "same_artist";
+  focus_md5?: string | null;
+  reason?: string | null;
+  artist?: string | null;
+  cold_similarity?: number | null;
   similarity?: number | null;
   phash_bits?: number | null;
   left: Item;
@@ -194,6 +199,7 @@ const ratingMode = select("rating-mode");
 const showScores = find<HTMLInputElement>("[data-show-scores]");
 const scoreOption = find("[data-score-option]");
 const challenger = find("[data-challenger-banner]");
+const modeContext = find("[data-mode-context]");
 const challengerStatus = find("[data-challenger-status]");
 const challengerTally = find("[data-challenger-tally]");
 const challengerRate = find("[data-challenger-rate]");
@@ -238,6 +244,7 @@ let queue: Prepared[] = [];
 let pendingPairs: AbortController | undefined;
 let pendingSummary: AbortController | undefined;
 let pollTimer: number | undefined;
+let seriesNoteTimer: number | undefined;
 
 function parameters(withQuery = true) {
   const params = new URLSearchParams();
@@ -252,6 +259,7 @@ function parameters(withQuery = true) {
 }
 
 function message(text: string, error = false) {
+  clearTimeout(seriesNoteTimer);
   status.textContent = text;
   status.dataset.error = String(error);
 }
@@ -458,6 +466,123 @@ async function pollJob() {
 }
 
 const MAX_QUEUE_SIZE = 6;
+const PLACEMENT_STEPS = 4;
+const PLACEMENT_BATCH = 7;
+const GAUNTLET_MAX_STREAK = 5;
+const GAUNTLET_COOLDOWN = 200;
+interface PlacementState {
+  focusMd5: string;
+  step: number;
+  targetElo: number;
+  stepSize: number;
+  usedOpponents: Set<string>;
+}
+interface GauntletState {
+  championMd5: string;
+  champion: PreparedImage;
+  streak: number;
+  side: Side;
+  faced: Set<string>;
+}
+let placementState: PlacementState | undefined;
+let gauntletState: GauntletState | undefined;
+let finishedNewcomers: string[] = [];
+let recentDuels: string[] = [];
+
+function pairKey(a: string, b: string) {
+  return a < b ? `${a}:${b}` : `${b}:${a}`;
+}
+
+function oneSidedGauntlet() {
+  return matchMode.value === "gauntlet" && queryOneSide.checked && !!filterQuery.value.trim();
+}
+
+function startPlacement(pair: Pair): PlacementState | undefined {
+  const focusMd5 = pair.focus_md5;
+  const focus = sides.find(side => pair[side].md5 === focusMd5);
+  if (!focusMd5 || !focus) return;
+  return { focusMd5, step: 1, targetElo: pair[focus].elo, stepSize: 180, usedOpponents: new Set() };
+}
+
+function prioritizeAnchor({ focusMd5, targetElo, usedOpponents }: PlacementState) {
+  let best = -1;
+  let distance = Infinity;
+  for (const [index, pair] of queue.entries()) {
+    if (pair.focus_md5 !== focusMd5) continue;
+    const opponent = pair.left.md5 === focusMd5 ? pair.right : pair.left;
+    const delta = Math.abs(opponent.elo - targetElo);
+    if (!usedOpponents.has(opponent.md5) && delta < distance) {
+      best = index;
+      distance = delta;
+    }
+  }
+  if (best > 0) queue.unshift(...queue.splice(best, 1));
+  return best >= 0;
+}
+
+function advancePlacement(pair: Prepared, state: PlacementState, outcome?: Outcome) {
+  const { focusMd5, step, stepSize } = state;
+  const opponent = pair.left.md5 === focusMd5 ? pair.right : pair.left;
+  const direction = !outcome || outcome === "draw" ? 0 : pair[outcome].md5 === focusMd5 ? 1 : -1;
+  // A draw keeps the target, a skip replaces only the anchor.
+  placementState = {
+    focusMd5, step: outcome ? step + 1 : step, targetElo: state.targetElo + direction * stepSize,
+    stepSize: outcome ? stepSize / 2 : stepSize,
+    usedOpponents: new Set(state.usedOpponents).add(opponent.md5),
+  };
+  if (placementState.step <= PLACEMENT_STEPS && prioritizeAnchor(placementState)) return;
+  queue = queue.filter(candidate => candidate.focus_md5 !== focusMd5);
+  finishedNewcomers = [...finishedNewcomers, focusMd5].slice(-10);
+  placementState = undefined;
+  if (outcome) return `Калибровка завершена · ${step}/${PLACEMENT_STEPS}`;
+}
+
+function advanceGauntlet(pair: Prepared, outcome?: Outcome) {
+  if (oneSidedGauntlet()) cancelPrefetch();
+  recentDuels = [...recentDuels, pair.pair_id].slice(-GAUNTLET_COOLDOWN);
+  if (outcome && outcome !== "draw") {
+    const championMd5 = pair[outcome].md5;
+    const previous = gauntletState?.championMd5 === championMd5 ? gauntletState : undefined;
+    const opponent = outcome === "left" ? pair.right : pair.left;
+    gauntletState = {
+      championMd5, champion: pair.images[outcome], side: outcome, streak: (previous?.streak ?? 0) + 1,
+      faced: new Set(previous?.faced).add(opponent.md5),
+    };
+    if (gauntletState.streak < GAUNTLET_MAX_STREAK) return;
+  }
+  gauntletState = undefined;
+  cancelPrefetch();
+  queue = queue.filter(candidate => sides.every(side =>
+    candidate[side].md5 !== pair.left.md5 && candidate[side].md5 !== pair.right.md5));
+  if (outcome && outcome !== "draw") return "Царь горы · 5 побед подряд!";
+}
+
+function takeChallenger({ championMd5, champion, side, faced }: GauntletState): Prepared | undefined {
+  // The server alone knows which items match a one-sided tag query.
+  const anchored = oneSidedGauntlet();
+  while (queue.length) {
+    const candidate = queue.shift()!;
+    if (anchored && !sides.some(key => candidate[key].md5 === championMd5)) continue;
+    for (const key of sides) {
+      const opponent = candidate.images[key];
+      const md5 = opponent.item.md5;
+      const pair_id = pairKey(championMd5, md5);
+      if (md5 === championMd5 || faced.has(md5) || recentDuels.includes(pair_id)) continue;
+      const images = side === "left" ? { left: champion, right: opponent } : { left: opponent, right: champion };
+      return { pair_id, mode: "gauntlet", reason: "gauntlet", left: images.left.item, right: images.right.item, images };
+    }
+  }
+}
+
+function takeNext() {
+  if (gauntletState) return takeChallenger(gauntletState);
+  if (queue[0]?.mode === "placement" && !placementState) {
+    placementState = startPlacement(queue[0]);
+    if (placementState) prioritizeAnchor(placementState);
+  }
+  return queue.shift();
+}
+
 const MAX_ORIGINAL_PRELOADS = 2;
 let activeOriginalPreloads = 0;
 
@@ -560,8 +685,29 @@ function renderScores() {
   }
 }
 
+function contextForPair(pair: Pair) {
+  if (pair.mode === "placement" && placementState) return `Калибровка · ${placementState.step}/${PLACEMENT_STEPS}`;
+  switch (pair.reason ?? pair.mode) {
+    case "placement": return "Калибровка новичка";
+    case "gauntlet": return "Прокат (Царь горы)";
+    case "cold_spot":
+    case "cold_spots": return pair.cold_similarity == null ? "Белые пятна" : `Похожесть ${pair.cold_similarity.toFixed(2)}`;
+    case "disputes": return "Спорные (Трибунал)";
+    case "upset": return "Апсет";
+    case "cycle": return "Цикл графа";
+    case "draw": return "Ничья";
+    case "model_clash": return "Арена ≠ Z";
+    case "redemption": return "Реабилитация";
+    case "same_artist": return pair.artist ? `🎨 ${pair.artist}` : "Внутри художника";
+    default: return "";
+  }
+}
+
 function renderPairBadge() {
   find("[data-smart-pair]").hidden = stage.hidden || current?.mode !== "smart";
+  modeContext.textContent = gauntletState ? `Царь горы · серия ${gauntletState.streak}/${GAUNTLET_MAX_STREAK}`
+    : current ? contextForPair(current) : "";
+  modeContext.hidden = stage.hidden || !modeContext.textContent;
 }
 
 function display(pair?: Prepared) {
@@ -570,9 +716,13 @@ function display(pair?: Prepared) {
     for (const side of sides) current.images[side].onUpdate = undefined;
   }
   current = pair;
+  if (pair?.mode === "placement" && !placementState) placementState = startPlacement(pair);
   renderPairBadge();
-  find("[data-pair]").hidden = !pair;
-  find("[data-pair-placeholder]").hidden = !!pair;
+  // Even with an empty buffer the winner stays mounted while a challenger loads.
+  const waitingSide = !pair ? gauntletState?.side : undefined;
+  for (const side of sides) cards[side].style.visibility = waitingSide && waitingSide !== side ? "hidden" : "";
+  find("[data-pair]").hidden = !pair && !waitingSide;
+  find("[data-pair-placeholder]").hidden = !!pair || !!waitingSide;
   find("[data-pair-status]").textContent = "Подбираю пару…";
   button("retry-pairs").hidden = true;
   if (pair) {
@@ -611,8 +761,13 @@ function display(pair?: Prepared) {
   controls();
 }
 
-async function fillQueue() {
-  if (pendingPairs || queue.length >= 4 || !stats || running || stage.hidden) return;
+async function fillQueue(restoreFocus = false) {
+  if (pendingPairs || !stats || running || stage.hidden) return;
+  const placement = matchMode.value === "placement";
+  const branch = oneSidedGauntlet() ? current : undefined;
+  // Keep the entire next batch together, even if this newcomer still has anchors.
+  if (placement && queue.some(pair => pair.focus_md5 !== placementState?.focusMd5)) return;
+  if (!placement && !branch && queue.length >= 4) return;
   if (stats.items_count < 2 && !(filterQuery.value.trim() && ingestDefault.checked)) {
     find("[data-pair-status]").textContent = "Для боя нужны хотя бы два изображения.";
     return;
@@ -620,21 +775,62 @@ async function fillQueue() {
   const controller = pendingPairs = new AbortController();
   const params = parameters();
   params.set("mode", matchMode.value);
-  params.set("count", String(MAX_QUEUE_SIZE));
-  const reserved = (current ? [current, ...queue] : queue).map(pair => pair.pair_id);
+  params.set("count", String(placement ? PLACEMENT_BATCH : MAX_QUEUE_SIZE));
+  const reserved = activePairs().map(pair => pair.pair_id);
   params.set("exclude", reserved.join(","));
-  if (failedMd5s.size) params.set("exclude_md5", [...failedMd5s].join(","));
+  const excluded = new Set(failedMd5s);
+  if (placement) {
+    for (const md5 of finishedNewcomers) excluded.add(md5);
+    if (placementState) {
+      if (restoreFocus) params.set("focus_md5", placementState.focusMd5);
+      else excluded.add(placementState.focusMd5);
+    }
+  }
+  if (gauntletState && !branch) {
+    params.set("champion_md5", gauntletState.championMd5);
+    for (const md5 of gauntletState.faced) excluded.add(md5);
+  }
+  if (excluded.size) params.set("exclude_md5", [...excluded].join(","));
+  let refill = false;
   try {
-    const response = await request(`${endpoint}/pairs?${params}`, { signal: controller.signal });
-    const { pairs }: { pairs: Pair[] } = await response.json();
+    const fetchPairs = async (query: URLSearchParams) => {
+      const response = await request(`${endpoint}/pairs?${query}`, { signal: controller.signal });
+      const { pairs }: { pairs: Pair[] } = await response.json();
+      return pairs;
+    };
+    // With a one-sided query, prefetch a server-approved opponent for either winner.
+    const pairs = branch ? (await Promise.all(sides.map(side => {
+      const query = new URLSearchParams(params);
+      query.set("champion_md5", branch[side].md5);
+      query.set("count", "1");
+      return fetchPairs(query);
+    }))).flat() : await fetchPairs(params);
     if (controller.signal.aborted) return;
     for (const pair of pairs) {
-      if (queue.length >= MAX_QUEUE_SIZE) break;
-      queue.push(prepare(pair));
+      if (sides.some(side => excluded.has(pair[side].md5))) continue;
+      if (filters.rating.value === "general" && sides.some(side => pair[side].rating !== "general")) continue;
+      if (pair.focus_md5 && finishedNewcomers.includes(pair.focus_md5)) continue;
+      if (pair.mode === "gauntlet" && recentDuels.includes(pair.pair_id)) continue;
+      if (branch) {
+        queue.unshift(prepare(pair));
+        if (queue.length > MAX_QUEUE_SIZE) queue.pop();
+      } else {
+        if (queue.length >= (placement ? 2 * PLACEMENT_BATCH : MAX_QUEUE_SIZE)) break;
+        queue.push(prepare(pair));
+      }
     }
     if (!current) {
-      if (queue.length) display(queue.shift());
-      else if (!reserved.length) {
+      const next = takeNext();
+      if (next) {
+        display(next);
+        refill = !!placementState || oneSidedGauntlet();
+      } else if (gauntletState) {
+        if (params.get("champion_md5") === gauntletState.championMd5) {
+          gauntletState = undefined;
+          display();
+        }
+        refill = true;
+      } else if (!reserved.length) {
         const hasQuery = !!filterQuery.value.trim();
         find("[data-pair-status]").textContent = hasQuery && !ingestDefault.checked
           ? "Нет пары по запросу в Арене. Включите «Подтягивать из default по запросу»."
@@ -646,6 +842,8 @@ async function fillQueue() {
     }
   } catch (error) {
     if (!controller.signal.aborted && !current) {
+      gauntletState = undefined;
+      display();
       find("[data-pair-status]").textContent = errorMessage(error);
       button("retry-pairs").hidden = false;
     }
@@ -654,20 +852,29 @@ async function fillQueue() {
     if (pendingPairs === controller) pendingPairs = undefined;
   }
   // The last queued pair may have been used while the request was in flight.
-  if (!current && reserved.length) void fillQueue();
+  if ((!current && reserved.length) || refill) void fillQueue();
 }
 
 function resetPairs(pair?: Prepared) {
   if (pendingVote) pendingVote.pair = undefined;
   cancelPrefetch();
   queue = [];
+  placementState = gauntletState = undefined;
+  finishedNewcomers = [];
+  recentDuels = [];
   display(pair);
   if (running) find("[data-pair-status]").textContent = "Ожидаю завершения инициализации…";
-  else void fillQueue();
+  else void fillQueue(pair?.mode === "placement");
+}
+
+function advanceSeries(pair: Prepared, outcome?: Outcome) {
+  if (pair.mode === "placement" && placementState) return advancePlacement(pair, placementState, outcome);
+  if (pair.mode === "gauntlet") return advanceGauntlet(pair, outcome);
 }
 
 function advance() {
-  display(queue.shift());
+  if (current) advanceSeries(current);
+  display(takeNext());
   void fillQueue();
 }
 
@@ -754,12 +961,16 @@ function submitVote(payload: PendingVote, pair?: Prepared) {
   void perform(async () => {
     pendingVote = { payload, pair };
     savingVote = outcome;
-    if (scoresVisible()) cancelPrefetch();
-    // In blind mode the next image pair can paint while the journal syncs.
-    // Keep this pair (including its retry ID) until the server confirms.
-    const next = pair && !scoresVisible() ? queue.shift() : undefined;
-    if (next) display(next);
-    else {
+    // Series replace queued pairs optimistically. Keep the original batch for a retry.
+    const series = pair?.mode === "placement" || pair?.mode === "gauntlet";
+    const before = series ? { queue: [...queue], placementState, gauntletState, finishedNewcomers, recentDuels } : undefined;
+    if (scoresVisible() && !series) cancelPrefetch();
+    const note = series ? advanceSeries(pair, outcome) : undefined;
+    const next = pair && (series || !scoresVisible()) ? takeNext() : undefined;
+    if (next || series) {
+      display(next);
+      if (series) void fillQueue();
+    } else {
       controls();
       if (pair) for (const side of sides) {
         if (outcome === side || outcome === "draw") cards[side].classList.add("arena-voted");
@@ -775,6 +986,11 @@ function submitVote(payload: PendingVote, pair?: Prepared) {
       if (error instanceof HttpError && [400, 403, 404, 409, 422].includes(error.status)) {
         pendingVote = undefined;
         await loadState();
+      } else if (pair && before && revision === sfwRevision) {
+        cancelPrefetch();
+        ({ placementState, gauntletState, finishedNewcomers, recentDuels } = before);
+        queue = before.queue.filter(candidate => !sides.some(side => failedMd5s.has(candidate[side].md5)));
+        display(pair);
       } else if (pair && next && revision === sfwRevision) {
         if (!sides.some(side => failedMd5s.has(next[side].md5))) {
           queue.unshift(next);
@@ -800,11 +1016,13 @@ function submitVote(payload: PendingVote, pair?: Prepared) {
     }
     if (data.train_import_warning) {
       message(data.train_import_warning, true);
-    } else if (data.pool_added || data.train_import_tagged?.length) {
+    } else if (note || data.pool_added || data.train_import_tagged?.length) {
       const notes: string[] = [];
       if (data.pool_added) notes.push(`в пул Арены +${numbers.format(data.pool_added)}`);
       if (data.train_import_tagged?.length) notes.push(`meta:train_import · +${numbers.format(data.train_import_tagged.length)}`);
-      message(notes.join(" · "));
+      const details = notes.join(" · ");
+      message(note ? [note, ...notes].join(" · ") : details);
+      if (note) seriesNoteTimer = globalThis.setTimeout(() => message(details), 2500);
     }
     const confirmedMatchId = data.match?.match_id ?? payload.match_id;
     lastMatchId = confirmedMatchId;
@@ -819,7 +1037,11 @@ function submitVote(payload: PendingVote, pair?: Prepared) {
     scores.title = `Оценки после боя [−10, +10] · ${signed(data.left.score_after)} / ${signed(data.right.score_after)}`;
     result.hidden = false;
     if (filterPending) return;
-    if (scoresVisible()) resetPairs();
+    if (series) {
+      if (!current && gauntletState) updateRatings(pair, data);
+      for (const active of activePairs()) updateRatings(active, data);
+      renderScores();
+    } else if (scoresVisible()) resetPairs();
     else if (next) void fillQueue();
     else advance();
   });
@@ -1771,7 +1993,7 @@ matchMode.addEventListener("change", () => {
   retryPairs();
 });
 showScores.addEventListener("change", () => {
-  if (scoresVisible() && !pendingVote) resetPairs();
+  if (scoresVisible() && !pendingVote && !placementState && matchMode.value !== "gauntlet") resetPairs();
   else renderScores();
 });
 sort.addEventListener("change", () => loadBoard());

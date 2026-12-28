@@ -63,6 +63,7 @@ export interface ArenaDeps {
   rng?: () => number;
   isSfw?: () => boolean;
   getModelScores?: () => Promise<ReadonlyMap<string, number>>;
+  getXyRatings?: () => ReadonlyMap<string, { x: number; y: number }>;
   getChallengerScores?: (signal?: AbortSignal) => Promise<ChallengerScores>;
   getArenaSignals?: () => Promise<{
     uncertaintyByMd5?: ReadonlyMap<string, number>;
@@ -92,6 +93,11 @@ export interface ArenaDeps {
 }
 
 interface PairOptions extends ArenaFilters {
+  focusMd5?: string;
+  championMd5?: string;
+  xyRatingsByMd5?: ReadonlyMap<string, { x: number; y: number }>;
+  coldScoresByMd5?: ReadonlyMap<string, number>;
+  artistsByMd5?: ReadonlyMap<string, readonly string[]>;
   rng?: () => number;
   mode?: ArenaMatchMode;
   challengerScores?: ChallengerScores;
@@ -382,11 +388,12 @@ type ChallengerRow = ReturnType<typeof challengerRows>[number];
 // Opposite tie breaks count a tie in just one model as a disagreement.
 function reversals(
   rows: ChallengerRow[],
-  selection?: { count: number; eligible: (a: number, b: number) => boolean },
+  selection?: { count: number; eligible: (a: number, b: number) => boolean; strict?: boolean },
 ) {
   const best: { a: number; b: number; gain: number }[] = [];
   let total = 0, cutoff = -Infinity;
-  rows.sort((a, b) => a.active - b.active || b.candidate - a.candidate);
+  const strict = selection?.strict;
+  rows.sort((a, b) => a.active - b.active || (strict ? a.candidate - b.candidate : b.candidate - a.candidate));
   const buffer = rows.slice();
   function merge(start: number, end: number) {
     if (end - start < 2) return;
@@ -399,7 +406,7 @@ function reversals(
       // The left prefix prefers b under the active model and loses that
       // preference under the candidate. Identical scores in both are skipped.
       while (i < mid && (rows[i].candidate > b.candidate ||
-        (rows[i].candidate === b.candidate && rows[i].active < b.active))) {
+        (!strict && rows[i].candidate === b.candidate && rows[i].active < b.active))) {
         maxDelta = Math.max(maxDelta, rows[i].delta);
         buffer[k++] = rows[i++];
       }
@@ -499,6 +506,10 @@ function challengerSummary(store: ArenaStore, scores: ChallengerScores, sfw: boo
 }
 
 interface PairMetadata {
+  focus_md5?: string | null;
+  reason?: string | null;
+  artist?: string | null;
+  cold_similarity?: number | null;
   similarity?: number | null;
   phash_bits?: number | null;
 }
@@ -630,8 +641,260 @@ function variantBatch(
   return selected;
 }
 
-export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: PairOptions = {}) {
-  const rng = opts.rng ?? Math.random;
+interface BatchContext {
+  pool: ArenaItem[];
+  indices: number[];
+  opts: PairOptions;
+  count: number;
+  eligible: (a: number, b: number) => boolean;
+  rng: () => number;
+}
+
+type Matchup = PairMetadata & { a: number; b: number };
+
+function freshness(a: ArenaItem, b: ArenaItem) {
+  return a.matches - b.matches || Number(b.source === "inbox") - Number(a.source === "inbox") ||
+    compareMd5(b.updated_at, a.updated_at);
+}
+
+// Prefer calibrated opponents at every offset, then relax the experience requirement.
+function closestAnchor({ pool, indices, eligible }: BatchContext, a: number, target: number, used: Set<number>) {
+  let best: number | undefined, tier = -1, gap = Infinity;
+  for (const b of indices) {
+    const matches = pool[b].matches;
+    const rank = matches >= 3 ? 2 : matches >= 1 ? 1 : 0;
+    const distance = Math.abs(pool[b].elo - target);
+    if (rank < tier || (rank === tier && distance >= gap) || used.has(b) || !eligible(a, b)) continue;
+    best = b;
+    tier = rank;
+    gap = distance;
+  }
+  return best;
+}
+
+function placementBatch(ctx: BatchContext) {
+  const { pool, indices, opts, count } = ctx;
+  const offsets = [0, 180, -180, 90, -90, 270, -270];
+  const focus = pool.findIndex(item => item.md5 === opts.focusMd5);
+  const candidates = focus >= 0 ? [focus] : indices.toSorted((a, b) => freshness(pool[a], pool[b]));
+  const batch: Matchup[] = [];
+  for (const a of candidates) {
+    const used = new Set<number>();
+    for (let k = 0; k < Math.max(count, offsets.length); k++) {
+      const b = closestAnchor(ctx, a, pool[a].elo + offsets[k % offsets.length], used);
+      if (b === undefined) break;
+      used.add(b);
+      batch.push({ a, b, focus_md5: pool[a].md5, reason: "placement" });
+    }
+    if (batch.length) break;
+  }
+  return batch;
+}
+
+function gauntletBatch({ pool, indices, opts, count, rng, eligible }: BatchContext) {
+  const champion = pool.findIndex(item => item.md5 === opts.championMd5);
+  // Shuffle within a day so repeated deals don't always start with the same upload.
+  const order = indices.map(i => ({ i, day: pool[i].updated_at.slice(0, 10), tie: rng() }))
+    .sort((a, b) => pool[a.i].matches - pool[b.i].matches ||
+      Number(pool[b.i].source === "inbox") - Number(pool[a.i].source === "inbox") ||
+      compareMd5(b.day, a.day) || a.tie - b.tie).map(row => row.i);
+  const batch: Matchup[] = [];
+  if (champion >= 0) {
+    for (const b of order) {
+      if (eligible(champion, b)) batch.push({ a: champion, b, reason: "gauntlet" });
+      if (batch.length === count) break;
+    }
+    return batch;
+  }
+  const used = new Set<number>();
+  const anchors = opts.anchorMd5s;
+  const cross = anchors && order.some(i => !anchors.has(pool[i].md5));
+  const sources = cross ? order.filter(i => anchors.has(pool[i].md5)) : order;
+  const challengers = cross ? order.filter(i => !anchors.has(pool[i].md5)) : order;
+  for (let k = 0; k < sources.length && batch.length < count; k++) {
+    const a = sources[k];
+    if (used.has(a)) continue;
+    for (let j = cross ? 0 : k + 1; j < challengers.length; j++) {
+      const b = challengers[j];
+      if (used.has(b) || !eligible(a, b)) continue;
+      batch.push({ a, b, reason: "gauntlet" });
+      used.add(b);
+      break;
+    }
+  }
+  return batch;
+}
+
+function playedNeighbors(pool: ArenaItem[], variants: readonly VariantPair[]) {
+  const played = new Set(pool.filter(item => item.matches > 0).map(item => item.md5));
+  const neighbors = new Set<string>();
+  for (const [a, b] of variants) {
+    if (played.has(a)) neighbors.add(b);
+    if (played.has(b)) neighbors.add(a);
+  }
+  return neighbors;
+}
+
+function coldBatch(ctx: BatchContext) {
+  const { pool, indices, opts, count } = ctx;
+  const played = pool.flatMap((item, i) => item.matches ? [i] : []);
+  const linked = playedNeighbors(pool, opts.variantPairs ?? []);
+  for (const group of activePhashGroups(pool, played)) {
+    for (const i of group) linked.add(pool[i].md5);
+  }
+  const elos = played.map(i => pool[i].elo).sort((a, b) => a - b);
+  function nearestGap(elo: number) {
+    let lo = 0, hi = elos.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (elos[mid] < elo) lo = mid + 1;
+      else hi = mid;
+    }
+    return Math.min((elos[lo] ?? Infinity) - elo, elo - (elos[lo - 1] ?? -Infinity));
+  }
+  const candidates = indices.filter(i => pool[i].matches <= 1).map(a => ({
+    a, score: opts.coldScoresByMd5?.get(pool[a].md5), linked: linked.has(pool[a].md5),
+    gap: nearestGap(pool[a].elo),
+  })).sort((x, y) => pool[x.a].matches - pool[y.a].matches ||
+    (y.score ?? -1) - (x.score ?? -1) || Number(x.linked) - Number(y.linked) || y.gap - x.gap);
+  const batch: Matchup[] = [];
+  const paired = new Map<number, Set<number>>();
+  for (const { a, score } of candidates) {
+    const b = closestAnchor(ctx, a, pool[a].elo, paired.get(a) ?? new Set());
+    if (b === undefined) continue;
+    if (!paired.has(b)) paired.set(b, new Set());
+    paired.get(b)!.add(a);
+    batch.push({ a, b, reason: "cold_spot", ...(score === undefined ? {} : { cold_similarity: 1 - score }) });
+    if (batch.length === count) break;
+  }
+  return batch;
+}
+
+function disputeBatch({ pool, indices, opts, count, eligible }: BatchContext, matches: ArenaMatch[]) {
+  const index = new Map(indices.map(i => [pool[i].md5, i]));
+  const winsOut = new Map<number, Set<number>>(), winsIn = new Map<number, Set<number>>();
+  const edges: { a: number; b: number; draw: boolean }[] = [];
+  for (const match of matches) {
+    if (match.undone) continue;
+    const left = index.get(match.left_md5), right = index.get(match.right_md5);
+    if (left === undefined || right === undefined || !eligible(left, right)) continue;
+    const a = match.outcome === "right" ? right : left, b = a === left ? right : left;
+    const draw = match.outcome === "draw";
+    if (!draw) {
+      if (!winsOut.has(a)) winsOut.set(a, new Set());
+      if (!winsIn.has(b)) winsIn.set(b, new Set());
+      winsOut.get(a)!.add(b);
+      winsIn.get(b)!.add(a);
+    }
+    edges.push({ a, b, draw });
+  }
+  const ranked = new Map<number, Matchup & { score: number }>();
+  function add(a: number, b: number, reason: string, score: number) {
+    const key = Math.min(a, b) * pool.length + Math.max(a, b);
+    if ((ranked.get(key)?.score ?? -1) < score) ranked.set(key, { a, b, reason, score });
+  }
+  for (const { a, b, draw } of edges) {
+    const residual = Math.abs((draw ? 0.5 : 1) - eloExpected(pool[a].elo, pool[b].elo));
+    if (draw) add(a, b, "draw", residual + 0.35);
+    else {
+      const out = winsOut.get(b), incoming = winsIn.get(a);
+      if (out && incoming && !out.isDisjointFrom(incoming)) add(a, b, "cycle", residual + 0.5);
+      else if (residual >= 0.55) add(a, b, "upset", residual);
+    }
+  }
+  const scores = opts.modelScores;
+  if (scores?.size) {
+    const played = indices.filter(i => pool[i].matches && Number.isFinite(scores.get(pool[i].md5)));
+    // Midranks keep tied scores equal and put Elo and Z on the same scale.
+    const ranks = (value: (i: number) => number) => {
+      const sorted = played.toSorted((a, b) => value(a) - value(b));
+      const rank = new Float64Array(pool.length);
+      for (let i = 0, j; i < sorted.length; i = j) {
+        j = i + 1;
+        while (j < sorted.length && value(sorted[i]) === value(sorted[j])) j++;
+        for (let k = i; k < j; k++) rank[sorted[k]] = (i + j - 1) / (2 * (sorted.length - 1 || 1));
+      }
+      return rank;
+    };
+    const elo = ranks(i => pool[i].elo), z = ranks(i => scores.get(pool[i].md5)!);
+    const rows = played.map(i => ({ i, active: elo[i], candidate: z[i], delta: z[i] - elo[i] }));
+    for (const { a, b, gain } of reversals(rows, { count, eligible, strict: true }).best) {
+      add(a, b, "model_clash", gain / 2);
+    }
+  }
+  return [...ranked.values()].sort((a, b) => b.score - a.score).slice(0, count)
+    .map(({ a, b, reason }) => ({ a, b, reason }));
+}
+
+function redemptionBatch({ pool, indices, opts, count, rng, eligible }: BatchContext) {
+  const byElo = indices.toSorted((a, b) => pool[a].elo - pool[b].elo);
+  const scores = opts.modelScores;
+  const byModel = scores?.size ? indices.filter(i => Number.isFinite(scores.get(pool[i].md5)))
+    .sort((a, b) => scores.get(pool[a].md5)! - scores.get(pool[b].md5)!) : [];
+  const bottom = new Set([byElo, byModel].flatMap(rows => rows.slice(0, Math.ceil(rows.length * 0.3))));
+  const middle = byElo.slice(Math.floor(byElo.length * 0.4), Math.ceil(byElo.length * 0.68));
+  const anchors = opts.anchorMd5s;
+  const cross = anchors && indices.some(i => !anchors.has(pool[i].md5));
+  const anchored = cross ? middle.filter(i => anchors.has(pool[i].md5)) : middle;
+  const others = cross ? middle.filter(i => !anchors.has(pool[i].md5)) : middle;
+  const opponentsFor = (i: number) => anchors?.has(pool[i].md5) ? others : anchored;
+  const underdogs = indices.filter(i => (bottom.has(i) || pool[i].label === 0) && opponentsFor(i).length);
+  function weight(i: number) {
+    const xy = opts.xyRatingsByMd5?.get(pool[i].md5);
+    const peak = xy ? Math.max(xy.x, xy.y) : 0;
+    return (peak >= 5 ? 4 : peak >= 2 ? 2 : 1) / (1 + pool[i].matches);
+  }
+  const batch: Matchup[] = [];
+  const paired = new Map<number, number>();
+  while (underdogs.length && batch.length < count) {
+    const a = weighted(underdogs, weight, rng)!;
+    underdogs.splice(underdogs.indexOf(a), 1);
+    const opponents = opponentsFor(a).filter(b => paired.get(b) !== a && eligible(a, b));
+    const calibrated = opponents.filter(b => pool[b].matches >= 2);
+    if (!opponents.length) continue;
+    const b = randomItem(calibrated.length ? calibrated : opponents, rng);
+    paired.set(a, b);
+    batch.push({ a, b, reason: "redemption" });
+  }
+  return batch;
+}
+
+function artistName(raw: string) {
+  const name = raw.trim();
+  return /^(?:unknown(?:[ _]artist)?|anonymous|artist[ _](?:request|unknown)|request|none|\?)$/i.test(name)
+    ? "" : name;
+}
+
+function artistBatch({ pool, indices, opts, eligible, count }: BatchContext) {
+  const groups = new Map<string, number[]>();
+  for (const i of indices) {
+    for (const name of new Set(opts.artistsByMd5?.get(pool[i].md5)?.map(artistName))) {
+      if (!name) continue;
+      if (!groups.has(name)) groups.set(name, []);
+      groups.get(name)!.push(i);
+    }
+  }
+  const best: (Matchup & { score: number })[] = [];
+  for (const [artist, members] of groups) {
+    members.sort((a, b) => pool[a].matches - pool[b].matches || pool[a].elo - pool[b].elo);
+    for (let i = 0; i < members.length; i++) {
+      const a = members[i];
+      for (let j = i + 1; j < members.length; j++) {
+        const b = members[j], matches = pool[a].matches + pool[b].matches;
+        if (best.length === count && matches >= best[count - 1].score) break;
+        const score = matches + Math.abs(pool[a].elo - pool[b].elo) / 400;
+        if (best.length === count && score >= best[count - 1].score) continue;
+        if (!eligible(a, b) || best.some(pair => pair.a === a && pair.b === b)) continue;
+        best.push({ a, b, artist, reason: "same_artist", score });
+        best.sort((a, b) => a.score - b.score);
+        if (best.length > count) best.pop();
+      }
+    }
+  }
+  return best.map(({ a, b, artist, reason }) => ({ a, b, artist, reason }));
+}
+
+function pairPool(items: ArenaItem[], opts: PairOptions) {
   const omitted = new Set(opts.validationMd5s);
   const failed = typeof opts.exclude_md5 === "string" ? [opts.exclude_md5] : opts.exclude_md5 ?? [];
   for (const entry of failed) {
@@ -640,7 +903,16 @@ export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: Pai
   const filtered = filterItems(items, opts);
   const available = omitted.size ? filtered.filter((item) => !omitted.has(item.md5)) : filtered;
   const requestedMode = opts.mode ?? "mixed";
-  const pool = requestedMode === "variants" ? available : representatives(available, opts.variantGroups, opts.anchorMd5s);
+  return requestedMode === "variants" ? available : representatives(available, opts.variantGroups, opts.anchorMd5s);
+}
+
+export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: PairOptions = {}) {
+  return selectFromPool(items, matches, opts, pairPool(items, opts));
+}
+
+function selectFromPool(items: ArenaItem[], matches: ArenaMatch[], opts: PairOptions, pool: ArenaItem[]) {
+  const rng = opts.rng ?? Math.random;
+  const requestedMode = opts.mode ?? "mixed";
   const pairs: (PairMetadata & { pair_id: string; mode: ArenaMatchMode; left: ArenaItem; right: ArenaItem })[] = [];
   function present(left: ArenaItem, right: ArenaItem, mode: ArenaMatchMode, meta?: PairMetadata) {
     // One independent flip per presentation, including rematches. The key stays unordered.
@@ -667,7 +939,8 @@ export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: Pai
   // Only the most recent occurrence of each pair can expire. Keep explicit
   // exclusions out of the cooldown so they can never be relaxed.
   const recent: ArenaMatch[] = [];
-  for (let i = matches.length - 1, seen = 0; i >= 0 && seen < 200; i--) {
+  const cooldown = requestedMode === "disputes" ? 12 : 200;
+  for (let i = matches.length - 1, seen = 0; i >= 0 && seen < cooldown; i--) {
     const match = matches[i];
     if (match.undone) continue;
     seen++;
@@ -728,9 +1001,6 @@ export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: Pai
       }
     }
   }
-  const smart = requestedMode === "smart" || requestedMode === "mixed"
-    ? smartBatch(items, matches, pool, indices, opts)
-    : undefined;
   function distinct(a: number, b: number) {
     if (dismissedSet.size && dismissedSet.has(pairKey(pool[a].md5, pool[b].md5))) return true;
     if (hardVariants?.get(pool[a].md5)?.has(pool[b].md5)) return false;
@@ -749,6 +1019,21 @@ export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: Pai
     return left.md5 !== right.md5 && !blocked.get(left.md5)?.has(right.md5) && distinct(a, b) && anchorOk(left, right);
   }
 
+  const ctx = { pool, indices, opts, count, eligible, rng };
+  let batch: Matchup[] | undefined;
+  switch (requestedMode) {
+    case "placement": batch = placementBatch(ctx); break;
+    case "gauntlet": batch = gauntletBatch(ctx); break;
+    case "cold_spots": batch = coldBatch(ctx); break;
+    case "redemption": batch = redemptionBatch(ctx); break;
+    case "same_artist": batch = artistBatch(ctx); break;
+    case "disputes": batch = disputeBatch(ctx, matches); break;
+  }
+  if (batch && (batch.length || requestedMode !== "disputes")) {
+    for (const { a, b, ...meta } of batch) present(pool[a], pool[b], requestedMode, meta);
+    return pairs;
+  }
+
   if (opts.mode === "challenger") {
     if (!opts.challengerScores?.available) return pairs;
     const rows = challengerRows(pool, opts.challengerScores);
@@ -758,6 +1043,10 @@ export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: Pai
     return pairs;
   }
 
+  // Disputes reach regular matchmaking only when no eligible disagreement exists.
+  const smart = requestedMode === "smart" || requestedMode === "mixed" || requestedMode === "disputes"
+    ? smartBatch(items, matches, pool, indices, opts)
+    : undefined;
   const bridgeItems = opts.rating === "general" ? items.filter((item) => item.rating === "general") : items;
   const bridge = requestedMode === "bridge" ? bridgeBatch(bridgeItems, matches, pool, indices) : undefined;
   const tierSize = Math.min(indices.length, Math.max(16, Math.min(250, Math.ceil(indices.length * 0.10))));
@@ -893,7 +1182,7 @@ export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: Pai
     }
   }
   let freshCache: number[] | undefined;
-  let batchMode = requestedMode;
+  let batchMode: ArenaMatchMode = requestedMode === "disputes" ? "smart" : requestedMode;
   for (let i = 0; i < count; i++) {
     let mode = batchMode;
     if (mode === "mixed") {
@@ -924,15 +1213,15 @@ export function selectPairs(items: ArenaItem[], matches: ArenaMatch[], opts: Pai
     }
     if (mode === "balanced") {
       selected = choose(indices, mode);
-      if (!selected && requestedMode !== "balanced") mode = "random";
+      if (!selected && requestedMode !== "balanced" && requestedMode !== "disputes") mode = "random";
     }
     if (mode === "random") selected = choose(indices, mode);
-    selected ??= rematch(mode);
+    if (requestedMode !== "disputes") selected ??= rematch(mode);
     if (!selected) break;
     const { left, right } = selected;
     smart?.observe(left.md5, right.md5);
     exclude(left.md5, right.md5);
-    present(left, right, mode);
+    present(left, right, requestedMode === "disputes" ? "disputes" : mode);
   }
   return pairs;
 }
@@ -1469,6 +1758,162 @@ class BootstrapJob {
   }
 }
 
+class MatchCache<T> {
+  private entries = new Map<string, { at: number; value: T }>();
+  constructor(private limit: number) {}
+
+  get(key: string) {
+    const entry = this.entries.get(key);
+    if (!entry) return;
+    this.entries.delete(key);
+    if (Date.now() - entry.at >= 300_000) return;
+    this.entries.set(key, entry);
+    return entry.value;
+  }
+
+  set(key: string, value: T) {
+    this.entries.delete(key);
+    if (this.entries.size >= this.limit) this.entries.delete(this.entries.keys().next().value!);
+    this.entries.set(key, { at: Date.now(), value });
+  }
+}
+
+function sample<T>(rows: T[], limit: number, rng: () => number) {
+  if (rows.length <= limit) return rows;
+  for (let i = 0; i < limit; i++) {
+    const j = i + Math.floor(rng() * (rows.length - i));
+    [rows[i], rows[j]] = [rows[j], rows[i]];
+  }
+  return rows.slice(0, limit);
+}
+
+function coldResolver(deps: ArenaDeps) {
+  const cache = new MatchCache<ReadonlyMap<string, number>>(8);
+  let similarApi: string | undefined;
+  return async (pool: ArenaItem[], variants: readonly VariantPair[], sfw: boolean, signal: AbortSignal) => {
+    const url = deps.monembeddb?.().url?.replace(/\/+$/, "");
+    if (!url) return;
+    const played = pool.filter(item => item.matches > 0).map(item => item.md5);
+    if (!played.length) return;
+    const linked = playedNeighbors(pool, variants);
+    const candidates = pool.filter(item => !item.matches && !linked.has(item.md5));
+    if (!candidates.length) return;
+    // Scope the sample to the filtered reference set, even when two queries have equal counts.
+    const key = JSON.stringify([url, sfw, played.length, played]);
+    const cached = cache.get(key);
+    if (cached && (!cached.size || candidates.some(item => cached.has(item.md5)))) return cached;
+    const rng = deps.rng ?? Math.random;
+    const pending = sample(candidates, 32, rng);
+    const candidate_md5s = sample(played, 2048, rng);
+    const scores = new Map<string, number>();
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(3000)]);
+    async function search(md5: string, similar: boolean): Promise<number | undefined> {
+      const response = await fetch(url + (similar ? "/v1/search/similar" : "/v1/embeddings/search"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ md5, model: "fusion", candidate_md5s, ...(similar ? { top_k: 1 } : { limit: 1 }) }),
+        signal: deadline,
+      });
+      if (!response.ok) {
+        await response.body?.cancel();
+        // The bundled MonEmbedDB exposes this operation as /v1/search/similar.
+        if (!similar && (response.status === 404 || response.status === 405)) {
+          similarApi = url;
+          return await search(md5, true);
+        }
+        return;
+      }
+      const body = await response.json();
+      const sim = body.results?.[0]?.similarity ?? body.matches?.[0]?.similarity;
+      if (Number.isFinite(sim)) return Math.max(-1, Math.min(1, sim));
+    }
+    async function worker() {
+      while (pending.length && !deadline.aborted) {
+        const { md5 } = pending.pop()!;
+        try {
+          const similarity = await search(md5, similarApi === url);
+          if (similarity !== undefined) scores.set(md5, 1 - similarity);
+        } catch {
+          // A missing service must not prevent a local deal.
+          return;
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(8, pending.length) }, worker));
+    signal.throwIfAborted();
+    cache.set(key, scores);
+    return scores;
+  };
+}
+
+function artistResolver(deps: ArenaDeps) {
+  const byMd5 = new MatchCache<string[]>(2048), byArtist = new MatchCache<string[]>(256);
+  return async (pool: ArenaItem[], anchors: ReadonlySet<string> | undefined, sfw: boolean, signal: AbortSignal) => {
+    const source = deps.getMonbooru(), result = new Map<string, string[]>();
+    if (!source.config.token || pool.length < 2) return result;
+    const galleries = [...new Set(pool.map(item => item.gallery))].sort();
+    const scope = JSON.stringify([source.config.url, source.config.token, sfw, galleries]);
+    const visible = new Set(pool.map(item => item.md5));
+    const seeds = sample(pool.filter(item => !anchors || anchors.has(item.md5)), 8, deps.rng ?? Math.random);
+    const missing = seeds.filter(item => !byMd5.get(scope + item.md5)).map(item => item.md5);
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(3000)]);
+    function readTags(row: ImageRow) {
+      if (!row.md5 || row.is_missing || (sfw && !isGeneralRating(row))) return;
+      const md5 = row.md5.toLowerCase();
+      const names = (row.tags ?? []).filter(tag => tag.category === "artist")
+        .map(tag => artistName(tag.name)).filter(Boolean);
+      byMd5.set(scope + md5, names);
+      if (visible.has(md5)) result.set(md5, names);
+      return { md5, names };
+    }
+    if (missing.length) {
+      try {
+        const rows = await source.matches(missing, "md5", withSfwQuery("", sfw), deadline);
+        for (const row of rows) readTags(row);
+        for (const md5 of missing) if (!byMd5.get(scope + md5)) byMd5.set(scope + md5, []);
+      } catch {
+        signal.throwIfAborted();
+      }
+    }
+    const artists = new Set<string>();
+    for (const { md5 } of seeds) {
+      const names = byMd5.get(scope + md5) ?? [];
+      result.set(md5, names);
+      for (const name of names) artists.add(name);
+    }
+    const lookup = new Map<string, string[]>();
+    for (const name of artists) {
+      const ids = byArtist.get(scope + name);
+      if (ids) {
+        for (const id of ids) {
+          if (!visible.has(id)) continue;
+          const names = result.get(id) ?? [];
+          if (!names.includes(name)) result.set(id, [...names, name]);
+        }
+      } else if (lookup.size < 8 && !/[":|*\\]/.test(name)) {
+        lookup.set(name, []);
+      }
+    }
+    if (!lookup.size) return result;
+    // Resolve all seed artists in one bounded search per gallery. Verify each returned tag.
+    const terms = [...lookup.keys()].map(name => "artist:" + name.replace(/\s+/g, "_"));
+    const query = searchQuery(withSfwQuery(terms.join(" OR "), sfw));
+    const pages = await Promise.allSettled(galleries.map(gallery =>
+      source.search(gallery, query, { limit: 200, include_total: "false" }, true, deadline)
+    ));
+    signal.throwIfAborted();
+    for (const page of pages) {
+      if (page.status !== "fulfilled") continue;
+      for (const row of page.value.results) {
+        const hit = readTags(row);
+        if (hit) for (const name of hit.names) lookup.get(name)?.push(hit.md5);
+      }
+    }
+    for (const [name, ids] of lookup) if (ids.length) byArtist.set(scope + name, ids);
+    return result;
+  };
+}
+
 export function registerArena(router: Router, deps: ArenaDeps): () => Promise<void> {
   const { store } = deps;
   async function getModelScores() {
@@ -1482,6 +1927,8 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
   const sfwVersion = () => routerSfw.get(router)?.version() ?? 0;
   const guard = guardSfwRoutes(sfw, sfwVersion);
   const job = new BootstrapJob(() => store.flush());
+  const resolveCold = coldResolver(deps);
+  const resolveArtists = artistResolver(deps);
   const queryCache = new Map<string, { at: number; md5s: ReadonlySet<string>; scannedDefault: boolean }>();
   const pendingDefaultItems = new Map<string, ArenaItem>();
   const taggedTrainImport = new Set<string>();
@@ -1591,9 +2038,11 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
     const scores = await challengerScores(request.signal);
     return json(challengerSummary(store, scores, sfw()));
   });
-  router.get("/api/arena/pairs", async ({ url, request }) => {
+  router.get("/api/arena/pairs", guard(async ({ url, request }, enabled, checkSfw) => {
     const params = url.searchParams;
     const mode = choice(params.get("mode") ?? "mixed", MATCH_MODES, "mode");
+    const focusMd5 = params.has("focus_md5") ? checksum(params.get("focus_md5")) : undefined;
+    const championMd5 = params.has("champion_md5") ? checksum(params.get("champion_md5")) : undefined;
     const includeValidation = choice(
       params.get("include_validation") ?? "0",
       ["0", "1"],
@@ -1609,7 +2058,7 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
       ["0", "1"],
       "query_one_side",
     ) === "1";
-    const filter = filters(params, sfw());
+    const filter = filters(params, enabled);
     const rawQuery = params.get("query") ?? params.get("monbooru_query") ?? "";
     const { allowedMd5s, extraItems } = await resolveQueryFilter(
       rawQuery, filter.gallery, ingestDefault, request.signal,
@@ -1617,19 +2066,22 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
     const scores = mode === "challenger" ? await challengerScores(request.signal) : undefined;
     const needsSignals = mode === "smart" || mode === "mixed";
     const signals = needsSignals ? await deps.getArenaSignals?.() : undefined;
-    const modelScores = mode === "top" ? await getModelScores() : undefined;
+    const modelScores = mode === "top" || mode === "disputes" || mode === "redemption"
+      ? await getModelScores() : undefined;
     const thresholdElo = needsSignals ? await deps.getThresholdElo?.() : undefined;
-    const sfwNow = sfw();
-    const effectiveFilter = sfwNow ? { ...filter, rating: "general" as const } : filter;
-    const safeExtraItems = sfwNow ? extraItems.filter((item) => item.rating === "general") : extraItems;
+    checkSfw();
+    const safeExtraItems = enabled ? extraItems.filter((item) => item.rating === "general") : extraItems;
     const { items, matches, validationMd5s, centerElo, priorStd } = store.readSnapshot({
       withValidation: mode === "challenger" || includeValidation === "0",
       extraItems: safeExtraItems,
     });
     const variantPairs = store.readVariants();
     const { groups: variantGroups, dismissed: dismissedPairs } = store.readVariantGroups();
-    const pairs = selectPairs(items, matches, {
-      ...effectiveFilter,
+    const options: PairOptions = {
+      ...filter,
+      focusMd5,
+      championMd5,
+      xyRatingsByMd5: mode === "redemption" ? deps.getXyRatings?.() : undefined,
       allowedMd5s: queryOneSide && allowedMd5s ? undefined : allowedMd5s,
       anchorMd5s: queryOneSide && allowedMd5s ? allowedMd5s : undefined,
       variantPairs,
@@ -1647,7 +2099,14 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
       count: integer(params.get("count"), 6),
       exclude: params.getAll("exclude").filter(Boolean),
       exclude_md5: params.getAll("exclude_md5"),
-    });
+    };
+    const pool = pairPool(items, options);
+    if (mode === "cold_spots") {
+      options.coldScoresByMd5 = await resolveCold(pool, variantPairs, enabled, request.signal);
+    } else if (mode === "same_artist") {
+      options.artistsByMd5 = await resolveArtists(pool, options.anchorMd5s, enabled, request.signal);
+    }
+    const pairs = selectFromPool(items, matches, options, pool);
     const source = deps.getMonbooru();
     return json({
       pairs: pairs.map((pair) => ({
@@ -1656,7 +2115,7 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
         right: card(pair.right, source),
       })),
     });
-  });
+  }));
   router.get(
     "/api/arena/image",
     ({ url, request }) => imageResponse(deps, url.searchParams, request.signal),

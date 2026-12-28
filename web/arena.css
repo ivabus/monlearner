@@ -108,6 +108,17 @@ body:has(.arena-shell) { min-width: 0; }
 .arena-challenger .arena-badge { color: var(--accent); background: var(--sunken); }
 .arena-challenger [data-challenger-tally] { color: var(--text); }
 .arena-challenger [data-challenger-rate] { color: var(--model); }
+.arena-stage [data-mode-context] {
+  align-self: center;
+  max-width: 100%;
+  padding-inline: 10px;
+  border-radius: 999px;
+  background: var(--sunken);
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .arena-placeholder {
   flex: 1;
   display: grid;

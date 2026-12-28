@@ -146,6 +146,110 @@ public struct ArenaPairDTO: Codable, Sendable, Identifiable, Equatable {
     public let mode: String
     public let left: ArenaItemDTO
     public let right: ArenaItemDTO
+    public let focus_md5: String?
+    public let reason: String?
+    public let artist: String?
+    public let cold_similarity: Double?
+
+    public init(
+        pair_id: String, mode: String, left: ArenaItemDTO, right: ArenaItemDTO,
+        focus_md5: String? = nil, reason: String? = nil, artist: String? = nil, cold_similarity: Double? = nil
+    ) {
+        self.pair_id = pair_id
+        self.mode = mode
+        self.left = left
+        self.right = right
+        self.focus_md5 = focus_md5
+        self.reason = reason
+        self.artist = artist
+        self.cold_similarity = cold_similarity
+    }
+
+    package var placementItems: (focus: ArenaItemDTO, anchor: ArenaItemDTO)? {
+        guard left.md5 != right.md5 else { return nil }
+        if focus_md5 == left.md5 { return (left, right) }
+        if focus_md5 == right.md5 { return (right, left) }
+        return nil
+    }
+}
+
+package struct ArenaPlacementSeries {
+    package static let steps = 4
+    package let focusMD5: String
+    package private(set) var step = 1
+    package private(set) var targetElo: Double
+    private var stepSize = 180.0
+    private var usedOpponents: Set<String> = []
+
+    package init(focus: ArenaItemDTO) {
+        focusMD5 = focus.md5
+        targetElo = focus.elo
+    }
+
+    // A draw counts as a vote but leaves the estimate unchanged.
+    package mutating func recordVote(winnerMD5: String?) {
+        guard step < Self.steps else { return }
+        if let winnerMD5 { targetElo += winnerMD5 == focusMD5 ? stepSize : -stepSize }
+        stepSize /= 2
+        step += 1
+    }
+
+    package mutating func takeNext(from queue: inout [ArenaPairDTO]) -> ArenaPairDTO? {
+        var best: (index: Int, anchor: ArenaItemDTO, distance: Double)?
+        for (index, pair) in queue.enumerated() where pair.focus_md5 == focusMD5 {
+            guard let anchor = pair.placementItems?.anchor, !usedOpponents.contains(anchor.md5) else { continue }
+            let distance = abs(anchor.elo - targetElo)
+            if distance < (best?.distance ?? .infinity) { best = (index, anchor, distance) }
+        }
+        guard let best else { return nil }
+        usedOpponents.insert(best.anchor.md5)
+        return queue.remove(at: best.index)
+    }
+}
+
+package enum ArenaSide { case left, right }
+
+package struct ArenaGauntletSeries {
+    package static let maxStreak = 5
+    package private(set) var champion: ArenaItemDTO?
+    package private(set) var streak = 0
+    package private(set) var side: ArenaSide?
+    package private(set) var faced: Set<String> = []
+
+    package init() {}
+
+    package mutating func recordWin(in pair: ArenaPairDTO, side: ArenaSide) {
+        let winner = side == .left ? pair.left : pair.right
+        if champion?.md5 != winner.md5 {
+            faced.removeAll()
+            streak = 0
+        }
+        champion = winner
+        self.side = side
+        streak += 1
+        faced.insert(side == .left ? pair.right.md5 : pair.left.md5)
+    }
+
+    package func takeNext(
+        from queue: inout [ArenaPairDTO], excluding cooldown: Set<String>, requireChampion: Bool = false
+    ) -> ArenaPairDTO? {
+        guard let champion, let side, streak < Self.maxStreak else { return nil }
+        while !queue.isEmpty {
+            let pair = queue.removeFirst()
+            // Only the server knows which card satisfies a one-sided tag query.
+            if requireChampion && pair.left.md5 != champion.md5 && pair.right.md5 != champion.md5 { continue }
+            for item in [pair.left, pair.right] where item.md5 != champion.md5 && !faced.contains(item.md5) {
+                let id = [champion.md5, item.md5].sorted().joined(separator: ":")
+                guard !cooldown.contains(id) else { continue }
+                return ArenaPairDTO(
+                    pair_id: id, mode: "gauntlet",
+                    left: side == .left ? champion : item, right: side == .right ? champion : item,
+                    reason: "gauntlet"
+                )
+            }
+        }
+        return nil
+    }
 }
 
 public struct ArenaPairsResponseDTO: Codable, Sendable, Equatable {

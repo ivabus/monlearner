@@ -260,6 +260,20 @@ class ArenaIntegrationTest(unittest.TestCase):
             self.assertEqual(json.loads(meta.read_text()), state)
         self.make_encoder.assert_not_called()
 
+    def test_matchmaking_modes_round_trip_through_csv_and_bt_map(self):
+        modes = ("placement", "gauntlet", "cold_spots", "disputes", "redemption", "same_artist")
+        _, votes = self.write_arena()
+        matches = [replace(votes[0], match_id=str(i), mode=mode) for i, mode in enumerate(modes, 1)]
+        write_arena_matches(self.matches, matches)
+        self.assertEqual(read_arena_matches(self.matches), matches)
+
+        self.run_cli("recompute-arena", "--arena-dir", self.root, "--mode", "bt-map")
+        self.assertEqual(read_arena_matches(self.matches), matches)
+        left, right, *_ = read_arena_items(self.items)
+        self.assertEqual((left.wins, right.losses), (len(modes), len(modes)))
+        self.assertGreater(left.elo, left.init_elo)
+        self.assertLess(right.elo, right.init_elo)
+
     def test_recompute_modes_ignore_undone_matches_and_preserve_log(self):
         for mode in ("bt-map", "elo-replay"):
             with self.subTest(mode=mode):

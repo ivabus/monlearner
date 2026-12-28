@@ -45,7 +45,10 @@ ARENA_VARIANTS_FILENAME = "arena-variants.json"
 ARENA_VARIANT_GROUPS_FILENAME = "arena-variant-groups.json"
 ARENA_BOOTSTRAP_FILENAME = "arena-bootstrap.pt"
 GALLERIES = ("default", "streaming")
-MATCH_MODES = ("mixed", "balanced", "random", "explore", "inbox", "smart", "bridge", "top", "variants", "challenger")
+MATCH_MODES = (
+    "mixed", "balanced", "random", "explore", "inbox", "smart", "bridge", "top", "variants", "challenger",
+    "placement", "gauntlet", "cold_spots", "disputes", "redemption", "same_artist",
+)
 ITEM_FIELDS = (
     "md5", "image_id", "gallery", "sha256", "phash", "rating", "label", "source",
     "init_elo", "elo", "score", "matches", "wins", "losses", "draws", "updated_at",
