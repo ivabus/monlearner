@@ -1167,6 +1167,32 @@ Deno.test("review uses saved numeric import scores across galleries, ties and pa
       assert.equal(card.threshold, -2);
       assert.equal(card.import_score, 0.25);
     });
+    await t.step("sort=rank uses Monbooru sort=rank and after_rank cursor while returning both import_score and rank", async () => {
+      source.search = (_gallery, q, options) => {
+        if (q.includes("AND ( meta:import OR meta:no_import )")) return Promise.resolve({ results: [], total: 0 });
+        assert.equal(options.sort, "rank");
+        assert.equal(options.after_import_score, undefined);
+        const rows = [
+          { ...galleryRows("streaming", [2.5])[0], id: 10, md5: "1".repeat(32), sha256: "a".repeat(64), import_score_mode: "regression" as const, rank: 7.25, tags: [] },
+          { ...galleryRows("streaming", [8.0])[0], id: 11, md5: "2".repeat(32), sha256: "b".repeat(64), import_score_mode: "regression" as const, rank: -1.5, tags: [] },
+          { ...galleryRows("streaming", [4.0])[0], id: 12, md5: "3".repeat(32), sha256: "c".repeat(64), import_score_mode: "regression" as const, rank: null, tags: [] },
+        ];
+        if (options.after_rank !== undefined) {
+          assert.equal(options.after_rank, "7.25~10");
+          return Promise.resolve({ results: rows.slice(1), total: 2 });
+        }
+        return Promise.resolve({ results: rows, total: 3 });
+      };
+      type RankCard = { image_id: string; rank: number | null; import_score: number | null };
+      const first = await (await router.respond(new Request("http://localhost/api/import-review?sort=rank&order=desc&rating=all"))).json();
+      assert.deepEqual(first.cards.map((c: RankCard) => [Number(c.image_id), c.rank, c.import_score]), [
+        [10, 7.25, 2.5],
+        [11, -1.5, 8.0],
+        [12, null, 4.0],
+      ]);
+      const second = await (await router.respond(new Request("http://localhost/api/import-review?sort=rank&order=desc&rating=all&before=7.25~10:-:-"))).json();
+      assert.deepEqual(second.cards.map((c: RankCard) => [Number(c.image_id), c.rank]), [[11, -1.5], [12, null]]);
+    });
     await t.step("saved scores in [0, 1] retain their explicit mode without a threshold", async () => {
       for (const mode of ["regression", "classification", null] as const) {
         source.search = (gallery, query) => {

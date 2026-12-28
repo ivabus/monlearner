@@ -321,6 +321,8 @@ export interface ImportReviewCard extends ImageKey {
   import_score?: number | null;
   import_std?: number | null;
   import_score_mode?: ImportMode | null;
+  rank?: number | null;
+  rank_std?: number | null;
   gallery: "default" | "streaming";
   training_sample: boolean;
   sha256: string;

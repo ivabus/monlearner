@@ -19,6 +19,7 @@ export interface ImageRow {
   file_size?: number;
   import_score?: number | null;
   import_score_mode?: "classification" | "regression" | null;
+  rank?: number | null;
   recommended?: "true" | "maybe" | "false" | null;
   thumbnail_url?: string;
   is_missing?: boolean;

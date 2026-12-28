@@ -41,7 +41,8 @@ export default function Page() {
                 <option value="id">Порядок добавления (ID)</option>
                 <option value="filesize">Размер файла</option>
                 <option value="random">Случайно (сид 42)</option>
-                <option value="recommendation">Решение импортёра (по баллу)</option>
+                <option value="recommendation">По Import</option>
+                <option value="rank">По Rank (Арена)</option>
               </SelectField>
             </div>
             <div>
@@ -65,7 +66,8 @@ export default function Page() {
             <table className="score-table review-summary" aria-live="polite">
               <tbody>
                 <tr><th scope="row">Рекомендация</th><td id="review-prediction">—</td></tr>
-                <tr id="review-probability-row" hidden><th id="review-probability-label" scope="row">Вероятность импорта</th><td id="review-probability"></td></tr>
+                <tr id="review-probability-row" hidden><th id="review-probability-label" scope="row">Import</th><td id="review-probability"></td></tr>
+                <tr id="review-rank-row" hidden><th scope="row">Rank (Арена)</th><td id="review-rank"></td></tr>
                 <tr><th scope="row">X / Y из тегов</th><td id="review-point">—</td></tr>
                 <tr><th scope="row">Разрешение</th><td id="review-resolution">—</td></tr>
               </tbody>

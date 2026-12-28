@@ -49,7 +49,7 @@ private struct ReviewFilters: Hashable {
         default: "general", alternatives: ["all", "sensitive", "questionable", "explicit", "unrated"]
     )
     var category = ReviewSetting.category.selection(default: "all", alternatives: ReviewCategory.allCases.map(\.rawValue))
-    var sort = ReviewSetting.sort.selection(default: "id", alternatives: ["filesize", "recommendation", "random"])
+    var sort = ReviewSetting.sort.selection(default: "id", alternatives: ["filesize", "recommendation", "rank", "random"])
     var order = ReviewSetting.order.selection(default: "desc", alternatives: ["asc"])
     var trainingOnly = ReviewSetting.trainingOnly.flag()
     var gallery = ReviewSetting.gallery.selection(default: "all", alternatives: ["streaming", "default"])
@@ -131,6 +131,8 @@ private struct ReviewCard: Decodable, Identifiable, Sendable {
     let import_score_mode: String?
     let import_std: Double?
     let std: Double?
+    let rank: Double?
+    let rank_std: Double?
     let threshold: Double?
 
     var id: String { md5 }
@@ -160,6 +162,8 @@ private struct ReviewPrediction: Decodable, Sendable {
     let mode: String?
     let import_std: Double?
     let std: Double?
+    let rank: Double?
+    let rank_std: Double?
     let threshold: Double?
     var value: Double? { score ?? probability }
 }
@@ -548,9 +552,16 @@ private struct ReviewSession: View {
             if let score = prediction?.value ?? card.import_score {
                 let deviation = prediction?.import_std ?? prediction?.std ?? card.import_std ?? card.std
                 let threshold = prediction?.threshold ?? card.threshold
-                Text(scoreText(score, mode: mode, deviation: deviation, threshold: threshold))
+                Text("Import " + scoreText(score, mode: mode, deviation: deviation, threshold: threshold))
                     .font(.body.monospacedDigit().weight(.semibold))
                     .foregroundStyle(category?.tint ?? .primary)
+                    .contentTransition(.numericText())
+            }
+            if let rank = prediction?.rank ?? card.rank {
+                let rankDev = prediction?.rank_std ?? card.rank_std
+                Text("Rank " + scoreText(rank, mode: "regression", deviation: rankDev, threshold: nil))
+                    .font(.body.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.purple)
                     .contentTransition(.numericText())
             }
             if let point = card.point {
@@ -570,7 +581,7 @@ private struct ReviewSession: View {
             percent ? String(format: "%.2f%%", number * 100) : String(format: "%+.2f", number)
         }
         var text = value(score)
-        if let deviation {
+        if let deviation, deviation > 0 {
             text += percent ? String(format: " ±%.2f%%", deviation * 100) : String(format: " ±%.2f", deviation)
         }
         if let threshold { text += " · порог \(value(threshold))" }
@@ -609,7 +620,8 @@ private struct ReviewSession: View {
         Picker("Сортировка", selection: selection.sort) {
             Text("По ID").tag("id")
             Text("По размеру").tag("filesize")
-            Text("По баллу импорта").tag("recommendation")
+            Text("По Import").tag("recommendation")
+            Text("По Rank").tag("rank")
             Text("Случайно").tag("random")
         }
         .pickerStyle(.menu)
@@ -1094,7 +1106,7 @@ private struct ReviewSession: View {
                 before = page.before
                 cards.append(contentsOf: batch)
                 // Sorting by saved score must preserve the prediction used for ordering.
-                if !batch.isEmpty && filters.sort != "recommendation" {
+                if !batch.isEmpty && filters.sort != "recommendation" && filters.sort != "rank" {
                     pendingScoreIDs.formUnion(batch.map(\.id))
                     scoreBatches.append(batch)
                 }

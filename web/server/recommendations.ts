@@ -57,7 +57,7 @@ const REVIEW_LANES = [
 ] as const;
 
 const REVIEW_PAGE_SIZE = 8;
-type ReviewSort = "id" | "filesize" | "random" | "recommendation";
+type ReviewSort = "id" | "filesize" | "random" | "recommendation" | "rank";
 const REVIEW_RANDOM_SEED = 42;
 
 function validImportScore(value: unknown, mode?: ImageRow["import_score_mode"]): value is number {
@@ -69,7 +69,7 @@ function validImportScore(value: unknown, mode?: ImageRow["import_score_mode"]):
 function reviewCursors(before: string | null, sort: ReviewSort) {
   const values = before?.split(":") ?? ["*", "*", "*"];
   const valid = (value: string) => {
-    if (sort === "recommendation") {
+    if (sort === "recommendation" || sort === "rank") {
       const match = /^(none|-?\d+(?:\.\d{1,24})?(?:e[+-]?\d{1,3})?)~[1-9]\d{0,18}$/.exec(value);
       return match && (match[1] === "none" || validImportScore(Number(match[1])));
     }
@@ -98,6 +98,17 @@ function reviewKey(row: ImageRow, sort: ReviewSort) {
       throw new HttpError(502, "Monbooru вернул некорректный сохранённый прогноз импорта.");
     }
     return `${score}~${id}`;
+  }
+  if (sort === "rank") {
+    const rank = row.rank;
+    if (rank === null) return `none~${id}`;
+    if (rank === undefined) {
+      throw new HttpError(502, "Для сортировки по Rank обновите Monbooru до версии с sort=rank.");
+    }
+    if (!validImportScore(rank, "regression")) {
+      throw new HttpError(502, "Monbooru вернул некорректный сохранённый Rank.");
+    }
+    return `${rank}~${id}`;
   }
   if (sort !== "filesize") return id;
   if (typeof row.file_size !== "number" || !Number.isSafeInteger(row.file_size) || row.file_size < 0) {
@@ -1344,10 +1355,17 @@ export class Recommendations {
       const update = Object.fromEntries(
         candidates.filter(({ md5 }) => md5 in scores)
           .map(({ md5, image_id }) => {
-            const { category, score, std } = scores[md5];
+            const { category, score, std, rank, rank_std } = scores[md5];
             if (!detailed) return [image_id, category];
             const mode = model.import_mode ?? "classification";
-            if (regression) return [image_id, { category, mode, score, std, threshold: frame.threshold }];
+            if (regression) {
+              return [image_id, {
+                category, mode, score, std,
+                ...(rank != null ? { rank } : {}),
+                ...(rank_std != null ? { rank_std } : {}),
+                threshold: frame.threshold,
+              }];
+            }
             return [image_id, {
               category: model.import_calibrated ? category : (matches[image_id] ?? category),
               mode,
@@ -1822,7 +1840,7 @@ export class Recommendations {
       const sort = url.searchParams.get("sort") ?? "id";
       const order = url.searchParams.get("order") ?? "desc";
       if (
-        (sort !== "id" && sort !== "filesize" && sort !== "random" && sort !== "recommendation") ||
+        (sort !== "id" && sort !== "filesize" && sort !== "random" && sort !== "recommendation" && sort !== "rank") ||
         (order !== "asc" && order !== "desc") ||
         (trainImportFilter !== null && !trainImportOnly) ||
         !["general", "sensitive", "questionable", "explicit", "unrated", "all"]
@@ -1830,15 +1848,17 @@ export class Recommendations {
         (recommendation !== "all" && !Object.hasOwn(INBOX, recommendation))
       ) throw new HttpError(400, "Проверьте фильтры ленты.");
       const byRecommendation = sort === "recommendation";
+      const byRank = sort === "rank";
+      const byScore = byRecommendation || byRank;
       const searchSort = byRecommendation ? "import_score" : sort;
       const random = sort === "random";
       const searchOrder = random ? "asc" : order;
       const cursors = reviewCursors(before, sort);
       const direction = searchOrder === "asc" ? 1 : -1;
       const op = searchOrder === "asc" ? ">" : "<";
-      const compareKeys = byRecommendation ? compareImportKeys : compareReviewKeys;
+      const compareKeys = byScore ? compareImportKeys : compareReviewKeys;
       const compare = (left: string, right: string) => compareKeys(left, right, direction);
-      const modelFilter = !byRecommendation && recommendation !== "all" && !!(await this.models.worker.info()).import;
+      const modelFilter = !byScore && recommendation !== "all" && !!(await this.models.worker.info()).import;
       checkSfw();
       const terms = [IMAGE_QUERY];
       if (rating !== "all") terms.push(rating === "unrated" ? "-cat:rating" : `rating:${rating}`);
@@ -1852,7 +1872,7 @@ export class Recommendations {
         const cursor = cursors[index];
         if (cursor === "-" || sample !== trainImportOnly) return [];
         const query = [...terms, sample ? UNREVIEWED_TRAIN_IMPORT : `inbox:true -${TRAIN_IMPORT} ${NO_IMPORT_DECISION}`];
-        if (!random && !byRecommendation && cursor !== "*") {
+        if (!random && !byScore && cursor !== "*") {
           if (searchSort === "id") query.push(`id:${op}${cursor}`);
           else {
             const [size, id] = cursor.split("~");
@@ -1874,6 +1894,7 @@ export class Recommendations {
         const search = (terms: string[]) => source.search(gallery, terms.join(" "), {
           sort: searchSort, order: searchOrder, limit, include_total: "false",
           ...(byRecommendation && cursor !== "*" ? { after_import_score: cursor } : {}),
+          ...(byRank && cursor !== "*" ? { after_rank: cursor } : {}),
         }, false, request.signal);
         // A saved category takes precedence over local inference. Skip known
         // mismatches before LIMIT, but keep unscored rows for the model.
@@ -1895,7 +1916,7 @@ export class Recommendations {
       }));
       checkSfw();
       const candidates = lanes.flat();
-      if (byRecommendation) {
+      if (byScore) {
         const modes = new Set(candidates.map(({ item }) => item.import_score_mode));
         if (modes.has("classification") && modes.has("regression")) {
           throw new HttpError(409, "В галереях смешаны старые [0, 1] и новые [−10, +10] оценки импорта. Дождитесь пересчёта Monbooru.");
@@ -1957,13 +1978,14 @@ export class Recommendations {
             point: coordinates(item.tags),
             width: item.width, height: item.height,
             tags: (item.tags ?? []).filter(({ category }) => !["general", "style", "quality"].includes(category)),
-            recommendation: byRecommendation
+            recommendation: byScore
               ? Object.entries(INBOX).find(([, value]) => value === item.recommended)?.[0] ?? null
               : recommendation === "all" ? null : recommendation,
-            ...(byRecommendation ? {
+            ...(byScore ? {
               import_score: item.import_score,
               import_std: item.import_std,
               import_score_mode: item.import_score_mode,
+              rank: item.rank,
               mode: item.import_score_mode,
               threshold: validImportScore(item.import_threshold, item.import_score_mode) ? item.import_threshold : undefined,
             } : {}),

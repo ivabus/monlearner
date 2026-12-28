@@ -114,6 +114,7 @@ class Scorer:
         self.head = head
         self.revision = hashlib.sha256(f"http:score-v1:{device}:{head}".encode()).hexdigest()
         self.mode = "regression" if health.get("import_score_mode") == "regression" else "classification"
+        self.has_rank = bool(health.get("has_rank"))
         cache = health.get("cache_batch_limit", health.get("batch_limit", 1))
         encoder = health.get("encoder_batch", 1)
         file_limit = health.get("batch_limit", encoder)
@@ -206,6 +207,7 @@ class Gallery:
         db.execute("PRAGMA foreign_keys = ON")
         columns = {r[1] for r in db.execute("PRAGMA table_info(image_recommendations)")}
         self.with_mode = "score_mode" in columns
+        self.with_rank = "rank" in columns
         if not {"image_id", "sha256", "revision", "score", "value", "color"} <= columns:
             raise ValueError(f"{path}: incompatible image_recommendations schema")
         if scorer.mode == "regression" and not self.with_mode:
@@ -224,6 +226,8 @@ class Gallery:
             if self.with_mode:
                 eligible += " AND COALESCE(NULLIF(r.score_mode, ''), 'classification') = ?"
                 self.params += (scorer.mode,)
+            if self.with_rank and scorer.has_rank:
+                eligible += " AND r.rank IS NOT NULL"
             eligible += ")"
         # Keep keyset pages on the rowid b-tree, even with file_type indexes.
         source = f"FROM images AS i NOT INDEXED WHERE {eligible}"
@@ -242,6 +246,8 @@ class Gallery:
         fields = ["revision", "score", "value", "color"]
         if self.with_mode:
             fields.append("score_mode")
+        if self.with_rank:
+            fields.append("rank")
         updates = ", ".join(f"{key} = excluded.{key}" for key in ["sha256", *fields])
         self.upsert = f"""INSERT INTO image_recommendations (image_id, sha256, {', '.join(fields)})
             SELECT i.id, i.sha256, {', '.join('?' for _ in fields)} FROM images i
@@ -284,7 +290,10 @@ class Gallery:
                     print(f"\n{self.path} image {image_id}: {exc}", file=sys.stderr)
                 continue
             mode = (scorer.mode,) if self.with_mode else ()
-            rows.append((scorer.revision, score, value, color, *mode, image_id, item["sha256"],
+            raw_rank = result.get("rank")
+            rank_val = float(raw_rank) if type(raw_rank) in (int, float) and math.isfinite(raw_rank) and -10 <= raw_rank <= 10 else None
+            rank_col = (rank_val,) if self.with_rank else ()
+            rows.append((scorer.revision, score, value, color, *mode, *rank_col, image_id, item["sha256"],
                          *self.params, initial_revision))
         saved = self.save(rows)
         progress.saved += saved

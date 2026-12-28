@@ -47,6 +47,7 @@ interface Card {
   sortedByDecision: boolean;
   mode?: ImportMode;
   score?: number;
+  rank?: number;
   threshold?: number | null;
   predictionRequested?: boolean;
   thumbnail?: Promise<HTMLImageElement>;
@@ -285,6 +286,7 @@ const signedScore = new Intl.NumberFormat("ru", { minimumFractionDigits: 2, maxi
 type SavedCard = ImportReviewCard & { mode?: ImportMode; threshold?: number | null };
 type ReviewPrediction = {
   category: ImportCategory; mode?: ImportMode; score?: number; probability?: number;
+  rank?: number; rank_std?: number;
   threshold?: number | null; std?: number; import_std?: number;
 };
 
@@ -359,11 +361,17 @@ function renderPrediction() {
   const regression = current?.mode != null ? current.mode === "regression"
     : (score !== undefined && (score < 0 || score > 1)) || (threshold != null && (threshold < 0 || threshold > 1));
   const value = (n: number) => regression ? signedScore.format(n).replace("-", "−") : percent.format(n).replace(/\s+%$/, "%");
-  get("review-probability-label").textContent = current?.sortedByDecision ? "Сохранённый балл импорта"
-    : regression ? "Оценка импорта" : "Вероятность импорта";
+  get("review-probability-label").textContent = current?.sortedByDecision ? "Import (сохранён)"
+    : regression ? "Import" : "Вероятность импорта";
   get("review-probability-row").hidden = score === undefined;
   get("review-probability").textContent = score === undefined ? "" :
     `${value(score)}${threshold == null ? "" : ` · порог ${value(threshold)}`}`;
+  const rank = current?.rank;
+  const rankStd = current?.row.rank_std;
+  get("review-rank-row").hidden = rank === undefined;
+  get("review-rank").textContent = rank === undefined ? "" :
+    signedScore.format(rank).replace("-", "−") +
+      (rankStd != null && rankStd > 0 ? ` ±${rankStd.toLocaleString("ru", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : "");
   recordVisibleCard();
 }
 
@@ -385,7 +393,9 @@ async function loadGalleryPredictions(scope: Feed, cards: Card[], gallery: Impor
         card.row.recommendation = prediction.category;
         card.mode = prediction.mode;
         card.score = prediction.score ?? prediction.probability;
+        card.rank = prediction.rank ?? card.rank;
         card.row.import_std = prediction.import_std ?? prediction.std ?? card.row.import_std;
+        card.row.rank_std = prediction.rank_std ?? card.row.rank_std;
         card.threshold = prediction.threshold;
         card.pendingPrediction = false;
       }
@@ -426,11 +436,13 @@ function loadBatch(scope: Feed) {
       scope.seen.add(md5);
       return true;
     });
-    const sortedByDecision = params.get("sort") === "recommendation";
+    const sortMode = params.get("sort");
+    const sortedByDecision = sortMode === "recommendation" || sortMode === "rank";
     // Keep the exact saved value used for this page, even if the local model differs.
     scope.queue.push(...available.map(row => ({
       row, abort: new AbortController(), sortedByDecision, pendingPrediction: !sortedByDecision,
       score: sortedByDecision ? row.import_score ?? undefined : undefined,
+      rank: sortedByDecision ? row.rank ?? undefined : undefined,
       mode: sortedByDecision ? row.import_score_mode ?? row.mode : undefined,
       threshold: sortedByDecision ? row.threshold : undefined,
     })));
