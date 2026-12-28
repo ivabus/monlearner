@@ -6,11 +6,13 @@ import SwiftUI
 private struct BattleMode: Identifiable {
     let id: String
     let title: String
+    let shortTitle: String
     let help: String
 
-    init(_ id: String, _ title: String, _ help: String? = nil) {
+    init(_ id: String, _ title: String, short: String? = nil, _ help: String? = nil) {
         self.id = id
         self.title = title
+        self.shortTitle = short ?? title
         self.help = help ?? title
     }
 }
@@ -25,13 +27,13 @@ private let knownModes: [BattleMode] = [
     .init("bridge", "Связать цепи"),
     .init("top", "Топ"),
     .init("variants", "Варианты"),
-    .init("challenger", "Турнир моделей"),
-    .init("placement", "Калибровка новичка", "Калибровка новичка (4 боя по якорям)"),
-    .init("gauntlet", "Прокат (Царь горы)", "Прокат · Царь горы (победитель остаётся)"),
+    .init("challenger", "Турнир моделей", short: "Турнир"),
+    .init("placement", "Калибровка новичка", short: "Калибровка", "Калибровка новичка (4 боя по якорям)"),
+    .init("gauntlet", "Прокат · Царь горы", short: "Царь горы", "Прокат · Царь горы (победитель остаётся)"),
     .init("cold_spots", "Белые пятна", "Белые пятна (редкие визуальные области)"),
-    .init("disputes", "Спорные (Трибунал)", "Спорные · Трибунал (апсеты, циклы, конфликт с Z)"),
+    .init("disputes", "Спорные · Трибунал", short: "Спорные", "Спорные · Трибунал (апсеты, циклы, конфликт с Z)"),
     .init("redemption", "Реабилитация", "Реабилитация (низкий Z/Elo против середнячков)"),
-    .init("same_artist", "Внутри художника", "Внутри художника (разные работы одного автора)"),
+    .init("same_artist", "Внутри художника", short: "Один автор", "Внутри художника (разные работы одного автора)"),
 ]
 
 public struct ArenaBattleView: View {
@@ -212,42 +214,54 @@ public struct ArenaBattleView: View {
     }
 
     private func phoneLayout(proxy: GeometryProxy) -> some View {
-        VStack(spacing: isPhoneLandscape ? 4 : 6) {
-            if !isPhoneLandscape {
-                phoneCompactHeader
-            }
-            if mode == "challenger" { challengerBanner }
-            modeContextBadge
-            GeometryReader { stageProxy in
-                stage(size: stageProxy.size, overlayCards: true)
-            }
-            pendingVoteBar
-            if isPhoneLandscape {
-                HStack {
-                    Spacer()
-                    phoneFloatingBar
-                    Spacer()
-                    phoneLandscapeCornerControls
+        ZStack(alignment: .bottom) {
+            VStack(spacing: isPhoneLandscape ? 4 : 6) {
+                if !isPhoneLandscape {
+                    phoneCompactHeader
                 }
-            } else {
+                if mode == "challenger" { challengerBanner }
+                if !isPhoneLandscape {
+                    modeContextBadge
+                }
+                stage(size: proxy.size, overlayCards: true)
+                pendingVoteBar
+            }
+            .padding(.horizontal, 6)
+            .padding(.top, isPhoneLandscape ? 2 : 4)
+            .padding(.bottom, isPhoneLandscape ? 4 : 6)
+            .frame(width: proxy.size.width, height: proxy.size.height)
+
+            // Floating translucent Liquid Glass pill over the bottom edge — zero wasted vertical strip!
+            if pendingVote == nil {
                 phoneFloatingBar
+                    .padding(.bottom, isPhoneLandscape ? 6 : 8)
             }
         }
-        .padding(.horizontal, 6)
-        .padding(.top, isPhoneLandscape ? 2 : 4)
-        .padding(.bottom, isPhoneLandscape ? 6 : 8)
-        .frame(width: proxy.size.width, height: proxy.size.height)
+        .overlay(alignment: .topLeading) {
+            if isPhoneLandscape {
+                modeContextBadge
+                    .padding(.top, 4)
+                    .padding(.leading, 8)
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if isPhoneLandscape {
+                phoneLandscapeCornerControls
+                    .padding(.top, 4)
+                    .padding(.trailing, 8)
+            }
+        }
     }
 
     private var phoneCompactHeader: some View {
         HStack(spacing: 6) {
-            modePicker
-                .labelsHidden()
-                .lineLimit(1)
+            modeMenuButton(compact: true)
+                .layoutPriority(1)
 
             if let stats, isCurrent {
                 let reached = stats.today_matches >= stats.daily_goal
                 MetricPill("\(stats.today_matches)/\(stats.daily_goal)", tint: reached ? .green : .accentColor)
+                    .fixedSize()
             }
 
             Spacer(minLength: 0)
@@ -256,6 +270,7 @@ public struct ArenaBattleView: View {
                 Image(systemName: showScores && mode != "challenger" ? "eye" : "eye.slash")
             }
             .toggleStyle(.button)
+            .fixedSize()
             .disabled(mode == "challenger")
 
             Button {
@@ -265,6 +280,7 @@ public struct ArenaBattleView: View {
                       ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
             }
             .buttonStyle(.borderless)
+            .fixedSize()
             .popover(isPresented: $filtersPresented) {
                 BattleFilterForm(filters: filters, sfw: appState.sfw) { updated in
                     filtersPresented = false
@@ -381,9 +397,14 @@ public struct ArenaBattleView: View {
 
     private func controls(compact: Bool, narrow: Bool) -> some View {
         HStack(spacing: 8) {
+            #if os(iOS)
+            modeMenuButton(compact: compact || narrow)
+                .layoutPriority(1)
+            #else
             modePicker
                 .labelsHidden()
-                .frame(maxWidth: 200)
+                .frame(minWidth: 160, maxWidth: 250)
+            #endif
 
             if !narrow {
                 ratingPicker
@@ -448,13 +469,38 @@ public struct ArenaBattleView: View {
         .disabled(locked || stats == nil)
     }
 
+    private var activeBattleMode: BattleMode? {
+        knownModes.first { $0.id == mode }
+    }
+
+    private func modeMenuButton(compact: Bool) -> some View {
+        Menu {
+            modePicker
+        } label: {
+            HStack(spacing: 4) {
+                Text(compact ? (activeBattleMode?.shortTitle ?? mode) : (activeBattleMode?.title ?? mode))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(.quaternary.opacity(0.6), in: Capsule())
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .buttonStyle(.plain)
+        .help(activeBattleMode?.help ?? "Подбор пары")
+    }
+
     private var modePicker: some View {
         Picker("Подбор пары", selection: $mode) {
             ForEach(knownModes) { option in
                 Text(option.title).tag(option.id).help(option.help)
             }
         }
-        .help(knownModes.first { $0.id == mode }?.help ?? "Подбор пары")
+        .help(activeBattleMode?.help ?? "Подбор пары")
     }
 
     @ViewBuilder private var modeContextBadge: some View {
