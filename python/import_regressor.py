@@ -670,14 +670,40 @@ def _smooth_pair_targets(outcomes: torch.Tensor, label_smoothing: float) -> torc
     return outcomes * (1.0 - label_smoothing) + 0.5 * label_smoothing
 
 
-def _training_batches(n, batch_size, pair_total, generator, device):
-    batches = torch.randperm(n, generator=generator).to(device, non_blocking=True).split(batch_size)
+def _active_batch_indices(n: int, labels, pair_indices, *, direct: bool) -> torch.Tensor | None:
+    """Keep only rows with binary labels or Arena matches in direct-mode batches.
+
+    Unlabelled, unplayed rows carry zero BCE signal and never appear in BT pairs;
+    skipping them avoids wasting epoch compute and diluting logit_l2 when the full
+    default gallery lives in arena-items.csv.
+    """
+    if not direct or n <= 0:
+        return None
+    mask = torch.zeros(n, dtype=torch.bool)
+    if labels is not None:
+        mask |= (labels.detach().cpu() >= 0)
+    if pair_indices is not None and len(pair_indices[0]) > 0:
+        mask[pair_indices[0].detach().cpu()] = True
+        mask[pair_indices[1].detach().cpu()] = True
+    if not mask.any() or mask.all():
+        return None
+    return torch.nonzero(mask, as_tuple=False).flatten()
+
+
+def _training_batches(n, batch_size, pair_total, generator, device, active_indices=None):
+    if active_indices is not None:
+        total = len(active_indices)
+        perm = active_indices[torch.randperm(total, generator=generator)]
+    else:
+        total = n
+        perm = torch.randperm(total, generator=generator)
+    batches = perm.to(device, non_blocking=True).split(batch_size)
     pair_order = torch.randperm(pair_total, generator=generator).to(device, non_blocking=True) if pair_total else None
     # Cumulative boundaries give the short final batch its share without dropping any pairs.
     seen = start = 0
     for batch in batches:
         seen += len(batch)
-        end = seen * pair_total // n
+        end = seen * pair_total // total
         yield batch, pair_order[start:end] if end > start else None
         start = end
 
@@ -948,10 +974,14 @@ def fit_regressor_member(
     best_metric, best_epoch, best_state, best_bias = math.inf, 0, None, None
     pos_weight = _auto_pos_weight(labels) if direct else 1.0
     loss_label = ("BCE + BT" if use_pairs else "BCE") if direct else "Smooth L1"
+    active_indices = _active_batch_indices(len(inputs), labels, pair_indices if use_pairs else None, direct=direct)
+    batch_total = len(active_indices) if active_indices is not None else len(inputs)
     for epoch in range(1, planned_epochs + 1):
         member.train()
         loss_sum = torch.zeros((), device=device) if REPORT_TRAINING_LOSS and series is not None else None
-        for batch, selected in _training_batches(len(inputs), batch_size, pair_total, generator, device):
+        for batch, selected in _training_batches(
+            len(inputs), batch_size, pair_total, generator, device, active_indices=active_indices,
+        ):
             if direct and labels is None and selected is None and logit_l2 == 0:
                 continue
             if not direct and not has_point_weights and selected is None and labels is None:
@@ -1007,7 +1037,7 @@ def fit_regressor_member(
         if scheduler is not None:
             scheduler.step()
         if loss_sum is not None:
-            report_training_loss(series, loss_label, epoch, loss_sum.item() / len(inputs), planned_epochs)
+            report_training_loss(series, loss_label, epoch, loss_sum.item() / batch_total, planned_epochs)
         if adaptive and epoch >= MIN_REGRESSOR_EPOCHS:
             member.eval()
             with torch.inference_mode():
@@ -1214,9 +1244,13 @@ def _fit_regressor_ensemble_batched(
     best_biases = [None] * member_count
     pos_weight = _auto_pos_weight(labels) if direct else 1.0
     loss_label = ("BCE + BT" if use_pairs else "BCE") if direct else "Smooth L1"
+    active_indices = _active_batch_indices(len(inputs), labels, pair_indices if use_pairs else None, direct=direct)
+    batch_total = len(active_indices) if active_indices is not None else len(inputs)
     for epoch in range(1, planned_epochs + 1):
         loss_sum = torch.zeros((), device=device) if REPORT_TRAINING_LOSS and series is not None else None
-        for batch, selected in _training_batches(len(inputs), batch_size, pair_total, generator, device):
+        for batch, selected in _training_batches(
+            len(inputs), batch_size, pair_total, generator, device, active_indices=active_indices,
+        ):
             if direct and labels is None and selected is None and logit_l2 == 0:
                 continue
             if not direct and not has_point_weights and selected is None and labels is None:
@@ -1274,7 +1308,7 @@ def _fit_regressor_ensemble_batched(
         if scheduler is not None:
             scheduler.step()
         if loss_sum is not None:
-            report_training_loss(series, loss_label, epoch, loss_sum.item() / len(inputs), planned_epochs)
+            report_training_loss(series, loss_label, epoch, loss_sum.item() / batch_total, planned_epochs)
         if adaptive:
             if epoch >= MIN_REGRESSOR_EPOCHS:
                 with torch.inference_mode():
@@ -1592,10 +1626,14 @@ def fit_two_head_member(
     swa_sum, swa_count = None, 0
     best_metric, best_epoch, best_state = math.inf, 0, None
     pos_weight = _auto_pos_weight(labels)
+    active_indices = _active_batch_indices(len(inputs), labels, pair_indices if use_pairs else None, direct=True)
+    batch_total = len(active_indices) if active_indices is not None else len(inputs)
     for epoch in range(1, planned_epochs + 1):
         member.train()
         loss_sum = torch.zeros((), device=device) if REPORT_TRAINING_LOSS and series is not None else None
-        for batch, selected in _training_batches(len(inputs), batch_size, pair_total, generator, device):
+        for batch, selected in _training_batches(
+            len(inputs), batch_size, pair_total, generator, device, active_indices=active_indices,
+        ):
             if labels is None and selected is None and logit_l2 == 0:
                 continue
             optimizer.zero_grad(set_to_none=True)
@@ -1630,7 +1668,7 @@ def fit_two_head_member(
         if scheduler is not None:
             scheduler.step()
         if loss_sum is not None:
-            report_training_loss(series, "Two-Head BCE + BT", epoch, loss_sum.item() / len(inputs), planned_epochs)
+            report_training_loss(series, "Two-Head BCE + BT", epoch, loss_sum.item() / batch_total, planned_epochs)
         if adaptive and epoch >= MIN_REGRESSOR_EPOCHS:
             member.eval()
             with torch.inference_mode():

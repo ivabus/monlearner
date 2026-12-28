@@ -1510,3 +1510,47 @@ class ArenaTrainingTest(unittest.TestCase):
         m_pw3 = _direct_validation_metric(u_val, labels, None, 3.0, s, b, cross_pairs=cp, u_anchors=u_anc)
         self.assertAlmostEqual(m_pw1, m_pw1_scaled, places=12)
         self.assertGreater(m_pw3, m_pw1)
+
+    def test_direct_training_skips_unlabelled_unplayed_rows_from_batches(self):
+        from import_regressor import _active_batch_indices, _training_batches, fit_two_head_member
+
+        labels = torch.tensor([1.0, 0.0, -1.0, -1.0, -1.0, -1.0])
+        pairs = (torch.tensor([0, 3]), torch.tensor([1, 0]), torch.tensor([1.0, 0.0]))
+        active = _active_batch_indices(6, labels, pairs, direct=True)
+        self.assertIsNotNone(active)
+        self.assertEqual(active.tolist(), [0, 1, 3])
+        self.assertIsNone(_active_batch_indices(6, labels, pairs, direct=False))
+
+        gen = torch.Generator().manual_seed(7)
+        seen_rows, seen_pairs = [], []
+        for batch, selected in _training_batches(6, 2, 2, gen, torch.device("cpu"), active_indices=active):
+            seen_rows.extend(batch.tolist())
+            if selected is not None:
+                seen_pairs.extend(selected.tolist())
+        self.assertEqual(sorted(seen_rows), [0, 1, 3])
+        self.assertEqual(sorted(seen_pairs), [0, 1])
+
+        # Appending unlabelled unplayed rows leaves two-head training weights identical.
+        torch.manual_seed(11)
+        x_base = torch.randn(12, 10)
+        r_base = torch.randint(0, 4, (12,))
+        t_base = torch.linspace(-5.0, 5.0, 12)
+        y_base = torch.tensor([0, 1] * 6, dtype=torch.long)
+        p_base = (torch.tensor([0, 2, 4, 6]), torch.tensor([1, 3, 5, 7]), torch.tensor([1.0, 0.0, 1.0, 0.0]))
+
+        m1, _ = fit_two_head_member(
+            (x_base, r_base, t_base), 8, (16,), 4, 42, torch.device("cpu"), 1e-2, None,
+            batch_size=4, pair_indices=p_base, pairwise_weight=1.0, binary_labels=y_base,
+            dropout=0.0, meta_dropout=0.0, input_dropout=0.0,
+        )
+        x_ext = torch.cat((x_base, torch.randn(8, 10)))
+        r_ext = torch.cat((r_base, torch.randint(0, 4, (8,))))
+        t_ext = torch.cat((t_base, torch.zeros(8)))
+        y_ext = torch.cat((y_base, torch.full((8,), -1, dtype=torch.long)))
+        m2, _ = fit_two_head_member(
+            (x_ext, r_ext, t_ext), 8, (16,), 4, 42, torch.device("cpu"), 1e-2, None,
+            batch_size=4, pair_indices=p_base, pairwise_weight=1.0, binary_labels=y_ext,
+            dropout=0.0, meta_dropout=0.0, input_dropout=0.0,
+        )
+        for key in m1.state_dict():
+            torch.testing.assert_close(m1.state_dict()[key], m2.state_dict()[key])
