@@ -15,7 +15,8 @@ function HeatmapControls() {
           <option value="off">Выкл</option>
           <option value="x">X · Стиль</option>
           <option value="y">Y · Картинка</option>
-          <option value="import">Импорт</option>
+          <option value="import">Import</option>
+          <option value="rank">Rank</option>
         </select>
       </label>
       <label>

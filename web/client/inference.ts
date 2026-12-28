@@ -1,5 +1,5 @@
 import { HttpError, request } from "./api.js";
-import type { ExplainResult, InferenceHead, InferenceResult, PatchHeatmapResult } from "./contracts.js";
+import type { ExplainResult, HeatmapHead, InferenceResult, PatchHeatmapResult } from "./contracts.js";
 import { errorMessage, get } from "./dom.js";
 import { setupInspector } from "./inference-inspector.js";
 import { checkpointChanged, onSfwChange, renderCheckpoint } from "./ui.js";
@@ -122,7 +122,7 @@ function setupHeatmap(head: HTMLSelectElement) {
     opacity.setAttribute("aria-valuetext", value);
   }
 
-  async function load({ result: prediction, file }: HeatmapSource, target: InferenceHead, revision: string, signal: AbortSignal) {
+  async function load({ result: prediction, file }: HeatmapSource, target: HeatmapHead, revision: string, signal: AbortSignal) {
     const { md5, gallery, image_id } = prediction;
     const payload = file ? { data: await (data ??= fileData(file)) } : { md5, gallery, image_id };
     signal.throwIfAborted();
@@ -150,8 +150,12 @@ function setupHeatmap(head: HTMLSelectElement) {
     feedback.dataset.error = "false";
     feedback.textContent = "";
     const target = head.value;
-    if (!source || (target !== "x" && target !== "y" && target !== "import")) return;
-    const revision = target === "import" ? source.result.recommendation?.revision : source.result.model_revision;
+    if (!source || (target !== "x" && target !== "y" && target !== "import" && target !== "rank")) return;
+    const revision = target === "import"
+      ? source.result.recommendation?.revision
+      : target === "rank"
+      ? (source.result.recommendation?.rank != null ? source.result.recommendation.revision : undefined)
+      : source.result.model_revision;
     if (!revision) {
       feedback.dataset.error = "true";
       feedback.textContent = "Нет прогноза для этой модели. Карта влияния недоступна.";
@@ -198,7 +202,9 @@ function setupHeatmap(head: HTMLSelectElement) {
         event.altKey || (event.code !== "KeyH" && event.key.toLowerCase() !== "h") || document.querySelector("dialog[open]") ||
         (event.target instanceof HTMLElement && (event.target.isContentEditable || event.target.matches("input, textarea, select")))) return;
     event.preventDefault();
-    const heads = source.result.recommendation?.revision ? ["off", "x", "y", "import"] : ["off", "x", "y"];
+    const hasImport = Boolean(source.result.recommendation?.revision);
+    const hasRank = hasImport && source.result.recommendation?.rank != null;
+    const heads = ["off", "x", "y", ...(hasImport ? ["import"] : []), ...(hasRank ? ["rank"] : [])];
     head.value = heads[(heads.indexOf(head.value) + 1) % heads.length];
     void selectHead();
   });
@@ -213,6 +219,10 @@ function setupHeatmap(head: HTMLSelectElement) {
     data = null;
     source = next;
     head.disabled = !source;
+    const importOption = head.querySelector<HTMLOptionElement>('option[value="import"]');
+    const rankOption = head.querySelector<HTMLOptionElement>('option[value="rank"]');
+    if (importOption) importOption.disabled = !source?.result.recommendation?.revision;
+    if (rankOption) rankOption.disabled = !(source?.result.recommendation?.revision && source.result.recommendation.rank != null);
     head.value = "off";
     canvas.width = 0;
     void selectHead();

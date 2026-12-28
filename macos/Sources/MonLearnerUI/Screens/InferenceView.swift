@@ -35,7 +35,20 @@ private enum PredictionHead: String, CaseIterable, Sendable {
         switch self {
         case .x: "X"
         case .y: "Y"
-        case .recommendation: "Импорт"
+        case .recommendation: "Import"
+        }
+    }
+}
+
+private enum HeatmapHead: String, CaseIterable, Sendable {
+    case x, y, recommendation = "import", rank
+
+    var title: String {
+        switch self {
+        case .x: "X"
+        case .y: "Y"
+        case .recommendation: "Import"
+        case .rank: "Rank"
         }
     }
 }
@@ -89,6 +102,14 @@ private struct Prediction: Decodable, Sendable {
 
     func revision(for head: PredictionHead) -> String? {
         head == .recommendation ? recommendation?.revision : model_revision
+    }
+
+    func heatmapRevision(for head: HeatmapHead) -> String? {
+        switch head {
+        case .x, .y: model_revision
+        case .recommendation: recommendation?.revision
+        case .rank: recommendation?.rank != nil ? recommendation?.revision : nil
+        }
     }
 
     func inspected(sfwVerified: Bool) -> InspectedImage {
@@ -652,7 +673,7 @@ private struct PatchRequest: Encodable, Sendable {
     let gallery, image_id, md5: String?
     let subpixel: Int
 
-    init(_ result: PredictionResult, head: PredictionHead, revision: String, subpixel: Int = 2) {
+    init(_ result: PredictionResult, head: HeatmapHead, revision: String, subpixel: Int = 2) {
         self.head = head.rawValue
         expected_revision = revision
         self.subpixel = subpixel
@@ -915,14 +936,14 @@ private struct PreviewStage: View {
     let editing: Bool
     let forbidden: (String) -> Void
     @ViewState private var visible = UserDefaults.standard.bool(forKey: "monlearner.inference.heatmapVisible")
-    @ViewState private var head: PredictionHead = PredictionHead(rawValue: UserDefaults.standard.string(forKey: "monlearner.inference.head") ?? "") ?? .x
+    @ViewState private var head: HeatmapHead = HeatmapHead(rawValue: UserDefaults.standard.string(forKey: "monlearner.inference.head") ?? "") ?? .x
     @ViewState private var preferredLayer: AttributionLayer = AttributionLayer(rawValue: UserDefaults.standard.string(forKey: "monlearner.inference.layer") ?? "") ?? .combined
     @ViewState private var opacity: Double = {
         let saved = UserDefaults.standard.object(forKey: "monlearner.inference.opacity") as? Double
         return saved ?? 0.72
     }()
     @ViewState private var edgeGuided: Bool = UserDefaults.standard.object(forKey: "monlearner.inference.edgeGuided") as? Bool ?? true
-    @ViewState private var maps: [PredictionHead: PatchMap] = [:]
+    @ViewState private var maps: [HeatmapHead: PatchMap] = [:]
     @ViewState private var problem: String?
     @ViewState private var retry = 0
 
@@ -982,8 +1003,8 @@ private struct PreviewStage: View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
                 Picker("Прогноз", selection: $head) {
-                    ForEach(PredictionHead.allCases, id: \.self) { target in
-                        Text(target.title).tag(target).disabled(result.prediction.revision(for: target) == nil)
+                    ForEach(HeatmapHead.allCases, id: \.self) { target in
+                        Text(target.title).tag(target).disabled(result.prediction.heatmapRevision(for: target) == nil)
                     }
                 }
                 .pickerStyle(.segmented)
@@ -1082,13 +1103,13 @@ private struct PreviewStage: View {
         #if os(macOS)
         guard !(NSApp.keyWindow?.firstResponder is NSTextView) else { return }
         #endif
+        let available = HeatmapHead.allCases.filter { result.prediction.heatmapRevision(for: $0) != nil }
+        guard !available.isEmpty else { visible = false; return }
         if !visible {
-            head = .x
+            head = available[0]
             visible = true
-        } else if head == .x {
-            head = .y
-        } else if head == .y, result.prediction.revision(for: .recommendation) != nil {
-            head = .recommendation
+        } else if let idx = available.firstIndex(of: head), idx + 1 < available.count {
+            head = available[idx + 1]
         } else {
             visible = false
         }
@@ -1097,8 +1118,8 @@ private struct PreviewStage: View {
     private var selectors: some View {
         Group {
             Picker("Прогноз", selection: $head) {
-                ForEach(PredictionHead.allCases, id: \.self) { target in
-                    Text(target.title).tag(target).disabled(result.prediction.revision(for: target) == nil)
+                ForEach(HeatmapHead.allCases, id: \.self) { target in
+                    Text(target.title).tag(target).disabled(result.prediction.heatmapRevision(for: target) == nil)
                 }
             }
             .pickerStyle(.segmented).fixedSize()
@@ -1163,7 +1184,7 @@ private struct PreviewStage: View {
     private func load() async {
         problem = nil
         let target = head
-        guard let revision = result.prediction.revision(for: target), !revision.isEmpty else {
+        guard let revision = result.prediction.heatmapRevision(for: target), !revision.isEmpty else {
             problem = "Нет прогноза для этой модели."
             return
         }

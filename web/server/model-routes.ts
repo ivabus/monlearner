@@ -259,8 +259,8 @@ export function registerModels(
   router.post("/api/inference/heatmap", guard(async ({ request }, startedSfw, checkSfw) => {
     const { head = "x", data, gallery, image_id, md5, expected_revision, subpixel = 2 } = await readJson(request, HEATMAP_BODY_LIMIT);
     checkSfw();
-    if (head !== "x" && head !== "y" && head !== "import") {
-      throw new HttpError(400, "Выберите модель X, Y или импорта.");
+    if (head !== "x" && head !== "y" && head !== "import" && head !== "rank") {
+      throw new HttpError(400, "Выберите модель X, Y, Import или Rank.");
     }
     if (expected_revision !== undefined && typeof expected_revision !== "string") {
       throw new HttpError(400, "Некорректная версия модели.");

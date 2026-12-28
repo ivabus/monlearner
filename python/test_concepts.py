@@ -553,6 +553,27 @@ class HeatmapTests(unittest.TestCase):
             self.assertAlmostEqual(result["dino_share"] + result["siglip_share"], 1.0, places=6)
             json.dumps(result, allow_nan=False)
 
+    def test_two_head_rank_heatmap_differs_from_import_and_rejects_single_head(self):
+        from import_regressor import TwoHeadRegressorEnsemble
+
+        encoder = FakeFusion()
+        data = image_bytes((32, 32))
+        xy_head = nn.Linear(DIM, 2, bias=False)
+        torch.manual_seed(7)
+        two_head = TwoHeadRegressorEnsemble(DIM, widths=(8,), meta_widths=(8,), member_count=1).eval()
+        imp = concepts.compute_patch_heatmap(encoder, two_head, data, head_kind="import", xy_head=xy_head, subpixel=2)
+        rk = concepts.compute_patch_heatmap(encoder, two_head, data, head_kind="rank", xy_head=xy_head, subpixel=2)
+        self.assertTrue(rk["available"])
+        self.assertEqual(rk["head"], "rank")
+        self.assertEqual((rk["grid_rows"], rk["grid_cols"]), (48, 48))
+        self.assertEqual(len(rk["combined"]), 48 * 48)
+        self.assertNotEqual(imp["combined"], rk["combined"])
+        json.dumps(rk, allow_nan=False)
+
+        single_head = ImportRegressorEnsemble(DIM, widths=(8,)).eval()
+        with self.assertRaises(ValueError):
+            concepts.compute_patch_heatmap(encoder, single_head, data, head_kind="rank", xy_head=xy_head)
+
 
 if __name__ == "__main__":
     unittest.main()

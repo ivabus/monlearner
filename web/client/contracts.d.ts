@@ -608,10 +608,12 @@ export interface ConceptAxisSearchResult {
   }[];
 }
 
+export type HeatmapHead = InferenceHead | "rank";
+
 export interface PatchHeatmapResult {
   available: boolean;
   problem?: string | null;
-  head: "x" | "y" | "import";
+  head: HeatmapHead;
   model_revision?: string | null;
   grid_rows: number;
   grid_cols: number;

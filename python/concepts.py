@@ -113,10 +113,14 @@ def _frozen(module, device):
 
 
 def _target(model, z, axis, xy=None, ratings=None, xy_head=None):
-    if axis == "import":
+    if axis in ("import", "rank"):
         if xy is None:
             xy = xy_head(z) if xy_head is not None else z.new_full((len(z), 2), .5)
         inputs = import_features(z, xy)
+        if axis == "rank":
+            if not hasattr(model, "rank_scores"):
+                raise ValueError("Активная модель импорта не поддерживает ось Rank.")
+            return (model.rank_scores(inputs) if ratings is None else model.rank_scores(inputs, ratings)).flatten()
         return (model(inputs) if ratings is None else model(inputs, ratings)).flatten()
     outputs = denormalize(model(z))
     if axis == "x-y":
@@ -523,7 +527,7 @@ def compute_patch_heatmap(
     encoder, head_model, image_bytes, *, head_kind="x", xy_head=None, device="cpu", subpixel=1,
 ):
     """Differentiate the pooled head only. Positive values support the requested score."""
-    if head_kind not in ("x", "y", "import"):
+    if head_kind not in ("x", "y", "import", "rank"):
         raise ValueError("Unknown heatmap head.")
     if subpixel not in (1, 2):
         raise ValueError("subpixel must be 1 or 2.")
@@ -585,7 +589,7 @@ def compute_patch_heatmap(
                     return unavailable
                 attention = _frozen(pool, device) if isinstance(pool, nn.Module) else pool
                 model = _frozen(head_model, device)
-                xy = _frozen(xy_head, device) if head_kind == "import" and xy_head is not None else None
+                xy = _frozen(xy_head, device) if head_kind in ("import", "rank") and xy_head is not None else None
             dino, sig = (tokens.detach().float().clone().requires_grad_() for tokens in (dino_tokens, siglip_tokens))
             features = fuse_features(dino.mean(1), attention(sig))
             score = _target(model, features, head_kind, xy_head=xy)

@@ -954,12 +954,13 @@ class Inference:
         import concepts
 
         head = request["head"]
-        if head not in ("x", "y", "import"):
+        if head not in ("x", "y", "import", "rank"):
             raise ValueError("Неизвестная ось тепловой карты.")
         subpixel = request.get("subpixel", 2)
         if type(subpixel) is not int or subpixel not in (1, 2):
             raise ValueError("Некорректное разрешение тепловой карты.")
-        model = self.models["import" if head == "import" else "xy"]
+        use_import = head in ("import", "rank")
+        model = self.models["import" if use_import else "xy"]
         revision = model.id if model else None
         try:
             if "expected_revision" in request and request["expected_revision"] != revision:
@@ -970,10 +971,12 @@ class Inference:
                 raise ValueError("Для тепловой карты нужна модель fusion-v03.")
             raw = image_bytes(request["data"])
             self.initialize(model)
+            if head == "rank" and not hasattr(model.head.regressor, "rank_scores"):
+                raise ValueError("Активная модель импорта не поддерживает ось Rank.")
             # The heatmap helper runs decode_image on these bytes before preparing either tower.
             result = concepts.compute_patch_heatmap(
-                model.encoder, model.head.regressor if head == "import" else model.head, raw,
-                head_kind=head, xy_head=model.head.score_head if head == "import" else None,
+                model.encoder, model.head.regressor if use_import else model.head, raw,
+                head_kind=head, xy_head=model.head.score_head if use_import else None,
                 device=self.device, subpixel=subpixel,
             )
             return {**result, "model_revision": revision}
