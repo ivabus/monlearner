@@ -181,9 +181,9 @@ package struct ArenaPlacementSeries {
     private var stepSize = 180.0
     private var usedOpponents: Set<String> = []
 
-    package init(focus: ArenaItemDTO) {
+    package init(focus: ArenaItemDTO, initialTargetElo: Double? = nil) {
         focusMD5 = focus.md5
-        targetElo = focus.elo
+        targetElo = initialTargetElo ?? focus.elo
     }
 
     // A draw counts as a vote but leaves the estimate unchanged.

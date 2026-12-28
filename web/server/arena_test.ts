@@ -29,6 +29,7 @@ import {
 } from "./arena-storage.ts";
 import {
   type ArenaDeps,
+  buildRuntimeElo,
   buildVariantCandidateClusters,
   type ChallengerScores,
   phashDistance,
@@ -1518,7 +1519,10 @@ for (const mode of extendedModes) {
     if (mode === "gauntlet") params.set("champion_md5", selected);
     const { pairs } = await client.request(`pairs?${params}`);
     assert(pairs.length > 0, mode);
-    assert.equal(modelReads, Number(mode === "disputes" || mode === "redemption"));
+    assert.equal(
+      modelReads,
+      Number(mode === "disputes" || mode === "redemption" || mode === "placement" || mode === "cold_spots"),
+    );
     assert.equal(xyReads, Number(mode === "redemption"));
     const reasons = {
       placement: "placement", gauntlet: "gauntlet", cold_spots: "cold_spot",
@@ -3437,4 +3441,105 @@ Deno.test("Arena chains API groups match components, filters, expands details, a
   assert.deepEqual(sfwDetail.nodes.map((n: { image_id: string }) => n.image_id), ["1", "2"]);
   assert.equal(sfwDetail.edges.length, 1);
   await assert.rejects(client.request(`chain?id=${rows[2].md5}`), { status: 404 });
+});
+
+Deno.test("buildRuntimeElo maps unplayed items monotonically onto played Elo without altering played items", () => {
+  const played = [1300, 1400, 1500, 1600, 1700].map((elo, i) => ({
+    ...item(i + 1, ELO_CENTER),
+    elo,
+    matches: 3,
+  }));
+  const highNewcomer = item(10, ELO_CENTER);
+  const lowNewcomer = item(11, ELO_CENTER);
+  const midNewcomer = item(12, ELO_CENTER);
+  const springLinked = { ...item(13, ELO_CENTER), elo: 1620, matches: 0 };
+  const all = [...played, highNewcomer, lowNewcomer, midNewcomer, springLinked];
+
+  const scores = new Map<string, number>([
+    [played[0].md5, -4],
+    [played[1].md5, -2],
+    [played[2].md5, 0],
+    [played[3].md5, 2],
+    [played[4].md5, 4],
+    [highNewcomer.md5, 9],
+    [lowNewcomer.md5, -9],
+    [midNewcomer.md5, 1],
+    [springLinked.md5, -5],
+  ]);
+  const runtime = buildRuntimeElo(all, scores);
+  // Played items and spring-linked siblings keep their stored Elo.
+  for (const row of played) assert.equal(runtime(row), row.elo);
+  assert.equal(runtime(springLinked), 1620);
+  // Unplayed items clamp inside played Elo range and interpolate linearly by quantile.
+  assert.equal(runtime(highNewcomer), 1700);
+  assert.equal(runtime(lowNewcomer), 1300);
+  assert.equal(runtime(midNewcomer), 1550);
+
+  // Strictly positive affine rescaling of Z produces identical runtime Elo (scale-invariant).
+  const rescaled = new Map([...scores].map(([k, v]) => [k, v * 3.5 + 11.2]));
+  const runtimeRescaled = buildRuntimeElo(all, rescaled);
+  for (const row of all) assert.equal(Math.round(runtimeRescaled(row) * 1e9), Math.round(runtime(row) * 1e9));
+});
+
+Deno.test("placement and top use runtime Z for unplayed items while keeping topTier played", () => {
+  const played = Array.from({ length: 20 }, (_, i) => ({
+    ...item(i + 1, ELO_CENTER),
+    elo: 1300 + i * 25,
+    matches: 4,
+  }));
+  const newcomer = item(100, ELO_CENTER);
+  const pool = [...played, newcomer];
+  const modelScores = new Map<string, number>(
+    played.map((row, i) => [row.md5, -5 + i * 0.5]),
+  );
+  modelScores.set(newcomer.md5, 8.0); // Top-percentile Z despite flat elo = 1500.
+
+  // Placement first anchor (offset 0) should land near top played Elo (~1775), not 1500.
+  const placementPairs = selectPairs(pool, [], {
+    mode: "placement",
+    focusMd5: newcomer.md5,
+    count: 7,
+    rng: () => 0.4,
+    modelScores,
+  });
+  assert.equal(placementPairs.length, 7);
+  const firstAnchor = placementPairs[0].left.md5 === newcomer.md5 ? placementPairs[0].right : placementPairs[0].left;
+  assert(firstAnchor.elo >= 1700, `expected high-Elo first anchor for high-Z newcomer, got ${firstAnchor.elo}`);
+
+  // In top mode, when rng < 0.72 (defender-vs-defender), unplayed newcomer stays out of topTier.
+  const topPairs = selectPairs(pool, [], { mode: "top", count: 8, rng: () => 0.1, modelScores });
+  assert.equal(topPairs.length, 8);
+  assert(topPairs.every((p) => p.left.matches > 0 && p.right.matches > 0));
+});
+
+Deno.test("POST /api/arena/recompute supports reset_init_elo to recompute purely from matches", async () => {
+  using temp = temporaryStore();
+  const { store } = temp;
+  const a = item(1, 1850);
+  const b = item(2, 1200);
+  const unplayed = item(3, 1950);
+  store.upsertItems([a, b, unplayed]);
+  // b beats a despite starting with a much lower bootstrap prior.
+  store.recordVote({ leftMd5: a.md5, rightMd5: b.md5, outcome: "right", mode: "mixed", ratingMode: "bt-map" });
+  store.flush();
+  // Before reset, unplayed still carries its stale bootstrap prior (1950).
+  assert.equal(store.itemByMd5(unplayed.md5)!.init_elo, 1950);
+  assert.equal(store.itemByMd5(unplayed.md5)!.elo, 1950);
+
+  await using client = api(temp);
+  await assert.rejects(
+    client.request("recompute", { reset_init_elo: "yes" }),
+    { status: 400 },
+  );
+  const res = await client.request("recompute", {
+    rating_mode: "bt-map",
+    reset_init_elo: true,
+  });
+  assert.equal(res.mode, "bt-map");
+  const after = new Map(store.readItems().map((row) => [row.md5, row]));
+  for (const row of after.values()) assert.equal(row.init_elo, ELO_CENTER);
+  assert.equal(after.get(unplayed.md5)!.elo, ELO_CENTER);
+  assert(after.get(b.md5)!.elo > ELO_CENTER);
+  assert(after.get(a.md5)!.elo < ELO_CENTER);
+  assert.equal(Math.round((after.get(a.md5)!.elo + after.get(b.md5)!.elo) * 1e6), Math.round(2 * ELO_CENTER * 1e6));
 });

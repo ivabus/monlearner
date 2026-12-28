@@ -1154,8 +1154,9 @@ private extension ArenaBattleView {
     func nextPlacementPair() -> ArenaPairDTO? {
         if let pair = placement?.takeNext(from: &queue) { return pair }
         finishPlacement()
-        guard let focus = queue.first?.placementItems?.focus else { return nil }
-        placement = ArenaPlacementSeries(focus: focus)
+        guard let items = queue.first?.placementItems else { return nil }
+        let initialTarget = items.focus.matches == 0 ? items.anchor.elo : items.focus.elo
+        placement = ArenaPlacementSeries(focus: items.focus, initialTargetElo: initialTarget)
         return placement?.takeNext(from: &queue)
     }
 
@@ -1375,8 +1376,9 @@ private extension ArenaBattleView {
                 resetQueue()
                 ratings.removeAll()
                 updateRatings(result)
-                if mode == "placement", let focus = previous.pair.placementItems?.focus {
-                    placement = ArenaPlacementSeries(focus: focus)
+                if mode == "placement", let items = previous.pair.placementItems {
+                    let initialTarget = items.focus.matches == 0 ? items.anchor.elo : items.focus.elo
+                    placement = ArenaPlacementSeries(focus: items.focus, initialTargetElo: initialTarget)
                 }
                 display(previous.pair)
                 refill(focusMD5: placement?.focusMD5)

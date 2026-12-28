@@ -11,6 +11,7 @@ import {
   BT_PRIOR_STD,
   CHAIN_SORTS,
   choice,
+  ELO_BOOTSTRAP_SCALE,
   ELO_CENTER,
   ELO_LOGIT_SCALE,
   eloExpected,
@@ -180,9 +181,78 @@ function randomItem(items: number[], rng: () => number) {
   return items[Math.floor(rng() * items.length)];
 }
 
-function fisherWeight(left: ArenaItem, right: ArenaItem) {
-  const p = eloExpected(left.elo, right.elo);
+function fisherWeight(leftElo: number, rightElo: number) {
+  const p = eloExpected(leftElo, rightElo);
   return p * (1 - p);
+}
+
+function empiricalQuantile(sorted: readonly number[], value: number): number {
+  const n = sorted.length;
+  if (n <= 1 || sorted[0] === sorted[n - 1]) return 0.5;
+  if (value <= sorted[0]) return 0;
+  if (value >= sorted[n - 1]) return 1;
+  let lo = 0, hi = n;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sorted[mid] < value) lo = mid + 1;
+    else hi = mid;
+  }
+  if (sorted[lo] === value) {
+    let end = lo + 1;
+    while (end < n && sorted[end] === value) end++;
+    return (lo + end - 1) / (2 * (n - 1));
+  }
+  const prev = sorted[lo - 1], next = sorted[lo];
+  const frac = next > prev ? (value - prev) / (next - prev) : 0;
+  return (lo - 1 + frac) / (n - 1);
+}
+
+function interpolateSorted(sorted: readonly number[], quantile: number): number {
+  const n = sorted.length;
+  if (!n) return ELO_CENTER;
+  if (n === 1) return sorted[0];
+  const pos = Math.max(0, Math.min(1, quantile)) * (n - 1);
+  const lo = Math.floor(pos), hi = Math.min(n - 1, lo + 1);
+  return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
+}
+
+/**
+ * Runtime-only Elo estimate for unplayed Arena items using the live model Z.
+ * Never persisted to CSV or fed into BT-MAP priors; maps Z strictly via
+ * empirical percentiles onto the played-items Elo distribution so it is
+ * monotone- and scale-invariant.
+ */
+export function buildRuntimeElo(
+  items: readonly ArenaItem[],
+  modelScores?: ReadonlyMap<string, number>,
+): (item: ArenaItem) => number {
+  if (!modelScores?.size) return (item) => item.elo;
+  const playedElos: number[] = [];
+  const playedZs: number[] = [];
+  const allZs: number[] = [];
+  for (const item of items) {
+    const z = modelScores.get(item.md5);
+    const hasZ = z !== undefined && Number.isFinite(z);
+    if (hasZ) allZs.push(z);
+    if (item.matches > 0) {
+      playedElos.push(item.elo);
+      if (hasZ) playedZs.push(z);
+    }
+  }
+  const refZs = playedZs.length >= 2 ? playedZs : allZs;
+  if (refZs.length < 2) return (item) => item.elo;
+  refZs.sort((a, b) => a - b);
+  playedElos.sort((a, b) => a - b);
+  return (item: ArenaItem) => {
+    // Respect played ratings and active variant-spring pulls from played siblings.
+    if (item.matches > 0 || Math.abs(item.elo - item.init_elo) >= 1) return item.elo;
+    const z = modelScores.get(item.md5);
+    if (z === undefined || !Number.isFinite(z)) return item.elo;
+    const q = empiricalQuantile(refZs, z);
+    return playedElos.length >= 2
+      ? interpolateSorted(playedElos, q)
+      : ELO_CENTER + (q - 0.5) * 2 * ELO_BOOTSTRAP_SCALE;
+  };
 }
 
 function matchComponents(
@@ -223,7 +293,13 @@ function matchComponents(
   return { index, find, compSize, observe, union };
 }
 
-function bridgeBatch(items: ArenaItem[], matches: ArenaMatch[], pool: ArenaItem[], indices: number[]) {
+function bridgeBatch(
+  items: ArenaItem[],
+  matches: ArenaMatch[],
+  pool: ArenaItem[],
+  indices: number[],
+  poolElo: Float64Array,
+) {
   const { index, find, compSize, union } = matchComponents(items, matches);
   const members = new Map<number, number[]>();
   for (const i of indices) {
@@ -236,7 +312,7 @@ function bridgeBatch(items: ArenaItem[], matches: ArenaMatch[], pool: ArenaItem[
   const giant = members.get(giantRoot)!;
   for (const root of smaller) {
     const group = members.get(root)!;
-    if (group.length > 1) group.sort((a, b) => pool[b].elo - pool[a].elo);
+    if (group.length > 1) group.sort((a, b) => poolElo[b] - poolElo[a]);
   }
   return function chooseBridge(eligible: (a: number, b: number) => boolean) {
     for (const root of smaller) {
@@ -245,7 +321,7 @@ function bridgeBatch(items: ArenaItem[], matches: ArenaMatch[], pool: ArenaItem[
       for (const a of group) {
         let closest, gap = Infinity;
         for (const b of giant) {
-          const distance = Math.abs(pool[a].elo - pool[b].elo);
+          const distance = Math.abs(poolElo[a] - poolElo[b]);
           if (distance >= gap || !eligible(a, b)) continue;
           closest = b;
           gap = distance;
@@ -267,13 +343,14 @@ function smartBatch(
   pool: ArenaItem[],
   indices: number[],
   opts: PairOptions,
+  poolElo: Float64Array,
 ) {
   const rng = opts.rng ?? Math.random;
   const priorStd = opts.priorStd ?? BT_PRIOR_STD;
   validatePrior(priorStd);
   const precision = new Float64Array(items.length).fill((ELO_LOGIT_SCALE / priorStd) ** 2);
   const { index, find, compSize, observe } = matchComponents(items, matches, (a, b) => {
-    const w = fisherWeight(items[a], items[b]);
+    const w = fisherWeight(items[a].elo, items[b].elo);
     precision[a] += w;
     precision[b] += w;
   });
@@ -283,12 +360,13 @@ function smartBatch(
   const anchors: number[] = [];
   const ranked: { i: number; distance: number; tie: number }[] = [];
   for (const i of indices) {
-    const { md5, elo, matches } = pool[i], node = index.get(md5)!;
+    const { md5, matches } = pool[i], node = index.get(md5)!;
+    const elo = poolElo[i];
     const gap = Math.abs(elo - threshold);
     // Keep the closest established opponents even if newcomers fill the shortlist.
     if (matches >= 3 && indices.length > limit) {
       let pos = anchors.length;
-      while (pos && gap < Math.abs(pool[anchors[pos - 1]].elo - threshold)) pos--;
+      while (pos && gap < Math.abs(poolElo[anchors[pos - 1]] - threshold)) pos--;
       if (pos < anchorLimit) {
         anchors.splice(pos, 0, i);
         if (anchors.length > anchorLimit) anchors.pop();
@@ -351,7 +429,7 @@ function smartBatch(
       for (let j = i + 1; j < shortlist.length; j++) {
         const b = shortlist[j], right = pool[b.i];
         if (!eligible(a.i, b.i)) continue;
-        let gain = 0.5 * Math.log1p(fisherWeight(left, right) * (variance + 1 / precision[b.node]));
+        let gain = 0.5 * Math.log1p(fisherWeight(poolElo[a.i], poolElo[b.i]) * (variance + 1 / precision[b.node]));
         const rootB = find(b.node), differentComp = rootA !== rootB;
         const hasAnchor = left.matches >= 3 || right.matches >= 3;
         const bothUnplayed = left.matches === 0 && right.matches === 0;
@@ -643,6 +721,7 @@ function variantBatch(
 
 interface BatchContext {
   pool: ArenaItem[];
+  poolElo: Float64Array;
   indices: number[];
   opts: PairOptions;
   count: number;
@@ -658,12 +737,12 @@ function freshness(a: ArenaItem, b: ArenaItem) {
 }
 
 // Prefer calibrated opponents at every offset, then relax the experience requirement.
-function closestAnchor({ pool, indices, eligible }: BatchContext, a: number, target: number, used: Set<number>) {
+function closestAnchor({ pool, poolElo, indices, eligible }: BatchContext, a: number, target: number, used: Set<number>) {
   let best: number | undefined, tier = -1, gap = Infinity;
   for (const b of indices) {
     const matches = pool[b].matches;
     const rank = matches >= 3 ? 2 : matches >= 1 ? 1 : 0;
-    const distance = Math.abs(pool[b].elo - target);
+    const distance = Math.abs(poolElo[b] - target);
     if (rank < tier || (rank === tier && distance >= gap) || used.has(b) || !eligible(a, b)) continue;
     best = b;
     tier = rank;
@@ -673,15 +752,16 @@ function closestAnchor({ pool, indices, eligible }: BatchContext, a: number, tar
 }
 
 function placementBatch(ctx: BatchContext) {
-  const { pool, indices, opts, count } = ctx;
+  const { pool, poolElo, indices, opts, count } = ctx;
   const offsets = [0, 180, -180, 90, -90, 270, -270];
   const focus = pool.findIndex(item => item.md5 === opts.focusMd5);
   const candidates = focus >= 0 ? [focus] : indices.toSorted((a, b) => freshness(pool[a], pool[b]));
   const batch: Matchup[] = [];
   for (const a of candidates) {
     const used = new Set<number>();
+    const baseElo = poolElo[a];
     for (let k = 0; k < Math.max(count, offsets.length); k++) {
-      const b = closestAnchor(ctx, a, pool[a].elo + offsets[k % offsets.length], used);
+      const b = closestAnchor(ctx, a, baseElo + offsets[k % offsets.length], used);
       if (b === undefined) break;
       used.add(b);
       batch.push({ a, b, focus_md5: pool[a].md5, reason: "placement" });
@@ -736,7 +816,7 @@ function playedNeighbors(pool: ArenaItem[], variants: readonly VariantPair[]) {
 }
 
 function coldBatch(ctx: BatchContext) {
-  const { pool, indices, opts, count } = ctx;
+  const { pool, poolElo, indices, opts, count } = ctx;
   const played = pool.flatMap((item, i) => item.matches ? [i] : []);
   const linked = playedNeighbors(pool, opts.variantPairs ?? []);
   for (const group of activePhashGroups(pool, played)) {
@@ -754,13 +834,13 @@ function coldBatch(ctx: BatchContext) {
   }
   const candidates = indices.filter(i => pool[i].matches <= 1).map(a => ({
     a, score: opts.coldScoresByMd5?.get(pool[a].md5), linked: linked.has(pool[a].md5),
-    gap: nearestGap(pool[a].elo),
+    gap: nearestGap(poolElo[a]),
   })).sort((x, y) => pool[x.a].matches - pool[y.a].matches ||
     (y.score ?? -1) - (x.score ?? -1) || Number(x.linked) - Number(y.linked) || y.gap - x.gap);
   const batch: Matchup[] = [];
   const paired = new Map<number, Set<number>>();
   for (const { a, score } of candidates) {
-    const b = closestAnchor(ctx, a, pool[a].elo, paired.get(a) ?? new Set());
+    const b = closestAnchor(ctx, a, poolElo[a], paired.get(a) ?? new Set());
     if (b === undefined) continue;
     if (!paired.has(b)) paired.set(b, new Set());
     paired.get(b)!.add(a);
@@ -826,8 +906,8 @@ function disputeBatch({ pool, indices, opts, count, eligible }: BatchContext, ma
     .map(({ a, b, reason }) => ({ a, b, reason }));
 }
 
-function redemptionBatch({ pool, indices, opts, count, rng, eligible }: BatchContext) {
-  const byElo = indices.toSorted((a, b) => pool[a].elo - pool[b].elo);
+function redemptionBatch({ pool, poolElo, indices, opts, count, rng, eligible }: BatchContext) {
+  const byElo = indices.toSorted((a, b) => poolElo[a] - poolElo[b]);
   const scores = opts.modelScores;
   const byModel = scores?.size ? indices.filter(i => Number.isFinite(scores.get(pool[i].md5)))
     .sort((a, b) => scores.get(pool[a].md5)! - scores.get(pool[b].md5)!) : [];
@@ -1019,7 +1099,9 @@ function selectFromPool(items: ArenaItem[], matches: ArenaMatch[], opts: PairOpt
     return left.md5 !== right.md5 && !blocked.get(left.md5)?.has(right.md5) && distinct(a, b) && anchorOk(left, right);
   }
 
-  const ctx = { pool, indices, opts, count, eligible, rng };
+  const runtimeElo = buildRuntimeElo(items, opts.modelScores);
+  const poolElo = Float64Array.from(pool, runtimeElo);
+  const ctx = { pool, poolElo, indices, opts, count, eligible, rng };
   let batch: Matchup[] | undefined;
   switch (requestedMode) {
     case "placement": batch = placementBatch(ctx); break;
@@ -1045,15 +1127,21 @@ function selectFromPool(items: ArenaItem[], matches: ArenaMatch[], opts: PairOpt
 
   // Disputes reach regular matchmaking only when no eligible disagreement exists.
   const smart = requestedMode === "smart" || requestedMode === "mixed" || requestedMode === "disputes"
-    ? smartBatch(items, matches, pool, indices, opts)
+    ? smartBatch(items, matches, pool, indices, opts, poolElo)
     : undefined;
   const bridgeItems = opts.rating === "general" ? items.filter((item) => item.rating === "general") : items;
-  const bridge = requestedMode === "bridge" ? bridgeBatch(bridgeItems, matches, pool, indices) : undefined;
+  const bridge = requestedMode === "bridge" ? bridgeBatch(bridgeItems, matches, pool, indices, poolElo) : undefined;
   const tierSize = Math.min(indices.length, Math.max(16, Math.min(250, Math.ceil(indices.length * 0.10))));
-  const eloOrdered = requestedMode === "top"
-    ? indices.toSorted((a, b) => pool[b].elo - pool[a].elo)
-    : [];
-  const topTier = requestedMode === "top" ? eloOrdered.slice(0, tierSize) : [];
+  let eloOrdered: number[] = [];
+  let topTier: number[] = [];
+  if (requestedMode === "top") {
+    // Keep topTier grounded in played items; unplayed high-Z gems enter via contenderTier.
+    const playedIdx = indices.filter((i) => pool[i].matches > 0).toSorted((a, b) => pool[b].elo - pool[a].elo);
+    const unplayedIdx = indices.filter((i) => pool[i].matches === 0)
+      .toSorted((a, b) => poolElo[b] - poolElo[a]);
+    eloOrdered = [...playedIdx, ...unplayedIdx];
+    topTier = eloOrdered.slice(0, tierSize);
+  }
   const contenderTier: number[] = [];
   if (requestedMode === "top" && !anchorSet && eloOrdered.length > tierSize) {
     const inTop = new Set(topTier);
@@ -1091,7 +1179,7 @@ function selectFromPool(items: ArenaItem[], matches: ArenaMatch[], opts: PairOpt
       if (!length) continue;
       opponents.length = length;
       const pickOpponent = () =>
-        weighted(opponents, (j) => weight(j) / (1 + Math.abs(left.elo - pool[j].elo) / 140), rng)!;
+        weighted(opponents, (j) => weight(j) / (1 + Math.abs(poolElo[a] - poolElo[j]) / 140), rng)!;
       const b = pickOpponent();
       if (distinct(a, b)) return { left, right: pool[b] };
       length = 0;
@@ -1118,7 +1206,7 @@ function selectFromPool(items: ArenaItem[], matches: ArenaMatch[], opts: PairOpt
       }
     }
     const ordered = mode === "explore" || mode === "inbox"
-      ? (anchorSet ? opponentPool.toSorted((a, b) => pool[a].elo - pool[b].elo) : (byElo ??= indices.toSorted((a, b) => pool[a].elo - pool[b].elo)))
+      ? (anchorSet ? opponentPool.toSorted((a, b) => poolElo[a] - poolElo[b]) : (byElo ??= indices.toSorted((a, b) => poolElo[a] - poolElo[b])))
       : mode === "top"
         ? (anchorSet ? topTier.filter((i) => !nonAnchorIndices!.length || !anchorSet.has(pool[i].md5)) : candidates)
         : opponentPool;
@@ -1127,12 +1215,12 @@ function selectFromPool(items: ArenaItem[], matches: ArenaMatch[], opts: PairOpt
       ? weighted(sourceCandidates, weight, rng)!
       : randomItem(sourceCandidates, rng);
     const start = sourceCandidates.indexOf(first);
-    function draw(left: ArenaItem) {
+    function draw(a: number) {
       if (mode === "top") {
-        return weighted(opponents, (j) => 1 / (1 + Math.abs(left.elo - pool[j].elo) / 80), rng)!;
+        return weighted(opponents, (j) => 1 / (1 + Math.abs(poolElo[a] - poolElo[j]) / 80), rng)!;
       }
       if (mode === "balanced") {
-        return weighted(opponents, (j) => weight(j) / (1 + Math.abs(left.elo - pool[j].elo) / 50), rng)!;
+        return weighted(opponents, (j) => weight(j) / (1 + Math.abs(poolElo[a] - poolElo[j]) / 50), rng)!;
       }
       if (mode === "random") return randomItem(opponents, rng);
       const quantile = (Math.floor(rng() * 5) + rng()) / 5;
@@ -1149,21 +1237,21 @@ function selectFromPool(items: ArenaItem[], matches: ArenaMatch[], opts: PairOpt
       for (const b of effectiveOrdered) {
         const other = pool[b];
         if (other.md5 === left.md5 || denied?.has(other.md5) || !anchorOk(left, other)) continue;
-        if (mode === "balanced" && Math.abs(other.elo - left.elo) > 220) continue;
+        if (mode === "balanced" && Math.abs(poolElo[b] - poolElo[a]) > 220) continue;
         opponents[length++] = b;
       }
       if (!length) continue;
       opponents.length = length;
       // Usually a single hash comparison suffices. On a collision compact
       // the same buffer in place, preserving Elo order for quantile draws.
-      const b = draw(left);
+      const b = draw(a);
       if (distinct(a, b)) return { left, right: pool[b] };
       length = 0;
       for (const j of opponents) {
         if (distinct(a, j)) opponents[length++] = j;
       }
       opponents.length = length;
-      if (length) return { left, right: pool[draw(left)] };
+      if (length) return { left, right: pool[draw(a)] };
     }
   }
   // When fresh choices run out, reuse the oldest eligible pair first.
@@ -1177,7 +1265,7 @@ function selectFromPool(items: ArenaItem[], matches: ArenaMatch[], opts: PairOpt
       if (a === undefined || b === undefined || a === b || !distinct(a, b)) continue;
       const left = pool[a], right = pool[b];
       if (!anchorOk(left, right)) continue;
-      if (mode === "balanced" && Math.abs(left.elo - right.elo) > 220) continue;
+      if (mode === "balanced" && Math.abs(poolElo[a] - poolElo[b]) > 220) continue;
       return { left, right };
     }
   }
@@ -2066,8 +2154,10 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
     const scores = mode === "challenger" ? await challengerScores(request.signal) : undefined;
     const needsSignals = mode === "smart" || mode === "mixed";
     const signals = needsSignals ? await deps.getArenaSignals?.() : undefined;
-    const modelScores = mode === "top" || mode === "disputes" || mode === "redemption"
-      ? await getModelScores() : undefined;
+    const needsModelScores = mode === "mixed" || mode === "smart" || mode === "placement" ||
+      mode === "balanced" || mode === "bridge" || mode === "top" || mode === "disputes" ||
+      mode === "redemption" || mode === "cold_spots" || mode === "explore" || mode === "inbox";
+    const modelScores = needsModelScores ? await getModelScores() : undefined;
     const thresholdElo = needsSignals ? await deps.getThresholdElo?.() : undefined;
     checkSfw();
     const safeExtraItems = enabled ? extraItems.filter((item) => item.rating === "general") : extraItems;
@@ -2169,8 +2259,12 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
     return json(store.undoLastVote(ratingMode, priorStd, optionalId(body.expected_match_id), groupPriorStd, sfw()));
   });
   router.post("/api/arena/recompute", async ({ request }) => {
-    const { ratingMode, priorStd, groupPriorStd } = ratingOptions(await readJson(request));
-    return json(store.recompute(ratingMode, priorStd, groupPriorStd, sfw()));
+    const body = await readJson(request);
+    if (body.reset_init_elo !== undefined && typeof body.reset_init_elo !== "boolean") {
+      throw new HttpError(400, "Проверьте поле reset_init_elo.");
+    }
+    const { ratingMode, priorStd, groupPriorStd } = ratingOptions(body);
+    return json(store.recompute(ratingMode, priorStd, groupPriorStd, sfw(), body.reset_init_elo === true));
   });
   router.get("/api/arena/leaderboard", async ({ url, request }) => {
     const params = url.searchParams;

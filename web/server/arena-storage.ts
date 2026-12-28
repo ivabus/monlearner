@@ -145,6 +145,27 @@ function eloScale(items: ArenaItem[], sigmaSpan = NORM_SIGMA_SPAN) {
     throw new HttpError(400, "Проверьте диапазон нормализации Elo.");
   }
   if (items.some(item => !Number.isFinite(item.elo))) throw new HttpError(400, "Некорректный рейтинг Elo.");
+  let minInit = Infinity, maxInit = -Infinity, finiteInit = true;
+  for (const item of items) {
+    if (!Number.isFinite(item.init_elo)) {
+      finiteInit = false;
+      break;
+    }
+    if (item.init_elo < minInit) minInit = item.init_elo;
+    if (item.init_elo > maxInit) maxInit = item.init_elo;
+  }
+  if (items.length && finiteInit && maxInit - minInit < MIN_ELO_STD) {
+    const played = items.filter((item) => item.matches > 0).map((item) => item.elo);
+    if (played.length >= 2) {
+      const playedStats = distribution(played);
+      if (playedStats.std >= MIN_ELO_STD) {
+        return {
+          scale: { center: playedStats.median, std: playedStats.std, sigma_span: sigmaSpan },
+          flat: false,
+        };
+      }
+    }
+  }
   const stats = distribution(items.map((item) => item.elo));
   const center = items.length ? stats.median : ELO_CENTER;
   const flat = stats.std < MIN_ELO_STD;
@@ -1852,9 +1873,31 @@ export class ArenaStore {
     };
   }
 
-  recompute(mode?: ArenaRatingMode, priorStd?: number, groupPriorStd?: number | null, sfw = false) {
+  recompute(
+    mode?: ArenaRatingMode,
+    priorStd?: number,
+    groupPriorStd?: number | null,
+    sfw = false,
+    resetInitElo = false,
+  ) {
     using _lock = this.lock();
     const start = performance.now();
+    if (resetInitElo) {
+      const nextMode = mode ?? this.ratingMode;
+      const nextPrior = priorStd ?? this.priorStd;
+      const nextGroup = groupPriorStd === undefined ? this.groupPriorStd : groupPriorStd;
+      if (nextMode === "bt-map") {
+        validatePrior(nextPrior);
+        validateGroupPrior(nextGroup);
+        validateBtBounds(nextPrior, nextGroup, this.itemsCache.length, this.itemsCache.length ? ELO_CENTER : 0);
+      }
+      this.cachedRevision = undefined;
+      for (const item of this.itemsCache) {
+        item.init_elo = ELO_CENTER;
+        item.elo = ELO_CENTER;
+      }
+      this.maxPriorElo = this.itemsCache.length ? ELO_CENTER : 0;
+    }
     const result = this.rebuild(mode, priorStd, groupPriorStd);
     return {
       ...result,

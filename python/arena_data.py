@@ -537,11 +537,35 @@ def normalize_elo_scores(
     items: list[ArenaItem], *, sigma_span: float = NORM_SIGMA_SPAN,
     anchor_scale: dict[str, float] | None = None,
 ) -> tuple[list[ArenaItem], dict[str, float]]:
-    scores, scale = _normalized_elo_scores([item.elo for item in items], sigma_span, anchor_scale)
+    scale_elos = None
+    if anchor_scale is None and items:
+        init_elos = [item.init_elo for item in items]
+        if all(math.isfinite(elo) for elo in init_elos) and (max(init_elos) - min(init_elos)) < MIN_ELO_STD:
+            played = [item.elo for item in items if item.matches > 0]
+            if len(played) >= 2:
+                scale_elos = played
+    scores, scale = _normalized_elo_scores(
+        [item.elo for item in items], sigma_span, anchor_scale, scale_elos=scale_elos,
+    )
     return [replace(item, score=score) for item, score in zip(items, scores, strict=True)], scale
 
 
-def _normalized_elo_scores(elos, sigma_span, anchor_scale):
+def _elo_distribution(elos):
+    ordered = sorted(elos)
+    n = len(ordered)
+    center = ordered[(n - 1) // 2] / 2 + ordered[n // 2] / 2 if n else ELO_CENTER
+    std = 0.0
+    if n:
+        magnitude = max(abs(ordered[0]), abs(ordered[-1]))
+        # Bound both the sum and squared deviations, as in ArenaStore.
+        scale = magnitude if magnitude > math.sqrt(sys.float_info.max / n) / 2 else 1.0
+        mean = math.fsum(elo / scale for elo in ordered) / n
+        deviation = math.sqrt(math.fsum((elo / scale - mean) ** 2 for elo in ordered) / n)
+        std = min(magnitude, deviation * scale)
+    return center, std
+
+
+def _normalized_elo_scores(elos, sigma_span, anchor_scale, *, scale_elos=None):
     if any(not math.isfinite(elo) for elo in elos):
         raise ValueError("Некорректный рейтинг Elo.")
     if anchor_scale is not None:
@@ -556,17 +580,9 @@ def _normalized_elo_scores(elos, sigma_span, anchor_scale):
     else:
         if not math.isfinite(sigma_span) or sigma_span <= 0:
             raise ValueError("Для нормализации Elo нужен положительный конечный диапазон.")
-        ordered = sorted(elos)
-        n = len(ordered)
-        center = ordered[(n - 1) // 2] / 2 + ordered[n // 2] / 2 if n else ELO_CENTER
-        std = 0.0
-        if n:
-            magnitude = max(abs(ordered[0]), abs(ordered[-1]))
-            # Bound both the sum and squared deviations, as in ArenaStore.
-            scale = magnitude if magnitude > math.sqrt(sys.float_info.max / n) / 2 else 1.0
-            mean = math.fsum(elo / scale for elo in ordered) / n
-            deviation = math.sqrt(math.fsum((elo / scale - mean) ** 2 for elo in ordered) / n)
-            std = min(magnitude, deviation * scale)
+        center, std = _elo_distribution(scale_elos) if scale_elos is not None else (ELO_CENTER, 0.0)
+        if scale_elos is None or std < MIN_ELO_STD:
+            center, std = _elo_distribution(elos)
         if std < MIN_ELO_STD:
             return [0.0] * len(elos), {
                 "center": center, "std": ELO_BOOTSTRAP_SCALE, "sigma_span": sigma_span,
@@ -942,7 +958,16 @@ def recompute_arena_ratings(
                           variant_pairs=variant_pairs, variant_groups=variant_groups, dismissed_pairs=dismissed_pairs,
                           max_iter=max_iter, tol=tol)
         stats = [ratings.get(item.md5, (item.init_elo, 0, 0, 0)) for item in items]
-        scores, scale = _normalized_elo_scores([row[0] for row in stats], NORM_SIGMA_SPAN, anchor_scale)
+        scale_elos = None
+        if anchor_scale is None and items:
+            init_elos = [item.init_elo for item in items]
+            if all(math.isfinite(elo) for elo in init_elos) and (max(init_elos) - min(init_elos)) < MIN_ELO_STD:
+                played = [elo for elo, wins, losses, draws in stats if wins + losses + draws > 0]
+                if len(played) >= 2:
+                    scale_elos = played
+        scores, scale = _normalized_elo_scores(
+            [row[0] for row in stats], NORM_SIGMA_SPAN, anchor_scale, scale_elos=scale_elos,
+        )
         return [
             replace(item, elo=elo, score=score, matches=wins + losses + draws, wins=wins, losses=losses, draws=draws)
             for item, (elo, wins, losses, draws), score in zip(items, stats, scores, strict=True)

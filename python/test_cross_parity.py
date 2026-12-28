@@ -305,6 +305,28 @@ class CrossParityTest(unittest.TestCase):
         restored = deno_eval("console.log(JSON.stringify(new ArenaStore(input).readSnapshot()));", output)
         self.assertEqual({"items": restored["items"], "matches": restored["matches"]}, records)
 
+    def test_flat_init_elo_scale_uses_played_items_and_matches_deno(self):
+        # 200 unplayed items at flat init_elo=1500 must not collapse the scale std of played items.
+        played = [item(i, prior=1500.0) for i in range(1, 7)]
+        unplayed = [item(i, prior=1500.0) for i in range(100, 300)]
+        items = played + unplayed
+        matches = [
+            match(1, played[0], played[1], "left"),
+            match(2, played[0], played[2], "left"),
+            match(3, played[1], played[3], "left"),
+            match(4, played[2], played[4], "left"),
+            match(5, played[3], played[5], "left"),
+            match(6, played[4], played[5], "left"),
+        ]
+        result, = deno_ratings([(items, matches)], "bt-map")
+        rows = self.assert_ratings(items, matches, result, "bt-map", 1e-5)
+        played_only, played_scale = recompute_arena_ratings(played, matches, mode="bt-map")
+        self.assertAlmostEqual(result["scale"]["std"], played_scale["std"], delta=1e-5)
+        self.assertAlmostEqual(result["scale"]["center"], played_scale["center"], delta=1e-5)
+        self.assertGreater(result["scale"]["std"], 50.0)
+        for row, expected in zip(rows[:len(played)], played_only, strict=True):
+            self.assertAlmostEqual(row.score, expected.score, delta=1e-5)
+
 
 if __name__ == "__main__":
     unittest.main()

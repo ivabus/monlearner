@@ -173,6 +173,26 @@ private func battleItem(_ md5: String, elo: Int = 1500) throws -> ArenaItemDTO {
     #expect(next?.right == d)
 }
 
+@Test func placementSeriesUsesInitialTargetEloWhenProvided() throws {
+    let focus = try battleItem("focus", elo: 1500)
+    let anchorHigh = try battleItem("anchor_high", elo: 1700)
+    let anchorHigher = try battleItem("anchor_higher", elo: 1880)
+    let anchorMid = try battleItem("anchor_mid", elo: 1500)
+    var queue = [
+        ArenaPairDTO(pair_id: "focus:anchor_mid", mode: "placement", left: focus, right: anchorMid, focus_md5: "focus"),
+        ArenaPairDTO(pair_id: "focus:anchor_higher", mode: "placement", left: focus, right: anchorHigher, focus_md5: "focus"),
+        ArenaPairDTO(pair_id: "focus:anchor_high", mode: "placement", left: focus, right: anchorHigh, focus_md5: "focus"),
+    ]
+    var series = ArenaPlacementSeries(focus: focus, initialTargetElo: anchorHigh.elo)
+    #expect(series.targetElo == 1700)
+    let first = series.takeNext(from: &queue)
+    #expect(first?.placementItems?.anchor.md5 == "anchor_high")
+    series.recordVote(winnerMD5: "focus")
+    #expect(series.targetElo == 1880)
+    let second = series.takeNext(from: &queue)
+    #expect(second?.placementItems?.anchor.md5 == "anchor_higher")
+}
+
 @Test func imageCacheDecodesPNGAndPurgesCleanly() {
     let colorSpace = CGColorSpace(name: CGColorSpace.displayP3)!
     let ctx = CGContext(

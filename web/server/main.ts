@@ -323,8 +323,6 @@ export function createApp(settings: Options) {
       }
       return xyRatings;
     },
-    scoreBootstrap: async (items, signal) =>
-      (await worker.predictArenaInit(items, settings.arenaBootstrap, { signal })).values,
     bootstrapCheckpointPath: settings.arenaBootstrap,
     checkpointPath: settings.checkpoint,
     cacheDir: settings.cache,

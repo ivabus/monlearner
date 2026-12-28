@@ -501,7 +501,9 @@ function startPlacement(pair: Pair): PlacementState | undefined {
   const focusMd5 = pair.focus_md5;
   const focus = sides.find(side => pair[side].md5 === focusMd5);
   if (!focusMd5 || !focus) return;
-  return { focusMd5, step: 1, targetElo: pair[focus].elo, stepSize: 180, usedOpponents: new Set() };
+  const opponent = focus === "left" ? pair.right : pair.left;
+  const targetElo = pair[focus].matches === 0 ? opponent.elo : pair[focus].elo;
+  return { focusMd5, step: 1, targetElo, stepSize: 180, usedOpponents: new Set() };
 }
 
 function prioritizeAnchor({ focusMd5, targetElo, usedOpponents }: PlacementState) {
