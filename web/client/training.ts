@@ -61,16 +61,30 @@ function renderMetrics(summary: HTMLDetailsElement, metrics: TrainingInfo["metri
   if (!isDirect) rows.push(
     ["MAE X", "mae_x"], ["MAE Y", "mae_y"],
     ["MAE", "mae"], ["RMSE", "rmse"], ["MedAE", "median_ae"],
-    ["P90", "p90_ae"], ["R²", "r2"], ["Spearman", "spearman"], ["Bias", "bias", correlation],
+    ["P90", "p90_ae"], ["R²", "r2"], ["Bias", "bias", correlation],
   );
   rows.push(
+    ["Spearman (все)", "spearman"],
+    ["Spearman (сыгравшие ≥1)", "compared_spearman"],
+    ["Spearman (≥3 боёв)", "reliable_spearman"],
+    ["Kendall (≥3 боёв)", "reliable_kendall"],
+    ["NDCG@50 (≥3 боёв)", "reliable_ndcg_at_k"],
+    ["Top-10% overlap", "top10_overlap", percent],
+    ["Spearman внутри импорта", "pos_compared_spearman"],
+    ["Парная точность", "pairwise_accuracy", percent],
+    ["Парная против якорей (Val)", "anchor_pairwise_accuracy", percent],
+    ["Парная внутри фолда (OOF)", "within_fold_pairwise_accuracy", percent],
+    ["Парная уверенные (|ΔElo|≥100)", "confident_pairwise_accuracy", percent],
+    ["Парная внутри импорта", "pos_pairwise_accuracy", percent],
+    ["Грубые инверсии (≥20% ранга)", "severe_inversion_rate", percent],
     ["ROC-AUC", "roc_auc"], ["AP", "average_precision"], ["BalAcc", "balanced_accuracy"],
     ["F1", "f1"], ["Precision", "precision"], ["Recall", "recall"],
   );
-  if (isDirect) rows.push(
-    ["Специфичность", "specificity"], ["Точность парных сравнений", "pairwise_accuracy", percent],
+  if (isDirect) rows.push(["Специфичность", "specificity"]);
+  rows.push(
+    ["P@50", "precision_at_k"], ["NDCG@50 (импорт)", "ndcg_at_k"],
+    ["В зоне сомнения", "uncertain_share", percent],
   );
-  rows.push(["P@50", "precision_at_k"], ["В зоне сомнения", "uncertain_share", percent]);
   if (isDirect) {
     rows.push(
       ["Auto-Precision", "auto_precision"], ["Auto-Recall", "auto_recall"],
@@ -79,14 +93,22 @@ function renderMetrics(summary: HTMLDetailsElement, metrics: TrainingInfo["metri
   } else {
     rows.push(
       ["Auto-Precision вне зоны сомнения", "auto_precision"],
-      ["Точность парных сравнений", "pairwise_accuracy", percent], ["MAE сыгравших", "compared_mae"],
+      ["MAE сыгравших", "compared_mae"],
     );
   }
   for (const [label, key, formatter] of rows) {
     const cells = splits.map(({ values }) => {
+      if (key === "severe_inversion_rate") {
+        const directPairs = record(values.pairwise_accuracy);
+        const anchorPairs = record(values.anchor_pairwise_accuracy);
+        const raw = directPairs?.severe_inversion_rate ?? anchorPairs?.severe_inversion_rate;
+        return format(raw, formatter);
+      }
       const value = values[key];
-      if (key === "precision_at_k") return format(record(value)?.["50"], formatter);
-      if (key === "pairwise_accuracy") return format(record(value)?.accuracy ?? value, formatter);
+      if (key === "precision_at_k" || key === "ndcg_at_k" || key === "reliable_ndcg_at_k") {
+        return format(record(value)?.["50"], formatter);
+      }
+      if (key.endsWith("pairwise_accuracy")) return format(record(value)?.accuracy ?? value, formatter);
       return format(value, formatter);
     });
     if (cells.some(cell => cell !== "—")) main.add(label, cells);

@@ -711,9 +711,25 @@ private struct Metric {
     }
 
     func formatted(_ values: MetricValues) -> String {
+        if key == "severe_inversion_rate" {
+            let directPairs: JSONValue.AnySendable? = {
+                if case let .object(obj) = values["pairwise_accuracy"] { return obj["severe_inversion_rate"] }
+                return nil
+            }()
+            let anchorPairs: JSONValue.AnySendable? = {
+                if case let .object(obj) = values["anchor_pairwise_accuracy"] { return obj["severe_inversion_rate"] }
+                return nil
+            }()
+            guard let raw = directPairs ?? anchorPairs, let value = JSONValue(raw).doubleValue, value.isFinite else {
+                return "—"
+            }
+            return value.formatted(.percent.precision(.fractionLength(0...1)))
+        }
         guard var raw = values[key] else { return "—" }
         if case let .object(nested) = raw {
-            raw = nested[key == "precision_at_k" ? "50" : "accuracy"] ?? .null
+            let nestedKey = (key == "precision_at_k" || key == "ndcg_at_k" || key == "reliable_ndcg_at_k")
+                ? "50" : "accuracy"
+            raw = nested[nestedKey] ?? .null
         }
         guard let value = JSONValue(raw).doubleValue, value.isFinite else { return "—" }
         if percent { return value.formatted(.percent.precision(.fractionLength(0...1))) }
@@ -726,11 +742,25 @@ private struct Metric {
     static let main = [
         Metric("Изображения", "images"), Metric("MAE X", "mae_x"), Metric("MAE Y", "mae_y"),
         Metric("MAE", "mae"), Metric("RMSE", "rmse"), Metric("MedAE", "median_ae"),
-        Metric("P90", "p90_ae"), Metric("R²", "r2"), Metric("Spearman", "spearman"), Metric("Bias", "bias"),
+        Metric("P90", "p90_ae"), Metric("R²", "r2"), Metric("Bias", "bias"),
+        Metric("Spearman (все)", "spearman"),
+        Metric("Spearman (сыгравшие ≥1)", "compared_spearman"),
+        Metric("Spearman (≥3 боёв)", "reliable_spearman"),
+        Metric("Kendall (≥3 боёв)", "reliable_kendall"),
+        Metric("NDCG@50 (≥3 боёв)", "reliable_ndcg_at_k"),
+        Metric("Top-10% overlap", "top10_overlap", percent: true),
+        Metric("Spearman внутри импорта", "pos_compared_spearman"),
+        Metric("Парная точность", "pairwise_accuracy", percent: true),
+        Metric("Парная против якорей (Val)", "anchor_pairwise_accuracy", percent: true),
+        Metric("Парная внутри фолда (OOF)", "within_fold_pairwise_accuracy", percent: true),
+        Metric("Парная уверенные (|ΔElo|≥100)", "confident_pairwise_accuracy", percent: true),
+        Metric("Парная внутри импорта", "pos_pairwise_accuracy", percent: true),
+        Metric("Грубые инверсии (≥20% ранга)", "severe_inversion_rate", percent: true),
         Metric("ROC-AUC", "roc_auc"), Metric("AP", "average_precision"), Metric("BalAcc", "balanced_accuracy"),
         Metric("F1", "f1"), Metric("Precision", "precision"), Metric("Recall", "recall"),
-        Metric("Специфичность", "specificity"), Metric("Точность парных сравнений", "pairwise_accuracy", percent: true),
-        Metric("P@50", "precision_at_k"), Metric("В зоне сомнения", "uncertain_share", percent: true),
+        Metric("Специфичность", "specificity"),
+        Metric("P@50", "precision_at_k"), Metric("NDCG@50 (импорт)", "ndcg_at_k"),
+        Metric("В зоне сомнения", "uncertain_share", percent: true),
         Metric("Auto-Precision", "auto_precision"), Metric("Auto-Recall", "auto_recall"),
         Metric("Доля автоошибок", "auto_error_rate", percent: true), Metric("MAE сыгравших", "compared_mae"),
     ]
@@ -754,8 +784,10 @@ private struct TrainingMetrics: View {
             MetricSplit($0.0, $0.1, metrics: metrics)
         }
         let direct = architecture?.localizedCaseInsensitiveContains("BCE") == true
+        let absoluteOnlyKeys: Set<String> = ["mae", "rmse", "median_ae", "p90_ae", "r2", "bias", "compared_mae"]
         headers = ["Метрика"] + splits.map(\.title)
         main = Metric.main.compactMap { metric in
+            if direct && absoluteOnlyKeys.contains(metric.key) { return nil }
             let cells = splits.map { metric.formatted($0.values) }
             guard cells.contains(where: { $0 != "—" }) else { return nil }
             let name = !direct && metric.key == "auto_precision" ? "Auto-Precision вне зоны сомнения" : metric.title

@@ -72,24 +72,127 @@ def sample_import(args, saved, source, revision):
     print(f"Зафиксировано {len(selected)} из {len(pool)} новых входящих · {args.report}", flush=True)
 
 
+def _average_ranks_01(values: torch.Tensor) -> torch.Tensor:
+    """Map values to tie-aware rank percentiles in [0, 1] (purely relative order)."""
+    n = len(values)
+    if n < 2:
+        return values.new_full((n,), 0.5, dtype=torch.float64)
+    vals = values.detach().flatten().cpu().double()
+    order = vals.argsort(stable=True)
+    sorted_vals = vals[order]
+    _, counts = torch.unique_consecutive(sorted_vals, return_counts=True)
+    counts_f = counts.double()
+    ends = counts_f.cumsum(0)
+    avg = (ends - (counts_f + 1.0) / 2.0).repeat_interleave(counts)
+    ranks = torch.empty(n, dtype=torch.float64)
+    ranks[order] = avg / (n - 1.0)
+    return ranks
+
+
+def _tie_aware_expected_dcg(scores: torch.Tensor, relevances: torch.Tensor, k: int) -> float:
+    """Expected DCG@k averaging relevances across tied score groups."""
+    n = len(scores)
+    reviewed = min(k, n)
+    if reviewed <= 0:
+        return 0.0
+    order = scores.argsort(descending=True, stable=True)
+    sorted_scores = scores[order]
+    sorted_rel = relevances[order]
+    _, counts = torch.unique_consecutive(sorted_scores, return_counts=True)
+    expected_rel = torch.empty(reviewed, dtype=torch.float64)
+    pos = 0
+    for count in counts.tolist():
+        if pos >= reviewed:
+            break
+        mean_rel = float(sorted_rel[pos:pos + count].mean().item())
+        end = min(reviewed, pos + count)
+        expected_rel[pos:end] = mean_rel
+        pos = end
+    discounts = 1.0 / torch.log2(torch.arange(2, reviewed + 2, dtype=torch.float64))
+    return float((expected_rel * discounts).sum().item())
+
+
 def ranking_metrics(scores, targets, budgets=(50, 100)):
-    """Expected hits when a review budget splits a group of tied predictions."""
-    ordered = scores.sort(descending=True).values
-    positives = int(targets.sum())
+    """Expected hits and tie-aware NDCG when a review budget splits tied predictions."""
+    scores_d = scores.detach().flatten().cpu().double()
+    targets_d = targets.detach().flatten().cpu().double()
+    ordered = scores_d.sort(descending=True).values
+    positives = int(targets_d.sum())
     result = {}
     for k in budgets:
-        reviewed = min(k, len(targets))
+        reviewed = min(k, len(targets_d))
         if reviewed <= 0:
             raise ValueError("Для расчёта точности нужна положительная квота и непустая выборка.")
         boundary = ordered[reviewed - 1]
-        above = scores > boundary
-        tied = scores == boundary
+        above = scores_d > boundary
+        tied = scores_d == boundary
         remaining = reviewed - int(above.sum())
-        hits = float(targets[above].sum()) + remaining * float(targets[tied].double().mean())
+        hits = float(targets_d[above].sum()) + remaining * float(targets_d[tied].mean())
+        ideal_hits = min(positives, reviewed)
+        if ideal_hits > 0:
+            discounts = 1.0 / torch.log2(torch.arange(2, ideal_hits + 2, dtype=torch.float64))
+            idcg = float(discounts.sum().item())
+            dcg = _tie_aware_expected_dcg(scores_d, targets_d, reviewed)
+            ndcg = dcg / idcg
+        else:
+            ndcg = None
         result[str(k)] = {
-            "reviewed": reviewed, "precision": hits / reviewed, "recall": hits / positives if positives else None,
+            "reviewed": reviewed, "precision": hits / reviewed,
+            "recall": hits / positives if positives else None,
+            "ndcg": ndcg,
         }
     return result
+
+
+def continuous_ndcg_at_k(scores, targets, budgets=(20, 50, 100)) -> dict[str, float | None]:
+    """Scale-invariant NDCG@k using rank-percentile exponential gains of targets."""
+    scores_d = scores.detach().flatten().cpu().double()
+    targets_d = targets.detach().flatten().cpu().double()
+    if len(targets_d) < 2:
+        return {}
+    gains = torch.pow(2.0, _average_ranks_01(targets_d)) - 1.0
+    ideal_gains = gains.sort(descending=True).values
+    result: dict[str, float | None] = {}
+    for k in budgets:
+        reviewed = min(k, len(targets_d))
+        discounts = 1.0 / torch.log2(torch.arange(2, reviewed + 2, dtype=torch.float64))
+        idcg = float((ideal_gains[:reviewed] * discounts).sum().item())
+        if idcg <= 0:
+            result[str(k)] = None
+            continue
+        dcg = _tie_aware_expected_dcg(scores_d, gains, reviewed)
+        result[str(k)] = dcg / idcg
+    return result
+
+
+def top_quantile_overlap(scores, targets, fraction: float = 0.10) -> float | None:
+    """Scale-invariant overlap between predicted top-q and true top-q items (tie-aware)."""
+    scores_d = scores.detach().flatten().cpu().double()
+    targets_d = targets.detach().flatten().cpu().double()
+    n = len(targets_d)
+    if n < 5:
+        return None
+    k = max(1, round(n * fraction))
+    if k >= n:
+        return 1.0
+    t_ordered = targets_d.sort(descending=True).values
+    t_boundary = t_ordered[k - 1]
+    t_above = targets_d > t_boundary
+    t_tied = targets_d == t_boundary
+    t_rem = k - int(t_above.sum())
+    t_weight = t_above.double()
+    tied_count = int(t_tied.sum())
+    if tied_count > 0 and t_rem > 0:
+        t_weight[t_tied] = t_rem / tied_count
+    s_ordered = scores_d.sort(descending=True).values
+    s_boundary = s_ordered[k - 1]
+    s_above = scores_d > s_boundary
+    s_tied = scores_d == s_boundary
+    s_rem = k - int(s_above.sum())
+    hits = float(t_weight[s_above].sum().item())
+    if s_rem > 0 and s_tied.any():
+        hits += s_rem * float(t_weight[s_tied].mean().item())
+    return hits / k
 
 
 def _signed_score_metrics(scores, targets, threshold):

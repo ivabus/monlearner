@@ -427,7 +427,8 @@ class RegressionMetricsTest(unittest.TestCase):
             match("c", "d", "left"),
         ]
         self.assertEqual(pairwise_match_accuracy({"a": -3., "b": 2., "c": 2.}, matches),
-                         {"matches": 4, "accuracy": .5, "correct": 2, "ties": 1})
+                         {"matches": 4, "accuracy": .5, "correct": 2, "ties": 1,
+                          "severe_inversions": 1, "severe_inversion_rate": .25})
         self.assertIsNone(pairwise_match_accuracy({}, matches)["accuracy"])
         _, _, outcomes = training_pairs([SimpleNamespace(md5=key) for key in "abc"], matches)
         self.assertEqual(outcomes.tolist(), [0., 1., 1., 0., .5])
@@ -1370,3 +1371,79 @@ class ArenaTrainingTest(unittest.TestCase):
             scores = model(inputs, ratings).squeeze(1)
         thr, _ = choose_regression_threshold(scores, labels)
         self.assertTrue(-4.0 < thr < 4.0, f"expected centered threshold after bias bake, got {thr}")
+
+    def test_relative_ordering_metrics_are_monotone_invariant(self):
+        # 20 items: first 12 have >=3 matches, mixed positive/negative labels.
+        targets = torch.linspace(-8.0, 9.0, 20)
+        preds = targets + torch.tensor([
+            0.2, -0.4, 0.8, -0.1, 1.5, -1.2, 0.3, 0.0, -0.6, 0.5,
+            -0.3, 0.4, 0.1, -0.7, 0.9, -0.2, 0.6, -0.5, 0.2, -0.1,
+        ])
+        counts = torch.tensor([5, 4, 3, 6, 3, 4, 3, 5, 3, 4, 3, 8, 2, 1, 1, 1, 0, 0, 0, 0])
+        labels = torch.tensor([0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1])
+
+        base = regression_metrics(preds, targets, matches_counts=counts, binary_labels=labels, threshold=0.0)
+        shifted = regression_metrics(preds * 3.7 - 12.0, targets * 0.5 + 4.0, matches_counts=counts,
+                                     binary_labels=labels, threshold=0.0)
+        warped = regression_metrics(torch.exp(preds / 5.0), torch.exp(targets / 6.0), matches_counts=counts,
+                                    binary_labels=labels, threshold=0.0)
+
+        self.assertEqual(base["reliable_images"], 12)
+        self.assertEqual(base["pos_compared_images"], 9)
+        self.assertEqual(base["pos_reliable_images"], 6)
+        self.assertGreater(base["reliable_spearman"], 0.8)
+        self.assertGreater(base["reliable_kendall"], 0.6)
+        self.assertGreater(base["reliable_ndcg_at_k"]["20"], 0.85)
+        self.assertGreater(base["ndcg_at_k"]["20"], 0.8)
+        self.assertIsNotNone(base["top10_overlap"])
+        self.assertIsNotNone(base["pos_compared_spearman"])
+        self.assertIsNotNone(base["pos_compared_kendall"])
+        self.assertIsNotNone(base["pos_reliable_spearman"])
+
+        for variant in (shifted, warped):
+            for key in (
+                "compared_spearman", "compared_kendall", "reliable_spearman", "reliable_kendall",
+                "top10_overlap", "pos_compared_spearman", "pos_compared_kendall", "pos_reliable_spearman",
+            ):
+                self.assertAlmostEqual(base[key], variant[key], places=10, msg=f"mismatch on {key}")
+            for k in ("20", "50", "100"):
+                self.assertAlmostEqual(base["reliable_ndcg_at_k"][k], variant["reliable_ndcg_at_k"][k], places=10)
+                self.assertAlmostEqual(base["ndcg_at_k"][k], variant["ndcg_at_k"][k], places=10)
+
+    def test_pairwise_ordering_slices_and_severe_inversions(self):
+        md5s = [f"{i:032x}" for i in range(1, 11)]
+        # Strictly increasing scores: md5s[0] lowest (pct=0.0), md5s[9] highest (pct=1.0).
+        scores = {md5: float(i) for i, md5 in enumerate(md5s)}
+        warped = {md5: math.exp(score / 3.0) - 5.0 for md5, score in scores.items()}
+        elos = {md5: 1300.0 + 40.0 * i for i, md5 in enumerate(md5s)}
+        matches = [
+            match(md5s[9], md5s[0], "left"),   # correct, |ΔElo|=360
+            match(md5s[1], md5s[8], "left"),   # severe inversion (Δpct=7/9 >= 0.20), |ΔElo|=280
+            match(md5s[4], md5s[5], "left"),   # mild inversion (Δpct=1/9 < 0.20), |ΔElo|=40
+            match(md5s[6], md5s[7], "right"),  # correct, |ΔElo|=40
+        ]
+        all_stats = pairwise_match_accuracy(scores, matches)
+        warped_stats = pairwise_match_accuracy(warped, matches)
+        self.assertEqual(all_stats, warped_stats)
+        self.assertEqual(all_stats["matches"], 4)
+        self.assertAlmostEqual(all_stats["accuracy"], 0.5)
+        self.assertEqual(all_stats["severe_inversions"], 1)
+        self.assertAlmostEqual(all_stats["severe_inversion_rate"], 0.25)
+
+        conf = pairwise_match_accuracy(scores, matches, elo_by_md5=elos, min_elo_gap=100.0)
+        self.assertEqual(conf["matches"], 2)
+        self.assertAlmostEqual(conf["accuracy"], 0.5)
+        self.assertAlmostEqual(conf["severe_inversion_rate"], 0.5)
+
+        anchor = pairwise_match_accuracy(scores, matches, require_one_in={md5s[0], md5s[8]})
+        self.assertEqual(anchor["matches"], 2)
+        self.assertAlmostEqual(anchor["accuracy"], 0.5)
+
+        fold_map = {md5s[9]: 1, md5s[0]: 1, md5s[1]: 1, md5s[8]: 2, md5s[4]: 2, md5s[5]: 2, md5s[6]: 1, md5s[7]: 2}
+        within = pairwise_match_accuracy(scores, matches, same_group=fold_map)
+        self.assertEqual(within["matches"], 2)
+        self.assertAlmostEqual(within["accuracy"], 0.5)
+
+        pos = pairwise_match_accuracy(scores, matches, allowed_md5s={md5s[4], md5s[5], md5s[6], md5s[7]})
+        self.assertEqual(pos["matches"], 2)
+        self.assertAlmostEqual(pos["accuracy"], 0.5)

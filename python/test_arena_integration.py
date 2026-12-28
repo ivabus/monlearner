@@ -597,11 +597,16 @@ class ArenaIntegrationTest(unittest.TestCase):
         labels = torch.tensor([1., 0., 0., 1., 0.])
         for order in (torch.arange(5), torch.tensor([4, 3, 0, 1, 2])):
             metrics = ranking_metrics(scores[order], labels[order], (1, 2, 4, 10))
-            self.assertEqual(metrics["1"], {"reviewed": 1, "precision": 1., "recall": .5})
+            self.assertEqual(metrics["1"], {"reviewed": 1, "precision": 1., "recall": .5, "ndcg": 1.})
             self.assertAlmostEqual(metrics["2"]["precision"], 2 / 3)
             self.assertAlmostEqual(metrics["2"]["recall"], 2 / 3)
-            self.assertEqual(metrics["4"], {"reviewed": 4, "precision": .5, "recall": 1.})
-            self.assertEqual(metrics["10"], {"reviewed": 5, "precision": .4, "recall": 1.})
+            self.assertAlmostEqual(metrics["2"]["ndcg"], (1 + (1 / 3) / math.log2(3)) / (1 + 1 / math.log2(3)))
+            self.assertEqual({k: v for k, v in metrics["4"].items() if k != "ndcg"},
+                             {"reviewed": 4, "precision": .5, "recall": 1.})
+            self.assertGreater(metrics["4"]["ndcg"], 0.8)
+            self.assertEqual({k: v for k, v in metrics["10"].items() if k != "ndcg"},
+                             {"reviewed": 5, "precision": .4, "recall": 1.})
+            self.assertAlmostEqual(metrics["10"]["ndcg"], metrics["4"]["ndcg"])
 
     def test_evaluation_rejects_nonfinite_variants_and_json_before_publish(self):
         saved = self.regression_checkpoint()
@@ -691,7 +696,7 @@ class ArenaIntegrationTest(unittest.TestCase):
             self.assertEqual(metrics, {
                 "roc_auc": 1., "average_precision": 1., "balanced_accuracy": .75, "accuracy": .75,
                 "precision": 1., "recall": .5, "tp": 1, "fp": 0, "tn": 2, "fn": 1,
-                "at_budget": {"2": {"reviewed": 2, "precision": 1., "recall": 1.}},
+                "at_budget": {"2": {"reviewed": 2, "precision": 1., "recall": 1., "ndcg": 1.}},
             })
 
     def test_smoke_test_legacy_and_multiblock_xy_heads(self):

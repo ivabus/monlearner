@@ -238,13 +238,25 @@ def shadow_eval(baseline, candidate):
                 raise ValueError(f'Неверные значения {field} в отчёте.')
             return values
 
+        match_counts = (
+            torch.tensor([int(row.get('matches') or 0) for row in sample], dtype=torch.int64)
+            if any(row.get('matches') not in (None, '') for row in sample) else None
+        )
         metrics = regression_metrics(
             scores('import_score'), scores('target_score'), threshold=threshold, band=band,
+            matches_counts=match_counts,
             binary_labels=torch.tensor([int(row.get('label') or -1) for row in sample]),
             ratings=[row.get('rating') or 'unknown' for row in sample],
         )
-        result = {key: metrics.get(key) for key in ('mae', 'roc_auc', 'spearman', 'auto_precision', 'uncertain_share')}
+        result = {
+            key: metrics.get(key) for key in (
+                'mae', 'roc_auc', 'spearman', 'compared_spearman', 'reliable_spearman', 'reliable_kendall',
+                'pos_compared_spearman', 'top10_overlap', 'auto_precision', 'uncertain_share',
+            )
+        }
         result['precision_at_100'] = metrics.get('precision_at_k', {}).get('100')
+        result['ndcg_at_50'] = metrics.get('ndcg_at_k', {}).get('50')
+        result['reliable_ndcg_at_50'] = (metrics.get('reliable_ndcg_at_k') or {}).get('50')
         result['general'] = metrics['by_rating'].get('general')
         return result
 

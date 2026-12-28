@@ -17,7 +17,13 @@ from torch.nn import functional as F
 import arena_data
 import arena_variants
 import monembeddb
-from import_evaluation import _signed_score_metrics, auto_metrics, ranking_metrics
+from import_evaluation import (
+    _signed_score_metrics,
+    auto_metrics,
+    continuous_ndcg_at_k,
+    ranking_metrics,
+    top_quantile_overlap,
+)
 from import_model import (
     KIND,
     RATINGS,
@@ -166,6 +172,31 @@ def kendall_tau_b(preds: torch.Tensor, targets: torch.Tensor) -> float | None:
     return difference / math.sqrt(untied_x * untied_y) if untied_x and untied_y else None
 
 
+RELIABLE_MATCHES_MIN = 3
+CONFIDENT_ELO_GAP = 100.0
+SEVERE_INVERSION_RANK_GAP = 0.20
+
+
+def _score_percentiles(scores_by_md5: dict[str, float]) -> dict[str, float]:
+    """Map scores to tie-aware rank percentiles in [0, 1] for scale-invariant inversion checks."""
+    n = len(scores_by_md5)
+    if n < 2:
+        return {md5: 0.5 for md5 in scores_by_md5}
+    ordered = sorted(scores_by_md5.items(), key=lambda item: item[1])
+    result: dict[str, float] = {}
+    start = 0
+    while start < n:
+        end = start + 1
+        val = ordered[start][1]
+        while end < n and ordered[end][1] == val:
+            end += 1
+        avg_pct = (start + end - 1) / (2.0 * (n - 1))
+        for i in range(start, end):
+            result[ordered[i][0]] = avg_pct
+        start = end
+    return result
+
+
 def matched_pairs(matches, lookup, *, include_draws=False):
     for match in matches:
         if match.undone or match.left_md5 not in lookup or match.right_md5 not in lookup:
@@ -176,17 +207,57 @@ def matched_pairs(matches, lookup, *, include_draws=False):
             yield lookup[match.left_md5], lookup[match.right_md5], .5
 
 
-def pairwise_match_accuracy(scores_by_md5: dict[str, float], matches: list) -> dict:
+def pairwise_match_accuracy(
+    scores_by_md5: dict[str, float],
+    matches: list,
+    *,
+    allowed_md5s: set[str] | None = None,
+    require_one_in: set[str] | None = None,
+    same_group: dict[str, int] | None = None,
+    elo_by_md5: dict[str, float] | None = None,
+    min_elo_gap: float = 0.0,
+    severe_rank_gap: float = SEVERE_INVERSION_RANK_GAP,
+) -> dict:
     if not all(math.isfinite(score) for score in scores_by_md5.values()):
         raise ValueError("Для сравнения пар нужны конечные прогнозы импорта.")
-    count = correct = ties = 0
-    for left, right, left_won in matched_pairs(matches, scores_by_md5):
+    pct = _score_percentiles(scores_by_md5)
+    count = correct = ties = severe = 0
+    for match in matches:
+        if match.undone or match.outcome not in ("left", "right"):
+            continue
+        left_md5, right_md5 = match.left_md5, match.right_md5
+        if left_md5 not in scores_by_md5 or right_md5 not in scores_by_md5:
+            continue
+        if allowed_md5s is not None and (left_md5 not in allowed_md5s or right_md5 not in allowed_md5s):
+            continue
+        if require_one_in is not None and (left_md5 in require_one_in) == (right_md5 in require_one_in):
+            continue
+        if same_group is not None:
+            left_group = same_group.get(left_md5)
+            if left_group is None or left_group != same_group.get(right_md5):
+                continue
+        if min_elo_gap > 0 and elo_by_md5 is not None:
+            left_elo = elo_by_md5.get(left_md5)
+            right_elo = elo_by_md5.get(right_md5)
+            if left_elo is None or right_elo is None or abs(left_elo - right_elo) < min_elo_gap:
+                continue
+        left, right = scores_by_md5[left_md5], scores_by_md5[right_md5]
+        left_won = match.outcome == "left"
         count += 1
         if left == right:
             ties += 1
         elif (left > right) == left_won:
             correct += 1
-    return {"matches": count, "accuracy": correct / count if count else None, "correct": correct, "ties": ties}
+        elif abs(pct[left_md5] - pct[right_md5]) >= severe_rank_gap:
+            severe += 1
+    return {
+        "matches": count,
+        "accuracy": correct / count if count else None,
+        "correct": correct,
+        "ties": ties,
+        "severe_inversions": severe,
+        "severe_inversion_rate": severe / count if count else None,
+    }
 
 
 def labelled_scores(scores, labels):
@@ -215,6 +286,7 @@ def _classification_metrics(scores, labels, threshold, band):
     result = {
         "precision_at_k": {k: values["precision"] for k, values in ranks.items()},
         "recall_at_k": {k: values["recall"] for k, values in ranks.items()},
+        "ndcg_at_k": {k: values["ndcg"] for k, values in ranks.items()},
     }
     if threshold is not None:
         tp, fp, tn, fn = (stats[key] for key in ("tp", "fp", "tn", "fn"))
@@ -256,14 +328,45 @@ def regression_metrics(preds_10: torch.Tensor, targets_10: torch.Tensor, *, matc
         metrics.update(mean_member_std=float(stds.mean()) if len(stds) else None,
                        error_uncertainty_corr=spearman_rank_correlation(absolute, stds))
     if matches_counts is not None:
-        compared = matches_counts.flatten().cpu() > 0
+        mcounts = matches_counts.flatten().cpu()
+        compared = mcounts > 0
         count = int(compared.sum())
-        metrics.update(compared_images=count, compared_mae=float(absolute[compared].mean()) if count else None,
-                       compared_bias=float(errors[compared].mean()) if count else None,
-                       compared_spearman=spearman_rank_correlation(scores[compared], targets[compared]) if count else None)
+        reliable = mcounts >= RELIABLE_MATCHES_MIN
+        reliable_count = int(reliable.sum())
+        top_mask = reliable if reliable_count >= 10 else compared
+        metrics.update(
+            compared_images=count,
+            compared_mae=float(absolute[compared].mean()) if count else None,
+            compared_bias=float(errors[compared].mean()) if count else None,
+            compared_spearman=spearman_rank_correlation(scores[compared], targets[compared]) if count else None,
+            compared_kendall=kendall_tau_b(scores[compared], targets[compared]) if count else None,
+            reliable_images=reliable_count,
+            reliable_spearman=spearman_rank_correlation(scores[reliable], targets[reliable]) if reliable_count else None,
+            reliable_kendall=kendall_tau_b(scores[reliable], targets[reliable]) if reliable_count else None,
+            reliable_ndcg_at_k=continuous_ndcg_at_k(scores[reliable], targets[reliable], budgets=(20, 50, 100))
+            if reliable_count >= 2 else {},
+            top10_overlap=top_quantile_overlap(scores[top_mask], targets[top_mask], fraction=0.10)
+            if int(top_mask.sum()) >= 10 else None,
+        )
     if binary_labels is not None:
         binary_labels = binary_labels.flatten().cpu()
         metrics.update(_classification_metrics(scores, binary_labels, threshold, band))
+        if matches_counts is not None:
+            mcounts = matches_counts.flatten().cpu()
+            pos_compared = (mcounts > 0) & (binary_labels == 1)
+            pos_reliable = (mcounts >= RELIABLE_MATCHES_MIN) & (binary_labels == 1)
+            pos_comp_count = int(pos_compared.sum())
+            pos_rel_count = int(pos_reliable.sum())
+            metrics.update(
+                pos_compared_images=pos_comp_count,
+                pos_compared_spearman=spearman_rank_correlation(scores[pos_compared], targets[pos_compared])
+                if pos_comp_count >= 2 else None,
+                pos_compared_kendall=kendall_tau_b(scores[pos_compared], targets[pos_compared])
+                if pos_comp_count >= 2 else None,
+                pos_reliable_images=pos_rel_count,
+                pos_reliable_spearman=spearman_rank_correlation(scores[pos_reliable], targets[pos_reliable])
+                if pos_rel_count >= 2 else None,
+            )
 
     def slice_metrics(mask):
         count = int(mask.sum())
@@ -1225,16 +1328,56 @@ def _print_regression_metrics(name, metrics):
                                       ("средняя σ ансамбля", "mean_member_std"),
                                       ("ρ ошибки и σ", "error_uncertainty_corr")])
     pairs = metrics["pairwise_accuracy"]
-    line(f"Арена · {metrics['compared_images']} изображений · {pairs['matches']} матчей", metrics,
-         [("MAE", "compared_mae"), ("Bias", "compared_bias"), ("Spearman", "compared_spearman")])
-    print(f"  Точность парных сравнений {value(pairs['accuracy'])} · верно {pairs['correct']} · ничьих {pairs['ties']}")
+    line(f"Арена · {metrics['compared_images']} сыгравших · {metrics.get('reliable_images', 0)} с ≥{RELIABLE_MATCHES_MIN} боями · {pairs['matches']} матчей", metrics,
+         [("Spearman ≥1", "compared_spearman"), ("Spearman ≥3", "reliable_spearman"),
+          ("Kendall ≥3", "reliable_kendall"), ("Top-10%", "top10_overlap")])
+    rel_ndcg = metrics.get("reliable_ndcg_at_k") or {}
+    if rel_ndcg:
+        print("  Ордеринг топа Арены (≥3 боёв) · " + " · ".join(
+            f"NDCG@{k} {value(score)}" for k, score in rel_ndcg.items()
+        ))
+    if metrics.get("pos_compared_images"):
+        pos_pairs = metrics.get("pos_pairwise_accuracy") or {}
+        print(
+            f"  Внутри импорта (label=1, {metrics['pos_compared_images']} сыгравших) · "
+            f"Spearman {value(metrics.get('pos_compared_spearman'))} · "
+            f"Kendall {value(metrics.get('pos_compared_kendall'))} · "
+            f"Spearman ≥3 {value(metrics.get('pos_reliable_spearman'))} · "
+            f"Парная {value(pos_pairs.get('accuracy'))} ({pos_pairs.get('matches', 0)} боёв)"
+        )
+    print(
+        f"  Парные бои · точность {value(pairs['accuracy'])} ({pairs['correct']}/{pairs['matches']}, ничьих {pairs['ties']}) · "
+        f"грубые инверсии ≥20% ранга {value(pairs.get('severe_inversion_rate'))}"
+    )
+    conf_pairs = metrics.get("confident_pairwise_accuracy") or {}
+    if conf_pairs.get("matches"):
+        print(
+            f"  Уверенные бои (|ΔElo|≥{int(CONFIDENT_ELO_GAP)}) · "
+            f"точность {value(conf_pairs.get('accuracy'))} ({conf_pairs.get('correct')}/{conf_pairs.get('matches')}) · "
+            f"грубые инверсии {value(conf_pairs.get('severe_inversion_rate'))}"
+        )
+    within_pairs = metrics.get("within_fold_pairwise_accuracy") or {}
+    if within_pairs.get("matches"):
+        print(
+            f"  Честные OOF-пары (внутри фолда) · "
+            f"точность {value(within_pairs.get('accuracy'))} ({within_pairs.get('correct')}/{within_pairs.get('matches')}) · "
+            f"грубые инверсии {value(within_pairs.get('severe_inversion_rate'))}"
+        )
+    anchor_pairs = metrics.get("anchor_pairwise_accuracy") or {}
+    if anchor_pairs.get("matches"):
+        print(
+            f"  Бои против якорей (one-unseen) · "
+            f"точность {value(anchor_pairs.get('accuracy'))} ({anchor_pairs.get('correct')}/{anchor_pairs.get('matches')}) · "
+            f"грубые инверсии {value(anchor_pairs.get('severe_inversion_rate'))}"
+        )
     classification = [("ROC-AUC", "roc_auc"), ("BalAcc", "balanced_accuracy"), ("Prec", "precision"), ("Rec", "recall")]
     if "tp" in metrics:
         line("Импорт", metrics, [*classification, ("AP", "average_precision"), ("F1", "f1"),
                                  ("Acc", "accuracy"), ("Специфичность", "specificity"), ("Доля «да»", "positive_rate")])
         print("  " + " · ".join(f"{key.upper()} {metrics[key]}" for key in ("tp", "fp", "tn", "fn")))
+        ndcg_map = metrics.get("ndcg_at_k") or {}
         print("  Ранжирование · " + " · ".join(
-            f"P@{k} {value(precision)} · R@{k} {value(metrics['recall_at_k'][k])}"
+            f"P@{k} {value(precision)} · R@{k} {value(metrics['recall_at_k'][k])} · NDCG@{k} {value(ndcg_map.get(k))}"
             for k, precision in metrics["precision_at_k"].items()
         ))
         line(f"Зона сомнения · {metrics.get('uncertain_count', 'н/д')} изображений", metrics,
@@ -1436,7 +1579,18 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
         del model
         for i in valid:
             fold_numbers[i] = number + 1
-        import_progress(f"✓ {stage} · MAE {float((oof_scores[valid] - targets[valid]).abs().mean()):.3f}")
+        fold_lookup = dict(zip((rows[i].md5 for i in valid), oof_scores[valid].tolist(), strict=True))
+        fold_pairs_stats = pairwise_match_accuracy(fold_lookup, matches)
+        fold_compared = counts[valid] > 0
+        fold_rho = spearman_rank_correlation(oof_scores[valid][fold_compared], targets[valid][fold_compared]) if fold_compared.any() else None
+        parts = []
+        if fold_rho is not None:
+            parts.append(f"Spearman ≥1 {fold_rho:.3f}")
+        if fold_pairs_stats["accuracy"] is not None:
+            parts.append(f"парная {fold_pairs_stats['accuracy']:.1%} ({fold_pairs_stats['matches']})")
+        if objective != "direct" or not parts:
+            parts.append(f"MAE {float((oof_scores[valid] - targets[valid]).abs().mean()):.3f}")
+        import_progress(f"✓ {stage} · " + " · ".join(parts))
     # Only the final refit can use choices from other folds.
     final_epochs = epochs
     if epochs is None and outer_epochs:
@@ -1459,24 +1613,61 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
     threshold, band = (choose_regression_threshold(tuning_scores, tuning_labels)
                        if tuning_scores is not None else (0., None))
 
-    def evaluate(scores, partition, member_stds=None):
+    elo_lookup = {item.md5: float(item.elo) for item in available}
+    pos_md5s_all = {row.md5 for row, lbl in zip(all_rows, labels.tolist(), strict=True) if lbl == 1}
+    fold_map = (
+        {row.md5: fold_id for row, fold_id in zip(rows, fold_numbers[:n], strict=True) if fold_id is not None}
+        if fold_numbers is not None else None
+    )
+    full_final_lookup = dict(zip((row.md5 for row in all_rows), final_scores.tolist(), strict=True))
+    full_tag_lookup = None if classifier is None else dict(zip((row.md5 for row in all_rows), final_tag.tolist(), strict=True))
+    val_md5_set = {row.md5 for row in validation_rows}
+
+    def evaluate(scores, partition, member_stds=None, *, full_lookup=None, split_fold_map=None, anchor_md5s=None):
         result = regression_metrics(scores, targets[partition], matches_counts=counts[partition],
                                     binary_labels=labels[partition], threshold=threshold, band=band,
                                     member_stds=member_stds, ratings=ratings[partition], xy=coordinates[partition])
         lookup = dict(zip((row.md5 for row in all_rows[partition]), scores.tolist(), strict=True))
         result["pairwise_accuracy"] = pairwise_match_accuracy(lookup, matches)
+        result["confident_pairwise_accuracy"] = pairwise_match_accuracy(
+            lookup, matches, elo_by_md5=elo_lookup, min_elo_gap=CONFIDENT_ELO_GAP,
+        )
+        result["pos_pairwise_accuracy"] = pairwise_match_accuracy(
+            lookup, matches, allowed_md5s=pos_md5s_all,
+        )
+        if split_fold_map is not None:
+            result["within_fold_pairwise_accuracy"] = pairwise_match_accuracy(
+                lookup, matches, same_group=split_fold_map,
+            )
+        if full_lookup is not None and anchor_md5s:
+            result["anchor_pairwise_accuracy"] = pairwise_match_accuracy(
+                full_lookup, matches, require_one_in=anchor_md5s,
+            )
+            result["confident_anchor_pairwise_accuracy"] = pairwise_match_accuracy(
+                full_lookup, matches, require_one_in=anchor_md5s,
+                elo_by_md5=elo_lookup, min_elo_gap=CONFIDENT_ELO_GAP,
+            )
         return result
 
     metrics = {
         "train": evaluate(final_scores[:n], slice(n), final_std[:n]),
-        "oof": evaluate(oof_scores, slice(n), oof_std) if folds else None,
+        "oof": evaluate(oof_scores, slice(n), oof_std, split_fold_map=fold_map) if folds else None,
     }
     metrics["tag_train"] = metrics["train"] if classifier is None else evaluate(final_tag[:n], slice(n))
-    metrics["tag_oof"] = metrics["oof"] if classifier is None or not folds else evaluate(oof_tag, slice(n))
+    metrics["tag_oof"] = (
+        metrics["oof"] if classifier is None or not folds
+        else evaluate(oof_tag, slice(n), split_fold_map=fold_map)
+    )
     if validation_rows:
-        metrics["validation"] = evaluate(final_scores[n:], slice(n, None), final_std[n:])
+        metrics["validation"] = evaluate(
+            final_scores[n:], slice(n, None), final_std[n:],
+            full_lookup=full_final_lookup, anchor_md5s=val_md5_set,
+        )
         metrics["tag_validation"] = (
-            metrics["validation"] if classifier is None else evaluate(final_tag[n:], slice(n, None))
+            metrics["validation"] if classifier is None else evaluate(
+                final_tag[n:], slice(n, None),
+                full_lookup=full_tag_lookup, anchor_md5s=val_md5_set,
+            )
         )
     import_progress("Запись чекпойнта и отчёта")
     state = checked_head_state(model.cpu().state_dict())
