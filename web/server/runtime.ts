@@ -856,7 +856,9 @@ export function registerRuntime(
       metrics: model?.metrics ?? null,
       data: kind === "xy" ? [store.csvPath] : [
         join(settings.arenaDir, "arena-items.csv"),
-        ...(reg?.objective === "direct_bce_bt" ? [join(settings.arenaDir, "arena-matches.csv")] : []),
+        ...(reg?.objective === "direct_bce_bt" || reg?.objective === "two_head_bce_bt"
+          ? [join(settings.arenaDir, "arena-matches.csv")]
+          : []),
         "Галереи default и streaming",
       ],
       output,

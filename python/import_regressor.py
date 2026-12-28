@@ -225,9 +225,6 @@ def _two_head_predictions(model: TwoHeadRegressorEnsemble, features, codes, devi
         (rank_s, rank_tag[0] if rank_tag else rank_s, rank_std),
     )
 
-    def member_std(self, inputs, ratings=None):
-        return denormalize(self.member_scores(inputs, ratings)).std(dim=0, unbiased=False)
-
 
 @torch.inference_mode()
 def _regressor_predictions(model, features, codes, device, tag_codes=None):

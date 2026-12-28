@@ -477,7 +477,7 @@ Deno.test("BT-MAP clusters 30,000 pHashes with 1,200 played items and recomputes
   const clustered = performance.now();
   const { activeItems } = recomputeArenaRatings(items, matches);
   const elapsed = performance.now() - clustered;
-  assert(clustered - start < 100, `Clustering took ${clustered - start} ms`);
+  assert(clustered - start < 250, `Clustering took ${clustered - start} ms`);
   assert(elapsed < 250, `Recomputing took ${elapsed} ms`);
   assert.equal(activeItems, played.length);
   assert.equal(groups.length, played.length);

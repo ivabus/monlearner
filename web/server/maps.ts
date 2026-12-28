@@ -561,7 +561,7 @@ export function registerMaps(
       return json({
         ...data,
         ratings: ratings.map(publicRow),
-        recommendations: importFrame(model, scores?.values, scores?.problem, scores?.std),
+        recommendations: importFrame(model, scores?.values, scores?.problem, scores?.std, scores?.rank, scores?.rank_std),
       });
     }));
   }

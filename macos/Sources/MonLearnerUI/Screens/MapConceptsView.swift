@@ -35,20 +35,33 @@ private struct MapImport: Decodable, Sendable {
     struct Prediction: Decodable, Sendable {
         let score: Double
         let std: Double?
+        let rank: Double?
+        let rank_std: Double?
         let category: String
     }
 
     let available: Bool
+    let has_rank: Bool?
     let mode, model_revision, problem: String?
     let threshold: Double?
     let score_range, uncertainty: [Double]?
     let predictions: [String: Prediction]?
+
+    var hasRank: Bool {
+        if has_rank == true { return true }
+        return predictions?.values.contains { $0.rank?.isFinite == true } == true
+    }
 
     func depth(_ score: Double?) -> Double {
         guard available, let score, score.isFinite else { return 0 }
         let range = score_range ?? (mode == "regression" ? [-10.0, 10.0] : [0.0, 1.0])
         guard range.count == 2, range[1] > range[0] else { return 0 }
         return max(-10, min(10, (score - range[0]) / (range[1] - range[0]) * 20 - 10))
+    }
+
+    func rankDepth(_ rank: Double?) -> Double {
+        guard available, let rank, rank.isFinite else { return 0 }
+        return max(-10, min(10, rank))
     }
 }
 
@@ -248,6 +261,25 @@ private enum MapDataset: String, CaseIterable {
     }
 }
 
+private enum MapHeightAxis: String, CaseIterable, Sendable {
+    case importScore = "import"
+    case rank = "rank"
+
+    var title: String {
+        switch self {
+        case .importScore: "Import"
+        case .rank: "Rank"
+        }
+    }
+
+    var axisLabel: String {
+        switch self {
+        case .importScore: "Z · Import"
+        case .rank: "Z · Rank"
+        }
+    }
+}
+
 private enum MapColor: String, CaseIterable, Sendable {
     case recommendation, label, semantic, density
 
@@ -309,6 +341,9 @@ private struct MapSession: View {
     @ViewState private var color = MapColor(
         rawValue: UserDefaults.standard.string(forKey: "monlearner.map.color") ?? ""
     ) ?? .recommendation
+    @ViewState private var heightAxis = MapHeightAxis(
+        rawValue: UserDefaults.standard.string(forKey: "monlearner.map.heightAxis") ?? ""
+    ) ?? .importScore
     @ViewState private var selected: Int?
     @ViewState private var cameraReset = 0
     @ViewState private var showTerrain: Bool = UserDefaults.standard.object(forKey: "monlearner.map.showTerrain") as? Bool ?? true
@@ -330,6 +365,8 @@ private struct MapSession: View {
     private var searching: Bool { request != nil && semantic == nil && searchError == nil }
     private var readyRequest: SemanticQuery? { data != nil || !loading ? request : nil }
     private var axes: Axes { data?.axes ?? app.axes }
+    private var hasRank: Bool { predictions?.hasRank == true }
+    private var effectiveHeightAxis: MapHeightAxis { hasRank ? heightAxis : .importScore }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -342,6 +379,7 @@ private struct MapSession: View {
             }
         }
         .onChange(of: color) { UserDefaults.standard.set(color.rawValue, forKey: "monlearner.map.color") }
+        .onChange(of: heightAxis) { UserDefaults.standard.set(heightAxis.rawValue, forKey: "monlearner.map.heightAxis") }
         .onChange(of: excluding) { UserDefaults.standard.set(excluding, forKey: "monlearner.map.excluding") }
         .onChange(of: showTerrain) { UserDefaults.standard.set(showTerrain, forKey: "monlearner.map.showTerrain") }
         .onChange(of: showShadows) { UserDefaults.standard.set(showShadows, forKey: "monlearner.map.showShadows") }
@@ -362,9 +400,9 @@ private struct MapSession: View {
             guard mode == .concepts, let discoveryID else { return }
             await discover(discoveryID)
         }
-        .task(id: PlotKey(revision: revision, color: color)) {
+        .task(id: PlotKey(revision: revision, color: color, heightAxis: effectiveHeightAxis)) {
             guard let data else { return }
-            let updated = await MapPlot.prepare(data.ratings, predictions, semantic, color)
+            let updated = await MapPlot.prepare(data.ratings, predictions, semantic, color, effectiveHeightAxis)
             guard !Task.isCancelled else { return }
             plot = updated
             syncMapInspector()
@@ -652,13 +690,21 @@ private struct MapSession: View {
                         Capsule()
                             .fill(elevationGradient(plot.thresholdZ))
                             .frame(width: 108, height: 9)
-                            .accessibilityLabel("Цвет по высоте Z от −10 до +10")
+                            .accessibilityLabel("Цвет по высоте \(plot.heightAxis.title) от −10 до +10")
+                    } else if plot.heightAxis == .rank {
+                        key("Ниже", .red)
+                        key("Средний", .orange)
+                        key("Топ", .green)
                     } else {
                         key("Нет", .red)
                         if predictions?.uncertainty != nil { key("Неясно", .orange) }
                         key("Импорт", .green)
                     }
-                    Text("Порог \(metric(predictions?.threshold))").foregroundStyle(.secondary)
+                    if plot.heightAxis == .rank {
+                        Text("Rank −10…+10").foregroundStyle(.secondary)
+                    } else {
+                        Text("Порог \(metric(predictions?.threshold))").foregroundStyle(.secondary)
+                    }
                 }
             } else {
                 Text(loading ? "Расчёт прогноза…" : "Нет прогноза · Z = 0").foregroundStyle(.secondary)
@@ -721,11 +767,25 @@ private struct MapSession: View {
                 ) { select($0) }
                     .overlay(alignment: .bottomTrailing) {
                         HStack(spacing: 8) {
+                            if hasRank {
+                                Picker("Ось высоты", selection: $heightAxis) {
+                                    ForEach(MapHeightAxis.allCases, id: \.self) { axis in
+                                        Text(axis.title).tag(axis)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                                .labelsHidden()
+                                .fixedSize()
+                                .help("Ось высоты Z: Import или Rank")
+                                Divider().frame(height: 15)
+                            }
                             Toggle(isOn: $showTerrain) {
                                 Label("Рельеф", systemImage: "mountain.2")
                             }
                             .toggleStyle(.button)
-                            .help("Плавная 3D-поверхность среднего импорта")
+                            .help(effectiveHeightAxis == .rank
+                                ? "Плавная 3D-поверхность среднего ранга"
+                                : "Плавная 3D-поверхность среднего импорта")
                             Toggle(isOn: $showShadows) {
                                 Label("Тени", systemImage: "shadow")
                             }
@@ -793,10 +853,14 @@ private struct MapSession: View {
             .buttonStyle(.plain).help("Открыть в инспекторе")
             VStack(alignment: .leading, spacing: 4) {
                 Text(row.name ?? row.image.title).font(.headline).lineLimit(1)
-                Text("X \(metric(row.x))   Y \(metric(row.y))   Z \(metric(point.z))")
+                Text("X \(metric(row.x))   Y \(metric(row.y))   \(effectiveHeightAxis.title) \(metric(point.z))")
                 if let p = point.prediction {
-                    Text("Импорт \(metric(p.score))" + (p.std.map { " ± \(metric($0))" } ?? ""))
+                    Text("Import \(metric(p.score))" + (p.std.map { " ± \(metric($0))" } ?? ""))
                         .foregroundStyle(HIGScoreColor.forCategory(p.category))
+                    if let rank = p.rank {
+                        Text("Rank \(metric(rank))" + (p.rank_std.map { " ± \(metric($0))" } ?? ""))
+                            .foregroundStyle(.secondary)
+                    }
                 } else {
                     Text("Без прогноза").foregroundStyle(.secondary)
                 }
@@ -853,6 +917,7 @@ private struct MapSession: View {
 private struct PlotKey: Equatable {
     let revision: Int
     let color: MapColor
+    let heightAxis: MapHeightAxis
 }
 
 // MARK: - Shared spatial index and colors
@@ -879,13 +944,14 @@ private struct MapPlot: Sendable {
         let prediction: MapImport.Prediction?
         let similarity: Double?
         let z: Double
+        let hasHeight: Bool
         let ink: Ink
         let opacity: Double
         /// Smooth sRGB perceptual color (0...1) for rich 3D gradient rendering.
         let tint: SIMD3<Float>
         let sizeScale: Float
 
-        // Horizontal floor plane is (X, -Y); vertical height (SceneKit +Y) is Z (Import/Arena score).
+        // Horizontal floor plane is (X, -Y); vertical height (SceneKit +Y) is Z (Import or Rank).
         var position: SCNVector3 { SCNVector3(rating.x, z, -rating.y) }
     }
 
@@ -896,6 +962,7 @@ private struct MapPlot: Sendable {
     let matches: Int
     let topMatches: [Int]
     let thresholdZ: Double
+    let heightAxis: MapHeightAxis
 
     // Half-unit cells serve both viewport culling and spatial picking.
     static func bin(_ value: Double) -> Int { Int(max(0, min(39, floor((value + 10) * 2)))) }
@@ -946,7 +1013,8 @@ private struct MapPlot: Sendable {
     }
 
     static func prepare(
-        _ rows: [MapRating], _ model: MapImport?, _ semantic: [String: Double]?, _ color: MapColor
+        _ rows: [MapRating], _ model: MapImport?, _ semantic: [String: Double]?, _ color: MapColor,
+        _ heightAxis: MapHeightAxis = .importScore
     ) async -> MapPlot {
         var cells = [[Int]](repeating: [], count: 40 * 40)
         let valid = rows.filter { $0.x.isFinite && $0.y.isFinite }
@@ -975,13 +1043,21 @@ private struct MapPlot: Sendable {
             }
         }
         let maxDensity = max(1e-5, log1p(Double(cells.map(\.count).max() ?? 0)))
-        let thresholdZ = model?.depth(model?.threshold) ?? 0
+        let thresholdZ = heightAxis == .rank ? 0.0 : (model?.depth(model?.threshold) ?? 0)
         var points = [Point]()
         points.reserveCapacity(valid.count)
         for row in valid {
             let prediction = model?.available == true ? model?.predictions?[row.md5] : nil
             let score = values[row.md5]
-            let z = model?.depth(prediction?.score) ?? 0
+            let hasHeight: Bool
+            let z: Double
+            if heightAxis == .rank {
+                hasHeight = prediction?.rank?.isFinite == true
+                z = model?.rankDepth(prediction?.rank) ?? 0
+            } else {
+                hasHeight = prediction?.score.isFinite == true
+                z = model?.depth(prediction?.score) ?? 0
+            }
             let heightNorm = Float(max(0.0, min(1.0, (z + 10.0) / 20.0)))
             var ink = Ink.unknown
             var opacity = 0.88
@@ -989,14 +1065,20 @@ private struct MapPlot: Sendable {
             var sizeScale: Float = 0.86 + 0.34 * heightNorm
             switch color {
             case .recommendation:
-                switch prediction?.category {
-                case "recommended": ink = .recommended
-                case "uncertain": ink = .uncertain
-                case "rejected": ink = .rejected
-                default: break
+                if heightAxis == .rank {
+                    if hasHeight {
+                        ink = z >= 1.5 ? .recommended : z <= -1.5 ? .rejected : .uncertain
+                    }
+                } else {
+                    switch prediction?.category {
+                    case "recommended": ink = .recommended
+                    case "uncertain": ink = .uncertain
+                    case "rejected": ink = .rejected
+                    default: break
+                    }
                 }
-                tint = recommendationTint(z: z, thresholdZ: thresholdZ, hasPrediction: prediction != nil)
-                opacity = prediction == nil ? 0.52 : (0.78 + 0.20 * Double(heightNorm))
+                tint = recommendationTint(z: z, thresholdZ: thresholdZ, hasPrediction: hasHeight)
+                opacity = !hasHeight ? 0.52 : (0.78 + 0.20 * Double(heightNorm))
             case .label:
                 if let label = row.label {
                     ink = label == 1 ? .recommended : .rejected
@@ -1036,14 +1118,14 @@ private struct MapPlot: Sendable {
                 sizeScale = 0.80 + 0.40 * dens
             }
             points.append(Point(
-                rating: row, prediction: prediction, similarity: score, z: z,
+                rating: row, prediction: prediction, similarity: score, z: z, hasHeight: hasHeight,
                 ink: ink, opacity: ink == .unknown && color != .semantic ? 0.52 : opacity,
                 tint: tint, sizeScale: sizeScale
             ))
         }
         return MapPlot(
             points: points, cells: cells, hasLabels: labels, matches: matches.count,
-            topMatches: matches.prefix(24).map(\.index), thresholdZ: thresholdZ
+            topMatches: matches.prefix(24).map(\.index), thresholdZ: thresholdZ, heightAxis: heightAxis
         )
     }
 
@@ -1644,7 +1726,7 @@ private enum TasteBuffers: Sendable {
         let scale = Float(n - 1) / 20.0
         for (index, p) in plot.points.enumerated() {
             if index.isMultiple(of: 512) { try Task.checkCancellation() }
-            guard let prediction = p.prediction, prediction.score.isFinite else { continue }
+            guard p.hasHeight else { continue }
             let gx = max(0, min(n - 1, Int(((Float(p.rating.x) + 10) * scale).rounded())))
             let gy = max(0, min(n - 1, Int(((Float(p.rating.y) + 10) * scale).rounded())))
             let idx = gy * n + gx
@@ -1986,7 +2068,10 @@ private struct TasteScene {
         let schemeChanged = coordinator.scheme != scheme
         let plotChanged = coordinator.plot?.id != plot.id
         if schemeChanged || coordinator.axes != axes || plotChanged {
-            coordinator.drawFrame(axes, thresholdZ: plot.thresholdZ, environment: context.environment)
+            coordinator.drawFrame(
+                axes, thresholdZ: plot.thresholdZ, heightAxis: plot.heightAxis,
+                environment: context.environment
+            )
             coordinator.axes = axes
         }
         if plotChanged || schemeChanged {
@@ -2247,7 +2332,7 @@ private struct TasteScene {
             shadowPlinth.renderingOrder = 0
         }
 
-        func drawFrame(_ axes: Axes, thresholdZ: Double, environment: EnvironmentValues) {
+        func drawFrame(_ axes: Axes, thresholdZ: Double, heightAxis: MapHeightAxis, environment: EnvironmentValues) {
             frame.childNodes.forEach { $0.removeFromParentNode() }
             func lines(_ vertices: [SCNVector3], _ color: Color, order: Int = 1) {
                 let element = SCNGeometryElement(indices: Array(0..<UInt16(vertices.count)), primitiveType: .line)
@@ -2276,7 +2361,7 @@ private struct TasteScene {
             ]
             lines(pillars, .secondary.opacity(0.24))
 
-            // Subtle translucent decision-threshold horizon frame at Y = thresholdZ
+            // Subtle translucent decision-threshold (Import) or neutral-zero (Rank) horizon frame
             let tz = CGFloat(thresholdZ)
             let horizon: [SCNVector3] = [
                 SCNVector3(-10, tz, -10), SCNVector3(10, tz, -10),
@@ -2284,13 +2369,13 @@ private struct TasteScene {
                 SCNVector3(10, tz, 10), SCNVector3(-10, tz, 10),
                 SCNVector3(-10, tz, 10), SCNVector3(-10, tz, -10),
             ]
-            lines(horizon, Color.orange.opacity(0.32))
+            lines(horizon, (heightAxis == .rank ? Color.purple : Color.orange).opacity(0.32))
 
             // Crisp axis rods anchored along the stage edges
             let labels: [(String, SCNVector3, SCNVector3, Color)] = [
                 ("X · \(axes.x)", SCNVector3(-10, yFloor, 10), SCNVector3(11.3, yFloor, 10), .blue),
                 ("Y · \(axes.y)", SCNVector3(-10, yFloor, 10), SCNVector3(-10, yFloor, -11.3), .green),
-                ("Z · Импорт", SCNVector3(-10, yFloor, -10), SCNVector3(-10, 11.4, -10), .purple)
+                (heightAxis.axisLabel, SCNVector3(-10, yFloor, -10), SCNVector3(-10, 11.4, -10), .purple)
             ]
             for (title, start, end, tint) in labels {
                 lines([start, end], tint.opacity(0.68))

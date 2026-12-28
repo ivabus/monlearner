@@ -62,7 +62,11 @@ export function RatingMap() {
               <p id="map-semantic-status" className="status" role="status" hidden></p>
             </form>
             <div className="map-color-controls">
-              <label><input id="map-color" type="checkbox" /> Показать прогноз импорта цветом</label>
+              <label><input id="map-color" type="checkbox" /> Показать Import / Rank цветом</label>
+              <SelectField id="map-color-axis" aria-label="Ось раскраски карты" hidden>
+                <option value="import">Ось: Import</option>
+                <option value="rank">Ось: Rank</option>
+              </SelectField>
               <SelectField id="map-category" aria-label="Категория прогноза импорта" hidden>
                 <option value="">Все прогнозы</option>
                 <option value="recommended">Рекомендовано</option>

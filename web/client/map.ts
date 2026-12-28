@@ -103,6 +103,7 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
   const queryInput = get("map-query", "input");
   const applyQueryButton = get("apply-map-query", "button");
   const color = get("map-color", "input");
+  const colorAxis = get("map-color-axis", "select");
   const category = get("map-category", "select");
   const uncertainOption = category.querySelector<HTMLOptionElement>('option[value="uncertain"]')!;
   const preview = get("map-preview", "img");
@@ -133,7 +134,14 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
   let total = 0;
   let pointsPending = false;
   let galleryQuery = "";
-  let importModel: { revision: string; mode: ImportMode; threshold: number } | null = null;
+  let importModel: {
+    revision: string;
+    mode: ImportMode;
+    threshold: number;
+    hasRank: boolean;
+    range: [number, number];
+    uncertainty: ImportBand | null;
+  } | null = null;
   let importPending = false;
   let importPredictions: Record<string, ImportPrediction> = {};
   let scoredCount = 0;
@@ -172,12 +180,19 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
     return importModel?.mode === "regression" ? formatScore(value) : importNumber.format(value);
   }
 
+  function activeColorAxis(): "import" | "rank" {
+    return importModel?.hasRank && colorAxis.value === "rank" ? "rank" : "import";
+  }
+
   function importLabel(rating: MapRating) {
     if (!color.checked || !importModel) return "";
     const prediction = importPredictions[rating.md5];
     if (!prediction) return importPending ? "Прогноз рассчитывается…" : importLabels.unknown;
-    const score = `${importLabels[prediction.category]} · ${formatImportScore(prediction.score)}`;
-    return importModel.mode === "regression" ? `${score} · Порог ${formatScore(importModel.threshold)}` : score;
+    const score = `Import ${formatImportScore(prediction.score)} (${importLabels[prediction.category]})`;
+    const rank = prediction.rank != null ? ` · Rank ${formatScore(prediction.rank)}` : "";
+    return importModel.mode === "regression"
+      ? `${score}${rank} · Порог ${formatScore(importModel.threshold)}`
+      : `${score}${rank}`;
   }
 
   function url() {
@@ -185,7 +200,7 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
     if (dataset !== "manual") params.set("dataset", dataset);
     if (galleryQuery) params.set("filter", galleryQuery);
     if (search.value.trim()) params.set("find", search.value.trim());
-    if (color.checked) params.set("color", "import");
+    if (color.checked) params.set("color", colorAxis.value === "rank" ? "rank" : "import");
     if (category.value) params.set("category", category.value);
     if (view.zoom > 1) params.set("zoom", [view.x, view.y, view.zoom].map(value => value.toFixed(5)).join(","));
     const selectionKey = selected ? key(selected) : selectionToRestore;
@@ -272,6 +287,7 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
     }
 
     const showColors = color.checked && importModel !== null;
+    const useRankColor = showColors && activeColorAxis() === "rank";
     ctx.globalAlpha = semantic.size || showColors ? 0.9 : 0.65;
     ctx.fillStyle = palette.point;
     ctx.strokeStyle = palette.hover;
@@ -282,6 +298,7 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
       const { x, y } = project(point.x, point.y);
       if (x < left - 6 || x > right + 6 || y < top - 6 || y > bottom + 6) return;
       if (semantic.size) ctx.fillStyle = semantic.get(point.md5)?.color ?? colors.unknown;
+      else if (useRankColor) ctx.fillStyle = importPredictions[point.md5]?.rankColor ?? colors.unknown;
       else if (showColors) ctx.fillStyle = importPredictions[point.md5]?.color ?? colors.unknown;
       ctx.beginPath();
       ctx.arc(x, y, 3.3, 0, 2 * Math.PI);
@@ -838,6 +855,7 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
     importPending = pending;
     importPredictions = {};
     scoredCount = 0;
+    colorAxis.closest<HTMLElement>(".select-field")!.hidden = true;
     get("map-import-legend").hidden = true;
     const status = get("map-import-status");
     status.dataset.error = "false";
@@ -856,6 +874,29 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
     restoreSelection();
   }
 
+  function updateLegend() {
+    if (!importModel) return;
+    const rankMode = activeColorAxis() === "rank";
+    const range: [number, number] = rankMode ? [-10, 10] : importModel.range;
+    const [min, max] = range;
+    const stops = rankMode
+      ? importGradient(colors, 0, [-1.5, 1.5], range)
+      : importGradient(colors, importModel.threshold, importModel.uncertainty, range);
+    const gradient = stops.map(([offset, color]) => `${color} ${(offset - min) * 100 / (max - min)}%`).join(", ");
+    get("map-import-gradient").style.background = `linear-gradient(to right, ${gradient})`;
+    get("map-import-range").textContent = rankMode
+      ? `Rank · ${formatScore(min)} · 0 · ${formatScore(max)}`
+      : `${formatImportScore(min)} · Порог ${formatImportScore(importModel.threshold)} · ${formatImportScore(max)}`;
+    const uncertain = get("map-import-uncertain");
+    uncertain.hidden = !rankMode && !importModel.uncertainty;
+    if (rankMode) {
+      uncertain.textContent = "Средний · −1.5…+1.5";
+    } else if (importModel.uncertainty) {
+      const [low, high] = importModel.uncertainty.map(formatImportScore);
+      uncertain.textContent = `Сомнительно · ${low}–${high}`;
+    }
+  }
+
   function renderImport(data: MapImport, append = false) {
     const mode = data.mode ?? "classification";
     importPending = data.available && (data.pending ?? 0) > 0;
@@ -863,37 +904,47 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
       importPredictions = {};
       scoredCount = 0;
     }
-    importModel = data.available ? { revision: data.model_revision, mode, threshold: data.threshold } : null;
     if (data.available) {
       let range = data.score_range;
       if (!range || !range.every(Number.isFinite) || range[0] >= range[1]) {
         range = mode === "regression" ? [-10, 10] : [0, 1];
       }
-      const [min, max] = range;
+      const hasRank = Boolean(
+        data.has_rank || importModel?.hasRank ||
+          Object.values(data.predictions).some(item => typeof item.rank === "number" && Number.isFinite(item.rank)),
+      );
+      importModel = {
+        revision: data.model_revision,
+        mode,
+        threshold: data.threshold,
+        hasRank,
+        range,
+        uncertainty: data.uncertainty,
+      };
       const stops = importGradient(colors, data.threshold, data.uncertainty, range);
+      const rankStops = importGradient(colors, 0, [-1.5, 1.5], [-10, 10]);
       for (const [md5, forecast] of Object.entries(data.predictions)) {
         if (!Object.hasOwn(importPredictions, md5)) scoredCount++;
         forecast.color = colorAt(forecast.score, stops);
+        if (typeof forecast.rank === "number" && Number.isFinite(forecast.rank)) {
+          forecast.rankColor = colorAt(forecast.rank, rankStops);
+        }
         importPredictions[md5] = forecast;
       }
-      const gradient = stops.map(([offset, color]) => `${color} ${(offset - min) * 100 / (max - min)}%`).join(", ");
-      get("map-import-gradient").style.background = `linear-gradient(to right, ${gradient})`;
-      get("map-import-range").textContent = `${formatImportScore(min)} · Порог ${formatImportScore(data.threshold)} · ${formatImportScore(max)}`;
+      colorAxis.closest<HTMLElement>(".select-field")!.hidden = !color.checked || !hasRank;
+      updateLegend();
+    } else {
+      importModel = null;
+      colorAxis.closest<HTMLElement>(".select-field")!.hidden = true;
     }
     get("map-import-legend").hidden = Boolean(semantic.size) || !data.available || !color.checked;
-    const uncertain = get("map-import-uncertain");
-    uncertain.hidden = !data.available || !data.uncertainty;
     const hadFilter = Boolean(category.value);
-    uncertainOption.disabled = uncertain.hidden;
-    if (category.value === "uncertain" && uncertain.hidden) {
+    uncertainOption.disabled = !data.available || !data.uncertainty;
+    if (category.value === "uncertain" && uncertainOption.disabled) {
       category.value = "";
       nearby = null;
       listPage = 0;
       updateUrl();
-    }
-    if (data.available && data.uncertainty) {
-      const [low, high] = data.uncertainty.map(formatImportScore);
-      uncertain.textContent = `Сомнительно · ${low}–${high}`;
     }
     const status = get("map-import-status");
     status.dataset.error = "false";
@@ -1118,6 +1169,7 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
   });
   color.addEventListener("change", () => {
     category.closest<HTMLElement>(".select-field")!.hidden = !color.checked;
+    colorAxis.closest<HTMLElement>(".select-field")!.hidden = !color.checked || !importModel?.hasRank;
     if (!color.checked) {
       category.value = "";
       resetImport(false);
@@ -1126,6 +1178,13 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
     }
     updateUrl();
     refresh();
+  });
+  colorAxis.addEventListener("change", () => {
+    updateLegend();
+    updateSelectionLabel();
+    if (hover) get("map-hover-import").textContent = importLabel(hover);
+    if (!semantic.size) redraw();
+    updateUrl();
   });
   category.addEventListener("change", () => {
     resetSemantic();
@@ -1160,9 +1219,12 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
       setDataset(params.get("dataset"));
       galleryQuery = queryInput.value = params.get("filter") ?? "";
       search.value = params.get("find") ?? "";
-      color.checked = params.get("color") === "import";
+      const colorParam = params.get("color");
+      color.checked = colorParam === "import" || colorParam === "rank";
+      colorAxis.value = colorParam === "rank" ? "rank" : "import";
       category.value = params.get("category") ?? "";
       category.closest<HTMLElement>(".select-field")!.hidden = !color.checked;
+      colorAxis.closest<HTMLElement>(".select-field")!.hidden = true;
       if (!color.checked) get("map-import-legend").hidden = get("map-import-status").hidden = true;
       selectionToRestore = params.get("image");
       if (!selectionToRestore) select(null);

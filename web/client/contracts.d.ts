@@ -166,12 +166,16 @@ export type ImportBand = [number, number];
 export interface ImportPrediction {
   score: number;
   std?: number | null;
+  rank?: number | null;
+  rank_std?: number | null;
   category: ImportCategory;
   color?: string;
+  rankColor?: string;
 }
 
 export type MapImport = {
   mode?: ImportMode;
+  has_rank?: boolean;
   score_range?: [number, number];
   model_revision: string;
 } & ({

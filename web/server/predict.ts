@@ -176,6 +176,8 @@ export class Predictions {
           checkSfw?.();
           Object.assign(cached.values, runtime.values);
           if (runtime.std) Object.assign(cached.std ??= {}, runtime.std);
+          if (runtime.rank) Object.assign(cached.rank ??= {}, runtime.rank);
+          if (runtime.rank_std) Object.assign(cached.rank_std ??= {}, runtime.rank_std);
           problem ??= runtime.problem;
         }
       }
