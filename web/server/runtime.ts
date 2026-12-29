@@ -12,6 +12,8 @@ const UTF8 = new TextDecoder();
 const LOG_ENCODER = new TextEncoder();
 const LOSS_PREFIX = "MONLEARNER_LOSS\t";
 const PROGRESS_PREFIX = "MONLEARNER_PROGRESS\t";
+const DEFAULT_IMPORT_ENSEMBLE_SIZE = 5;
+const DEFAULT_IMPORT_BATCH_SIZE = 256;
 type LossSeries = {
   label: string;
   metric: string;
@@ -38,6 +40,9 @@ type TrainingOptions = {
   playedWeight?: number;
   unplayedWeight?: number;
   batchSize?: number;
+  ensembleSize?: number;
+  hiddenWidths?: number[];
+  tuneThreshold?: boolean;
   noOof?: boolean;
   externalEmbeddings?: boolean;
   useXY?: boolean;
@@ -109,22 +114,44 @@ export function trainingHyperparameters(body: Record<string, unknown>, kind: Mod
   if (batchSize !== undefined && (!Number.isSafeInteger(batchSize) || batchSize < 1)) {
     throw new HttpError(400, "Размер батча должен быть положительным целым числом.");
   }
-  if (body.no_age_decay !== undefined) throw new HttpError(400, "Параметр no_age_decay не поддерживается.");
-  if (body.no_oof !== undefined && (kind !== "import" || typeof body.no_oof !== "boolean")) {
-    throw new HttpError(400, "Поле no_oof доступно только для импорта и должно быть логическим значением.");
+  const ensembleSize = readImportNumber("ensemble_size", "Размер ансамбля");
+  if (ensembleSize !== undefined && (!Number.isInteger(ensembleSize) || ensembleSize < 1 || ensembleSize > 16)) {
+    throw new HttpError(400, "Размер ансамбля должен быть целым числом от 1 до 16.");
   }
-  if (body.use_xy !== undefined && (kind !== "import" || typeof body.use_xy !== "boolean")) {
-    throw new HttpError(400, "Поле use_xy доступно только для импорта и должно быть логическим значением.");
+  const hiddenWidths = body.hidden_widths;
+  if (hiddenWidths !== undefined) {
+    if (kind !== "import") throw new HttpError(400, "Поле hidden_widths доступно только для импорта.");
+    if (!Array.isArray(hiddenWidths) || hiddenWidths.length < 1 || hiddenWidths.length > 4 ||
+      hiddenWidths.some(width => !Number.isInteger(width) || width < 16 || width > 2048)) {
+      throw new HttpError(400, "Поле hidden_widths должно содержать от 1 до 4 целых чисел от 16 до 2048.");
+    }
+  }
+  if (body.no_age_decay !== undefined) throw new HttpError(400, "Параметр no_age_decay не поддерживается.");
+  const readImportBoolean = (key: string) => {
+    const value = body[key];
+    if (value === undefined) return;
+    if (kind !== "import" || typeof value !== "boolean") {
+      throw new HttpError(400, `Поле ${key} доступно только для импорта и должно быть логическим значением.`);
+    }
+    return value;
+  };
+  const noOof = readImportBoolean("no_oof");
+  const tuneThreshold = readImportBoolean("tune_threshold");
+  if (noOof && tuneThreshold) {
+    throw new HttpError(400, "Подбор порога по OOF несовместим с режимом без OOF.");
   }
   return {
     learningRate,
-    noOof: body.no_oof,
-    useXY: body.use_xy,
+    noOof,
+    tuneThreshold: kind === "import" ? tuneThreshold ?? !noOof : undefined,
+    useXY: readImportBoolean("use_xy"),
     pairwiseWeight: readImportNumber("pairwise_weight", "Вес парного BT"),
     dropout,
     playedWeight: readImportNumber("played_weight", "Вес сыгравших"),
     unplayedWeight,
-    batchSize,
+    batchSize: kind === "import" ? batchSize ?? DEFAULT_IMPORT_BATCH_SIZE : undefined,
+    ensembleSize: kind === "import" ? ensembleSize ?? DEFAULT_IMPORT_ENSEMBLE_SIZE : undefined,
+    hiddenWidths,
     epochs: readEpochs("epochs", kind === "import"),
     epochsX: readEpochs("epochs_x", kind === "xy"),
     epochsY: readEpochs("epochs_y", kind === "xy"),
@@ -140,7 +167,12 @@ export function importTrainingArgs(arenaDir: string, options: TrainingOptions) {
   if (playedWeight !== undefined) args.push("--played-weight", String(playedWeight));
   if (unplayedWeight !== undefined) args.push("--unplayed-weight", String(unplayedWeight));
   if (batchSize !== undefined) args.push("--batch-size", String(batchSize));
+  if (options.ensembleSize !== undefined) args.push("--ensemble-size", String(options.ensembleSize));
+  if (options.hiddenWidths) args.push("--hidden-widths", ...options.hiddenWidths.map(String));
+  if (options.tuneThreshold) args.push("--tune-threshold");
   if (options.noOof) args.push("--no-oof");
+  const ratingCheckpoint = join(arenaDir, "rating-model.pt");
+  if (hasCheckpoint(ratingCheckpoint)) args.push("--rating-checkpoint", ratingCheckpoint);
   if (offline) {
     args.push("--offline");
     if (dataset && exists(dataset)) args.push("--dataset", dataset);
@@ -904,6 +936,11 @@ export function registerRuntime(
       supports_played_weight: supportsSampleWeights,
       supports_unplayed_weight: supportsSampleWeights,
       supports_batch_size: kind === "import",
+      default_batch_size: kind === "import" ? DEFAULT_IMPORT_BATCH_SIZE : null,
+      supports_ensemble_size: kind === "import",
+      default_ensemble_size: kind === "import" ? DEFAULT_IMPORT_ENSEMBLE_SIZE : null,
+      supports_tune_threshold: kind === "import",
+      default_tune_threshold: kind === "import" ? true : null,
       supports_no_oof: kind === "import",
       metrics: model?.metrics ?? null,
       data: kind === "xy" ? [store.csvPath] : [

@@ -61,7 +61,12 @@ private struct TrainingInfo: Decodable, Sendable {
     let trained_available, supports_epochs, supports_learning_rate: Bool?
     let supports_pairwise_weight, supports_dropout, supports_batch_size: Bool?
     let supports_no_oof, supports_external_embeddings: Bool?
+    let supports_ensemble_size, supports_tune_threshold: Bool?
+    let default_ensemble_size, default_batch_size: Int?
+    let default_tune_threshold: Bool?
     let metrics: [String: JSONValue]?
+
+    var defaultBatchSize: Int { default_batch_size ?? 256 }
 }
 
 private struct RuntimeResult: Decodable, Sendable {
@@ -326,6 +331,7 @@ private struct TrainingSession: View {
 // MARK: - Model details and launch options
 
 private struct TrainingPreferences: Codable, Equatable {
+    var version: Int? = 1
     var settings = LaunchSettings()
     var showSettings = false
     var showDetails = false
@@ -337,7 +343,14 @@ private struct TrainingPreferences: Codable, Equatable {
 
     static func load(for kind: ModelKind) -> Self {
         guard let data = UserDefaults.standard.data(forKey: key(for: kind)),
-              let saved = try? PropertyListDecoder().decode(Self.self, from: data) else { return Self() }
+              var saved = try? PropertyListDecoder().decode(Self.self, from: data) else { return Self() }
+        if saved.version == nil {
+            // Older forms persisted 512 even when the batch field was never edited.
+            if kind == .recommender && saved.settings.batchSize == "512" {
+                saved.settings.batchSize = ""
+            }
+            saved.version = 1
+        }
         return saved
     }
 
@@ -523,6 +536,13 @@ private struct TrainingCard: View {
                 VStack(alignment: .leading, spacing: 8) { buttons(info) }
             }
             .disabled(disabled)
+            if kind == .recommender, let preset = preferences.settings.importPreset(info) {
+                Text(preset)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
         }
         .confirmationDialog("Заменить активный чекпойнт?", isPresented: $confirmActivation, titleVisibility: .visible) {
             Button("Активировать чекпойнт") { perform(.activate(kind, info.candidate_revision)) }
@@ -574,10 +594,39 @@ private struct LaunchSettings: Codable, Equatable {
     var epochsY = ""
     var pairwiseWeight = "1.0"
     var dropout = "0.3"
-    var batchSize = "512"
+    var batchSize = ""
+    var ensembleSize: Int?
+    var tuneThreshold: Bool?
     var noOOF = UserDefaults.standard.object(forKey: "monlearner.training.import.noOOF") as? Bool ?? false
     var offline = false
     var externalEmbeddings = true
+
+    func ensembleCount(_ info: TrainingInfo) -> Int {
+        ensembleSize ?? info.default_ensemble_size ?? 5
+    }
+
+    func skipsOOF(_ info: TrainingInfo) -> Bool {
+        info.supports_no_oof == true && noOOF
+    }
+
+    func tunesThreshold(_ info: TrainingInfo) -> Bool {
+        !skipsOOF(info) && (tuneThreshold ?? info.default_tune_threshold ?? true)
+    }
+
+    func importPreset(_ info: TrainingInfo) -> String? {
+        guard let body = try? payload(for: .recommender, info: info),
+              let count = body["ensemble_size"]?.intValue,
+              let batch = body["batch_size"]?.intValue else { return nil }
+        let mode: String
+        if body["no_oof"]?.boolValue == true {
+            mode = "без OOF"
+        } else if let tune = body["tune_threshold"]?.boolValue {
+            mode = tune ? "OOF + порог" : "только OOF"
+        } else {
+            return nil
+        }
+        return "v0.7 · \(count) MLP · 256→256 · batch \(batch) · \(mode)"
+    }
 
     func payload(for kind: ModelKind, info: TrainingInfo) throws -> [String: JSONValue] {
         var body: [String: JSONValue] = [:]
@@ -615,8 +664,18 @@ private struct LaunchSettings: Codable, Equatable {
             if info.supports_dropout == true {
                 try decimal("dropout", dropout, "Dropout должен быть от 0 до 1, не включая 1.") { (0..<1).contains($0) }
             }
-            if info.supports_batch_size == true { try integer("batch_size", batchSize, "Размер батча") }
-            if info.supports_no_oof == true && noOOF { body["no_oof"] = JSONValue(.bool(true)) }
+            if info.supports_batch_size == true {
+                try integer("batch_size", batchSize, "Размер батча")
+                if body["batch_size"] == nil { body["batch_size"] = JSONValue(.int(info.defaultBatchSize)) }
+            }
+            if info.supports_ensemble_size == true {
+                body["ensemble_size"] = JSONValue(.int(ensembleCount(info)))
+            }
+            if skipsOOF(info) {
+                body["no_oof"] = JSONValue(.bool(true))
+            } else if info.supports_tune_threshold == true {
+                body["tune_threshold"] = JSONValue(.bool(tunesThreshold(info)))
+            }
             if offline { body["offline"] = JSONValue(.bool(true)) }
         }
         if info.supports_external_embeddings == true && externalEmbeddings && !offline {
@@ -643,13 +702,37 @@ private struct LaunchForm: View {
                         field("Эпохи", $settings.epochs, info.supports_epochs)
                         field("Вес парного BT", $settings.pairwiseWeight, info.supports_pairwise_weight)
                         field("Dropout", $settings.dropout, info.supports_dropout)
-                        field("Размер батча", $settings.batchSize, info.supports_batch_size)
+                        field("Размер батча", $settings.batchSize, info.supports_batch_size,
+                              prompt: String(info.defaultBatchSize))
+                        if info.supports_ensemble_size == true {
+                            GridRow {
+                                Text("Ансамбль (MLP)")
+                                Picker("Ансамбль (MLP)", selection: Binding(
+                                    get: { settings.ensembleCount(info) },
+                                    set: { settings.ensembleSize = $0 }
+                                )) {
+                                    ForEach([1, 3, 5, 7], id: \.self) { size in
+                                        Text(String(size)).tag(size)
+                                    }
+                                }
+                                .labelsHidden()
+                                .pickerStyle(.segmented)
+                                .frame(maxWidth: 180)
+                            }
+                        }
                     }
                 }
                 Divider()
                 if kind == .recommender {
                     Toggle("Без OOF-фолдов (быстрое обучение)", isOn: $settings.noOOF)
                         .disabled(info.supports_no_oof != true)
+                    if info.supports_tune_threshold == true {
+                        Toggle("Подбор порога (OOF)", isOn: Binding(
+                            get: { settings.tunesThreshold(info) },
+                            set: { settings.tuneThreshold = $0 }
+                        ))
+                        .disabled(settings.skipsOOF(info))
+                    }
                     Toggle("Офлайн-режим", isOn: $settings.offline)
                 }
                 Toggle("Использовать MonEmbedDB", isOn: $settings.externalEmbeddings)
@@ -663,10 +746,11 @@ private struct LaunchForm: View {
         }
     }
 
-    private func field(_ label: String, _ value: Binding<String>, _ supported: Bool?) -> some View {
+    private func field(_ label: String, _ value: Binding<String>, _ supported: Bool?,
+                       prompt: String = "По умолчанию") -> some View {
         GridRow(alignment: .firstTextBaseline) {
             Text(label)
-            TextField(label, text: value, prompt: Text("По умолчанию"))
+            TextField(label, text: value, prompt: Text(prompt))
                 .labelsHidden()
                 .textFieldStyle(.roundedBorder)
                 .monospacedDigit()

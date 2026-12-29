@@ -421,12 +421,14 @@ Deno.test("regressor tuning validates ranges and forwards explicit zeros to trai
   assert.deepEqual(importTrainingArgs("arena", tuning), [
     "--architecture", "regressor", "--arena-dir", "arena", "--dropout", "0.15",
     "--played-weight", "4", "--unplayed-weight", "0.5", "--batch-size", "256",
+    "--ensemble-size", "5", "--tune-threshold",
   ]);
   const minimum = trainingHyperparameters({
     dropout: 0, played_weight: 0, unplayed_weight: 0.01, batch_size: 1,
   }, "import");
   assert.deepEqual(importTrainingArgs("arena", minimum).slice(4), [
     "--dropout", "0", "--played-weight", "0", "--unplayed-weight", "0.01", "--batch-size", "1",
+    "--ensemble-size", "5", "--tune-threshold",
   ]);
   assert.equal(trainingHyperparameters({ dropout: 0.99999 }, "import").dropout, 0.99999);
   for (const key of ["dropout", "played_weight", "unplayed_weight", "batch_size"]) {
@@ -445,13 +447,27 @@ Deno.test("only explicit no_oof on import training skips OOF in train-import", (
     const tuning = trainingHyperparameters({ no_oof, epochs: 3 }, "import");
     assert.deepEqual(importTrainingArgs("arena", tuning), [
       "--architecture", "regressor", "--arena-dir", "arena", "--epochs", "3",
-      ...(no_oof ? ["--no-oof"] : []),
+      "--batch-size", "256", "--ensemble-size", "5", no_oof ? "--no-oof" : "--tune-threshold",
     ]);
   }
   for (const no_oof of ["true", 1, null, []]) {
     assert.throws(() => trainingHyperparameters({ no_oof }, "import"), { status: 400 });
   }
   assert.throws(() => trainingHyperparameters({ no_oof: true }, "xy"), { status: 400 });
+});
+
+Deno.test("import ensemble and hidden widths respect inclusive limits and can disable tuning with OOF", () => {
+  for (const ensemble_size of [1, 16]) {
+    const tuning = trainingHyperparameters({
+      ensemble_size, hidden_widths: [16, 512, 256, 2048], tune_threshold: false,
+    }, "import");
+    assert.deepEqual(importTrainingArgs("arena", tuning).slice(4), [
+      "--batch-size", "256", "--ensemble-size", String(ensemble_size), "--hidden-widths", "16", "512", "256", "2048",
+    ]);
+  }
+  for (const body of [{ ensemble_size: 5 }, { hidden_widths: [256] }, { tune_threshold: false }]) {
+    assert.throws(() => trainingHyperparameters(body, "xy"), { status: 400 });
+  }
 });
 
 Deno.test("import training reports Arena settings for Smooth L1, BCE + BT and BCE regressors", async () => {
@@ -479,13 +495,20 @@ Deno.test("import training reports Arena settings for Smooth L1, BCE + BT and BC
     const { info } = await (await router.respond(new Request("http://localhost/api/map/import/training"))).json();
     const url = "http://localhost/api/training/import";
     assert.deepEqual((await (await router.respond(new Request(url))).json()).info, info);
-    await assert.rejects(router.respond(new Request(url, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ no_oof: "false" }),
-    })), { status: 400 });
     assert.equal(info.supports_no_oof, true);
+    assert.equal(info.supports_ensemble_size, true);
+    assert.equal(info.default_ensemble_size, 5);
+    assert.equal(info.supports_tune_threshold, true);
+    assert.equal(info.default_tune_threshold, true);
+    assert.equal(info.default_batch_size, 256);
     assert.deepEqual(info.metrics, metrics);
     const xyInfo = (await (await router.respond(new Request("http://localhost/api/training"))).json()).info;
     assert.equal(xyInfo.supports_no_oof, false);
+    assert.equal(xyInfo.supports_ensemble_size, false);
+    assert.equal(xyInfo.default_ensemble_size, null);
+    assert.equal(xyInfo.supports_tune_threshold, false);
+    assert.equal(xyInfo.default_tune_threshold, null);
+    assert.equal(xyInfo.default_batch_size, null);
     assert.equal(xyInfo.metrics, null);
     assert.equal(info.supports_epochs, true);
     assert.equal(info.supports_learning_rate, true);
@@ -514,19 +537,28 @@ Deno.test("import training reports Arena settings for Smooth L1, BCE + BT and BC
       assert.equal(direct.supports_pairwise_weight, true);
       assert.deepEqual(direct.metrics, metrics);
     }
-    for (const body of [{ played_weight: -1 }, { unplayed_weight: 0 }, { pairwise_weight: -1 }, { dropout: 1 }]) {
+    for (const body of [
+      { played_weight: -1 }, { unplayed_weight: 0 }, { pairwise_weight: -1 }, { dropout: 1 },
+      { no_oof: "false" }, { tune_threshold: "true" }, { tune_threshold: null }, { use_xy: "true" },
+      { ensemble_size: 0 }, { ensemble_size: 17 }, { ensemble_size: 1.5 }, { ensemble_size: "5" },
+      { hidden_widths: 256 }, { hidden_widths: [] }, { hidden_widths: [16, 32, 64, 128, 256] },
+      { hidden_widths: [15] }, { hidden_widths: [2049] }, { hidden_widths: [256, 16.5] }, { hidden_widths: ["256"] },
+    ]) {
       await assert.rejects(router.respond(postJson("training/import", body)), { status: 400 });
     }
+    await assert.rejects(router.respond(postJson("training/import", { no_oof: true, tune_threshold: true })), {
+      status: 400, message: "Подбор порога по OOF несовместим с режимом без OOF.",
+    });
     await stop();
   } finally { Deno.removeSync(dir, { recursive: true }); }
 });
 
-Deno.test("import training passes an X/Y checkpoint only on explicit opt-in with a file", async () => {
+Deno.test("import POST passes v0.7 defaults, OOF overrides, rating and opt-in X/Y checkpoints to train-import", async () => {
   const dir = await Deno.makeTempDir();
   const Command = Deno.Command;
   const settings = options([
     "--checkpoint", join(dir, "head.pt"), "--import-checkpoint", join(dir, "import.pt"),
-    "--reviews-db", join(dir, "state.sqlite"), "--no-monembeddb",
+    "--reviews-db", join(dir, "state.sqlite"), "--no-monembeddb", "--arena-dir", dir, "--device", "cpu",
   ]);
   try {
     let started: PromiseWithResolvers<string[]>;
@@ -544,28 +576,46 @@ Deno.test("import training passes an X/Y checkpoint only on explicit opt-in with
         } });
       }
     };
+    const train = async (body: Record<string, unknown>) => {
+      const router = new Router(), worker = new Inference(dir, []);
+      worker.info = () => Promise.resolve({ xy: null, import: null });
+      const stop = registerRuntime(router, settings, new Ratings(dir), worker, () => DEFAULT_SOURCE);
+      started = Promise.withResolvers<string[]>();
+      try {
+        const response = await router.respond(postJson("training/import", body));
+        assert.equal(response.status, 202);
+        return await started.promise;
+      } finally {
+        await stop();
+        await Deno.remove(trainingOutput(settings.importCheckpoint));
+      }
+    };
+    const rating = join(dir, "rating-model.pt");
+    await Deno.writeTextFile(rating, "rating");
+    const defaults = await train({});
+    assert.equal(defaults[defaults.indexOf("--device") + 1], "cpu");
+    assert.deepEqual(defaults.slice(defaults.indexOf("--architecture")), [
+      "--architecture", "regressor", "--arena-dir", dir, "--batch-size", "256", "--ensemble-size", "5",
+      "--tune-threshold", "--rating-checkpoint", rating,
+    ]);
+    await Deno.remove(rating);
+    settings.device = "mps";
+    const custom = await train({ ensemble_size: 3, no_oof: true, batch_size: 128, hidden_widths: [512, 256] });
+    assert.equal(custom[custom.indexOf("--device") + 1], "mps");
+    assert.deepEqual(custom.slice(custom.indexOf("--architecture")), [
+      "--architecture", "regressor", "--arena-dir", dir, "--batch-size", "128", "--ensemble-size", "3",
+      "--hidden-widths", "512", "256", "--no-oof",
+    ]);
     for (const [checkpoint, useXY, expected] of [
       ["missing", undefined, false], ["missing", true, false], ["directory", true, false],
       ["file", undefined, false], ["file", false, false], ["file", true, true],
     ] as const) {
       if (checkpoint === "directory") await Deno.mkdir(settings.checkpoint);
       if (checkpoint === "file") await Deno.writeTextFile(settings.checkpoint, "X/Y");
-      const router = new Router(), worker = new Inference(dir, []);
-      worker.info = () => Promise.resolve({ xy: null, import: null });
-      const stop = registerRuntime(router, settings, new Ratings(dir), worker, () => DEFAULT_SOURCE);
-      started = Promise.withResolvers<string[]>();
-      try {
-        await assert.rejects(router.respond(postJson("training/import", { use_xy: "true" })), { status: 400 });
-        const response = await router.respond(postJson("training/import", { use_xy: useXY }));
-        assert.equal(response.status, 202);
-        const args = await started.promise;
-        const flag = args.indexOf("--checkpoint");
-        assert.equal(flag < 0 ? undefined : args[flag + 1], expected ? settings.checkpoint : undefined);
-      } finally {
-        await stop();
-      }
+      const args = await train({ use_xy: useXY });
+      const flag = args.indexOf("--checkpoint");
+      assert.equal(flag < 0 ? undefined : args[flag + 1], expected ? settings.checkpoint : undefined);
       if (checkpoint !== "missing") await Deno.remove(settings.checkpoint);
-      await Deno.remove(trainingOutput(settings.importCheckpoint));
     }
   } finally {
     Deno.Command = Command;

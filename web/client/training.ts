@@ -1,6 +1,6 @@
 import type {
   Axes, BlindSpotCluster, ConceptAxis, ConceptAxisSearchResult, ConceptDiscoveryResult, ConceptExemplar,
-  MapData, ModelCompareResult, ModelConfig, TasteConceptScore, TasteVocabularyResult, TrainingInfo, TrainingState,
+  MapData, ModelCompareResult, ModelConfig, TasteConceptScore, TasteVocabularyResult, TrainingInfo, TrainingRequest, TrainingState,
 } from "./contracts.js";
 import { errorMessage } from "./dom.js";
 import { HttpError, json, request } from "./api.js";
@@ -565,12 +565,13 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
   const comparisonResults = card.querySelector<HTMLElement>("[data-comparison-results]")!;
   const epochs = Array.from(card.querySelectorAll<HTMLInputElement>("[data-epochs]"));
   const learningRate = card.querySelector<HTMLInputElement>("[data-learning-rate]");
-  const importFields = (["pairwise_weight", "dropout", "played_weight", "unplayed_weight", "batch_size"] as const).flatMap(key => {
+  const importFields = (["pairwise_weight", "dropout", "played_weight", "unplayed_weight", "batch_size", "ensemble_size"] as const).flatMap(key => {
     const input = card.querySelector<HTMLInputElement>(`[data-${key.replaceAll("_", "-")}]`);
     return input ? [{ key, input }] : [];
   });
   const offline = card.querySelector<HTMLInputElement>("input[data-offline]");
   const noOof = card.querySelector<HTMLInputElement>("input[data-no-oof]");
+  const tuneThreshold = card.querySelector<HTMLInputElement>("input[data-tune-threshold]");
   const external = card.querySelector<HTMLInputElement>("input[data-external-embeddings]")!;
   const info = card.querySelector<HTMLElement>(".model-info")!;
   const metrics = card.querySelector<HTMLDetailsElement>(".metrics-summary")!;
@@ -585,6 +586,7 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
   let running = false;
   let trainedAvailable = false;
   let capabilities: TrainingInfo = {};
+  let tuneThresholdChoice: boolean | undefined;
   let timer: number | undefined;
   let retryDelay = 0;
   let infoText = "";
@@ -645,6 +647,13 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
     const fingerprint = JSON.stringify([model, logPath]);
     if (fingerprint === infoText) return;
     infoText = fingerprint;
+    for (const { key, input } of importFields) {
+      if (key === "batch_size") input.placeholder = String(model.default_batch_size ?? 256);
+      if (key === "ensemble_size") {
+        input.placeholder = String(model.default_ensemble_size ?? 5);
+        input.defaultValue = input.placeholder;
+      }
+    }
     if (kind === "xy" && model.axes) concepts.updateAxes(model.axes);
     renderMetrics(metrics, model);
     const fields: [string, string | null | undefined, (string | null)?][] = [
@@ -675,6 +684,13 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
     }));
   }
 
+  function syncThreshold() {
+    if (!tuneThreshold) return;
+    const available = !!capabilities.supports_tune_threshold && !noOof?.checked;
+    tuneThreshold.disabled = action.disabled || !available;
+    tuneThreshold.checked = available && (tuneThresholdChoice ?? capabilities.default_tune_threshold ?? true);
+  }
+
   function disableControls(disabled: boolean, disableCompare = disabled) {
     action.disabled = disabled;
     activate.hidden = !trainedAvailable;
@@ -688,17 +704,19 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
     }
     if (offline) offline.disabled = disabled;
     if (noOof) noOof.disabled = disabled || !capabilities.supports_no_oof;
+    syncThreshold();
     external.disabled = disabled || !capabilities.supports_external_embeddings || !!offline?.checked;
   }
 
   async function check(start = false) {
     if (card.hidden || busy || (start && action.disabled)) return;
-    const hyperparameters: Record<string, number> = {};
+    const hyperparameters: TrainingRequest = {};
     if (start) {
       if (capabilities.supports_epochs) {
         for (const field of epochs) {
           if (!field.reportValidity()) return;
-          if (field.value) hyperparameters[field.dataset.epochs!] = field.valueAsNumber;
+          const key = field.dataset.epochs as "epochs" | "epochs_x" | "epochs_y";
+          if (field.value) hyperparameters[key] = field.valueAsNumber;
         }
       }
       if (learningRate && capabilities.supports_learning_rate) {
@@ -729,10 +747,11 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
     busy = true;
     disableControls(true);
     try {
-      const body = start
+      const body: TrainingRequest | undefined = start
         ? {
           ...hyperparameters,
           ...(capabilities.supports_no_oof && noOof?.checked && { no_oof: noOof.checked }),
+          ...(capabilities.supports_tune_threshold && tuneThreshold && { tune_threshold: tuneThreshold.checked }),
           ...(offline?.checked && { offline: true }),
           ...(capabilities.supports_external_embeddings && external.checked && !offline?.checked && { external_embeddings: true }),
         }
@@ -816,6 +835,8 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
     }
   });
   learningRate?.addEventListener("input", () => learningRate.setCustomValidity(""));
+  noOof?.addEventListener("change", syncThreshold);
+  tuneThreshold?.addEventListener("change", () => { tuneThresholdChoice = tuneThreshold.checked; });
   for (const { input } of importFields) input.addEventListener("input", () => input.setCustomValidity(""));
   card.addEventListener("invalid", () => {
     card.querySelector<HTMLDetailsElement>(".training-options")!.open = true;

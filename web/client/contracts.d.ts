@@ -407,9 +407,31 @@ export interface TrainingInfo extends ModelCapabilities {
   supports_played_weight?: boolean;
   supports_unplayed_weight?: boolean;
   supports_batch_size?: boolean;
+  default_batch_size?: number | null;
+  supports_ensemble_size?: boolean;
+  default_ensemble_size?: number | null;
   supports_no_oof?: boolean;
+  supports_tune_threshold?: boolean;
+  default_tune_threshold?: boolean | null;
   supports_external_embeddings?: boolean;
   metrics?: Record<string, Record<string, unknown> | null> | null;
+}
+
+export interface TrainingRequest {
+  epochs?: number;
+  epochs_x?: number;
+  epochs_y?: number;
+  learning_rate?: number;
+  pairwise_weight?: number;
+  dropout?: number;
+  played_weight?: number;
+  unplayed_weight?: number;
+  batch_size?: number;
+  ensemble_size?: number;
+  no_oof?: boolean;
+  tune_threshold?: boolean;
+  offline?: boolean;
+  external_embeddings?: boolean;
 }
 
 export interface TrainingLossSeries {
