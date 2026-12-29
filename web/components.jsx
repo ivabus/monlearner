@@ -1,4 +1,4 @@
-import {ChartColumn, ChartLine, ChartLinePoints, ChevronDown, ChevronUp, CopyPicture, Cup, Gear, ListCheck, Picture, Target, TriangleExclamation} from '@gravity-ui/icons';
+import {ChartColumn, ChartLine, ChartLinePoints, ChevronDown, ChevronUp, CopyPicture, Cup, Gear, Link, ListCheck, Picture, Target, TriangleExclamation} from '@gravity-ui/icons';
 import {AsideHeader} from '@gravity-ui/navigation';
 import {Button, Card, Icon, Text, TextInput} from '@gravity-ui/uikit';
 
@@ -6,6 +6,7 @@ const annotationSections = [
   {id: 'dashboard', href: '/dashboard', label: 'Обзор', icon: ChartColumn},
   {id: 'annotation', href: '/', label: 'Разметка', icon: Picture, inline: true},
   {id: 'import-review', href: '/import-review', label: 'Лента рекомендаций', icon: ListCheck},
+  {id: 'url-feed', href: '/url-feed', label: 'По URL', icon: Link},
   {id: 'arena', href: '/arena', label: 'Арена', icon: Cup},
   {id: 'map', href: '/?view=map', label: 'Карта оценок', icon: ChartLinePoints, inline: true},
   {id: 'axis-view', href: '/?view=axis', label: 'Вид оси', icon: ChartLine, inline: true},

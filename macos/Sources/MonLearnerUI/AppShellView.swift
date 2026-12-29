@@ -493,6 +493,8 @@ public struct AppShellView: View {
             }
         case .importReview:
             ImportReviewView()
+        case .urlFeed:
+            UrlFeedView()
         case .viewer:
             ViewerView()
         case .annotation:

@@ -546,6 +546,7 @@ class Inference:
         )
         self.arena_bootstrap = None
         self.cache = args.cache
+        self.no_cache = getattr(args, "no_cache", False)
         self.weights = args.weights
         self.device = pick_device(args.device)
         self.monembeddb = MonEmbedDBClient(
@@ -624,15 +625,32 @@ class Inference:
         self.arena_bootstrap = model
         return result
 
-    def predict(self, model, rows, *, use_predictions=True):
+    def predict(self, model, rows, *, use_predictions=True, no_cache=False):
+        no_cache = no_cache or getattr(self, "no_cache", False)
         shas = {}
+        temporary = set()
         for row in rows:
+            if row.get("no_cache"):
+                temporary.add(row["md5"])
             if sha := row.get("sha256"):
                 if not isinstance(sha, str) or not SHA256.fullmatch(sha):
                     raise ValueError("Некорректный SHA-256.")
                 if shas.setdefault(row["md5"], sha.lower()) != sha.lower():
                     raise ValueError("Для одного MD5 указаны разные SHA-256.")
-        values = {md5: model.predictions[md5] for row in rows if use_predictions
+        # Results are keyed by MD5. An opt-out applies to every copy of that image.
+        if temporary and not no_cache:
+            regular = [row for row in rows if row["md5"] not in temporary]
+            samples = [row for row in rows if row["md5"] in temporary]
+            result = self._predict_rows(model, regular, shas, use_predictions, no_cache=False)
+            fresh = self._predict_rows(model, samples, shas, use_predictions, no_cache=True)
+            result["values"].update(fresh["values"])
+            result["problem"] = result["problem"] or fresh["problem"]
+            return result
+        return self._predict_rows(model, rows, shas, use_predictions, no_cache)
+
+    def _predict_rows(self, model, rows, shas, use_predictions, no_cache):
+        cache_predictions = use_predictions and not no_cache
+        values = {md5: model.predictions[md5] for row in rows if cache_predictions
                   and (md5 := row["md5"]) in model.predictions
                   and (md5 not in shas or model.prediction_shas.get(md5) == shas[md5])}
         missing = [row for row in rows if row["md5"] not in values]
@@ -644,7 +662,7 @@ class Inference:
         memory = getattr(self, "embeddings", None)
         # A requested SHA is not proof of identity for an MD5-only disk hit.
         verified_shas = {}
-        if features := model.cached(missing, self.cache, monembeddb=monembeddb, memory=memory):
+        if not no_cache and (features := model.cached(missing, self.cache, monembeddb=monembeddb, memory=memory)):
             hashes = list(features)
             for start in range(0, len(hashes), 128):
                 batch = hashes[start:start + 128]
@@ -675,7 +693,7 @@ class Inference:
             hashes = [md5 for md5, _, _ in batch]
             features = model.compute([image for _, _, image in batch])
             values.update(zip(hashes, evaluate(features)))
-            if model.fusion:
+            if not no_cache and model.fusion:
                 cpu_features = features.cpu()
                 if memory is not None:
                     for (md5, sha, _), vector in zip(batch, cpu_features):
@@ -692,7 +710,7 @@ class Inference:
                 fields = prediction.values() if isinstance(prediction, dict) else (prediction,)
             if not all(map(math.isfinite, fields)):
                 raise ValueError("Неконечная оценка модели.")
-        if use_predictions:
+        if cache_predictions:
             model.predictions.update(values)
             model.prediction_shas.update(verified_shas)
             while len(model.predictions) > MAX_PREDICTION_CACHE:
@@ -1452,13 +1470,13 @@ class Inference:
             if model.id != request["revision"]:
                 raise ModelRevisionChanged("Версия модели изменилась. Повторите запрос.")
         if operation == "predict":
-            return self.predict(model, rows)
+            return self.predict(model, rows, no_cache=request.get("no_cache", False))
         if operation == "inspect":
             if len(rows) != 1:
                 raise ValueError("Для просмотра активаций требуется одно изображение.")
             self.initialize(model)
             with capture_head(model.kind, model.head) as recorded:
-                result = self.predict(model, rows, use_predictions=False)
+                result = self.predict(model, rows, use_predictions=False, no_cache=request.get("no_cache", False))
             return {**result, "activations": {
                 axis: [activation_view(*layer) for layer in layers]
                 for axis, layers in recorded.items()
@@ -1500,6 +1518,7 @@ def main():
     parser.add_argument("--import-checkpoint", type=Path)
     parser.add_argument("--arena-bootstrap", type=Path)
     parser.add_argument("--cache", type=Path, required=True)
+    parser.add_argument("--no-cache", action="store_true", help="Bypass embedding and prediction caches when scoring.")
     parser.add_argument("--device", choices=("auto", "cpu", "cuda", "mps"), default="auto")
     parser.add_argument("--weights", type=Path)
     external = parser.add_mutually_exclusive_group()

@@ -28,6 +28,8 @@ const BATCH_WAIT: Duration = Duration::from_millis(3);
 #[derive(Deserialize)]
 pub struct ScoreRequest {
     pub file: Option<String>,
+    #[serde(default)]
+    pub no_cache: bool,
     pub md5: Option<String>,
     pub sha256: Option<String>,
     pub rating: Option<String>,
@@ -106,6 +108,10 @@ impl Work {
         }
     }
 
+    fn cache_score(&self) -> bool {
+        matches!(&self.job, Job::Score(request) if !request.no_cache)
+    }
+
     fn error(self, message: impl std::fmt::Display) {
         self.error_with_code("scorer_failure", message);
     }
@@ -169,7 +175,7 @@ impl Original {
                             && sha256.is_none_or(|expected| expected == digest.sha256),
                         "original contents differ from the gallery digest"
                     );
-                    Ok((data, Some(digest), md5.is_none()))
+                    Ok((data, Some(digest), !request.no_cache && md5.is_none()))
                 }
             }
         })();
@@ -246,8 +252,23 @@ impl Writes {
 
 type PendingWrite = (Vec<[u8; 16]>, Receiver<()>);
 
+pub trait Encoder: Sync {
+    fn image_size(&self) -> usize;
+    fn embeddings(&self, dino: &Tensor, siglip: &Tensor) -> candle_core::Result<Tensor>;
+}
+
+impl Encoder for vision::Model {
+    fn image_size(&self) -> usize {
+        self.image_size()
+    }
+
+    fn embeddings(&self, dino: &Tensor, siglip: &Tensor) -> candle_core::Result<Tensor> {
+        self.embeddings(dino, siglip)
+    }
+}
+
 pub struct Scorer<'a> {
-    pub model: &'a vision::Model,
+    pub model: &'a dyn Encoder,
     pub store: Option<&'a Store>,
     pub device: &'a Device,
     pub jobs: usize,
@@ -367,6 +388,12 @@ impl Scorer<'_> {
                 }),
                 Job::Score(request) => {
                     match request.validate_path().and_then(|_| request.checksums()) {
+                        Ok(Checksums { md5, sha256 })
+                            if request.no_cache && request.file.is_some() =>
+                        {
+                            // Keep both digests for verification, but never resolve a sample by hash.
+                            encode_inputs.push(ScoreInput { work, md5, sha256 })
+                        }
                         Ok(Checksums { md5, sha256 }) => {
                             score_inputs.push(ScoreInput { work, md5, sha256 })
                         }
@@ -537,7 +564,9 @@ impl Scorer<'_> {
             // Reading a narrowed Metal row copies its entire backing buffer.
             // Keep scoring on device and share one host copy for writes and replies.
             let width = encoded.dim(1)?;
-            let host = if self.store.is_some() || inputs.iter().any(|item| item.digest.is_none()) {
+            let host = if inputs.iter().any(|item| {
+                item.digest.is_none() || (self.store.is_some() && item.work.cache_score())
+            }) {
                 read_batch(&encoded, inputs.len(), width)?
             } else {
                 Vec::new()
@@ -573,7 +602,7 @@ impl Scorer<'_> {
                     }
                 };
                 let sha256 = digest.sha256;
-                if self.store.is_some() {
+                if self.store.is_some() && input.work.cache_score() {
                     match WriteItem::from_slice(digest, row()) {
                         Ok(item) => writes.push(item),
                         Err(error) => eprintln!("prepare monembeddb write: {error:#}"),
@@ -730,6 +759,74 @@ mod tests {
     }
 
     #[test]
+    fn no_cache_scores_files_without_store_reads_or_writes() -> Result<()> {
+        struct TestEncoder;
+        impl Encoder for TestEncoder {
+            fn image_size(&self) -> usize {
+                16
+            }
+
+            fn embeddings(&self, dino: &Tensor, siglip: &Tensor) -> candle_core::Result<Tensor> {
+                let rows = dino.dim(0)?;
+                assert_eq!(dino.dims(), &[rows, 3, 16, 16]);
+                assert_eq!(siglip.dims(), dino.dims());
+                Tensor::zeros((rows, 1792), candle_core::DType::F32, &Device::Cpu)
+            }
+        }
+
+        let cpu = &Device::Cpu;
+        let dir = crate::tests::unique_temp_dir("no-cache");
+        let path = dir.join("head.safetensors");
+        fs::write(&path, crate::head::tests::standalone_fixture(&[], 1801, 6)?)?;
+        let (arch, data, spec) = Architecture::embedded("0.7")?.read_head(&path)?;
+        let scoring = vision::ScoringHead::load(&data, &arch, spec.as_ref(), cpu)?;
+        let head = HeadSnapshot::new(&path, &data, scoring)?;
+        let file = dir.join("sample.png");
+        image::RgbImage::new(8, 8).save(&file)?;
+        let digest = ImageDigest::new(&fs::read(&file)?);
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let store = Store::new(&format!("http://{}", server.server_addr()))?;
+        let (writer, writes) = mpsc::sync_channel(1);
+        let scorer = Scorer {
+            model: &TestEncoder,
+            store: Some(&store),
+            device: cpu,
+            jobs: 1,
+            encoder_batch: 1,
+            allowed_dirs: &[],
+            writer: Some(writer),
+            pending_writes: Default::default(),
+        };
+        // Exercise both lookup paths, before and after reading the file.
+        for verify_hashes in [false, true] {
+            let (work, result) = Work::new(Job::Score(ScoreRequest {
+                file: Some(file.to_string_lossy().into_owned()),
+                no_cache: true,
+                md5: verify_hashes.then(|| hex::encode(digest.md5)),
+                sha256: verify_hashes.then(|| hex::encode(digest.sha256)),
+                rating: None,
+            }));
+            scorer.process(&head, vec![work], &mut || {});
+            let result = result.try_recv()?;
+            for key in [
+                "rank",
+                "rank_std",
+                "import_score",
+                "import_std",
+                "import_threshold",
+            ] {
+                assert!(result[key].as_f64().is_some_and(f64::is_finite), "{result}");
+            }
+            assert_eq!(result["revision"], head.health["revision"]);
+            assert_eq!(result["sha256"], hex::encode(digest.sha256));
+            assert!(server.try_recv()?.is_none());
+            assert!(matches!(writes.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn verified_cache_hit_returns_uncertainty_and_only_writes_metadata() -> Result<()> {
         let mut arch = Architecture::embedded("0.6")?;
         arch.head_hidden = 4;
@@ -784,6 +881,7 @@ mod tests {
         };
         let (work, result) = Work::new(Job::Score(ScoreRequest {
             file: Some(path.to_string_lossy().into_owned()),
+            no_cache: false,
             md5: Some(hex::encode(digest.md5)),
             sha256: Some(hex::encode(digest.sha256)),
             rating: None,

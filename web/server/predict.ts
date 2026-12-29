@@ -41,28 +41,42 @@ export function guardedNdjson(
   const signal = AbortSignal.any([requestSignal, abort.signal]);
   const iterator = frames(signal)[Symbol.asyncIterator]();
   const encoder = new TextEncoder();
+  let onAbort: () => void;
+  async function stop() {
+    if (abort.signal.aborted) return;
+    requestSignal.removeEventListener("abort", onAbort);
+    abort.abort();
+    await iterator.return?.();
+  }
   // Never queue a checked frame for a future read under a different SFW mode.
   const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      // Between pulls the generator is suspended at yield and cannot observe the signal.
+      onAbort = () => {
+        controller.close();
+        void stop().catch(() => { /* The client disconnected. */ });
+      };
+      if (requestSignal.aborted) onAbort();
+      else requestSignal.addEventListener("abort", onAbort, { once: true });
+    },
     async pull(controller) {
       try {
         checkSfw();
         const { done, value } = await iterator.next();
         if (abort.signal.aborted) return;
         checkSfw();
-        if (done) controller.close();
-        else controller.enqueue(encoder.encode(JSON.stringify(value) + "\n"));
+        if (done) {
+          requestSignal.removeEventListener("abort", onAbort);
+          controller.close();
+        } else controller.enqueue(encoder.encode(JSON.stringify(value) + "\n"));
       } catch (error) {
         if (!abort.signal.aborted) {
           controller.error(error);
-          abort.abort();
-          await iterator.return?.();
+          await stop();
         }
       }
     },
-    async cancel() {
-      abort.abort();
-      await iterator.return?.();
-    },
+    cancel: stop,
   }, { highWaterMark: 0 });
   return new Response(body, { headers: { "content-type": "application/x-ndjson" } });
 }

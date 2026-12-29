@@ -34,6 +34,9 @@ export function normalizeRoute(path: string): string {
 
 export function classifyRoute(path: string): SlaClass {
   path = pathname(path);
+  if (path === "/api/url-feed/scan") return "heavy";
+  if (path === "/api/url-feed/import") return "ml";
+  if (path === "/api/url-feed/preview") return "media";
   if (
     !path.startsWith("/api/") || /\/(thumbnail|image|original)(\/|$)/.test(path) ||
     /^\/api\/previous\/[^/]+\/[^/]+\/?$/.test(path)

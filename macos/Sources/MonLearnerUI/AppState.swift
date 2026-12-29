@@ -12,6 +12,7 @@ public enum AppSection: String, CaseIterable, Identifiable, Sendable {
     case dashboard = "dashboard"
     case arena = "arena"
     case importReview = "import-review"
+    case urlFeed = "url-feed"
     case viewer = "viewer"
     case annotation = "annotation"
     case map = "map"
@@ -28,7 +29,7 @@ public enum AppSection: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .dashboard: .dashboard
         case .arena: .arena
-        case .importReview: .inbox
+        case .importReview, .urlFeed: .inbox
         case .viewer, .map, .axisView: .collection
         case .similar, .importOutliers, .outliers, .annotation: .audit
         case .inference, .training: .models
@@ -46,7 +47,9 @@ public enum AppSection: String, CaseIterable, Identifiable, Sendable {
 
     public var title: String {
         switch self {
-        case .dashboard, .arena, .importReview: workspace.title
+        case .dashboard, .arena: workspace.title
+        case .importReview: "Входящие"
+        case .urlFeed: "По URL"
         case .viewer: "Просмотр"
         case .map: "Карта"
         case .axisView: "Оси"
@@ -70,6 +73,7 @@ public enum AppSection: String, CaseIterable, Identifiable, Sendable {
     public var symbol: String {
         switch self {
         case .dashboard, .arena, .importReview: workspace.symbol
+        case .urlFeed: "link.badge.plus"
         case .viewer: "photo.stack"
         case .map: "cube"
         case .axisView: "slider.horizontal.3"
@@ -140,7 +144,7 @@ public enum AppWorkspace: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .dashboard: [.dashboard]
         case .arena: [.arena]
-        case .inbox: [.importReview]
+        case .inbox: [.importReview, .urlFeed]
         case .collection: hasXY ? [.viewer, .map, .axisView] : [.viewer, .map]
         case .audit: hasXY ? [.similar, .importOutliers, .outliers, .annotation] : [.similar, .importOutliers]
         case .models: [.inference, .training]
@@ -281,8 +285,12 @@ public final class AppState {
     public private(set) var sfwVersion: Int = 0
     public private(set) var sfwEpoch: String = ""
     let arenaVotes = ArenaVoteCoordinator()
+    let urlFeed = UrlFeedSession()
     public private(set) var sfwNonce: Int = 0 {
-        didSet { arenaVotes.reset() }
+        didSet {
+            arenaVotes.reset()
+            urlFeed.reset(keepingGeneral: sfw)
+        }
     }
     public var isTogglingSfw: Bool = false
 
@@ -295,6 +303,7 @@ public final class AppState {
     }
     public var suppressInspector: Bool = false
     public private(set) var inspectedImage: InspectedImage?
+    private var urlFeedDetails: ExplainResultDTO?
     public var inspectorHistory: [InspectedImage] = []
     public var explainResult: ExplainResultDTO?
     public var isLoadingExplain: Bool = false
@@ -548,6 +557,7 @@ public final class AppState {
 
     public func clearInspector() {
         cancelExplain()
+        urlFeedDetails = nil
         inspectedImage = nil
         inspectorHistory.removeAll()
     }
@@ -557,7 +567,7 @@ public final class AppState {
         loadExplain(for: item)
     }
 
-    public func inspect(_ image: InspectedImage, openPanel: Bool = true) {
+    public func inspect(_ image: InspectedImage, openPanel: Bool = true, feedDetails: ExplainResultDTO? = nil) {
         guard !showingMoreRoot, !isTogglingSfw else { return }
         if sfw, image.rating != "general" && !image.sfwVerified {
             return
@@ -569,12 +579,13 @@ public final class AppState {
         if identityChanged {
             inspectorHistory.removeAll()
         }
+        urlFeedDetails = feedDetails
         inspectedImage = image
         if openPanel && !suppressInspector && !showInspector {
             showInspector = true
         } else if !showInspector || image.hideScores {
             cancelExplain()
-        } else if identityChanged || privacyChanged || arenaChanged || (explainResult == nil && !isLoadingExplain) {
+        } else if feedDetails != nil || identityChanged || privacyChanged || arenaChanged || (explainResult == nil && !isLoadingExplain) {
             loadExplain(for: image)
         }
     }
@@ -613,6 +624,10 @@ public final class AppState {
     }
 
     public func openInInference(md5: String, gallery: String = "") {
+        if selectedSection == .urlFeed && (gallery.isEmpty || md5.isEmpty) {
+            showToast("Для хитмапа сначала импортируйте изображение.", isError: true)
+            return
+        }
         pendingInferenceTarget = (md5: md5, gallery: gallery)
         selectedSection = .inference
     }
@@ -645,6 +660,11 @@ public final class AppState {
     public func loadExplain(for item: InspectedImage) {
         guard let selected = inspectedImage, selected.identity == item.identity, !selected.hideScores else { return }
         cancelExplain()
+        // External posts have no /api/explain record before import.
+        if selectedSection == .urlFeed, let urlFeedDetails {
+            explainResult = urlFeedDetails
+            return
+        }
         let requestID = explainRequestID
         isLoadingExplain = true
         let expectedNonce = sfwNonce

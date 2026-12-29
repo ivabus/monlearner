@@ -19,6 +19,7 @@ import { registerRuntime, RUNTIME_HOST, trainingOutput } from "./runtime.ts";
 import { SfwState } from "./sfw.ts";
 import { registerSimilar } from "./similar.ts";
 import { DEFAULT_SOURCE, exists, ImportReviews, Ratings, readConfig } from "./storage.ts";
+import { registerUrlFeed } from "./url-feed.ts";
 import { registerViewer } from "./viewer.ts";
 
 const PAGES = [
@@ -28,6 +29,7 @@ const PAGES = [
   "outliers",
   "import-outliers",
   "import-review",
+  "url-feed",
   "arena",
   "training",
   "inference",
@@ -348,6 +350,9 @@ export function createApp(settings: Options) {
   });
   registerMaps(router, annotation, recommendations, predictions, isSfw);
   registerSimilar(router, annotation, recommendations, worker, isSfw);
+  registerUrlFeed(router, {
+    getMonbooru, sfw, worker, scorerUrl: settings.scorerUrl, scorerTokenFile: settings.scorerTokenFile,
+  });
   registerViewer(router, getMonbooru, isSfw);
   registerDashboard(router, {
     arenaStore,
