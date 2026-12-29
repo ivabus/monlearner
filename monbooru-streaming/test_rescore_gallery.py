@@ -276,6 +276,19 @@ class GalleryTests(unittest.TestCase):
         self.assertEqual(self.sql(first, "SELECT revision FROM image_recommendations"), [("old",)])
         self.assertEqual(self.sql(legacy, "SELECT * FROM image_recommendations"), [])
 
+    def test_rank_requires_migration_before_any_pruning_or_scoring(self):
+        first = self.gallery(1)
+        self.seed(first, 1, "old")
+        legacy = self.gallery(1, "streaming")
+        self.sql(legacy, "ALTER TABLE image_recommendations DROP COLUMN rank")
+        self.server.health.update(architecture="0.7", has_xy=False, has_rank=True, import_score_mode="regression")
+        output = self.invoke("--db", first, "--db", legacy, "--prune-stale", "--force", status=1)
+        self.assertIn("image_recommendations.rank", output)
+        self.assertIn("Start Monbooru", output)
+        self.assertEqual(self.requested(), [])
+        self.assertEqual(self.sql(first, "SELECT revision FROM image_recommendations"), [("old",)])
+        self.assertEqual(self.sql(legacy, "SELECT * FROM image_recommendations"), [])
+
     def test_resume_replaces_only_wrong_mode_within_revision(self):
         path = self.gallery(3)
         for idx in (1, 2, 3):
@@ -309,6 +322,45 @@ class GalleryTests(unittest.TestCase):
         self.assertEqual(self.sql(path, "SELECT score, value, color FROM image_recommendations ORDER BY image_id"), [
             (-10, "false", "#f27677"), (-4, "maybe", "#f9a376"), (-3, "maybe", "#ffd074"),
             (-2, "maybe", "#bad78d"), (2.5, "true", "#75dea6"), (10, "true", "#75dea6")])
+
+    def test_v07_regression_saves_rank_without_xy_and_resumes(self):
+        path = self.gallery(2)
+        self.server.health.update(architecture="0.7", has_xy=False, has_rank=True,
+                                  import_score_mode="regression", import_threshold=-3)
+        self.server.scores[sha(1)] = dict(x=None, y=None, import_score=-5, import_threshold=-3,
+                                          import_band=[-4, -2], import_score_mode="regression", rank=0)
+        self.server.scores[sha(2)] = dict(import_score=-3, import_threshold=-3,
+                                          import_band=[-4, -2], import_score_mode="regression", rank=4.5)
+        query = "SELECT image_id, score, score_mode, value, rank FROM image_recommendations ORDER BY image_id"
+        expected = [(1, -5, "regression", "false", 0), (2, -3, "regression", "maybe", 4.5)]
+
+        self.invoke("--db", path)
+        self.assertEqual(self.requested(), [[1, 2]])
+        self.assertEqual(self.sql(path, query), expected)
+
+        self.invoke("--db", path, "--resume")
+        self.assertEqual(self.requested(), [[1, 2]])
+        self.assertEqual(self.sql(path, query), expected)
+
+        self.sql(path, "UPDATE image_recommendations SET rank=NULL WHERE image_id=2")
+        self.invoke("--db", path, "--resume")
+        self.assertEqual(self.requested(), [[1, 2], [2]])
+        self.assertEqual(self.sql(path, query), expected)
+
+    def test_standalone_score_uses_health_threshold_and_band_when_omitted(self):
+        path = self.gallery(1)
+        self.server.health.update(architecture="0.7", has_xy=False, has_rank=True,
+                                  import_threshold=-3, import_band=[-4, -2])
+        del self.server.health["import_score_mode"]
+        self.server.scores[sha(1)] = dict(x=None, y=None, import_score=-2.5, rank=-1)
+
+        def omit_boundaries(reply):
+            del reply["results"][0]["import_threshold"], reply["results"][0]["import_band"]
+
+        self.server.on_batch = omit_boundaries
+        self.invoke("--db", path)
+        self.assertEqual(self.sql(path, "SELECT score, score_mode, value, rank FROM image_recommendations"),
+                         [(-2.5, "regression", "maybe", -1)])
 
     def test_classifier_legacy_schema_and_legacy_scorer(self):
         path = self.gallery(3, legacy=True)

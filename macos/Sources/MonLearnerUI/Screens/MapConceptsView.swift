@@ -16,16 +16,31 @@ import SwiftUI
 
 private struct MapRating: Decodable, Sendable {
     let image_id, md5: String
-    let x, y: Double
+    let x, y, import_score, rank: Double?
     let gallery, name, phash, timestamp, rating: String?
     let label: Int?
 
     var image: MapImage { MapImage(imageID: image_id, md5: md5, gallery: gallery, rating: rating) }
+
+    func scores(_ prediction: MapImport.Prediction?) -> (importScore: Double?, rank: Double?) {
+        (prediction?.score ?? import_score, prediction?.rank ?? rank)
+    }
+
+    func position(hasXY: Bool, model: MapImport?) -> SIMD2<Double>? {
+        if let x, let y, x.isFinite, y.isFinite {
+            return hasXY ? SIMD2(x, y) : SIMD2(MapImport.bounded(x), MapImport.bounded(y))
+        }
+        guard !hasXY else { return nil }
+        let scores = scores(model?.prediction(for: md5))
+        guard let x = x ?? scores.importScore, let y = y ?? scores.rank, x.isFinite, y.isFinite else { return nil }
+        return SIMD2(MapImport.bounded(x), MapImport.bounded(y))
+    }
 }
 
 private struct MapData: Decodable, Sendable {
     var ratings: [MapRating]
     let axes, model_axes: Axes?
+    let has_xy: Bool?
     let total, gallery_count: Int?
     let warning: String?
     let recommendations: MapImport?
@@ -48,20 +63,25 @@ private struct MapImport: Decodable, Sendable {
     let predictions: [String: Prediction]?
 
     var hasRank: Bool {
+        guard available else { return false }
         if has_rank == true { return true }
         return predictions?.values.contains { $0.rank?.isFinite == true } == true
+    }
+
+    func prediction(for md5: String) -> Prediction? {
+        available ? predictions?[md5] : nil
     }
 
     func depth(_ score: Double?) -> Double {
         guard available, let score, score.isFinite else { return 0 }
         let range = score_range ?? (mode == "regression" ? [-10.0, 10.0] : [0.0, 1.0])
         guard range.count == 2, range[1] > range[0] else { return 0 }
-        return max(-10, min(10, (score - range[0]) / (range[1] - range[0]) * 20 - 10))
+        return Self.bounded((score - range[0]) / (range[1] - range[0]) * 20 - 10)
     }
 
-    func rankDepth(_ rank: Double?) -> Double {
-        guard available, let rank, rank.isFinite else { return 0 }
-        return max(-10, min(10, rank))
+    static func bounded(_ value: Double) -> Double {
+        guard value.isFinite else { return 0 }
+        return max(-10, min(10, value))
     }
 }
 
@@ -249,18 +269,18 @@ private struct MapImage: Hashable, Sendable {
     }
 
     @MainActor
-    func inspection(in app: AppState, prediction: Double? = nil, label: Int? = nil) -> InspectedImage? {
+    func inspection(in app: AppState, prediction: Double? = nil, rank: Double? = nil, label: Int? = nil) -> InspectedImage? {
         guard !app.isTogglingSfw, !app.sfw || rating == "general", let thumbnail else { return nil }
         return InspectedImage(
             md5: md5, imageID: imageID ?? title, gallery: gallery ?? "",
             previewURL: thumbnail, originalURL: path("image"), pageURL: page,
-            rating: rating, modelScore: prediction, label: label, sfwVerified: rating == "general"
+            rating: rating, modelScore: prediction, modelRank: rank, label: label, sfwVerified: rating == "general"
         )
     }
 
     @MainActor
-    func inspect(in app: AppState, prediction: Double? = nil, label: Int? = nil) {
-        if let item = inspection(in: app, prediction: prediction, label: label) { app.inspect(item) }
+    func inspect(in app: AppState, prediction: Double? = nil, rank: Double? = nil, label: Int? = nil) {
+        if let item = inspection(in: app, prediction: prediction, rank: rank, label: label) { app.inspect(item) }
     }
 }
 
@@ -336,12 +356,12 @@ private enum MapHeightAxis: String, CaseIterable, Sendable {
 private enum MapColor: String, CaseIterable, Sendable {
     case recommendation, label, semantic, density
 
-    var title: String {
+    func title(hasXY: Bool) -> String {
         switch self {
         case .recommendation: "Рекомендация (Z)"
         case .label: "Метка (import/no_import)"
         case .semantic: "Семантический поиск"
-        case .density: "Плотность / X−Y"
+        case .density: hasXY ? "Плотность / X−Y" : "Плотность / разность"
         }
     }
 }
@@ -361,6 +381,9 @@ public struct MapConceptsView: View {
 
     public init() {}
 
+    private var hasXY: Bool { appState.config?.hasXY == true }
+    private var effectiveDataset: MapDataset { !hasXY && dataset == .manual ? .recommender : dataset }
+
     public var body: some View {
         // Replacing the whole session also removes outstanding popovers, native scenes,
         // image views and their structured tasks in the same SFW update.
@@ -368,13 +391,15 @@ public struct MapConceptsView: View {
             ProgressView("Изменение режима SFW…")
         } else {
             MapSession(
-                mode: $mode, dataset: $dataset, axis: $axis,
+                mode: $mode,
+                dataset: Binding(get: { effectiveDataset }, set: { dataset = $0 }),
+                axis: $axis,
                 refresh: {
                     if appState.selectedSection == .map { appState.clearInspector() }
                     refreshID = UUID()
                 }
             )
-            .id("\(appState.sfwNonce)|\(appState.serverURLString)|\(dataset.rawValue)|\(refreshID)")
+            .id("\(appState.sfwNonce)|\(appState.serverURLString)|\(effectiveDataset.rawValue)|\(hasXY)|\(refreshID)")
             .onChange(of: mode) { UserDefaults.standard.set(mode.rawValue, forKey: "monlearner.map.mode") }
             .onChange(of: dataset) { UserDefaults.standard.set(dataset.rawValue, forKey: "monlearner.map.dataset") }
             .onChange(of: axis) { UserDefaults.standard.set(axis.rawValue, forKey: "monlearner.map.axis") }
@@ -392,6 +417,7 @@ private struct MapSession: View {
 
     @ViewState private var data: MapData?
     @ViewState private var predictions: MapImport?
+    @ViewState private var hasRank = false
     @ViewState private var loading = true
     @ViewState private var mapError: String?
     @ViewState private var color = MapColor(
@@ -421,8 +447,13 @@ private struct MapSession: View {
 
     private var searching: Bool { request != nil && semantic == nil && searchError == nil }
     private var readyRequest: SemanticQuery? { data != nil || !loading ? request : nil }
-    private var axes: Axes { data?.axes ?? app.axes }
-    private var hasRank: Bool { predictions?.hasRank == true }
+    private var hasXY: Bool { data?.has_xy ?? app.config?.hasXY ?? (data?.axes != nil) }
+    private var axes: Axes { data?.axes ?? (hasXY ? app.axes : Axes(x: "Import", y: "Rank")) }
+    private var sceneAxes: Axes {
+        hasXY ? Axes(x: axes.styleAxisTitle, y: axes.qualityAxisTitle) : axes
+    }
+    private var axisSymbols: Axes { hasXY ? Axes() : axes }
+    private var discoveryAxis: DiscoveryAxis { hasXY ? axis : .recommendation }
     private var effectiveHeightAxis: MapHeightAxis { hasRank ? heightAxis : .importScore }
 
     var body: some View {
@@ -459,8 +490,9 @@ private struct MapSession: View {
         }
         .task(id: PlotKey(revision: revision, color: color, heightAxis: effectiveHeightAxis)) {
             guard let data else { return }
-            let updated = await MapPlot.prepare(data.ratings, predictions, semantic, color, effectiveHeightAxis)
-            guard !Task.isCancelled else { return }
+            guard let updated = await MapPlot.prepare(
+                data.ratings, predictions, semantic, color, effectiveHeightAxis, hasXY: hasXY
+            ), !Task.isCancelled else { return }
             plot = updated
             syncMapInspector()
         }
@@ -495,7 +527,7 @@ private struct MapSession: View {
                             } label: {
                                 Label("Цвет точек", systemImage: "paintpalette").labelStyle(.iconOnly)
                             }
-                            .accessibilityValue(color.title)
+                            .accessibilityValue(color.title(hasXY: hasXY))
                         }
                         refreshButton
                     }
@@ -525,7 +557,9 @@ private struct MapSession: View {
     private var colorOptions: some View {
         Picker("Цвет", selection: $color) {
             ForEach(MapColor.allCases, id: \.self) { item in
-                if item != .semantic || semantic != nil || color == .semantic { Text(item.title).tag(item) }
+                if item != .semantic || semantic != nil || color == .semantic {
+                    Text(item.title(hasXY: hasXY)).tag(item)
+                }
             }
         }
         .labelsHidden()
@@ -574,7 +608,7 @@ private struct MapSession: View {
             Button { vocabulary.toggle() } label: { Image(systemName: "book") }
                 .help("Словарь вкуса").accessibilityLabel("Словарь вкуса")
                 .popover(isPresented: $vocabulary) {
-                    TasteVocabulary { pair in
+                    TasteVocabulary(hasXY: hasXY) { pair in
                         vocabulary = false
                         query = pair.positive
                         negative = pair.negative
@@ -626,14 +660,23 @@ private struct MapSession: View {
         do {
             var response: MapData = try await client.get(source.path)
             guard !Task.isCancelled, !app.isTogglingSfw, nonce == app.sfwNonce else { return }
+            if source == .manual, response.has_xy == false {
+                dataset = .recommender
+                return
+            }
             if app.sfw { response.ratings.removeAll { $0.rating != nil && $0.rating != "general" } }
             data = response
             predictions = response.recommendations
+            let useXY = hasXY
+            hasRank = predictions?.hasRank == true || response.ratings.contains(where: {
+                $0.rank != nil || (!useXY && $0.y != nil)
+            })
             revision += 1
             if source == .manual, !response.ratings.isEmpty {
                 let scores: MapImport = try await client.get("/api/map/import")
                 guard !Task.isCancelled, !app.isTogglingSfw, nonce == app.sfwNonce else { return }
                 predictions = scores
+                hasRank = hasRank || scores.hasRank
                 revision += 1
             }
         } catch {
@@ -642,7 +685,11 @@ private struct MapSession: View {
     }
 
     private func search(_ input: SemanticQuery) async {
-        let candidates = Set((data?.ratings ?? []).lazy.filter { $0.x.isFinite && $0.y.isFinite }.map(\.md5)).sorted()
+        let model = predictions
+        let useXY = hasXY
+        let candidates = Set((data?.ratings ?? []).lazy.filter { row in
+            row.position(hasXY: useXY, model: model) != nil
+        }.map(\.md5)).sorted()
         guard !candidates.isEmpty else {
             searchError = "Нет точек для поиска в текущей выборке."
             request = nil
@@ -697,10 +744,11 @@ private struct MapSession: View {
             }
         }
         do {
+            let requestedAxis = discoveryAxis
             let result: ConceptDiscoveryResult = try await app.client.post(
-                "/api/concepts/discover", body: DiscoveryRequest(head: axis.head, axis: axis)
+                "/api/concepts/discover", body: DiscoveryRequest(head: requestedAxis.head, axis: requestedAxis)
             )
-            guard !Task.isCancelled, mode == .concepts, discoveryID == id, result.axis == axis else { return }
+            guard !Task.isCancelled, mode == .concepts, discoveryID == id, result.axis == discoveryAxis else { return }
             if result.available { discovery = result }
             else { discoveryError = result.problem ?? "Анализ модели недоступен." }
         } catch {
@@ -711,7 +759,7 @@ private struct MapSession: View {
     private var datasetControls: some View {
         HStack(spacing: 10) {
             Picker("Выборка", selection: $dataset) {
-                ForEach(MapDataset.allCases, id: \.self) { Text($0.title).tag($0) }
+                ForEach(MapDataset.allCases.filter { hasXY || $0 != .manual }, id: \.self) { Text($0.title).tag($0) }
             }
             .labelsHidden().fixedSize().help("Выборка изображений")
             if let data {
@@ -765,7 +813,7 @@ private struct MapSession: View {
     private func legend(_ plot: MapPlot) -> some View {
         switch color {
         case .recommendation:
-            if predictions?.available == true {
+            if predictions?.available == true || plot.hasHeight {
                 HStack(spacing: 8) {
                     if mode == .space {
                         HStack(spacing: 5) {
@@ -825,8 +873,12 @@ private struct MapSession: View {
                 key("Выше", .orange)
             }
         case .density:
-            HStack { key("X < Y", .purple); key("X ≈ Y", .blue); key("X > Y", .green) }
-                .help("Чем насыщеннее цвет, тем больше точек в ячейке.")
+            HStack {
+                key("\(axisSymbols.x) < \(axisSymbols.y)", .purple)
+                key("\(axisSymbols.x) ≈ \(axisSymbols.y)", .blue)
+                key("\(axisSymbols.x) > \(axisSymbols.y)", .green)
+            }
+            .help("Чем насыщеннее цвет, тем больше точек в ячейке.")
         }
     }
 
@@ -852,10 +904,10 @@ private struct MapSession: View {
                 RatingCanvas(plot: plot, axes: axes, selected: selected) { select($0) }
             } else {
                 TasteScene(
-                    plot: plot, axes: axes, selected: selected, reset: cameraReset,
+                    plot: plot, axes: sceneAxes, selected: selected, reset: cameraReset,
                     showTerrain: showTerrain, showShadows: showShadows
                 ) { select($0) }
-                .accessibilityLabel("3D-карта. \(axes.styleAxisTitle), \(axes.qualityAxisTitle), \(plot.heightAxis.axisLabel)")
+                .accessibilityLabel("3D-карта. \(sceneAxes.x), \(sceneAxes.y), \(plot.heightAxis.axisLabel)")
             }
         }
         .background(HIGColor.controlBackground)
@@ -917,7 +969,7 @@ private struct MapSession: View {
         Toggle(isOn: $showShadows) {
             sceneLabel("Тени", symbol: "shadow", inMenu: inMenu)
         }
-        .help("Тени на плоскости X/Y")
+        .help("Тени на плоскости \(axisSymbols.x) × \(axisSymbols.y)")
         Button { cameraReset += 1 } label: {
             sceneLabel("Сбросить камеру", symbol: "viewfinder", inMenu: inMenu)
         }
@@ -979,7 +1031,9 @@ private struct MapSession: View {
         }
         let point = plot.points[selected]
         let source = point.rating.image.resolved(using: verifiedSelection)
-        guard let image = source.inspection(in: app, prediction: point.prediction?.score, label: point.rating.label) else {
+        guard let image = source.inspection(
+            in: app, prediction: point.importScore, rank: point.rank, label: point.rating.label
+        ) else {
             clearInspector()
             return
         }
@@ -997,11 +1051,11 @@ private struct MapSession: View {
         let row = point.rating
         let image = row.image.resolved(using: verifiedSelection)
         let side: CGFloat = compact ? 44 : 80
-        let z = height == .rank ? point.prediction?.rank : point.prediction?.score
+        let z = height == .rank ? point.rank : point.importScore
         return HStack(spacing: 8) {
             if let path = image.thumbnail, !app.sfw || image.rating == "general" {
                 Button {
-                    image.inspect(in: app, prediction: point.prediction?.score, label: row.label)
+                    image.inspect(in: app, prediction: point.importScore, rank: point.rank, label: row.label)
                 } label: {
                     RemoteImageView(path: path, maxPixelSize: 200)
                         .id(row.md5)
@@ -1029,20 +1083,26 @@ private struct MapSession: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(compact ? row.image.title : row.name ?? row.image.title)
                     .font(.subheadline.weight(.semibold)).lineLimit(1)
+                if hasXY {
+                    Text("X \(metric(point.horizontal.x))   Y \(metric(point.horizontal.y))").lineLimit(1)
+                }
                 if compact {
-                    Text("X \(metric(row.x))   Y \(metric(row.y))").lineLimit(1)
                     Text("\(height.title) \(metric(z))").lineLimit(1)
+                    if !hasXY {
+                        Text(height == .rank ? "Import \(metric(point.importScore))" : "Rank \(metric(point.rank))")
+                            .lineLimit(1)
+                    }
                     if let similarity = point.similarity { Text("Сходство \(metric(similarity))").lineLimit(1) }
                 } else {
-                    Text("X \(metric(row.x))   Y \(metric(row.y))")
-                    if let p = point.prediction {
-                        Text("Import \(metric(p.score))" + (p.std.map { " ± \(metric($0))" } ?? ""))
-                            .foregroundStyle(HIGScoreColor.forCategory(p.category))
-                        if let rank = p.rank {
-                            Text("Rank \(metric(rank))" + (p.rank_std.map { " ± \(metric($0))" } ?? ""))
-                                .foregroundStyle(.secondary)
-                        }
-                    } else {
+                    if let score = point.importScore {
+                        Text("Import \(metric(score))" + (point.prediction?.std.map { " ± \(metric($0))" } ?? ""))
+                            .foregroundStyle(HIGScoreColor.forCategory(point.prediction?.category))
+                    }
+                    if let rank = point.rank {
+                        Text("Rank \(metric(rank))" + (point.prediction?.rank_std.map { " ± \(metric($0))" } ?? ""))
+                            .foregroundStyle(.secondary)
+                    }
+                    if point.importScore == nil, point.rank == nil {
                         Text("Без прогноза").foregroundStyle(.secondary)
                     }
                     if let similarity = point.similarity { Text("Сходство \(metric(similarity))") }
@@ -1070,11 +1130,13 @@ private struct MapSession: View {
     private var conceptPanel: some View {
         VStack(spacing: 12) {
             HStack {
-                Picker("Ось", selection: $axis) {
-                    ForEach(DiscoveryAxis.allCases, id: \.self) { Text($0.title(app.axes)).tag($0) }
+                Picker("Ось", selection: Binding(get: { discoveryAxis }, set: { axis = $0 })) {
+                    ForEach(hasXY ? DiscoveryAxis.allCases : [.recommendation], id: \.self) {
+                        Text($0.title(app.axes)).tag($0)
+                    }
                 }
                 .frame(maxWidth: 310)
-                .onChange(of: axis) {
+                .onChange(of: discoveryAxis) {
                     clearInspector()
                     discoveryID = nil
                     discovery = nil
@@ -1129,7 +1191,10 @@ private enum Ink: Int, CaseIterable, Sendable {
 private struct MapPlot: Sendable {
     struct Point: Sendable {
         let rating: MapRating
+        let horizontal: SIMD2<Double>
         let prediction: MapImport.Prediction?
+        let importScore: Double?
+        let rank: Double?
         let similarity: Double?
         let z: Double
         let hasHeight: Bool
@@ -1139,8 +1204,8 @@ private struct MapPlot: Sendable {
         let tint: SIMD3<Float>
         let sizeScale: Float
 
-        // Horizontal floor plane is (X, -Y); vertical height (SceneKit +Y) is Z (Import or Rank).
-        var position: SCNVector3 { SCNVector3(rating.x, z, -rating.y) }
+        // SceneKit's +Y is the Import or Rank height above the horizontal axes.
+        var position: SCNVector3 { SCNVector3(horizontal.x, z, -horizontal.y) }
     }
 
     let id = UUID()
@@ -1151,11 +1216,12 @@ private struct MapPlot: Sendable {
     let topMatches: [Int]
     let thresholdZ: Double
     let heightAxis: MapHeightAxis
+    let hasHeight: Bool
 
     // Half-unit cells serve both viewport culling and spatial picking.
     static func bin(_ value: Double) -> Int { Int(max(0, min(39, floor((value + 10) * 2)))) }
 
-    static func cell(_ row: MapRating) -> Int { bin(row.y) * 40 + bin(row.x) }
+    static func cell(_ horizontal: SIMD2<Double>) -> Int { bin(horizontal.y) * 40 + bin(horizontal.x) }
 
     private static func mix3(_ a: SIMD3<Float>, _ b: SIMD3<Float>, _ t: Float) -> SIMD3<Float> {
         let k = max(0, min(1, t))
@@ -1200,20 +1266,26 @@ private struct MapPlot: Sendable {
         ], at: norm)
     }
 
+    @concurrent
     static func prepare(
         _ rows: [MapRating], _ model: MapImport?, _ semantic: [String: Double]?, _ color: MapColor,
-        _ heightAxis: MapHeightAxis = .importScore
-    ) async -> MapPlot {
+        _ heightAxis: MapHeightAxis, hasXY: Bool
+    ) async -> MapPlot? {
         var cells = [[Int]](repeating: [], count: 40 * 40)
-        let valid = rows.filter { $0.x.isFinite && $0.y.isFinite }
         let values = semantic ?? [:]
+        var valid: [(row: Int, horizontal: SIMD2<Double>)] = []
+        valid.reserveCapacity(rows.count)
         var matches = [(index: Int, score: Double)]()
         var labels = false
-        for (i, row) in valid.enumerated() {
-            cells[cell(row)].append(i)
+        for (index, row) in rows.enumerated() {
+            if index.isMultiple(of: 512), Task.isCancelled { return nil }
+            guard let horizontal = row.position(hasXY: hasXY, model: model) else { continue }
+            let pointIndex = valid.count
+            valid.append((index, horizontal))
+            cells[cell(horizontal)].append(pointIndex)
             if row.label != nil { labels = true }
             if color == .semantic, let score = values[row.md5] {
-                matches.append((i, score))
+                matches.append((pointIndex, score))
             }
         }
 
@@ -1231,20 +1303,25 @@ private struct MapPlot: Sendable {
             }
         }
         let maxDensity = max(1e-5, log1p(Double(cells.map(\.count).max() ?? 0)))
-        let thresholdZ = heightAxis == .rank ? 0.0 : (model?.depth(model?.threshold) ?? 0)
+        let thresholdZ = heightAxis == .rank || model?.available != true ? 0.0 : (model?.depth(model?.threshold) ?? 0)
         var points = [Point]()
         points.reserveCapacity(valid.count)
-        for row in valid {
-            let prediction = model?.available == true ? model?.predictions?[row.md5] : nil
+        for (pointIndex, (index, horizontal)) in valid.enumerated() {
+            if pointIndex.isMultiple(of: 512), Task.isCancelled { return nil }
+            let row = rows[index]
+            let prediction = model?.prediction(for: row.md5)
+            let scores = row.scores(prediction)
+            let importScore = scores.importScore ?? (hasXY ? nil : row.x)
+            let rank = scores.rank ?? (hasXY ? nil : horizontal.y)
             let score = values[row.md5]
             let hasHeight: Bool
             let z: Double
             if heightAxis == .rank {
-                hasHeight = prediction?.rank?.isFinite == true
-                z = model?.rankDepth(prediction?.rank) ?? 0
+                hasHeight = rank?.isFinite == true
+                z = rank.map(MapImport.bounded) ?? 0
             } else {
-                hasHeight = prediction?.score.isFinite == true
-                z = model?.depth(prediction?.score) ?? 0
+                hasHeight = importScore?.isFinite == true
+                z = hasXY ? (model?.depth(importScore) ?? 0) : horizontal.x
             }
             let heightNorm = Float(max(0.0, min(1.0, (z + 10.0) / 20.0)))
             var ink = Ink.unknown
@@ -1292,9 +1369,9 @@ private struct MapPlot: Sendable {
                     sizeScale = 0.68
                 }
             case .density:
-                let delta = row.x - row.y
+                let delta = horizontal.x - horizontal.y
                 ink = delta > 0.5 ? .greater : delta < -0.5 ? .less : .equal
-                let dens = Float(log1p(Double(cells[cell(row)].count)) / maxDensity)
+                let dens = Float(log1p(Double(cells[cell(horizontal)].count)) / maxDensity)
                 opacity = 0.36 + 0.64 * Double(dens)
                 let balance = Float(max(0.0, min(1.0, (delta + 8.0) / 16.0)))
                 let base = gradientStop([
@@ -1306,14 +1383,16 @@ private struct MapPlot: Sendable {
                 sizeScale = 0.80 + 0.40 * dens
             }
             points.append(Point(
-                rating: row, prediction: prediction, similarity: score, z: z, hasHeight: hasHeight,
+                rating: row, horizontal: horizontal, prediction: prediction, importScore: importScore, rank: rank,
+                similarity: score, z: z, hasHeight: hasHeight,
                 ink: ink, opacity: ink == .unknown && color != .semantic ? 0.52 : opacity,
                 tint: tint, sizeScale: sizeScale
             ))
         }
         return MapPlot(
             points: points, cells: cells, hasLabels: labels, matches: matches.count,
-            topMatches: matches.prefix(24).map(\.index), thresholdZ: thresholdZ, heightAxis: heightAxis
+            topMatches: matches.prefix(24).map(\.index), thresholdZ: thresholdZ, heightAxis: heightAxis,
+            hasHeight: points.contains(where: \.hasHeight)
         )
     }
 
@@ -1369,10 +1448,10 @@ private struct Viewport {
         var best: Int?
         var distance = radius * radius
         plot.visit(around: world, radius: radius) { index, point in
-            let row = point.rating
-            let dx = world.x - row.x, dy = world.y - row.y
+            let horizontal = point.horizontal
+            let dx = world.x - horizontal.x, dy = world.y - horizontal.y
             let squared = dx * dx + dy * dy
-            if squared <= distance, bounds.insetBy(dx: -1, dy: -1).contains(project(row.x, row.y, in: bounds)) {
+            if squared <= distance, bounds.insetBy(dx: -1, dy: -1).contains(project(horizontal.x, horizontal.y, in: bounds)) {
                 best = index
                 distance = squared
             }
@@ -1399,8 +1478,8 @@ private struct PlotPalette: Sendable {
         let scale = CGFloat(side) / 20
         for (index, point) in plot.points.enumerated() {
             if index.isMultiple(of: 512), Task.isCancelled { return nil }
-            let x = (point.rating.x + 10) * scale
-            let y = (point.rating.y + 10) * scale
+            let x = (point.horizontal.x + 10) * scale
+            let y = (point.horizontal.y + 10) * scale
             context.setFillColor(colors[point.ink.rawValue])
             context.setAlpha(point.opacity)
             context.fillEllipse(in: CGRect(x: x - 7, y: y - 7, width: 14, height: 14))
@@ -1440,7 +1519,7 @@ private struct RatingCanvas: View {
                 } else {
                     context.withCGContext { cg in
                         plot.visit(around: current.center, radius: 10 / current.zoom) { _, point in
-                            let p = current.project(point.rating.x, point.rating.y, in: frame)
+                            let p = current.project(point.horizontal.x, point.horizontal.y, in: frame)
                             cg.setFillColor(palette.colors[point.ink.rawValue])
                             cg.setAlpha(point.opacity)
                             cg.fillEllipse(in: CGRect(x: p.x - 3, y: p.y - 3, width: 6, height: 6))
@@ -1448,8 +1527,8 @@ private struct RatingCanvas: View {
                     }
                 }
                 if let selected, plot.points.indices.contains(selected) {
-                    let row = plot.points[selected].rating
-                    let center = viewport.project(row.x, row.y, in: frame)
+                    let horizontal = plot.points[selected].horizontal
+                    let center = viewport.project(horizontal.x, horizontal.y, in: frame)
                     let rect = CGRect(x: center.x - 8, y: center.y - 8, width: 16, height: 16)
                     context.fill(Path(ellipseIn: rect), with: .color(.accentColor.opacity(0.18)))
                     context.stroke(Path(ellipseIn: rect), with: .color(.primary), lineWidth: 2)
@@ -1913,7 +1992,7 @@ private enum TasteBuffers: Sendable {
         let isDark = scheme == .dark
         for (index, point) in plot.points.enumerated() {
             if index.isMultiple(of: 512) { try Task.checkCancellation() }
-            vertices.append(SIMD3(Float(point.rating.x), Float(point.z), -Float(point.rating.y)))
+            vertices.append(SIMD3(Float(point.horizontal.x), Float(point.z), -Float(point.horizontal.y)))
             // Slightly deepen colors in light mode so spheres remain vivid against bright studio chrome.
             let adjusted = isDark ? point.tint : (point.tint * 0.90)
             let lin = Self.srgbToLinear(adjusted)
@@ -1938,8 +2017,8 @@ private enum TasteBuffers: Sendable {
         for (index, p) in plot.points.enumerated() {
             if index.isMultiple(of: 512) { try Task.checkCancellation() }
             guard p.hasHeight else { continue }
-            let gx = max(0, min(n - 1, Int(((Float(p.rating.x) + 10) * scale).rounded())))
-            let gy = max(0, min(n - 1, Int(((Float(p.rating.y) + 10) * scale).rounded())))
+            let gx = max(0, min(n - 1, Int(((Float(p.horizontal.x) + 10) * scale).rounded())))
+            let gy = max(0, min(n - 1, Int(((Float(p.horizontal.y) + 10) * scale).rounded())))
             let idx = gy * n + gx
             sumZ[idx] += Float(p.z)
             sumW[idx] += 1
@@ -2059,8 +2138,8 @@ private enum TasteBuffers: Sendable {
         // Plinth spans [-10.8, 10.8] so shadows near the edge fade gracefully without clipping
         for (index, p) in plot.points.enumerated() {
             if index.isMultiple(of: 512) { try Task.checkCancellation() }
-            let fx = (Float(p.rating.x) + halfSpan) / (2 * halfSpan)
-            let fy = (halfSpan - Float(p.rating.y)) / (2 * halfSpan)
+            let fx = (Float(p.horizontal.x) + halfSpan) / (2 * halfSpan)
+            let fy = (halfSpan - Float(p.horizontal.y)) / (2 * halfSpan)
             let px = Int((fx * Float(size - 1)).rounded())
             let py = Int((fy * Float(size - 1)).rounded())
             guard px >= 0, px < size, py >= 0, py < size else { continue }
@@ -2654,8 +2733,8 @@ private struct TasteScene {
             lines([origin, SCNVector3(10, yFloor, 10)], .blue.opacity(0.9))
             lines([origin, SCNVector3(-10, yFloor, -10)], .teal.opacity(0.9))
             lines([SCNVector3(-10, yFloor, -10), SCNVector3(-10, 10, -10)], zTint.opacity(0.9))
-            caption(axes.styleAxisTitle, at: SCNVector3(-1, yFloor, 11.6), tint: .primary)
-            caption(axes.qualityAxisTitle, at: SCNVector3(-11.6, yFloor, 0), tint: .primary)
+            caption(axes.x, at: SCNVector3(-1, yFloor, 11.6), tint: .primary)
+            caption(axes.y, at: SCNVector3(-11.6, yFloor, 0), tint: .primary)
             caption(heightAxis.axisLabel, at: SCNVector3(-10, 12.6, -10), tint: .primary)
             for tick in [-10, 0, 10] {
                 caption(tick > 0 ? "+10" : "\(tick)", at: SCNVector3(-12, tick, -10),
@@ -2767,6 +2846,7 @@ private struct TasteScene {
 
 private struct TasteVocabulary: View {
     @Environment(AppState.self) private var app
+    let hasXY: Bool
     let choose: (TasteVocabularyResult.Concept) -> Void
     @ViewState private var vocabulary: TasteVocabularyResult?
     @ViewState private var errorText: String?
@@ -2791,9 +2871,9 @@ private struct TasteVocabulary: View {
                                     Text("+ \(pair.positive)").fontWeight(.medium)
                                     Text("− \(pair.negative)")
                                     HStack {
-                                        Text("X \(metric(pair.x_corr))")
-                                        Text("Y \(metric(pair.y_corr))")
-                                        Text("Импорт \(metric(pair.import_corr))")
+                                        if hasXY, let x = pair.x_corr { Text("X \(metric(x))") }
+                                        if hasXY, let y = pair.y_corr { Text("Y \(metric(y))") }
+                                        Text("Import \(metric(pair.import_corr))")
                                         Spacer()
                                         Text("n = \(pair.support)")
                                     }

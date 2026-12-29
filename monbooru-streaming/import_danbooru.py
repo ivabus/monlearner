@@ -38,7 +38,7 @@ RECOMMENDED_RETENTION = timedelta(days=5)
 STREAMING_TAG = "meta:streaming"
 RETENTION_TAGS = {"train", "import", "no_import", "train_import", "validation"}
 MODEL_ARCHITECTURE = "0.3"  # X/Y weights and rescore history are shared across import heads.
-SCORER_MODES = {MODEL_ARCHITECTURE: "classification", "0.5": "classification", "0.6": "regression"}
+SCORER_MODES = {MODEL_ARCHITECTURE: "classification", "0.5": "classification", "0.6": "regression", "0.7": "regression"}
 VIA = f"monlearner-v{MODEL_ARCHITECTURE}"
 MAX_POSTS = 200
 MONBOORU_PAGE_LIMIT = 200
@@ -406,6 +406,7 @@ class ModelRevision:
     batch_limit: int = 1
     cache_batch_limit: int = 1
     import_score_mode: str | None = None
+    has_xy: bool = True
 
     def check(self):
         for path, stamp in self.assets:
@@ -417,7 +418,7 @@ def local_model_revision(args, state):
     assets = tuple((path, asset_stamp(path)) for path in (args.binary, args.head))
     hashes = [state.asset_hash(path, stamp) for path, stamp in assets]
     digest = hashlib.sha256(":".join(hashes).encode()).hexdigest()
-    return ModelRevision(f"{MODEL_ARCHITECTURE}:{digest}", assets)
+    return ModelRevision(f"{MODEL_ARCHITECTURE}:{digest}", assets, has_xy=args.architecture != "0.7")
 
 
 def scorer_request(args, path, payload=None):
@@ -468,8 +469,18 @@ def model_revision(args, state):
     if architecture == "0.5" and service.get("kernel_ridge") is not True:
         raise ValueError("Rust HTTP scorer v0.5 has no RBF import head")
     mode = SCORER_MODES[architecture]
-    if service.get("import_score_mode", "classification") != mode:
+    has_xy = architecture != "0.7" and service.get("has_xy", True) is not False
+    if service.get("import_score_mode", "classification" if has_xy else "regression") != mode:
         raise ValueError(f"Rust HTTP scorer v{architecture} requires import_score_mode={mode}")
+    batch_limit = service.get("batch_limit", 1)
+    if type(batch_limit) is not int or not 1 <= batch_limit <= 8:
+        raise ValueError("invalid Rust HTTP scorer batch limit")
+    cache_batch_limit = service.get("cache_batch_limit", batch_limit)
+    if type(cache_batch_limit) is not int or not batch_limit <= cache_batch_limit <= MAX_CACHE_BATCH:
+        raise ValueError("invalid Rust HTTP scorer cache batch limit")
+    if not has_xy:
+        return ModelRevision(f"{architecture}:{service['revision']}", (), service["revision"],
+                             batch_limit, cache_batch_limit, mode, has_xy=False)
     rating = service.get("rating_revision")
     if not isinstance(rating, str) or not rating:
         raise ValueError("Rust HTTP scorer did not report a valid rating_revision (import head required)")
@@ -482,12 +493,6 @@ def model_revision(args, state):
             digest = hashlib.sha256(f"rating:{args.device}:{rating}".encode()).hexdigest()
             fingerprint = f"{MODEL_ARCHITECTURE}:{digest}"
         state.record_scorer_fingerprint(args.device, rating, fingerprint)
-    batch_limit = service.get("batch_limit", 1)
-    if type(batch_limit) is not int or not 1 <= batch_limit <= 8:
-        raise ValueError("invalid Rust HTTP scorer batch limit")
-    cache_batch_limit = service.get("cache_batch_limit", batch_limit)
-    if type(cache_batch_limit) is not int or not batch_limit <= cache_batch_limit <= MAX_CACHE_BATCH:
-        raise ValueError("invalid Rust HTTP scorer cache batch limit")
     return ModelRevision(fingerprint, (), service["revision"], batch_limit, cache_batch_limit, mode)
 
 
@@ -531,6 +536,8 @@ def score_value(value):
 
 
 def model_tags(scores):
+    if scores is None:
+        return []
     return [f"{category}:{score_value(value)}" for category, value in zip(MODEL_CATEGORIES, scores, strict=True)]
 
 
@@ -550,11 +557,13 @@ def source_fields(job):
     return fields
 
 
-def has_streaming_scores(tags):
+def has_streaming_scores(tags, *, has_xy=True):
     if not isinstance(tags, list) or not all(isinstance(tag, dict) for tag in tags):
         return False
     if not any(tag.get("category") == "meta" and tag.get("name") == "streaming" for tag in tags):
         return False
+    if not has_xy:
+        return True
     for category in MODEL_CATEGORIES:
         values = [tag.get("name") for tag in tags if tag.get("category") == category]
         if len(values) != 1 or not isinstance(values[0], str):
@@ -641,14 +650,15 @@ class Monbooru:
             raise RetryPost("invalid monbooru search response")
         return results
 
-    def ensure_categories(self):
+    def ensure_categories(self, *, has_xy=True):
         _, categories = self.request("categories")
         if not isinstance(categories, list) or not all(
             isinstance(category, dict) and isinstance(category.get("name"), str) for category in categories
         ):
             raise RetryPost("invalid monbooru categories response")
         names = {category["name"] for category in categories}
-        for name in (*MODEL_CATEGORIES, "meta"):
+        required = (*MODEL_CATEGORIES, "meta") if has_xy else ("meta",)
+        for name in required:
             if name not in names:
                 try:
                     self.write_json("categories", {"name": name})
@@ -743,6 +753,8 @@ class Monbooru:
             raise RetryPost("original SHA-256 differs from monbooru metadata")
 
     def rescore(self, job):
+        if job.scores is None:
+            return "unchanged"
         endpoint = f"images/{job.id}"
         try:
             _, current = self.request(endpoint)
@@ -767,7 +779,7 @@ class Monbooru:
                 raise RetryPost("monbooru did not replace the previous scores")
         return "rescored"
 
-    def known_original(self, job):
+    def known_original(self, job, *, has_xy=True):
         post = job.post
         md5, size = original_md5(post), post.get("file_size")
         extension = normalized_file_type(post.get("file_ext"))
@@ -783,7 +795,7 @@ class Monbooru:
                 or not isinstance(image.get("md5"), str) or image["md5"].lower() != md5
                 or type(image.get("file_size")) is not int or image["file_size"] != size
                 or normalized_file_type(image.get("file_type")) != extension
-                or not has_streaming_scores(image.get("tags"))):
+                or not has_streaming_scores(image.get("tags"), has_xy=has_xy)):
             return False
         try:
             status, response = self.write_json(f"images/{image_id}/enrich", {
@@ -830,7 +842,7 @@ class Monbooru:
         existing = score_forms(tags)
         if wanted - existing:
             raise RetryPost("monbooru did not accept both new scores")
-        if status == 200 and (obsolete := existing - wanted):
+        if status == 200 and wanted and (obsolete := existing - wanted):
             self.write_json(f"images/{image_id}/tags", {"tags": sorted(obsolete)}, method="DELETE")
         return image_id, "imported" if status == 201 else "merged"
 
@@ -963,10 +975,12 @@ class Predictor:
     def __init__(self, args, revision):
         self.args = args
         self.import_score_mode = revision.import_score_mode if revision else None
+        self.has_xy = getattr(revision, "has_xy", True)
         if not args.scorer_url:
             self.command = [str(args.binary), "--architecture", args.architecture, "--device", args.device,
                             "--head", str(args.head), "--stream"]
             self.import_score_mode = SCORER_MODES[args.architecture]
+            self.has_xy = args.architecture != "0.7"
         self.ffmpeg = args.ffmpeg
         self.revision = revision
         self.batch_limit = revision.batch_limit if args.scorer_url and revision else 1
@@ -1177,16 +1191,30 @@ class Predictor:
             failure = SkipPost if answer.get("code") == "invalid_image" else RetryPost
             raise failure(f"Rust inference: {error}")
         scores = answer.get("x"), answer.get("y")
-        if any(type(value) not in (int, float) or not -10 <= value <= 10 for value in scores):
+        no_xy = scores == (None, None)
+        if not no_xy and any(type(value) not in (int, float) or not -10 <= value <= 10 for value in scores):
             raise RetryPost("Rust inference returned an invalid score")
-        if "import_score" in answer or expected_mode == "regression":
-            mode = answer.get("import_score_mode", expected_mode or "classification")
+        if no_xy or "import_score" in answer or expected_mode == "regression":
+            mode = answer.get("import_score_mode", expected_mode or ("regression" if no_xy else "classification"))
             if mode not in ("classification", "regression") or (expected_mode and mode != expected_mode):
                 raise RetryPost("Rust inference returned an unexpected import_score_mode")
             low, high = (-10, 10) if mode == "regression" else (0, 1)
             value = answer.get("import_score")
             if type(value) not in (int, float) or not low <= value <= high:
                 raise RetryPost("Rust inference returned an invalid import_score")
+            if no_xy:
+                threshold = answer.get("import_threshold")
+                if threshold is not None and (type(threshold) not in (int, float) or not low <= threshold <= high):
+                    raise RetryPost("Rust inference returned an invalid import_threshold")
+                band = answer.get("import_band")
+                if band is not None and (not isinstance(band, list) or len(band) != 2 or threshold is None
+                                         or any(type(v) not in (int, float) for v in band)
+                                         or not low <= band[0] <= threshold <= band[1] <= high):
+                    raise RetryPost("Rust inference returned an invalid import_band")
+                rank = answer.get("rank")
+                if rank is not None and (type(rank) not in (int, float) or not -10 <= rank <= 10):
+                    raise RetryPost("Rust inference returned an invalid rank")
+                return None
         return float(scores[0]), float(scores[1])
 
     async def close(self):
@@ -1249,7 +1277,8 @@ async def pipeline(args, monbooru, state, pending, directory, user_agent, predic
             await downloads.put(None)
 
     async def fetch_original(job):
-        if not args.dry_run and job.post.get("md5") and await asyncio.to_thread(monbooru.known_original, job):
+        if (not args.dry_run and job.post.get("md5")
+                and await asyncio.to_thread(monbooru.known_original, job, has_xy=getattr(predictor, "has_xy", True))):
             finish(job, "dedup_md5")
             return False
         await asyncio.to_thread(retry_read, download, job, user_agent)
@@ -1356,6 +1385,9 @@ async def pipeline(args, monbooru, state, pending, directory, user_agent, predic
 
 
 async def prepare_rescore(monbooru, state, revision, now, *, force=False):
+    # This queue only writes X/Y tags. Keep its cursor intact for a rollback.
+    if not revision.has_xy:
+        return False
     progress = state.rescore_progress()
     if not force and (progress is None or not progress[0].startswith(f"{MODEL_ARCHITECTURE}:")):
         state.start_rescore(revision.fingerprint, 0)
@@ -1486,7 +1518,7 @@ async def import_batch(args, monbooru, state, headers, predictor):
         return Counter(), failed
     if monbooru:
         try:
-            await asyncio.to_thread(monbooru.ensure_categories)
+            await asyncio.to_thread(monbooru.ensure_categories, has_xy=predictor.has_xy)
         except (OSError, IncompleteRead, RetryPost, ValueError, KeyError) as error:
             LOG.error("Import setup failed: %s", error)
             return Counter(), True

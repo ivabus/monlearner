@@ -17,6 +17,11 @@ public struct ActiveCheckpoint: Codable, Sendable, Equatable {
 }
 
 public struct ActiveImport: Codable, Sendable, Equatable {
+    public let axes: Axes?
+    private let has_xy: Bool?
+    private let has_rank: Bool?
+    public var hasXY: Bool { has_xy ?? (axes != nil) }
+    public var hasRank: Bool { has_rank ?? (architecture == "two-head-import-regressor-v1") }
     public let mode: String?
     public let revision: String
     public let trained_at: String?
@@ -25,15 +30,20 @@ public struct ActiveImport: Codable, Sendable, Equatable {
 }
 
 public struct ModelConfig: Codable, Sendable, Equatable {
-    public let axes: Axes
+    public let axes: Axes?
+    private let has_xy: Bool?
+    private let has_rank: Bool?
+    // Older servers only sent the axis names. An explicit false takes precedence.
+    public var hasXY: Bool { has_xy ?? (axes != nil) }
+    public var hasRank: Bool { has_rank ?? (active_import?.hasRank == true) }
     public let monbooru: Bool
     public let sfw: Bool?
     public let sfw_version: Int?
     public let sfw_epoch: String?
     public let query: String
-    public let image_size: Int
-    public let encoder_name: String
-    public let model_revision: String
+    public let image_size: Int?
+    public let encoder_name: String?
+    public let model_revision: String?
     public let active_import: ActiveImport?
     public let active_xy: ActiveCheckpoint?
 }
@@ -326,6 +336,8 @@ public struct ExplainResultDTO: Codable, Sendable, Equatable {
     public let page: String?
     public let threshold: Double?
     public let axes: Axes?
+    private let has_xy: Bool?
+    public var hasXY: Bool { has_xy ?? (axes != nil) }
     public let tags: [ExplainTagDTO]?
     public let arena: ExplainArenaDTO?
     public let import_score: Double?
@@ -371,6 +383,7 @@ public struct InspectedImage: Sendable, Equatable, Identifiable {
     public let elo: Double?
     public let score: Double?
     public let modelScore: Double?
+    public let modelRank: Double?
     public let matches: Int?
     public let label: Int?
     public let sfwVerified: Bool
@@ -387,6 +400,7 @@ public struct InspectedImage: Sendable, Equatable, Identifiable {
         elo: Double? = nil,
         score: Double? = nil,
         modelScore: Double? = nil,
+        modelRank: Double? = nil,
         matches: Int? = nil,
         label: Int? = nil,
         sfwVerified: Bool = false,
@@ -402,6 +416,7 @@ public struct InspectedImage: Sendable, Equatable, Identifiable {
         self.elo = elo
         self.score = score
         self.modelScore = modelScore
+        self.modelRank = modelRank
         self.matches = matches
         self.label = label
         self.sfwVerified = sfwVerified
@@ -419,7 +434,7 @@ public struct InspectedImage: Sendable, Equatable, Identifiable {
             rating: item.rating,
             elo: hideScores ? nil : item.elo,
             score: hideScores ? nil : item.score,
-            modelScore: hideScores ? nil : item.model_score,
+            modelRank: hideScores ? nil : item.model_score,
             matches: hideScores ? nil : item.matches,
             label: hideScores ? nil : item.label,
             sfwVerified: item.rating == "general",
@@ -547,6 +562,11 @@ public struct DashboardDTO: Decodable, Sendable {
     }
 
     public struct ImportModelOverview: Decodable, Sendable {
+        public let axes: Axes?
+        private let has_xy: Bool?
+        private let has_rank: Bool?
+        public var hasXY: Bool { has_xy ?? (axes != nil) }
+        public var hasRank: Bool { has_rank ?? (loaded && architecture == "two-head-import-regressor-v1") }
         public let loaded: Bool
         public let mode: String?
         public let architecture: String?
@@ -582,15 +602,20 @@ public struct DashboardDTO: Decodable, Sendable {
     }
 
     public struct ModelsOverview: Decodable, Sendable {
+        public let axes: Axes?
+        private let has_xy: Bool?
+        private let has_rank: Bool?
+        public var hasXY: Bool { has_xy ?? (axes != nil) }
+        public var hasRank: Bool { has_rank ?? import_model.hasRank }
         public let import_model: ImportModelOverview
-        public let xy_model: XYModelOverview
+        public let xy_model: XYModelOverview?
     }
 
     public struct ActivityDay: Decodable, Sendable, Identifiable {
         public var id: String { date }
         public let date: String
         public let arena_matches: Int
-        public let ratings: Int
+        public let ratings: Int?
         public let review_decisions: Int
     }
 
@@ -631,10 +656,14 @@ public struct DashboardDTO: Decodable, Sendable {
 
     public let generated_at: String
     public let sfw: Bool
-    public let axes: Axes
+    public let axes: Axes?
+    private let has_xy: Bool?
+    private let has_rank: Bool?
+    public var hasXY: Bool { has_xy ?? (axes != nil) }
+    public var hasRank: Bool { has_rank ?? models.hasRank }
     public let alerts: [DashboardAlertDTO]
     public let arena: ArenaOverview
-    public let annotations: AnnotationsOverview
+    public let annotations: AnnotationsOverview?
     public let review: ReviewOverview
     public let models: ModelsOverview
     public let activity_14d: [ActivityDay]

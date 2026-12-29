@@ -634,7 +634,6 @@ impl Scorer<'_> {
                 0,
             )?
             .to_device(self.device)?;
-            let xy = head.scoring.normalized_scores(&features)?;
             let ratings: Vec<_> = hits
                 .iter()
                 .map(|hit| match &hit.work.job {
@@ -642,10 +641,9 @@ impl Scorer<'_> {
                     Job::Embedding(_) => unreachable!(),
                 })
                 .collect();
-            let scores = import.scores(&features, &xy, &ratings)?;
-            Ok((read_batch(&xy, hits.len(), 2)?, scores, import))
+            Ok((head.scoring.scores(&features, &ratings)?, import))
         })();
-        let (xy, scores, import) = match result {
+        let (scores, import) = match result {
             Ok(result) => result,
             Err(error) => {
                 for hit in hits {
@@ -654,16 +652,16 @@ impl Scorer<'_> {
                 return;
             }
         };
-        for ((hit, xy), score) in hits.into_iter().zip(xy.as_chunks::<2>().0.iter()).zip(scores) {
-            if !score.is_valid(import.score_mode) || xy.iter().any(|value| !value.is_finite()) {
+        for (hit, scores) in hits.into_iter().zip(scores) {
+            let Some(score) = scores.import.filter(|_| scores.is_valid(Some(import))) else {
                 hit.work.error("invalid prediction");
                 continue;
-            }
+            };
             let Job::Score(request) = &hit.work.job else {
                 unreachable!()
             };
             let mut result = json!({
-                "file":request.file, "x":f64::from(xy[0]*20.0-10.0), "y":f64::from(xy[1]*20.0-10.0),
+                "file":request.file, "x":scores.x, "y":scores.y,
                 "import_score":score.score, "import_threshold":import.threshold, "import_band":import.band,
                 "import_score_mode":import.score_mode,
                 "sha256":hit.sha256.map(hex::encode), "revision":head.health["revision"],
@@ -733,13 +731,21 @@ mod tests {
 
     #[test]
     fn verified_cache_hit_returns_uncertainty_and_only_writes_metadata() -> Result<()> {
-        let cpu = &Device::Cpu;
         let mut arch = Architecture::embedded("0.6")?;
         arch.head_hidden = 4;
+        check_cache_hit(&arch, head_fixture(&arch, &[]))?;
+        check_cache_hit(
+            &Architecture::embedded("0.7")?,
+            crate::head::tests::standalone_fixture(&[], 1801, 6)?,
+        )
+    }
+
+    fn check_cache_hit(arch: &Architecture, fixture: Vec<u8>) -> Result<()> {
+        let cpu = &Device::Cpu;
         let dir = crate::tests::unique_temp_dir("cache");
         let path = dir.join("head.safetensors");
-        fs::write(&path, head_fixture(&arch, &[]))?;
-        let (data, spec) = arch.read_head(&path)?;
+        fs::write(&path, fixture)?;
+        let (arch, data, spec) = arch.read_head(&path)?;
         let scoring = vision::ScoringHead::load(&data, &arch, spec.as_ref(), cpu)?;
         let head = HeadSnapshot::new(&path, &data, scoring)?;
         // Non-image bytes and absent encoders make any decode or re-encode fail.
@@ -784,7 +790,17 @@ mod tests {
         }));
         scorer.process(&head, vec![work], &mut || {});
         let result = result.try_recv()?;
-        assert_eq!(result["import_std"], 0.);
+        if arch.version == "0.7" {
+            assert_eq!(result.get("x"), Some(&Value::Null));
+            assert_eq!(result.get("y"), Some(&Value::Null));
+            for key in ["rank", "rank_std", "import_score", "import_std"] {
+                assert!(result[key].as_f64().is_some_and(f64::is_finite), "{result}");
+            }
+        } else {
+            assert_eq!(result["import_std"], 0.);
+            assert_eq!(result["x"], 0.);
+            assert_eq!(result["y"], 0.);
+        }
         assert_eq!(result["revision"], head.health["revision"]);
         assert_eq!(result["sha256"], hex::encode(digest.sha256));
         let (Writes::Metadata(items), _) = writes.try_recv()? else {

@@ -4,11 +4,13 @@ import type {
 } from "./contracts.js";
 import { errorMessage } from "./dom.js";
 import { HttpError, json, request } from "./api.js";
+import { setXYNavigation } from "./map.js";
 import { setupLossChart } from "./training-loss.js";
 import { checkpointChanged, checkpointDate, onSfwChange, setActionLabel, setupModelReload } from "./ui.js";
 
 const paths = { xy: "/api/training", import: "/api/training/import" };
 const pollInterval = 1000;
+let hasXY = true;
 const number = new Intl.NumberFormat("ru", { maximumSignificantDigits: 5 });
 const signed = new Intl.NumberFormat("ru", { maximumSignificantDigits: 5, signDisplay: "exceptZero" });
 const correlation = new Intl.NumberFormat("ru", { minimumFractionDigits: 3, signDisplay: "exceptZero" });
@@ -44,7 +46,9 @@ function metricTable(headers: string[]) {
   return { table, add };
 }
 
-function renderMetrics(summary: HTMLDetailsElement, metrics: TrainingInfo["metrics"], architecture?: string | null) {
+function renderMetrics(summary: HTMLDetailsElement, model: TrainingInfo) {
+  const { metrics, architecture } = model;
+  const showXY = model.has_xy ?? hasXY;
   const isDirect = Boolean(architecture && /\bBCE\b/i.test(architecture));
   const output = summary.querySelector<HTMLElement>("[data-metrics]")!;
   output.replaceChildren();
@@ -58,8 +62,8 @@ function renderMetrics(summary: HTMLDetailsElement, metrics: TrainingInfo["metri
 
   const main = metricTable(["Метрика", ...splits.map(split => split.label)]);
   const rows: [string, string, Intl.NumberFormat?][] = [["Изображения", "images"]];
+  if (showXY && !isDirect) rows.push(["MAE X", "mae_x"], ["MAE Y", "mae_y"]);
   if (!isDirect) rows.push(
-    ["MAE X", "mae_x"], ["MAE Y", "mae_y"],
     ["MAE", "mae"], ["RMSE", "rmse"], ["MedAE", "median_ae"],
     ["P90", "p90_ae"], ["R²", "r2"], ["Bias", "bias", correlation],
   );
@@ -132,7 +136,7 @@ function renderMetrics(summary: HTMLDetailsElement, metrics: TrainingInfo["metri
   const slices = metricTable(["Срез", ...columns.map(([label]) => label)]);
   for (const { label, values } of splits) {
     const ratings = record(values.by_rating);
-    const groups = [["X > 0, Y > 0", values.positive_xy], ...Object.entries(ratings ?? {})] as const;
+    const groups = [["X > 0, Y > 0", showXY ? values.positive_xy : null], ...Object.entries(ratings ?? {})] as const;
     for (const [name, group] of groups) {
       const slice = record(group);
       if (!slice) continue;
@@ -169,7 +173,7 @@ function conceptOverview(data: ConceptDiscoveryResult) {
   const bar = element("div", "concept-bar");
   bar.setAttribute("aria-hidden", "true");
   for (const [label, share] of [["DINOv3", dino], ["SigLIP 2", siglip], ["X/Y", xy], ["Рейтинг", rating]] as const) {
-    if (share == null) continue;
+    if (share == null || (!hasXY && label === "X/Y")) continue;
     const segment = document.createElement("span");
     segment.style.width = `${100 * Math.max(0, Math.min(1, share))}%`;
     bar.append(segment);
@@ -333,15 +337,7 @@ function setupModelConcepts(panel: HTMLElement) {
   const discover = panel.querySelector<HTMLButtonElement>("[data-discover-concepts]")!;
   const status = panel.querySelector<HTMLElement>("[data-concept-status]")!;
   const results = panel.querySelector<HTMLElement>("#concept-results")!;
-  let axesVersion = 0;
-  async function updateAxes(axes?: TrainingAxes) {
-    const version = ++axesVersion;
-    // Training responses can omit the active X/Y model's axis names.
-    if (!axes) {
-      const config = await json<ModelConfig>("/api/config").catch(() => null);
-      if (!config?.axes || version !== axesVersion) return;
-      axes = config.axes;
-    }
+  function updateAxes(axes: TrainingAxes) {
     const [x, y] = Array.isArray(axes) ? axes : [axes.x, axes.y];
     for (const option of axis.options) {
       if (option.value === "x") option.textContent = `X · ${x}`;
@@ -401,7 +397,7 @@ function tasteRow(concept: TasteConceptScore) {
   support.textContent = `Изображений · ${concept.support.toLocaleString("ru")}`;
   label.append(support);
   row.append(label);
-  for (const value of [concept.x_corr, concept.y_corr, concept.import_corr]) {
+  for (const value of hasXY ? [concept.x_corr, concept.y_corr, concept.import_corr] : [concept.import_corr]) {
     const cell = row.insertCell();
     if (value == null || !Number.isFinite(value)) {
       cell.textContent = "—";
@@ -649,8 +645,8 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
     const fingerprint = JSON.stringify([model, logPath]);
     if (fingerprint === infoText) return;
     infoText = fingerprint;
-    if (kind === "xy") void concepts.updateAxes(model.axes);
-    renderMetrics(metrics, model.metrics, model.architecture);
+    if (kind === "xy" && model.axes) concepts.updateAxes(model.axes);
+    renderMetrics(metrics, model);
     const fields: [string, string | null | undefined, (string | null)?][] = [
       ["Активная модель", [model.checkpoint, model.encoder].filter(Boolean).join(" · ") || "Не загружена"],
       ["Тип модели", model.model_type ?? "—"],
@@ -696,7 +692,7 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
   }
 
   async function check(start = false) {
-    if (busy || (start && action.disabled)) return;
+    if (card.hidden || busy || (start && action.disabled)) return;
     const hyperparameters: Record<string, number> = {};
     if (start) {
       if (capabilities.supports_epochs) {
@@ -827,20 +823,38 @@ function setupJob(card: HTMLElement, onActivate: () => Promise<unknown>) {
   offline?.addEventListener("change", () => {
     external.disabled = busy || running || !capabilities.supports_external_embeddings || offline.checked;
   });
-  window.addEventListener("pageshow", event => { if (event.persisted) void check(); });
-  check();
   return check;
 }
 
-const refreshJobs: Array<() => Promise<void>> = [];
 const concepts = setupModelConcepts(document.querySelector<HTMLElement>("[data-model-concepts]")!);
 const clearTaste = setupTasteVocabulary(document.querySelector<HTMLElement>("[data-taste-vocabulary]")!);
-function refreshModels() {
+const importCard = document.querySelector<HTMLElement>('[data-training="import"]')!;
+const xyCard = document.querySelector<HTMLElement>('[data-training="xy"]')!;
+const checkImport = setupJob(importCard, refreshModels);
+const checkXY = setupJob(xyCard, refreshModels);
+
+async function refreshCapabilities() {
+  const config = await json<ModelConfig>("/api/config").catch(() => null);
+  hasXY = config ? (config.has_xy ?? config.active_import?.has_xy) !== false : hasXY;
+  setXYNavigation(hasXY);
+  xyCard.hidden = !hasXY;
+  importCard.style.gridColumn = hasXY ? "" : "1 / -1";
+  for (const header of document.querySelectorAll<HTMLElement>("[data-taste-xy]")) header.hidden = !hasXY;
+  const axis = document.querySelector<HTMLSelectElement>("[data-concept-axis]")!;
+  for (const option of axis.options) {
+    if (option.value !== "import") option.hidden = option.disabled = !hasXY;
+  }
+  if (!hasXY) axis.value = "import";
+  if (config?.axes) concepts.updateAxes(config.axes);
+  if (hasXY) await checkXY();
+}
+
+async function refreshModels() {
   concepts.clear();
   clearTaste();
-  return Promise.all(refreshJobs.map(check => check()));
+  // Rank / Import can be trained before either checkpoint exists.
+  await Promise.all([checkImport(), refreshCapabilities()]);
 }
-for (const card of document.querySelectorAll<HTMLElement>("[data-training]")) {
-  refreshJobs.push(setupJob(card, refreshModels));
-}
+window.addEventListener("pageshow", event => { if (event.persisted) void refreshModels(); });
 setupModelReload(refreshModels);
+void refreshModels();

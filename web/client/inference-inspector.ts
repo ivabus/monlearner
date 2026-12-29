@@ -178,6 +178,13 @@ export function setupInspector() {
     return !revision || revision === weightsForHead?.revision ? weightsForHead : null;
   }
 
+  function needsWeights() {
+    if (!result) return false;
+    const hasXY = result.has_xy ?? result.recommendation?.has_xy ?? weights?.has_xy;
+    if (hasXY === false) return !modelWeights("import");
+    return !modelWeights("xy") || (!!result.recommendation && !modelWeights("import"));
+  }
+
   function render() {
     const snapshot = modelWeights(head === "import" ? "import" : "xy");
     const nodes = snapshot?.graphs?.[head];
@@ -253,7 +260,7 @@ export function setupInspector() {
       problem = errorMessage(error);
     } finally {
       loading = false;
-      if (requestedRevision && requestedRevision !== revision) void loadWeights();
+      if (requestedRevision !== revision && needsWeights()) void loadWeights();
       else render();
     }
   }
@@ -283,8 +290,6 @@ export function setupInspector() {
     requestedRevision = prediction ? `${prediction.model_revision}:${prediction.recommendation?.revision ?? ""}` : "";
     pending = calculating;
     render();
-    if (prediction && (!modelWeights("xy") || (prediction.recommendation && !modelWeights("import")))) {
-      void loadWeights();
-    }
+    if (needsWeights()) void loadWeights();
   };
 }

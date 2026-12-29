@@ -5,11 +5,13 @@ import SwiftUI
 extension Axes {
     var styleAxisTitle: String {
         let name = x.trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.lowercased() == "import" { return "Import" }
         return "X · " + (["", "x", "style", "стиль"].contains(name.lowercased()) ? "Стиль" : name)
     }
 
     var qualityAxisTitle: String {
         let name = y.trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.lowercased() == "rank" { return "Rank" }
         return "Y · " + (["", "y", "quality", "качество"].contains(name.lowercased()) ? "Качество" : name)
     }
 }
@@ -376,9 +378,8 @@ public struct ImageInspectorView: View {
     private func scoresSection(_ item: InspectedImage) -> some View {
         let explain = appState.explainResult
         let axes = explain?.axes ?? appState.axes
-        // Only init(arena:) sets score. Its modelScore is Rank, all other sources supply Import.
-        let importScore = explain?.import_score ?? (item.score == nil ? item.modelScore : nil)
-        let rank = explain?.rank ?? (item.score != nil ? item.modelScore : nil)
+        let importScore = explain?.import_score ?? item.modelScore
+        let rank = explain?.rank ?? item.modelRank
         let importScale = ScoreScale(importMode: appState.config?.active_import?.mode)
         let arena = explain?.arena
         let elo = arena?.elo ?? item.elo
@@ -394,12 +395,6 @@ public struct ImageInspectorView: View {
                         Text("−10 … +10").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     }
                 }
-                if let x = explain?.x {
-                    scoreGauge(axes.styleAxisTitle, value: x, tint: .blue)
-                }
-                if let y = explain?.y {
-                    scoreGauge(axes.qualityAxisTitle, value: y, tint: .teal)
-                }
                 if let importScore {
                     let threshold = explain?.threshold
                     let tint: Color = importScale == .probability
@@ -414,6 +409,12 @@ public struct ImageInspectorView: View {
                 if let rank {
                     scoreGauge("Rank", value: rank, tint: .purple,
                                  symbol: "chart.bar.fill", deviation: explain?.rank_std)
+                }
+                if let x = explain?.x {
+                    scoreGauge(axes.styleAxisTitle, value: x, tint: .blue)
+                }
+                if let y = explain?.y {
+                    scoreGauge(axes.qualityAxisTitle, value: y, tint: .teal)
                 }
             }
             .padding(12)
@@ -783,6 +784,7 @@ public struct ImageInspectorView: View {
             pageURL: neighbor.page,
             rating: neighbor.rating,
             modelScore: neighbor.import_score,
+            modelRank: neighbor.rank,
             label: neighbor.label
         )
 
@@ -851,9 +853,9 @@ public struct ImageInspectorView: View {
             let scale = ScoreScale(importMode: appState.config?.active_import?.mode)
             parts.append("Import \(scale.format(score))")
         }
-        if let x = n.x, let y = n.y {
-            parts.append(String(format: "X %+.1f · Y %+.1f", x, y))
-        }
+        if let rank = n.rank { parts.append("Rank \(ScoreScale.signed.format(rank))") }
+        if let x = n.x { parts.append(String(format: "X %+.1f", x)) }
+        if let y = n.y { parts.append(String(format: "Y %+.1f", y)) }
         return parts.joined(separator: " · ")
     }
 }

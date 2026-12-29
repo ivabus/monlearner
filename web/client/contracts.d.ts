@@ -2,6 +2,16 @@ export type Axis = "x" | "y";
 export type Axes = Record<Axis, string>;
 export type Point = Record<Axis, number>;
 
+export interface ModelCapabilities {
+  has_xy?: boolean;
+  has_rank?: boolean;
+}
+
+export interface PredictionPoint {
+  x?: number | null;
+  y?: number | null;
+}
+
 export interface ImageKey {
   image_id: string;
   md5: string;
@@ -29,7 +39,7 @@ export interface ScorerSource {
   can_go_back: boolean;
 }
 
-export interface ScorerState extends ScorerSource, RatingCount {
+export interface ScorerState extends ScorerSource, RatingCount, ModelCapabilities {
   configured: boolean;
   axes: Axes;
   annotation_prefetch: boolean;
@@ -38,7 +48,7 @@ export interface ScorerState extends ScorerSource, RatingCount {
   sfw_version?: number;
 }
 
-export interface ActiveCheckpoint {
+export interface ActiveCheckpoint extends ModelCapabilities {
   revision: string;
   trained_at: string | null;
   activated_at: string | null;
@@ -49,8 +59,8 @@ export interface ActiveImport extends ActiveCheckpoint {
   architecture: string | null;
 }
 
-export interface ModelConfig {
-  axes: Axes;
+export interface ModelConfig extends ModelCapabilities {
+  axes: Axes | null;
   monbooru: boolean;
   sfw?: boolean;
   sfw_version?: number;
@@ -69,14 +79,24 @@ export interface SfwConfig {
   epoch?: string;
 }
 
-export interface GalleryPrediction extends Point {
+interface ModelPrediction extends PredictionPoint, ModelCapabilities {
+  import_score?: number | null;
+  rank?: number | null;
+  std?: number | null;
+  rank_std?: number | null;
+  threshold?: number | null;
+  uncertainty_band?: ImportBand | null;
+}
+
+export interface GalleryPrediction extends ModelPrediction {
+  recommendation?: ImportCategory | null;
   md5: string;
-  model_axes: Axes;
+  model_axes: Axes | null;
   model_revision: string;
 }
 
-export interface InferenceResult extends Point {
-  axes: Axes;
+export interface InferenceResponse extends ModelPrediction {
+  axes: Axes | null;
   md5: string;
   gallery?: string;
   image_id?: string;
@@ -86,7 +106,7 @@ export interface InferenceResult extends Point {
   encoder_name: string;
   image_size: number;
   model_revision: string;
-  recommendation: {
+  recommendation: ModelCapabilities & {
     mode?: ImportMode;
     score: number;
     std?: number | null;
@@ -94,6 +114,8 @@ export interface InferenceResult extends Point {
     rank_std?: number | null;
     calibrated: boolean;
     threshold: number | null;
+    uncertainty?: ImportBand | null;
+    uncertainty_band?: ImportBand | null;
     category: ImportCategory;
     revision: string;
     import_trained_at: string | null;
@@ -103,6 +125,9 @@ export interface InferenceResult extends Point {
   recommendation_error: string | null;
   activations: HeadLayers;
 }
+
+// The graph inspector uses undefined for missing outputs.
+export type InferenceResult = Omit<InferenceResponse, Axis> & Partial<Point>;
 
 export interface TensorView {
   name: string;
@@ -146,13 +171,13 @@ export interface ModelGraphNode {
   layers: ModelGraphLayer[];
 }
 
-export type ModelWeights = Record<"xy" | "import", {
+export type ModelWeights = ModelCapabilities & Record<"xy" | "import", {
   revision: string;
   layers: HeadLayers;
   graphs: Partial<Record<InferenceHead, ModelGraphNode[]>>;
 } | null>;
 
-export interface MapRating extends Rating {
+export interface MapRating extends Omit<Rating, Axis>, ModelPrediction {
   gallery?: string;
   label?: number;
   xy_source?: "tags";
@@ -173,9 +198,8 @@ export interface ImportPrediction {
   rankColor?: string;
 }
 
-export type MapImport = {
+export type MapImport = ModelCapabilities & {
   mode?: ImportMode;
-  has_rank?: boolean;
   score_range?: [number, number];
   model_revision: string;
 } & ({
@@ -190,7 +214,7 @@ export type MapImport = {
   total?: number;
 });
 
-export interface MapData {
+export interface MapResponse extends ModelCapabilities {
   ratings: MapRating[];
   total?: number;
   axes?: Axes;
@@ -200,8 +224,11 @@ export interface MapData {
   recommendations?: MapImport | null;
 }
 
+// The manual ratings endpoint used by the axis editor always returns complete points.
+export type MapData = Omit<MapResponse, "ratings"> & { ratings: (MapRating & Point)[] };
+
 export type MapUpdate =
-  | ({ kind: "map"; loading?: boolean } & MapData)
+  | ({ kind: "map"; loading?: boolean } & MapResponse)
   | { kind: "map-points"; ratings: MapRating[]; total: number; warning: string | null; loading: boolean }
   | ({ kind: "import" } & MapImport)
   | { kind: "import-error"; error: string };
@@ -343,7 +370,8 @@ export interface ImportReviewPage {
 export type ModelKind = "xy" | "import";
 export type ReloadOutcome = "loaded" | "current" | "missing" | "failed" | "unavailable";
 
-export interface ReloadResult {
+export interface ReloadResult extends ModelCapabilities {
+  has_xy: boolean;
   models: Record<ModelKind, ReloadOutcome>;
   model_revision: string;
   import_revision: string;
@@ -357,7 +385,7 @@ export interface DeployModelsResult {
   message?: string;
 }
 
-export interface TrainingInfo {
+export interface TrainingInfo extends ModelCapabilities {
   model_type?: string | null;
   revision?: string | null;
   candidate_revision?: string | null;
@@ -391,7 +419,7 @@ export interface TrainingLossSeries {
   points: [epoch: number, loss: number][];
 }
 
-export interface TrainingState {
+export interface TrainingState extends ModelCapabilities {
   status: "idle" | "running" | "failed" | "succeeded" | "unavailable";
   message: string;
   log: string[];
@@ -409,7 +437,7 @@ export interface AuditIdentity {
   original_timestamp: string;
 }
 
-export interface ExplainNeighbor {
+export interface ExplainNeighbor extends PredictionPoint, ModelCapabilities {
   md5: string;
   image_id?: string | null;
   gallery?: string | null;
@@ -417,8 +445,6 @@ export interface ExplainNeighbor {
   rating?: string | null;
   similarity: number;
   label?: 0 | 1 | null;
-  x?: number | null;
-  y?: number | null;
   import_score?: number | null;
   rank?: number | null;
   rank_std?: number | null;
@@ -435,7 +461,7 @@ export interface ExplainArenaInfo {
   draws: number;
 }
 
-export interface ExplainResult {
+export interface ExplainResult extends PredictionPoint, ModelCapabilities {
   md5: string;
   available: boolean;
   problem?: string | null;
@@ -455,8 +481,6 @@ export interface ExplainResult {
   import_std?: number | null;
   rank?: number | null;
   rank_std?: number | null;
-  x?: number | null;
-  y?: number | null;
   neighbors: ExplainNeighbor[];
   default_neighbors?: ExplainNeighbor[];
   rejected_neighbors?: ExplainNeighbor[];
@@ -636,7 +660,7 @@ export interface DashboardAlert {
   action_section?: "arena" | "arena-variants" | "arena-chains" | "import-review" | "training" | "annotation";
 }
 
-export interface DashboardResponse {
+export interface DashboardResponse extends ModelCapabilities {
   generated_at: string;
   sfw: boolean;
   axes: Axes;
@@ -708,8 +732,8 @@ export interface DashboardResponse {
     accepted_total: number;
     rejected_total: number;
   };
-  models: {
-    import_model: {
+  models: ModelCapabilities & {
+    import_model: ModelCapabilities & {
       loaded: boolean;
       mode: string | null;
       architecture: string | null;
@@ -729,7 +753,7 @@ export interface DashboardResponse {
       train_spearman: number | null;
       train_auc: number | null;
     };
-    xy_model: {
+    xy_model: ModelCapabilities & {
       loaded: boolean;
       encoder_name: string | null;
       image_size: number | null;

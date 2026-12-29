@@ -38,7 +38,10 @@ from import_model import (
     validation_artifact,
     visual_ratings,
 )
-from model import SCORE_MAX, SCORE_MIN, atomic_save, checked_head_state, denormalize, mlp_axis, normalize
+from model import (
+    FUSION_BLOCKS, FUSION_PRESETS, FUSION_V03_BACKBONE, SCORE_MAX, SCORE_MIN,
+    atomic_save, checked_head_state, denormalize, mlp_axis, normalize,
+)
 from train import (
     REPORT_TRAINING_LOSS,
     TRAINING_PHASH_MAX_BITS,
@@ -128,13 +131,17 @@ class TwoHeadRegressorMember(nn.Module):
     """Shared trunk with isolated BT rank head and Meta+residual import head."""
 
     def __init__(self, feature_dim, widths=DEFAULT_REGRESSOR_WIDTHS, dropout=DEFAULT_REGRESSOR_DROPOUT,
-                 meta_widths=DEFAULT_META_WIDTHS, meta_dropout=DEFAULT_META_DROPOUT):
+                 meta_widths=DEFAULT_META_WIDTHS, meta_dropout=DEFAULT_META_DROPOUT, xy_dim: int = 2):
         super().__init__()
+        if type(xy_dim) is not int or xy_dim not in (0, 2):
+            raise ValueError("xy_dim должен быть равен 0 или 2.")
+        self.xy_dim = xy_dim
+        self.has_xy = xy_dim == 2
         self.rating = nn.Embedding(len(RATINGS), 4)
-        in_dim = feature_dim + 2 + len(RATINGS) + 4
+        in_dim = feature_dim + xy_dim + len(RATINGS) + self.rating.embedding_dim
         self.trunk, trunk_out = _bare_mlp_layers(in_dim, widths, dropout)
         self.rank_head = nn.Linear(trunk_out, 1)
-        meta_in = 2 + 1 + len(RATINGS)
+        meta_in = xy_dim + 1 + len(RATINGS)
         self.meta_head, _ = _bare_mlp_layers(meta_in, meta_widths, meta_dropout, output_dim=1)
         self.import_residual = nn.Linear(trunk_out, 1)
 
@@ -148,7 +155,7 @@ class TwoHeadRegressorMember(nn.Module):
         rank_logit = self.rank_head(h)
         # Isolate Rank from import BCE during training. Attribution needs the full derivative.
         meta_rank = rank_logit.detach() if detach_rank else rank_logit
-        meta_in = torch.cat((inputs[:, -2:], meta_rank, codes), dim=1)
+        meta_in = torch.cat((inputs[:, -2:], meta_rank, codes) if self.has_xy else (meta_rank, codes), dim=1)
         import_logit = self.meta_head(meta_in) + self.import_residual(h)
         return import_logit, rank_logit
 
@@ -160,13 +167,16 @@ class TwoHeadRegressorMember(nn.Module):
 class TwoHeadRegressorEnsemble(RatingImportHead):
     """Ensemble predicting both signed import score ([-10, 10]) and Arena rank score ([-10, 10])."""
 
+    has_rank = True
+
     def __init__(self, feature_dim, widths=DEFAULT_REGRESSOR_WIDTHS, member_count=DEFAULT_REGRESSOR_ENSEMBLE,
                  dropout=DEFAULT_REGRESSOR_DROPOUT, meta_widths=DEFAULT_META_WIDTHS,
-                 meta_dropout=DEFAULT_META_DROPOUT):
+                 meta_dropout=DEFAULT_META_DROPOUT, xy_dim: int = 2):
         super().__init__()
+        self.xy_dim = xy_dim
         self.meta_widths = tuple(meta_widths)
         self.members = nn.ModuleList(
-            TwoHeadRegressorMember(feature_dim, widths, dropout, meta_widths, meta_dropout)
+            TwoHeadRegressorMember(feature_dim, widths, dropout, meta_widths, meta_dropout, xy_dim=xy_dim)
             for _ in range(member_count)
         )
 
@@ -1595,7 +1605,7 @@ def fit_two_head_member(
     binary_labels=None, weight_decay=DEFAULT_REGRESSOR_WEIGHT_DECAY,
     label_smoothing=DEFAULT_REGRESSOR_LABEL_SMOOTHING, logit_l2=DEFAULT_REGRESSOR_LOGIT_L2,
     residual_l2=DEFAULT_RESIDUAL_L2, input_dropout=DEFAULT_REGRESSOR_INPUT_DROPOUT,
-    valid_binary_labels=None, valid_pairs=None, valid_cross_pairs=None,
+    valid_binary_labels=None, valid_pairs=None, valid_cross_pairs=None, xy_dim: int = 2,
 ):
     _validate_label_smoothing(label_smoothing)
     _validate_logit_l2(logit_l2)
@@ -1605,7 +1615,7 @@ def fit_two_head_member(
     if labels is None and not use_pairs:
         raise ValueError("Для двухголового обучения BCE+BT нужны бинарные метки и парные матчи Арены.")
     torch.manual_seed(seed)
-    member = TwoHeadRegressorMember(feature_dim, widths, dropout, meta_widths, meta_dropout).to(device)
+    member = TwoHeadRegressorMember(feature_dim, widths, dropout, meta_widths, meta_dropout, xy_dim=xy_dim).to(device)
     optimizer = _regressor_optimizer(list(member.parameters()), lr, device, weight_decay=weight_decay)
     inputs, ratings = inputs.to(device), ratings.to(device)
     generator = torch.Generator().manual_seed(seed)
@@ -1729,16 +1739,16 @@ def fit_two_head_ensemble(
     batch_size=DEFAULT_REGRESSOR_BATCH_SIZE, pair_indices=None, pairwise_weight=DEFAULT_PAIRWISE_WEIGHT,
     groups=None, on_holdout=None, binary_labels=None,
     label_smoothing=DEFAULT_REGRESSOR_LABEL_SMOOTHING, logit_l2=DEFAULT_REGRESSOR_LOGIT_L2,
-    residual_l2=DEFAULT_RESIDUAL_L2, input_dropout=DEFAULT_REGRESSOR_INPUT_DROPOUT,
+    residual_l2=DEFAULT_RESIDUAL_L2, input_dropout=DEFAULT_REGRESSOR_INPUT_DROPOUT, xy_dim: int = 2,
 ):
-    model = TwoHeadRegressorEnsemble(feature_dim, widths, member_count, dropout, meta_widths, meta_dropout)
+    model = TwoHeadRegressorEnsemble(feature_dim, widths, member_count, dropout, meta_widths, meta_dropout, xy_dim=xy_dim)
     data = (inputs, ratings, targets)
 
     def fit_members(rows, counts, series, **options):
         options.update(feature_dim=feature_dim, widths=widths, device=device, lr=lr, dropout=dropout,
                        meta_widths=meta_widths, meta_dropout=meta_dropout, batch_size=batch_size,
                        pairwise_weight=pairwise_weight, label_smoothing=label_smoothing, logit_l2=logit_l2,
-                       residual_l2=residual_l2, input_dropout=input_dropout)
+                       residual_l2=residual_l2, input_dropout=input_dropout, xy_dim=xy_dim)
         epochs_used = []
         for index in range(member_count):
             count = counts[index] if isinstance(counts, (list, tuple)) else counts
@@ -1828,14 +1838,14 @@ def write_regression_report(path, rows, scores, coordinates, threshold, *, train
             writer.writerow(fields)
             for i in scores.flatten().argsort(descending=True, stable=True).tolist():
                 row = rows[i]
-                x, y = coordinates[i].tolist()
+                xy = ("", "") if coordinates is None else tuple(f"{v:.4f}" for v in coordinates[i].tolist())
                 score = float(scores[i])
                 rating = row.rating if isinstance(row.rating, str) else RATINGS[row.rating]
                 ingested = getattr(row, "ingested_at", None)
                 tags = [getattr(row, key, None) for key in ("has_train_tag", "has_train_import_tag")]
                 label = row.label if row.label in (0, 1) else None
                 writer.writerow([
-                    row.gallery, row.image_id, row.md5, f"{x:.4f}", f"{y:.4f}", score, int(score >= threshold),
+                    row.gallery, row.image_id, row.md5, *xy, score, int(score >= threshold),
                     label, "tags" if label is not None else "",
                     float(train_scores[i]) if train_scores is not None else "",
                     fold_numbers[i] if fold_numbers is not None else "",
@@ -1902,10 +1912,25 @@ def arena_validation_images(directory, dataset=None, source=None, *, samples=Non
     return tagged
 
 
+def _requires_oof(args):
+    return getattr(args, "tune_threshold", False) or getattr(args, "full_validation", False)
+
+
 def validate_oof_options(args):
-    requires_oof = getattr(args, "tune_threshold", False) or getattr(args, "full_validation", False)
-    if getattr(args, "no_oof", False) and requires_oof:
+    if getattr(args, "no_oof", False) and _requires_oof(args):
         raise ValueError("--no-oof нельзя совмещать с --tune-threshold или --full-validation.")
+
+
+def _standalone_oof_problem(folds, binary_mask, pairs):
+    if not folds:
+        return "меньше двух независимых групп pHash"
+    left, right, _ = pairs
+    for number, fold in enumerate(folds, start=1):
+        train = torch.ones_like(binary_mask)
+        train[list(chain.from_iterable(fold))] = False
+        if not (train & binary_mask).any() and not (train[left] & train[right]).any():
+            return f"в обучающей части фолда {number}/{len(folds)} нет ни бинарных меток, ни матчей Арены"
+    return None
 
 
 def regressor_weights(args):
@@ -2007,7 +2032,10 @@ def _print_regression_metrics(name, metrics):
               ("доля автоошибок", "auto_error_rate")])
     else:
         print("  Нет бинарной разметки для оценки импорта.")
-    for label, stats in [*metrics["by_rating"].items(), ("X>0,Y>0", metrics["positive_xy"])]:
+    slices = list(metrics["by_rating"].items())
+    if "positive_xy" in metrics:
+        slices.append(("X>0,Y>0", metrics["positive_xy"]))
+    for label, stats in slices:
         line(f"{label} · {stats['images']} изображений", stats, [("MAE", "mae"), *classification])
 
 
@@ -2019,13 +2047,22 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
 
     validate_oof_options(args)
     paths = _paths or validate_import_training_paths(args, regression=True, offline=source is None)
+    if getattr(args, "no_xy", False):
+        score_model = None
+    has_xy = score_model is not None
+    xy_dim = 2 if has_xy else 0
+    embed_dim = encoder.spec.token_dim
+    if not has_xy and getattr(encoder, "backbone", FUSION_V03_BACKBONE) != FUSION_V03_BACKBONE:
+        raise ValueError("Для обучения Rank / Import без X/Y нужен энкодер fusion-v03.")
     rating_checkpoint = getattr(args, "rating_checkpoint", None)
     if rating_checkpoint is not None and not Path(rating_checkpoint).is_file():
         raise ValueError(f"Файл визуального классификатора rating не найден: {rating_checkpoint}")
     widths = getattr(args, "hidden_widths", None) or DEFAULT_REGRESSOR_WIDTHS
     member_count = getattr(args, "ensemble_size", DEFAULT_REGRESSOR_ENSEMBLE)
     dropout = getattr(args, "dropout", DEFAULT_REGRESSOR_DROPOUT)
-    lr = getattr(args, "lr", DEFAULT_REGRESSOR_LR)
+    lr = getattr(args, "lr", None)
+    if lr is None:
+        lr = DEFAULT_REGRESSOR_LR
     batch_size = getattr(args, "batch_size", DEFAULT_REGRESSOR_BATCH_SIZE)
     if batch_size is None:
         batch_size = DEFAULT_REGRESSOR_BATCH_SIZE
@@ -2078,12 +2115,15 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
             raise ValueError(f"Эмбеддинги для meta:validation доступны у {len(covered)} из {len(validation_rows)} картинок.")
         validation_rows = covered
         inputs = torch.cat((inputs, validation_inputs))
-        coordinates = torch.cat((coordinates, validation_xy))
+        if has_xy:
+            coordinates = torch.cat((coordinates, validation_xy))
     release_backbones(encoder)
+    if inputs.shape[1] != embed_dim + xy_dim:
+        raise ValueError(f"Модель импорта ожидает {embed_dim + xy_dim} входных признаков.")
     all_rows = [*rows, *validation_rows]
     if (
         getattr(args, "recompute_arena", "none") != "none"
-        and inputs.shape[1] - 2 == monembeddb.FUSION_DIM
+        and embed_dim == monembeddb.FUSION_DIM
         and len(all_rows) >= 2
         and len(all_rows) == len(by_md5)
         and paths.items.is_file()
@@ -2091,7 +2131,7 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
         try:
             variant_pairs = arena_variants.compute_variant_pairs(
                 [row.md5 for row in all_rows],
-                inputs[:, :-2],
+                inputs[:, :embed_dim],
                 device=encoder.device,
             )
             arena_variants.write_arena_variants(
@@ -2115,7 +2155,7 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
     if rating_checkpoint is not None:
         classifier = torch.load(rating_checkpoint, map_location="cpu", weights_only=True)
         head = image_rating_model(classifier, encoder.signature, encoder.spec.token_dim).to(device)
-        visual = visual_ratings(head, inputs, device)
+        visual = visual_ratings(head, inputs, device, has_xy=has_xy)
         del head
 
     n = len(rows)
@@ -2145,10 +2185,23 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
         return local_groups, (local_targets, local_weights, scale)
 
     pairs = training_pairs(rows, matches) if pairwise_weight > 0 else None
-    has_binary = bool(((labels[:n] == 0) | (labels[:n] == 1)).any())
+    binary_mask = (labels[:n] == 0) | (labels[:n] == 1)
+    has_binary = bool(binary_mask.any())
     objective = "direct" if (has_binary or pairs is not None) else "smooth_l1"
     use_two_head = objective == "direct" and has_binary and pairs is not None
+    if not has_xy and not use_two_head:
+        raise ValueError("Для обучения Rank / Import без X/Y нужны бинарные метки и парные матчи Арены с ненулевым весом.")
     folds = [] if no_oof else grouped_folds(groups, args.seed, fold_count=DEFAULT_REGRESSOR_FOLDS)
+    oof_problem = _standalone_oof_problem(folds, binary_mask, pairs) if not has_xy and not no_oof else None
+    if oof_problem:
+        if _requires_oof(args):
+            raise ValueError(f"OOF обязателен для --tune-threshold или --full-validation, но {oof_problem}.")
+        import_progress(f"ВНИМАНИЕ! OOF-фолды пропущены · {oof_problem}")
+        folds = []
+    elif no_oof:
+        import_progress("OOF-фолды пропущены · итоговое обучение на всей обучающей выборке")
+    elif not folds:
+        import_progress("OOF-фолды пропущены · меньше двух независимых групп pHash")
     fold_numbers = [None] * len(all_rows) if folds else None
     if folds:
         oof_scores, oof_tag, oof_std = torch.empty(n), torch.empty(n), torch.empty(n)
@@ -2157,11 +2210,6 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
         oof_rank_std = torch.empty(n) if use_two_head else None
     else:
         oof_rank = oof_tag_rank = oof_rank_std = None
-    if not folds:
-        if no_oof:
-            import_progress("OOF-фолды пропущены · итоговое обучение на всей обучающей выборке")
-        else:
-            import_progress("OOF-фолды пропущены · меньше двух независимых групп pHash")
     outer_epochs = []
     holdout = None
 
@@ -2181,11 +2229,11 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
         import_progress(f"{stage} · обучение {len(indices)} изображений · {member_count} MLP · {device}")
         local_groups, (local_targets, weights, scale) = partition(indices)
         fold_pairs = subset_pairs(pairs, indices, n)
-        fold_has_binary = bool(((labels[indices] == 0) | (labels[indices] == 1)).any())
-        if use_two_head and fold_has_binary and fold_pairs is not None:
+        fold_has_binary = bool(binary_mask[indices].any())
+        if not has_xy or (use_two_head and fold_has_binary and fold_pairs is not None):
             model, member_epochs = fit_two_head_ensemble(
-                inputs[indices], ratings[indices], local_targets, inputs.shape[1] - 2, widths, target_epochs, args.seed,
-                device, lr, stage=stage, member_count=member_count, dropout=dropout,
+                inputs[indices], ratings[indices], local_targets, embed_dim, widths, target_epochs, args.seed,
+                device, lr, stage=stage, member_count=member_count, dropout=dropout, xy_dim=xy_dim,
                 meta_widths=DEFAULT_META_WIDTHS, batch_size=batch_size, pair_indices=fold_pairs,
                 pairwise_weight=pairwise_weight, binary_labels=labels[indices],
                 label_smoothing=label_smoothing, logit_l2=DEFAULT_REGRESSOR_LOGIT_L2,
@@ -2195,7 +2243,7 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
             return model, member_epochs, scale
         fold_objective = "direct" if (objective == "direct" and (fold_has_binary or fold_pairs is not None)) else "smooth_l1"
         model, member_epochs = fit_regressor_ensemble(
-            inputs[indices], ratings[indices], local_targets, inputs.shape[1] - 2, widths, target_epochs, args.seed,
+            inputs[indices], ratings[indices], local_targets, embed_dim, widths, target_epochs, args.seed,
             device, lr, stage=stage, member_count=member_count, dropout=dropout, weights=weights,
             batch_size=batch_size, pair_indices=fold_pairs, pairwise_weight=pairwise_weight,
             binary_labels=labels[indices] if (fold_objective == "direct" or binary_aux_weight) else None,
@@ -2281,7 +2329,8 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
     def evaluate(scores, partition, member_stds=None, *, rank_scores=None, full_lookup=None, split_fold_map=None, anchor_md5s=None):
         result = regression_metrics(scores, targets[partition], matches_counts=counts[partition],
                                     binary_labels=labels[partition], threshold=threshold, band=band,
-                                    member_stds=member_stds, ratings=ratings[partition], xy=coordinates[partition],
+                                    member_stds=member_stds, ratings=ratings[partition],
+                                    xy=coordinates[partition] if coordinates is not None else None,
                                     rank_preds_10=rank_scores)
         rank_eval = rank_scores if rank_scores is not None else scores
         lookup = dict(zip((row.md5 for row in all_rows[partition]), rank_eval.tolist(), strict=True))
@@ -2341,10 +2390,18 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
         "head", "encoder", "backbone", "image_size", "axes", "blocks", "head_kind", "architecture_version",
         "hidden_width", "hidden_depth", "hidden_widths", "dropout",
     )
+    architecture = TWO_HEAD_REGRESSOR_ARCH if is_two_head else IMPORT_REGRESSOR_ARCH
+    xy_md5s = list(score_model.get("oof_predictions") or {}) if has_xy else []
     checkpoint = {
         "kind": KIND,
-        "import_architecture": TWO_HEAD_REGRESSOR_ARCH if is_two_head else IMPORT_REGRESSOR_ARCH,
+        "import_architecture": architecture,
+        "architecture": architecture,
+        "architecture_version": "0.6" if has_xy else "0.7",
+        "xy_dim": xy_dim,
+        "has_xy": has_xy,
         "has_rank": is_two_head,
+        "encoder": encoder.signature,
+        "feature_dim": embed_dim,
         "score_mode": "regression",
         "score_range": [float(SCORE_MIN), float(SCORE_MAX)],
         "elo_scale": elo_scale,
@@ -2373,20 +2430,18 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
         "unplayed_weight": unplayed_weight,
         "rating_mode": "visual" if classifier is not None else "gallery_only",
         "image_rating": classifier,
-        "score_model": {key: score_model[key] for key in model_fields if key in score_model},
+        "score_model": {key: score_model[key] for key in model_fields if key in score_model} if has_xy else None,
         "threshold": threshold,
-        "oof_skipped": no_oof,
+        "oof_skipped": no_oof or oof_problem is not None,
         "threshold_source": threshold_source,
         "threshold_selection": {"kind": f"{threshold_source}_balanced_accuracy" if tuned else "fixed"},
         "uncertainty_band": band,
-        "xy_checkpoint_sha256": args.xy_checkpoint_sha256,
+        "xy_checkpoint_sha256": args.xy_checkpoint_sha256 if has_xy else None,
         "trained_at": datetime.now(UTC).isoformat(),
         "training_samples": [(row.md5, row.phash) for row in rows],
         "validation_samples": [(row.md5, row.phash) for row in validation_rows],
-        "xy_training_md5s": list(score_model.get("oof_predictions") or {}),
-        "xy_training_samples": score_model.get("xy_training_samples") or [
-            (md5, "") for md5 in (score_model.get("oof_predictions") or {})
-        ],
+        "xy_training_md5s": xy_md5s,
+        "xy_training_samples": (score_model.get("xy_training_samples") or [(md5, "") for md5 in xy_md5s]) if has_xy else 0,
         "oof_predictions": dict(zip((row.md5 for row in rows), oof_scores.tolist(), strict=True)) if folds else {},
         **({"oof_rank_predictions": dict(zip((row.md5 for row in rows), oof_rank.tolist(), strict=True))} if (folds and oof_rank is not None) else {}),
         "metrics": metrics,
@@ -2398,6 +2453,11 @@ def train_import_regressor(args, encoder, score_model, source, *, items=None, ma
             "oof_threshold_tuned_on_same_predictions": bool(folds and tuned), "phash_max_bits": TRAINING_PHASH_MAX_BITS,
         },
     }
+    if not has_xy:
+        checkpoint.update(
+            backbone=FUSION_V03_BACKBONE, image_size=FUSION_PRESETS[FUSION_V03_BACKBONE].image_size,
+            blocks=list(FUSION_BLOCKS),
+        )
     report_rank = (
         (torch.cat((oof_rank, final_rank[n:])) if (folds and oof_rank is not None) else final_rank)
         if final_rank is not None else None

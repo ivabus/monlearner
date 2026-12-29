@@ -33,7 +33,7 @@ interface AnnotationRequest {
 }
 
 import { get, errorMessage } from "./dom.js";
-import { createMap } from "./map.js";
+import { createMap, hasCoordinates, setXYNavigation } from "./map.js";
 import { createAxisView } from "./axis.js";
 import { createScorePlane } from "./score-plane.js";
 import { HttpError, json, request } from "./api.js";
@@ -48,6 +48,7 @@ const formatCount = new Intl.NumberFormat("ru");
 
 let state: ScorerState | null = null;
 let config: ModelConfig | null = null;
+const hasXY = () => (config?.has_xy ?? config?.active_import?.has_xy ?? state?.has_xy) !== false;
 let current: AnnotationImage | null = null;
 let manual: Point | null = null;
 let savedPoint: Point | null = null;
@@ -241,7 +242,7 @@ function renderAxes() {
   const different = modelAxes && (modelAxes.x !== axes.x || modelAxes.y !== axes.y);
   get("model-axes").hidden = !different;
   if (different) get("model-axes").textContent = `Шкалы модели · ${modelAxes.x} / ${modelAxes.y}`;
-  map.setAxes(axes);
+  map.setAxes(hasXY() ? axes : config?.axes ?? { x: "Import", y: "Rank" });
   axisView.setAxes(axes);
 }
 
@@ -449,7 +450,8 @@ async function fetchGallery(path: string, signal = galleryScope.signal, priority
   const version = headers.get("X-SFW-Version");
   const audit = headers.get("X-Audit-Identity");
   const auditIdentity: AuditIdentity | undefined = audit ? JSON.parse(audit) : undefined;
-  const point = x !== null && y !== null ? { x: Number(x), y: Number(y) } : null;
+  const point = x?.trim() && y?.trim() && Number.isFinite(Number(x)) && Number.isFinite(Number(y))
+    ? { x: Number(x), y: Number(y) } : null;
   const preview = URL.createObjectURL(await response.blob());
   const image = new Image();
   image.src = preview;
@@ -625,6 +627,7 @@ async function advance(image: AnnotationImage, point: Point | null) {
 }
 
 function showView(view: ViewName, updateHistory = true) {
+  if (!hasXY()) view = "map";
   if (view === activeView) return;
   if (activeView === "map" && updateHistory) map.remember();
   if (activeView === "annotation") clearAnnotationQueue();
@@ -653,6 +656,7 @@ for (const [view, link] of viewLinks) {
 
 function syncView() {
   const view = new URLSearchParams(location.search).get("view");
+  if (!hasXY() && view !== "map") history.replaceState(null, "", "/?view=map");
   showView(view === "map" ? "map" : view === "axis" ? "axis-view" : "annotation", false);
 }
 
@@ -660,7 +664,15 @@ globalThis.addEventListener("popstate", syncView);
 globalThis.addEventListener("pageshow", ({ persisted }) => {
   if (persisted && activeView === "map") map.open();
 });
-syncView();
+
+function applyModelConfig() {
+  const enabled = hasXY();
+  setXYNavigation(enabled);
+  map.setHasXY(enabled);
+  get("saved-count").hidden = get("download").hidden = !enabled || galleryCount === null;
+  get("map-settings").hidden = enabled || !state;
+  syncView();
+}
 
 function annotationImagePath(query = state?.query ?? "", after?: string | null) {
   const params = new URLSearchParams(auditReview ? {} : { query });
@@ -736,7 +748,14 @@ get("predict", "button").addEventListener("click", async () => {
         config.axes = forecast.model_axes;
         renderAxes();
       }
-      predicted = forecast;
+      predicted = forecast.has_xy !== false && hasCoordinates(forecast) ? forecast : null;
+      if (!predicted) {
+        const scores = [
+          forecast.import_score != null && `Import ${formatScore(forecast.import_score)}`,
+          forecast.rank != null && `Rank ${formatScore(forecast.rank)}`,
+        ].filter(Boolean);
+        status(scores.join(" · ") || "Для этого изображения нет прогноза.");
+      }
       renderScores({ updateFields: false });
     }
   } catch (error) {
@@ -836,6 +855,7 @@ for (const field of humanFields) {
   });
 }
 
+get("map-settings", "button").addEventListener("click", () => get("settings", "button").click());
 get("settings", "button").addEventListener("click", () => {
   if (!state) return;
   get("url", "input").value = state.url;
@@ -880,6 +900,11 @@ get("source-form", "form").addEventListener("submit", event => {
     Object.assign(scorer, data, { configured: true });
     renderSource();
     get("source-dialog", "dialog").close();
+    if (!hasXY()) {
+      map.reset();
+      map.refresh();
+      return;
+    }
     showView("annotation");
     previousImages.length = 0;
     if (previousUrl !== scorer.url) showImage(null);
@@ -906,6 +931,7 @@ async function init() {
   if (state && signal.aborted) state.can_go_back = false;
   setCount(state?.count ?? null);
   renderSource();
+  applyModelConfig();
   if (scorer.status === "rejected") {
     status(errorMessage(scorer.reason), true);
   } else if (model.status === "rejected") {
@@ -971,17 +997,20 @@ onSfwChange(() => {
   if (activeView === "annotation" && !busy) openAnnotation();
 });
 
-setupModelReload(async ({ model_revision }) => {
-  if (model_revision !== config?.model_revision) {
-    config = await json<ModelConfig>("/api/config");
+setupModelReload(async () => {
+  const previous = config;
+  const wasMap = activeView === "map";
+  config = await json<ModelConfig>("/api/config");
+  if (config.model_revision !== previous?.model_revision || config.has_xy !== previous?.has_xy) {
     if (current) {
       predicted = null;
       predictionRequest = null;
       renderScores({ updateFields: false });
     }
     renderAxes();
+    applyModelConfig();
   }
-  if (activeView === "map") map.refresh();
+  if (wasMap && activeView === "map") map.open();
 });
 
 init();

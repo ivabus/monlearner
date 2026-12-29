@@ -1,5 +1,5 @@
 import { type Context, HttpError, type Point, type Router } from "./http.ts";
-import { base64, type Inference, type ModelInfo, type ModelInput, type Prediction } from "./inference.ts";
+import { base64, hasPrediction, type Inference, type ModelInfo, type ModelInput, type Prediction } from "./inference.ts";
 import type { ImageRow, Monbooru } from "./monbooru.ts";
 import type { SfwState } from "./sfw.ts";
 
@@ -153,7 +153,7 @@ export class Predictions {
       const cached = await predict(group);
       checkSfw?.();
       problem ??= cached.problem;
-      const misses = group.filter(({ md5 }) => !(md5 in cached.values));
+      const misses = group.filter(({ md5 }) => !hasPrediction(cached, md5));
       const unresolved = misses.filter(({ sha256 }) => !sha256);
       // Predictions and normalized features are keyed by MD5. Only the runtime
       // feature store needs SHA-256; don't query the gallery for a cache hit.
@@ -182,7 +182,7 @@ export class Predictions {
           problem ??= runtime.problem;
         }
       }
-      pending.push(...misses.filter(({ md5 }) => !(md5 in cached.values)));
+      pending.push(...misses.filter(({ md5 }) => !hasPrediction(cached, md5)));
       yield { ...cached, pending: pending.length + total - start - group.length, total, problem };
     }
     for (let start = 0; start < pending.length; start += batchSize) {
@@ -251,6 +251,7 @@ export function importFrame(
   available: boolean;
   model_revision: string;
   mode?: ModelInfo["import_mode"];
+  has_xy?: boolean;
   has_rank?: boolean;
   score_range?: [number, number];
   predictions: Record<string, { score: number; std?: number; rank?: number; rank_std?: number; category: string }>;
@@ -263,6 +264,7 @@ export function importFrame(
     available: true,
     model_revision: model.revision,
     mode: model.import_mode ?? "classification",
+    has_xy: model.has_xy,
     ...(model.has_rank ? { has_rank: true } : {}),
     score_range: model.score_range ?? (model.import_mode === "regression" ? [-10, 10] : [0, 1]),
     threshold: importThreshold(model),

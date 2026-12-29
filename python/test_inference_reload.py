@@ -22,7 +22,9 @@ if __package__ == "python":
 import concepts
 from images import ImageError
 from import_model import KIND, RATINGS, build_image_rating, import_features
-from import_regressor import IMPORT_REGRESSOR_ARCH, ImportRegressorEnsemble
+from import_regressor import (
+    IMPORT_REGRESSOR_ARCH, TWO_HEAD_REGRESSOR_ARCH, ImportRegressorEnsemble, TwoHeadRegressorEnsemble,
+)
 from inference import ArenaBootstrapModel, Inference, LoadedModel, _validate_import_metadata
 from model import ALL_BLOCKS, BACKBONES, FEATURE_DIM, LEGACY_BLOCKS, fuse_features, linear_head
 from monembeddb import FUSION_DIM, SIGLIP_MODEL, compatible_signature
@@ -120,14 +122,159 @@ class InferenceTest(unittest.TestCase):
     def test_json_lines_escape_unpaired_surrogates_and_keep_serving(self):
         requests = [{"op": "semantic_search", "query": "\ud800", "candidate_md5s": []}, {"op": "info"}]
         process = subprocess.run(
-            [sys.executable, "-B", str(Path(__file__).with_name("inference.py")), "--checkpoint", self.xy,
-             "--import-checkpoint", self.imp, "--cache", self.root, "--device", "cpu"],
+            [sys.executable, "-B", str(Path(__file__).with_name("inference.py")),
+             "--cache", self.root, "--device", "cpu"],
             input="".join(json.dumps(request) + "\n" for request in requests).encode(),
             capture_output=True, check=True, timeout=60,
         )
         first, second = map(json.loads, process.stdout.decode("ascii").splitlines())
         self.assertEqual(first["result"]["query"], "\ud800")
-        self.assertEqual(second["result"], {"xy": None, "import": None})
+        self.assertEqual(second["result"], {"xy": None, "import": None, "has_xy": False,
+                                            "checkpoint": None, "axes": None, "import_model": None})
+
+    def save_v07(self):
+        head = TwoHeadRegressorEnsemble(FUSION_DIM, [8], 2, meta_widths=[4], xy_dim=0).eval()
+        classifier = build_image_rating([], FUSION_DIM)
+        with torch.no_grad():
+            classifier[0].weight.zero_()
+            classifier[0].bias.zero_()
+            classifier[0].weight[:, :4].copy_(torch.eye(4))
+        saved = {
+            "kind": KIND, "score_model": None, "architecture_version": "0.7", "has_xy": False, "xy_dim": 0,
+            "import_architecture": TWO_HEAD_REGRESSOR_ARCH, "hidden_widths": [8], "meta_widths": [4],
+            "ensemble_size": 2, "model": head.state_dict(), "encoder": self.encoder.signature,
+            "blocks": [12], "threshold": .25, "uncertainty_band": [-1., 1.],
+            "oof_predictions": {self.keys[0]: 1.2},
+            "image_rating": {"kind": "monbooru-image-rating-v1", "encoder_signature": self.encoder.signature,
+                             "feature_dim": FUSION_DIM, "classes": RATINGS[:-1], "widths": [],
+                             "model": classifier.state_dict()},
+        }
+        torch.save(saved, self.imp)
+        return head
+
+    def test_v07_reload_and_info_without_xy(self):
+        worker = Inference(SimpleNamespace(checkpoint=None, import_checkpoint=None, cache=self.root,
+                                           device="cpu", weights=None))
+        self.addCleanup(worker.close)
+        self.assertEqual(worker.execute({"op": "reload"})["outcomes"], {"xy": "missing", "import": "missing"})
+        self.save_v07()
+        with (patch("inference.make_encoder", return_value=self.encoder) as make,
+              patch("import_model.import_features", side_effect=AssertionError)):
+            result = worker.execute({"op": "reload", "kinds": ["xy", "import"], "offline": True,
+                                     "checkpoint": None, "import_checkpoint": str(self.imp)})
+        self.assertEqual(result["outcomes"], {"xy": "missing", "import": "loaded"}, result["smoke"])
+        self.assertEqual(worker.reload()["outcomes"], {"xy": "missing", "import": "current"})
+        make.assert_called_once_with("fusion-v03", 384, worker.device, None, local_files_only=True)
+        info = worker.execute({"op": "info"})
+        self.assertEqual(result["info"], info)
+        self.assertFalse(info["has_xy"])
+        self.assertIsNone(info["axes"])
+        self.assertIsNone(info["checkpoint"])
+        self.assertIsNone(info["xy"])
+        self.assertEqual(info["import_model"], info["import"])
+        self.assertTrue(info["import"]["has_rank"])
+        self.assertFalse(info["import"]["has_xy"])
+        self.assertIsNone(info["import"]["axes"])
+        model = worker.models["import"]
+        self.assertEqual(model.blocks, (12,))
+        self.assertIsNone(model.head.score_head)
+        self.assertEqual(worker.execute({"op": "oof", "kind": "import"}), {})
+        cold = Inference(SimpleNamespace(import_checkpoint=self.imp, cache=self.root, device="cpu", weights=None))
+        self.addCleanup(cold.close)
+        self.assertEqual(cold.info()["import"]["revision"], model.id)
+        self.assertIsNone(cold.models["import"].encoder)
+
+    def test_v07_switch_keeps_xy_until_import_passes_smoke(self):
+        old = self.activate("xy", self.score)
+        self.worker.concept_axes[f"{old.id}:x:0"] = {}
+        self.save_v07()
+        request = {"op": "reload", "checkpoint": None, "import_checkpoint": str(self.imp)}
+        with patch("inference.make_encoder", side_effect=ValueError("offline")), redirect_stderr(StringIO()):
+            self.assertEqual(self.worker.execute(request)["outcomes"]["import"], "failed")
+        self.assertIs(self.worker.models["xy"], old)
+        self.assertEqual(self.worker.paths["xy"], self.xy)
+        self.assertTrue(self.worker.concept_axes)
+        with patch("inference.make_encoder", return_value=self.encoder):
+            self.assertEqual(self.worker.execute(request)["outcomes"]["import"], "loaded")
+        self.assertIsNone(self.worker.models["xy"])
+        self.assertIsNone(self.worker.paths["xy"])
+        self.assertFalse(self.worker.concept_axes)
+
+    def test_v07_predictions_without_xy(self):
+        head = self.save_v07()
+        worker = self.worker
+        with patch("inference.make_encoder", return_value=self.encoder):
+            self.assertEqual(worker.reload()["outcomes"], {"xy": "missing", "import": "loaded"})
+        model = worker.models["import"]
+        features = torch.eye(4, FUSION_DIM)
+        rows = [{"md5": key} for key in self.keys[:4]]
+        for row, vector in zip(rows, features, strict=True):
+            worker.embeddings.put(self.encoder.signature, row["md5"], vector)
+        with torch.no_grad():
+            imp, rank = head.member_both_scores(features, torch.arange(4))
+            imp, rank = imp * 20 - 10, rank * 20 - 10
+        with patch("inference.import_features", side_effect=AssertionError):
+            batch = worker.execute({"op": "predict", "revision": model.id, "rows": rows})
+            model.predictions.clear()
+            single = worker.execute({"op": "predict_import", "revision": model.id, "rows": rows[:1]})
+        json.dumps(batch, allow_nan=False)
+        for i, row in enumerate(rows):
+            prediction = batch["values"][row["md5"]]
+            self.assertIsNone(prediction["x"])
+            self.assertIsNone(prediction["y"])
+            self.assertEqual(prediction["rating"], RATINGS[i])
+            self.assertEqual(prediction["threshold"], .25)
+            self.assertEqual(prediction["uncertainty_band"], [-1., 1.])
+            score = prediction["import_score"]
+            self.assertEqual(prediction["recommendation"],
+                             "uncertain" if -1 <= score <= 1 else "recommended" if score >= .25 else "rejected")
+            for name, members in (("import_score", imp), ("rank", rank)):
+                self.assertAlmostEqual(prediction[name], members[:, i].mean().item(), places=5)
+                std = "import_std" if name == "import_score" else "rank_std"
+                self.assertAlmostEqual(prediction[std], members[:, i].std(unbiased=False).item(), places=5)
+            if i == 0:
+                for key in ("import_score", "import_std", "rank", "rank_std"):
+                    self.assertAlmostEqual(single["values"][row["md5"]][key], prediction[key], places=5)
+
+    def test_v07_concepts_and_heatmap_selection_without_xy(self):
+        self.save_v07()
+        worker = Inference(SimpleNamespace(import_checkpoint=self.imp, cache=self.root, device="cpu", weights=None))
+        self.addCleanup(worker.close)
+        for key, vector in zip(self.keys[:4], torch.eye(4, FUSION_DIM), strict=True):
+            worker.embeddings.put(self.encoder.signature, key, vector)
+        for axis in ("x", "y"):
+            with self.assertRaisesRegex(ValueError, "Модель X/Y не загружена"):
+                worker.execute({"op": "patch_heatmap", "head": axis})
+        for axis in ("import", "rank"):
+            report = worker.execute({"op": "discover_concepts", "head": "import", "axis": axis,
+                                     "candidate_md5s": self.keys[:4], "n_axes": 2})
+            self.assertTrue(report["available"], report["problem"])
+            self.assertEqual(report["axis"], axis)
+            self.assertEqual(report["analyzed"], 4)
+            self.assertIsNone(worker.models["import"].encoder)
+
+        self.prepare_heatmap_encoder()
+        self.encoder.encode = Mock(return_value=torch.zeros(1, FUSION_DIM))
+        buffer = BytesIO()
+        Image.new("RGB", (8, 4)).save(buffer, "PNG")
+        data = base64.b64encode(buffer.getvalue()).decode()
+        with patch("inference.make_encoder", return_value=self.encoder):
+            for axis in ("import", "rank"):
+                result = worker.execute({"op": "patch_heatmap", "head": axis, "data": data})
+                self.assertTrue(result["available"], result["problem"])
+                self.assertEqual(result["head"], axis)
+                self.assertEqual((result["grid_rows"], result["grid_cols"]), (48, 48))
+                self.assertTrue(any(result["combined"]))
+
+    def prepare_heatmap_encoder(self):
+        self.encoder.blocks = (12,)
+        self.encoder.prepare = Mock(return_value=torch.zeros(2, 3, 1, 1))
+        self.encoder.dino = SimpleNamespace(model=Mock())
+        self.encoder.dino.model.forward_intermediates.side_effect = (
+            lambda pixels, **_: (torch.randn(len(pixels), 576, 768),)
+        )
+        self.encoder.siglip = SimpleNamespace(attn_pool=lambda tokens: tokens.mean(1),
+                                              forward_features=lambda pixels: torch.randn(len(pixels), 576, 1024))
 
     def test_reload_only_evicts_axes_for_the_replaced_revision(self):
         xy = self.activate("xy", self.score)
@@ -181,6 +328,8 @@ class InferenceTest(unittest.TestCase):
         model = self.activate("import", {"kind": KIND, "score_model": self.score,
                                          "metrics": dict(metrics, tag_train=metrics["train"])})
         info = self.worker.execute({"op": "info"})
+        self.assertTrue(info["has_xy"])
+        self.assertEqual(info["axes"], self.score["axes"])
         self.assertEqual(info["xy"]["metrics"], xy)
         self.assertEqual(info["import"]["metrics"], metrics)
         model.saved["metrics"]["validation"]["spearman"] = float("nan")
@@ -520,14 +669,7 @@ class InferenceTest(unittest.TestCase):
         self.activate("import", {"kind": KIND, "score_model": self.score,
                       "import_architecture": IMPORT_REGRESSOR_ARCH, "hidden_widths": [4],
                       "ensemble_size": 2, "model": head.state_dict()})
-        self.encoder.blocks = (12,)
-        self.encoder.prepare = Mock(return_value=torch.zeros(2, 3, 1, 1))
-        self.encoder.dino = SimpleNamespace(model=Mock())
-        self.encoder.dino.model.forward_intermediates.side_effect = (
-            lambda pixels, **_: (torch.randn(len(pixels), 576, 768),)
-        )
-        self.encoder.siglip = SimpleNamespace(attn_pool=lambda tokens: tokens.mean(1),
-                                              forward_features=lambda pixels: torch.randn(len(pixels), 576, 1024))
+        self.prepare_heatmap_encoder()
         compute = concepts.compute_patch_heatmap
 
         def check_gradients(*args, **kwargs):

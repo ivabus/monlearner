@@ -10,7 +10,7 @@ download_weights=0
 metal=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --v0.[12356])
+        --v0.[123567])
             version=${1#--v}
             shift
             ;;
@@ -23,14 +23,16 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         *)
-            printf 'Usage: %s [--v0.1|--v0.2|--v0.3|--v0.5|--v0.6] [--metal] [--download-weights]\n' "$0" >&2
+            printf 'Usage: %s [--v0.1|--v0.2|--v0.3|--v0.5|--v0.6|--v0.7] [--metal] [--download-weights]\n' "$0" >&2
             exit 2
             ;;
     esac
 done
 binary=monlearner-v$version
 build_args=(--locked --release --manifest-path "$root/Cargo.toml" --target aarch64-apple-darwin)
-if [[ $version == 0.6 ]]; then
+if [[ $version == 0.7 ]]; then
+    build_args+=(--features v07)
+elif [[ $version == 0.6 ]]; then
     build_args+=(--features v06)
 elif [[ $version == 0.5 ]]; then
     build_args+=(--features v05)
@@ -69,7 +71,7 @@ if [[ $download_weights -eq 1 ]]; then
     download dinov3.safetensors \
         https://huggingface.co/timm/vit_base_patch16_dinov3.lvd1689m/resolve/c6a5fb7d12bbd3cf3b0079253141c3332aaed7da/model.safetensors \
         1f9ed8a2378d65e24bb710ba522ac9fa7be4e036d7aefb4384ce022833926332
-    if [[ $version == 0.3 || $version == 0.5 || $version == 0.6 ]]; then
+    if [[ $version == 0.[3567] ]]; then
         download siglip2-large-384.safetensors \
             https://huggingface.co/timm/vit_large_patch16_siglip_384.v2_webli/resolve/62eadefe185d74bd40be43b62d17a135ac417404/model.safetensors \
             5aceb4e0c3cb7d93853cf2ebc58f6c8351ae5694901dd1e0c308b4409dedf42d

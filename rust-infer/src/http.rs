@@ -86,7 +86,9 @@ impl HeadSnapshot {
         let import = scoring.import.as_ref();
         let health = json!({
             "hot_reload": true,
-            "idle_scoring": import.is_some(),
+            "architecture": scoring.version,
+            "has_xy": scoring.has_xy(),
+            "idle_scoring": scoring.has_xy() && import.is_some(),
             "revision": format!("{:x}", Sha256::digest(data)),
             "rating_revision": head::rating_revision(data)?,
             "python_checkpoint_sha256": head::python_checkpoint_sha256(data)?,
@@ -122,12 +124,12 @@ fn reload(
 ) -> Result<Value> {
     let previous = current(live);
     let path = path.as_deref().unwrap_or(&previous.path);
-    let (data, spec) = architecture.read_head(path)?;
+    let (architecture, data, spec) = architecture.read_head(path)?;
     ensure!(
         previous.scoring.import.is_none() || spec.is_some(),
         "reload would disable import scoring"
     );
-    let scoring = vision::ScoringHead::load(&data, architecture, spec.as_ref(), device)?;
+    let scoring = vision::ScoringHead::load(&data, &architecture, spec.as_ref(), device)?;
     scoring.warm_up(architecture.head_inputs, device)?;
     let candidate = Arc::new(HeadSnapshot::new(path, &data, scoring)?);
     let result = json!({
@@ -327,7 +329,7 @@ pub fn serve(
         Server::http(address).map_err(|error| anyhow::anyhow!("bind HTTP scorer: {error}"))?;
     let live: LiveHead = Arc::new(RwLock::new(Arc::new(snapshot)));
     let fixed_health = json!({
-        "status":"ok", "architecture": architecture.version, "device": if device.is_metal() {"metal"} else {"cpu"},
+        "status":"ok", "device": if device.is_metal() {"metal"} else {"cpu"},
         "dtype": model.dtype(),
         "jobs": jobs, "encoder_batch": encoder_batch, "batch_limit": batch::FILE_REQUEST_LIMIT,
         "cache_batch_limit": batch::CACHE_REQUEST_LIMIT,
@@ -750,6 +752,50 @@ mod tests {
     }
 
     #[test]
+    fn health_follows_standalone_reload_and_xy_rollback() -> Result<()> {
+        let mut engine = head::Architecture::embedded("0.6")?;
+        engine.head_hidden = 4;
+        let dir = crate::tests::unique_temp_dir("standalone-reload");
+        let path = dir.join("head.safetensors");
+        let live = test_live_head("initial")?;
+        let active = AtomicUsize::new(0);
+        let (compute, _pending) = mpsc::sync_channel(1);
+        let (reloads, _loader) = mpsc::sync_channel(1);
+        let watchdog = ComputeWatchdog::new();
+        let server = Server::http("127.0.0.1:0").unwrap();
+        for (version, data, has_xy) in [
+            ("0.7", head::tests::standalone_fixture(&[], 1801, 6)?, false),
+            ("0.6", head_fixture(&engine, &[]), true),
+        ] {
+            fs::write(&path, data)?;
+            reload(&live, Some(path.clone()), &engine, &Device::Cpu)?;
+            let url = format!("http://{}/health", server.server_addr());
+            let timeout = Duration::from_secs(3);
+            let client = thread::spawn(move || -> Result<Value> {
+                Ok(ureq::get(&url).timeout(timeout).call()?.into_json()?)
+            });
+            dispatch(
+                server
+                    .recv_timeout(timeout)?
+                    .context("missing health request")?,
+                &json!({"status":"ok"}),
+                &live,
+                &reloads,
+                &compute,
+                &active,
+                &watchdog,
+            );
+            let health = client.join().unwrap()?;
+            assert_eq!(health["architecture"], version);
+            assert_eq!(health["has_xy"], has_xy);
+            assert_eq!(health["has_rank"], !has_xy);
+            assert_eq!(health["idle_scoring"], has_xy);
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn reload_pins_previous_snapshot_and_only_publishes_valid_heads() -> Result<()> {
         let mut arch = head::Architecture::embedded("0.6")?;
         arch.head_hidden = 4;
@@ -758,7 +804,7 @@ mod tests {
         let next_path = dir.join("next.safetensors");
         let cpu = &Device::Cpu;
         fs::write(&initial_path, head_fixture(&arch, &[]))?;
-        let (data, spec) = arch.read_head(&initial_path)?;
+        let (arch, data, spec) = arch.read_head(&initial_path)?;
         let scoring = vision::ScoringHead::load(&data, &arch, spec.as_ref(), cpu)?;
         let initial = Arc::new(HeadSnapshot::new(&initial_path, &data, scoring)?);
         assert_eq!(

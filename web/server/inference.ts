@@ -1,5 +1,6 @@
 import { Buffer } from "node:buffer";
-import { join } from "node:path";
+import { statSync } from "node:fs";
+import { join, resolve } from "node:path";
 import type {
   ConceptAxisSearchResult, ConceptDiscoveryResult, PatchHeatmapResult, TrainingInfo,
   HeadLayers, ImportMode, InferenceHead, ModelCompareResult, ModelWeights, NeuronSide, SemanticSearchResult,
@@ -20,7 +21,8 @@ export interface ModelInfo {
   image_size: number;
   fusion: boolean;
   backbone: string;
-  axes: { x: string; y: string };
+  axes?: { x: string; y: string } | null;
+  has_xy?: boolean;
   oof_available: boolean;
   threshold: number | null;
   import_mode?: ImportMode;
@@ -45,6 +47,23 @@ export interface ModelInfo {
   metrics?: TrainingInfo["metrics"];
 }
 type ModelSet = Record<ModelKind, ModelInfo | null>;
+
+// A standalone importer takes precedence over any legacy head left on disk.
+export function activeXY({ xy, import: model }: ModelSet) {
+  return xy?.has_xy === false || model?.has_xy === false ? null : xy;
+}
+
+export function standaloneImport(models: ModelSet) {
+  const model = models.import;
+  return !activeXY(models) && (model?.has_xy === false || model?.has_rank) ? model : null;
+}
+
+export const IMPORT_RANK_AXES = { x: "Import", y: "Rank" };
+
+export function hasCheckpoint(path: string) {
+  return !!path && statSync(path, { throwIfNoEntry: false })?.isFile() === true;
+}
+
 type Outcome = "loaded" | "current" | "missing" | "failed";
 type SmokeResults = Partial<Record<ModelKind, { ok: boolean; error?: string; sample_output?: unknown }>>;
 export interface ModelInput {
@@ -68,24 +87,53 @@ interface ScorerSettings {
 interface ScorerHealth {
   status: string;
   revision: string;
-  rating_revision: string;
+  rating_revision?: string | null;
+  has_xy?: boolean;
   python_checkpoint_sha256?: string;
   import_score_mode?: ImportMode;
   has_rank?: boolean;
   cache_batch_limit?: number;
   embedding_store?: boolean;
 }
-interface ScorerItem extends Point {
+interface ScorerItem {
+  x?: number | null;
+  y?: number | null;
   error?: string;
   cache_miss?: boolean;
   revision: string;
   md5?: string;
   sha256?: string;
-  import_score: number;
+  import_score?: number | null;
   import_score_mode?: ImportMode;
-  import_std?: number;
-  rank?: number;
-  rank_std?: number;
+  import_std?: number | null;
+  rank?: number | null;
+  rank_std?: number | null;
+}
+
+function finite(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+// /score returns one item, /score-batch returns the same items in results.
+export function parseScorerItem(item: ScorerItem, mode: ImportMode) {
+  if (item.cache_miss || item.error) return null;
+  const axis = (v: unknown) => finite(v) && Math.abs(v) <= 10 ? v : null;
+  const regression = mode === "regression";
+  const validMode = item.import_score_mode === undefined || item.import_score_mode === mode;
+  const score = validMode ? item.import_score : null;
+  const dispersion = (v: unknown) => regression && finite(v) && v >= 0 ? v : undefined;
+  return {
+    x: axis(item.x),
+    y: axis(item.y),
+    import_score: regression ? axis(score) : finite(score) && score >= 0 && score <= 1 ? score : null,
+    import_std: dispersion(item.import_std),
+    rank: validMode && regression ? axis(item.rank) : null,
+    rank_std: dispersion(item.rank_std),
+  };
+}
+
+export function hasPrediction(result: Prediction<unknown>, md5: string) {
+  return Object.hasOwn(result.values, md5) || finite(result.rank?.[md5]);
 }
 interface SemanticQuery {
   query: string;
@@ -100,9 +148,12 @@ interface NeighborQuery {
   candidate_md5s?: string[];
   exclude_md5s?: string[];
 }
+export type DiscoveryResult = Omit<ConceptDiscoveryResult, "axis"> & {
+  axis: ConceptDiscoveryResult["axis"] | "rank";
+};
 interface DiscoveryQuery {
   head: ConceptDiscoveryResult["head"];
-  axis: ConceptDiscoveryResult["axis"];
+  axis: DiscoveryResult["axis"];
   n_axes?: number;
   candidate_md5s?: string[];
   tags_by_md5?: Record<string, Tag[]>;
@@ -157,15 +208,17 @@ with open(path, "rb") as file:
 // Keep scalar values for legacy consumers, including the activation inspector.
 function normalizeImport<T extends Prediction<unknown>>(result: T): T {
   for (const [md5, value] of Object.entries(result.values)) {
-    if (!value || typeof value !== "object" || !("score" in value)) continue;
-    result.values[md5] = value.score;
-    if ("std" in value && typeof value.std === "number" && Number.isFinite(value.std) && value.std >= 0) {
-      (result.std ??= {})[md5] = value.std;
-    }
-    if ("rank" in value && typeof value.rank === "number" && Number.isFinite(value.rank)) {
+    if (finite(value)) continue;
+    delete result.values[md5];
+    if (!value || typeof value !== "object") continue;
+    const score = "score" in value ? value.score : "import_score" in value ? value.import_score : null;
+    const std = "std" in value ? value.std : "import_std" in value ? value.import_std : null;
+    if (finite(score)) result.values[md5] = score;
+    if (finite(std) && std >= 0) (result.std ??= {})[md5] = std;
+    if ("rank" in value && finite(value.rank)) {
       (result.rank ??= {})[md5] = value.rank;
     }
-    if ("rank_std" in value && typeof value.rank_std === "number" && Number.isFinite(value.rank_std) && value.rank_std >= 0) {
+    if ("rank_std" in value && finite(value.rank_std) && value.rank_std >= 0) {
       (result.rank_std ??= {})[md5] = value.rank_std;
     }
   }
@@ -194,6 +247,7 @@ export class Inference {
   private closed = false;
   private timings = new Map<string, { wait: number; work: number }[]>();
   private metadata?: ModelSet;
+  private standalone = false;
   private pendingInfo?: Promise<ModelSet>;
   private readonly digests = new WeakMap<ModelInfo, Promise<Partial<ModelInfo>>>();
   private activatedAt: Record<ModelKind, string> = { xy: "", import: "" };
@@ -224,9 +278,15 @@ export class Inference {
 
   private start() {
     const venvPython = join(this.cwd, ".venv/bin/python");
+    const workerArgs = [...this.args];
+    const index = workerArgs.indexOf("--checkpoint");
+    if (index >= 0) {
+      const path = workerArgs[index + 1];
+      if (this.standalone || !path || !hasCheckpoint(resolve(this.cwd, path))) workerArgs.splice(index, 2);
+    }
     const [program, args] = exists(venvPython)
-      ? [venvPython, ["-u", "python/inference.py", ...this.args]]
-      : ["uv", ["run", "--locked", "--project", this.cwd, "python", "-u", "python/inference.py", ...this.args]];
+      ? [venvPython, ["-u", "python/inference.py", ...workerArgs]]
+      : ["uv", ["run", "--locked", "--project", this.cwd, "python", "-u", "python/inference.py", ...workerArgs]];
     const child = new Deno.Command(program, {
       args,
       cwd: this.cwd,
@@ -375,6 +435,8 @@ export class Inference {
 
   private remember(info: ModelSet, reloaded: ModelKind[] = []) {
     if (this.hasExited()) throw new HttpError(503, "Локальный инференс недоступен.");
+    this.standalone = info.import?.has_xy === false;
+    if (info.xy && !activeXY(info)) info = { ...info, xy: null };
     const now = new Date().toISOString();
     for (const kind of ["xy", "import"] as const) {
       const model = info[kind];
@@ -406,7 +468,10 @@ export class Inference {
   async reload(kinds: ModelKind[], candidate?: string, offline = false) {
     const result = await this.call<
       { outcomes: Record<ModelKind, Outcome>; info: ModelSet; smoke?: SmokeResults }
-    >({ op: "reload", kinds, candidate, offline });
+    >({
+      op: "reload", kinds, candidate, offline,
+      ...(this.standalone && !candidate && kinds.length === 1 && kinds[0] === "import" ? { checkpoint: null } : {}),
+    });
     this.pendingInfo = undefined;
     const loaded: ModelKind[] = [];
     let failure: HttpError | undefined;
@@ -446,7 +511,7 @@ export class Inference {
     return this.call<ModelWeights>({ op: "weights" }, options);
   }
   neuronLinks(
-    head: InferenceHead,
+    head: InferenceHead | "rank",
     layer: string,
     side: NeuronSide,
     index: number,
@@ -455,7 +520,7 @@ export class Inference {
   ) {
     return this.call<number[] | null>({
       op: "neuron_links",
-      kind: head === "import" ? "import" : "xy",
+      kind: head === "import" || head === "rank" ? "import" : "xy",
       head,
       layer,
       side,
@@ -487,7 +552,7 @@ export class Inference {
     return this.call<Availability & { concepts: unknown[] }>({ op: "taste_vocabulary", concepts }, options);
   }
   discoverConcepts(params: DiscoveryQuery, options?: WorkOptions) {
-    return this.call<ConceptDiscoveryResult>({ op: "discover_concepts", n_axes: 12, ...params }, options);
+    return this.call<DiscoveryResult>({ op: "discover_concepts", n_axes: 12, ...params }, options);
   }
   searchConceptAxis(params: AxisQuery, options?: WorkOptions) {
     return this.call<ConceptAxisSearchResult & { unknown_axis?: boolean }>(
@@ -515,6 +580,7 @@ export class Inference {
   }
 
   private async compatible(kind: ModelKind, model: ModelInfo, health: ScorerHealth) {
+    if (kind === "xy" && health.has_xy === false) return false;
     const matches = (info: Partial<ModelInfo>) => kind === "xy"
       ? health.rating_revision === (info.rating_revision ?? model.revision)
       : health.revision === info.revision ||
@@ -577,25 +643,20 @@ export class Inference {
       if (reply.revision !== health.revision || reply.results.length !== batch.length) return;
       for (const [i, item] of reply.results.entries()) {
         const { md5, sha256 } = batch[i];
-        if (item.cache_miss || item.error || item.revision !== health.revision ||
+        if (item.revision !== health.revision ||
           (item.md5 && item.md5 !== md5) || (sha256 && item.sha256 !== sha256)) continue;
+        const parsed = parseScorerItem(item, health.import_score_mode ?? "classification");
+        if (!parsed) continue;
+        const { x, y, import_score, import_std, rank, rank_std } = parsed;
         if (kind === "xy") {
-          if (Math.abs(item.x) <= 10 && Math.abs(item.y) <= 10 && Number.isFinite(item.x) && Number.isFinite(item.y)) {
-            hits.values[md5] = { x: Number(item.x.toFixed(2)), y: Number(item.y.toFixed(2)) };
+          if (x !== null && y !== null) {
+            hits.values[md5] = { x: Number(x.toFixed(2)), y: Number(y.toFixed(2)) };
           }
-        } else if (item.import_score_mode === health.import_score_mode && Number.isFinite(item.import_score)) {
-          const regression = item.import_score_mode === "regression";
-          if (item.import_score < (regression ? -10 : 0) || item.import_score > (regression ? 10 : 1)) continue;
-          hits.values[md5] = item.import_score;
-          if (regression && item.import_std !== undefined && Number.isFinite(item.import_std) && item.import_std >= 0) {
-            (hits.std ??= {})[md5] = item.import_std;
-          }
-          if (regression && item.rank !== undefined && Number.isFinite(item.rank) && Math.abs(item.rank) <= 10) {
-            (hits.rank ??= {})[md5] = item.rank;
-          }
-          if (regression && item.rank_std !== undefined && Number.isFinite(item.rank_std) && item.rank_std >= 0) {
-            (hits.rank_std ??= {})[md5] = item.rank_std;
-          }
+        } else if (import_score !== null || rank !== null) {
+          if (import_score !== null) hits.values[md5] = import_score;
+          if (import_std !== undefined) (hits.std ??= {})[md5] = import_std;
+          if (rank !== null) (hits.rank ??= {})[md5] = rank;
+          if (rank_std !== undefined) (hits.rank_std ??= {})[md5] = rank_std;
         }
       }
     }
@@ -614,8 +675,7 @@ export class Inference {
         options?.signal?.throwIfAborted();
       }
     }
-    const cached = hits?.values;
-    const missing = cached ? rows.filter(row => !Object.hasOwn(cached, row.md5)) : rows;
+    const missing = hits ? rows.filter(row => !hasPrediction(hits, row.md5)) : rows;
     if (hits && !missing.length) return hits;
     const local = await this.call<Prediction<Point | number>>({ op: "predict", kind, rows: missing, revision }, options);
     if (kind === "import") normalizeImport(local);

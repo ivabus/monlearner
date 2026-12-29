@@ -25,7 +25,8 @@ import arena_data
 import cli
 from arena_data import ArenaItem, ArenaMatch, recompute_arena_ratings, write_arena_items, write_arena_matches
 from import_model import (
-    KIND, RATINGS, ImportImage, build_image_rating, image_rating_model, import_inputs, import_scores, write_report,
+    KIND, RATINGS, ImportImage, build_image_rating, image_rating_model, import_inputs, import_scores,
+    load_import_model, load_import_regressor, write_report,
 )
 from import_regressor import (
     ELO_LOGIT_SCALE,
@@ -57,7 +58,7 @@ from import_regressor import (
     write_regression_report,
 )
 from import_training import recompute_arena_files, train_import
-from model import denormalize
+from model import BACKBONES, denormalize, linear_head
 
 
 def setUpModule():
@@ -71,6 +72,72 @@ def match(left, right, outcome, undone=False):
 
 
 class ImportRegressorTest(unittest.TestCase):
+    def test_pure_two_head_fit_and_attribution(self):
+        torch.manual_seed(211)
+        embeddings = torch.randn(10, 1792)
+        ratings = torch.arange(10) % len(RATINGS)
+        labels = torch.arange(10) % 2
+        pairs = (torch.arange(0, 10, 2), torch.arange(1, 10, 2), torch.ones(5))
+        model, epochs = fit_two_head_ensemble(
+            embeddings, ratings, torch.zeros(10), 1792, widths=(16, 8), member_count=2, xy_dim=0,
+            epochs=2, batch_size=4, pair_indices=pairs, binary_labels=labels,
+        )
+        self.assertEqual(epochs, [2, 2])
+        self.assertEqual((model.xy_dim, model.has_xy, model.has_rank), (0, False, True))
+        member = model.members[0]
+        self.assertEqual(member.trunk[1].in_features, 1801)
+        self.assertEqual(member.meta_head[1].in_features, 6)
+        codes = torch.nn.functional.one_hot(ratings, len(RATINGS)).float()
+        h = member.trunk(torch.cat((embeddings, codes, member.rating(ratings)), dim=1))
+        rank = member.rank_head(h)
+        expected = member.meta_head(torch.cat((rank, codes), dim=1)) + member.import_residual(h)
+        imp, actual_rank = member.forward_logits(embeddings, ratings)
+        self.assertTrue(torch.equal(imp, expected))
+        self.assertTrue(torch.equal(actual_rank, rank))
+
+        # Isolate the path through Rank so the residual cannot mask an accidental detach.
+        with torch.no_grad():
+            for m in model.members:
+                m.import_residual.weight.zero_()
+        embeddings.requires_grad_()
+        model.zero_grad(set_to_none=True)
+        model(embeddings, ratings).sum().backward()
+        self.assertIsNone(member.rank_head.weight.grad)
+        self.assertEqual(embeddings.grad.count_nonzero(), 0)
+        model(embeddings, ratings, detach_rank=False).sum().backward()
+        for grad in (member.rank_head.weight.grad, embeddings.grad):
+            self.assertTrue(torch.isfinite(grad).all())
+            self.assertGreater(grad.abs().sum(), 0)
+        with self.assertRaisesRegex(ValueError, "xy_dim"):
+            TwoHeadRegressorEnsemble(1792, xy_dim=1)
+
+    def test_v06_load_without_xy_metadata_preserves_logits_and_keys(self):
+        torch.manual_seed(77)
+        encoder = SimpleNamespace(spec=BACKBONES["fusion-v03"], backbone="fusion-v03", image_size=384,
+                                  device="cpu", signature="fixture")
+        xy = linear_head(1792).eval()
+        ensemble = TwoHeadRegressorEnsemble(1792, (12, 8)).eval()
+        saved = {
+            "kind": KIND, "import_architecture": TWO_HEAD_REGRESSOR_ARCH, "hidden_widths": [12, 8],
+            "model": ensemble.state_dict(), "score_model": {
+                "head": xy.state_dict(), "encoder": encoder.signature, "blocks": [12], "axes": {},
+            },
+        }
+        loaded = load_import_model(saved, encoder)
+        self.assertEqual((loaded.xy_dim, loaded.has_xy, loaded.has_rank), (2, True, True))
+        self.assertEqual(loaded.regressor.state_dict().keys(), saved["model"].keys())
+        embeddings = torch.randn(5, 1792)
+        ratings = torch.arange(5)
+        inputs = torch.cat((embeddings, xy(embeddings) * 2 - 1), dim=1)
+        member = ensemble.members[0]
+        codes = torch.eye(5)
+        h = member.trunk(torch.cat((inputs, codes, member.rating(ratings)), dim=1))
+        rank = member.rank_head(h)
+        meta = member.meta_head(torch.cat((inputs[:, -2:], rank, codes), dim=1))
+        imp = meta + member.import_residual(h)
+        self.assertTrue(torch.equal(loaded(embeddings, ratings), denormalize(imp.sigmoid()).flatten()))
+        self.assertTrue(torch.equal(loaded.rank_scores(embeddings, ratings), denormalize(rank.sigmoid()).flatten()))
+
     def test_fixed_epoch_calibration_holds_out_whole_groups_and_counts_only_labels(self):
         groups = [[i, i + 1] for i in range(0, 100, 2)]
         labels = torch.tensor([0, 1] * 5 + [-1] * 90)
@@ -488,6 +555,100 @@ class ArenaTrainingTest(unittest.TestCase):
     def inputs(self, args, rows, encoder, score_model, source, *, use_oof_xy=False):
         self.assertFalse(use_oof_xy)
         return rows, self.features[[row.image_id for row in rows]], torch.zeros(len(rows), 2)
+
+    def test_standalone_cli_checkpoint_report_and_reload(self):
+        encoder = SimpleNamespace(spec=BACKBONES["fusion-v03"], backbone="fusion-v03", image_size=384,
+                                  device=torch.device("cpu"), signature="fusion-test")
+        items = [ArenaItem(f"{i:032x}", i, "default", f"{i:064x}", rating=RATINGS[i % 4], label=i % 2)
+                 for i in range(1, 13)]
+        matches = [ArenaMatch(str(i), "", a.md5, b.md5, a.image_id, b.image_id, "default", "default", "left")
+                   for i, (a, b) in enumerate(combinations(items, 2))]
+        write_arena_items(self.root / "arena-items.csv", items)
+        write_arena_matches(self.root / "arena-matches.csv", matches)
+        arena_data.write_arena_validation(self.root / "arena-validation.json", [(x.md5, "") for x in items[-2:]])
+        vectors = {item.md5: torch.randn(1792) for item in items}
+        embeddings = torch.stack(list(vectors.values()))
+        torch.save({
+            "kind": "monbooru-image-rating-v1", "encoder_signature": encoder.signature, "feature_dim": 1792,
+            "classes": RATINGS[:-1], "widths": [4], "model": build_image_rating([4], 1792).state_dict(),
+        }, self.args.rating_checkpoint)
+        flags = ["train-import", "--offline", "--arena-dir", str(self.root), "--cache", str(self.root),
+                 "--output", str(self.args.output), "--report", str(self.args.report), "--epochs", "1",
+                 "--device", "cpu", "--recompute-arena", "none"]
+        for visual in (False, True):
+            extra = (["--checkpoint", str(self.root / "missing.pt"), "--no-xy", "--hidden-widths", "16", "8",
+                      "--rating-checkpoint", str(self.args.rating_checkpoint), "--no-oof"] if visual else [])
+            args = cli.make_parser().parse_args(flags + extra)
+            if not visual:
+                self.assertIsNone(args.checkpoint)
+            with (self.subTest(visual=visual), patch("cli.make_encoder", return_value=encoder) as make,
+                  patch("cli.DEFAULT_RATING_CHECKPOINT", self.root / "absent.pt"),
+                  patch("import_model.collect_fusion_embeddings", return_value=vectors),
+                  patch("import_model.load_head", side_effect=AssertionError("unexpected X/Y")),
+                  redirect_stdout(StringIO()) as log):
+                cli.run_import_command(args, {}, "")
+                self.assertEqual(make.call_args.args[:2], ("fusion-v03", 384))
+                saved = torch.load(self.args.output, map_location="cpu", weights_only=True)
+                expected = {
+                    "kind": KIND, "architecture": TWO_HEAD_REGRESSOR_ARCH, "import_architecture": TWO_HEAD_REGRESSOR_ARCH,
+                    "architecture_version": "0.7", "xy_dim": 0, "has_xy": False, "has_rank": True,
+                    "score_model": None, "xy_checkpoint_sha256": None, "xy_training_samples": 0,
+                    "encoder": encoder.signature, "backbone": "fusion-v03", "image_size": 384, "blocks": [12],
+                    "feature_dim": 1792, "hidden_widths": [16, 8] if visual else [256, 256],
+                    "validation_images": 2, "rating_mode": "visual" if visual else "gallery_only",
+                }
+                self.assertEqual({key: saved[key] for key in expected}, expected)
+                self.assertNotIn("X>0,Y>0", log.getvalue())
+                for stats in saved["metrics"].values():
+                    if stats is not None:
+                        self.assertNotIn("positive_xy", stats)
+                if not visual:
+                    self.assertEqual(len(saved["oof_rank_predictions"]), 10)
+                    self.assertEqual(saved["evaluation"]["oof_folds"], 5)
+                with self.args.report.open(newline="") as stream:
+                    rows = {r["md5"]: r for r in csv.DictReader(stream)}
+                self.assertTrue(all((r["x"], r["y"]) == ("", "") for r in rows.values()))
+                loaded = load_import_model(saved, encoder)
+                self.assertIsNone(loaded.score_head)
+                self.assertEqual(loaded.blocks, (12,))
+                model = loaded.regressor
+                for head in (model, loaded):
+                    self.assertEqual((head.xy_dim, head.has_xy, head.has_rank), (0, False, True))
+                ratings = None if visual else torch.tensor([RATINGS.index(item.rating) for item in items])
+                scores = import_scores(model, embeddings, "cpu", ratings)
+                torch.testing.assert_close(scores, loaded(embeddings, ratings))
+                for key, values in (("train_import_score", scores), ("train_rank", loaded.rank_scores(embeddings, ratings))):
+                    self.assertTrue(torch.isfinite(values).all())
+                    self.assertTrue((values.abs() <= 10).all())
+                    torch.testing.assert_close(values, torch.tensor([float(rows[item.md5][key]) for item in items]))
+                with self.assertRaisesRegex(ValueError, "энкодер"):
+                    load_import_regressor(dict(saved, encoder="other"), encoder)
+                pending = [ImportImage(i.image_id, i.gallery, i.md5, i.sha256, "", None, RATINGS.index(i.rating))
+                           for i in items]
+                predict = cli.make_parser().parse_args([
+                    "predict-import", "--checkpoint", str(self.args.output), "--device", "cpu",
+                    "--cache", str(self.root), "--report", str(self.root / "predict.csv"),
+                ])
+                with patch("import_model.pending_images", return_value=pending), patch("cli.Monbooru"):
+                    cli.run_import_command(predict, {}, "")
+                with predict.report.open(newline="") as stream:
+                    predictions = {r["md5"]: r for r in csv.DictReader(stream)}
+                for md5, row in rows.items():
+                    prediction = predictions[md5]
+                    self.assertEqual((prediction["x"], prediction["y"]), ("", ""))
+                    self.assertEqual(prediction["rank"], row["train_rank"])
+                    self.assertEqual(prediction["import_score"], row["train_import_score"])
+
+    def test_explicit_checkpoint_selects_v06_without_architecture_flag(self):
+        path = self.root / "head.pt"
+        torch.save({"backbone": "fusion-v03", "image_size": 384, "encoder": "fixture"}, path)
+        args = cli.make_parser().parse_args(["train-import", "--offline", "--arena-dir", str(self.root),
+                                              "--checkpoint", str(path), "--device", "cpu"])
+        with patch("cli.make_encoder"), patch("cli.train_import") as train, redirect_stdout(StringIO()):
+            cli.run_import_command(args, {}, "")
+        self.assertEqual(args.architecture, "regressor")
+        self.assertEqual(args.xy_checkpoint_sha256, hashlib.sha256(path.read_bytes()).hexdigest())
+        self.assertEqual(train.call_args.args[2]["encoder"], "fixture")
 
     def test_played_arena_requires_journal_before_recompute_or_training(self):
         items = self.root / "arena-items.csv"
@@ -914,6 +1075,7 @@ class ArenaTrainingTest(unittest.TestCase):
         self.assertEqual(saved["rating_mode"], "visual")
         self.assertEqual((saved["played_weight"], saved["unplayed_weight"]), (4., 1.))
         self.assertEqual(saved["import_architecture"], TWO_HEAD_REGRESSOR_ARCH)
+        self.assertEqual((saved["architecture_version"], saved["xy_dim"], saved["has_xy"]), ("0.6", 2, True))
         self.assertTrue(saved["has_rank"])
         self.assertEqual(saved["ensemble_epochs"], [3, 3])
         self.assertEqual(saved["ensemble_seeds"], [4, 5])

@@ -19,7 +19,7 @@ from torch import nn
 from training_pool import tensor_loader
 
 from images import IMAGE_QUERY, MAX_AXIS, MAX_BYTES, MAX_PIXELS, ImageError, MonbooruError, md5_bytes
-from model import checked_head_state, denormalize, load_head, normalize
+from model import FUSION_BLOCKS, checked_head_state, denormalize, load_head, normalize
 from train import (
     REPORT_TRAINING_LOSS,
     collect_fusion_embeddings,
@@ -311,8 +311,9 @@ def image_rating_model(saved, encoder_signature, feature_dim):
 
 
 @torch.inference_mode()
-def visual_ratings(head, inputs, device):
-    logits = torch.cat([head(batch[:, :-2].to(device)) for batch in inputs.split(256)]).cpu()
+def visual_ratings(head, inputs, device, *, has_xy=True):
+    features = inputs[:, :-2] if has_xy else inputs
+    logits = torch.cat([head(batch.to(device)) for batch in features.split(256)]).cpu()
     if not torch.isfinite(logits).all():
         raise ValueError("В логитах визуального классификатора rating есть NaN или Inf.")
     return logits.argmax(dim=1)
@@ -330,13 +331,20 @@ class RatingMember(nn.Module):
 
 
 class RatingImportHead(nn.Module):
+    xy_dim = 2
+    has_rank = False
+
     def __init__(self):
         super().__init__()
         self.image_rating = None
 
+    @property
+    def has_xy(self):
+        return self.xy_dim == 2
+
     def rating_codes(self, inputs, ratings):
         if ratings is None and self.image_rating is not None:
-            ratings = self.image_rating(inputs[:, :-2]).argmax(dim=1)
+            ratings = self.image_rating(inputs[:, :-2] if self.has_xy else inputs).argmax(dim=1)
         elif ratings is None:
             ratings = torch.full((len(inputs),), len(RATINGS) - 1, dtype=torch.long, device=inputs.device)
         return ratings
@@ -529,7 +537,7 @@ class KernelRidgeImportHead(RatingImportHead):
 def is_regression_checkpoint(saved) -> bool:
     return (
         saved.get("score_mode") == "regression"
-        or saved.get("import_architecture") in (IMPORT_REGRESSOR_ARCH, TWO_HEAD_REGRESSOR_ARCH)
+        or saved.get("import_architecture", saved.get("architecture")) in (IMPORT_REGRESSOR_ARCH, TWO_HEAD_REGRESSOR_ARCH)
     )
 
 
@@ -545,7 +553,7 @@ def resolve_import_threshold(saved, override=None):
 
 
 def build_import_regressor(saved, feature_dim):
-    if saved.get("import_architecture") == TWO_HEAD_REGRESSOR_ARCH:
+    if saved.get("import_architecture", saved.get("architecture")) == TWO_HEAD_REGRESSOR_ARCH:
         from import_regressor import (
             DEFAULT_META_WIDTHS, DEFAULT_REGRESSOR_DROPOUT, DEFAULT_REGRESSOR_ENSEMBLE,
             DEFAULT_REGRESSOR_WIDTHS, TwoHeadRegressorEnsemble,
@@ -555,6 +563,7 @@ def build_import_regressor(saved, feature_dim):
             feature_dim, saved.get("hidden_widths", DEFAULT_REGRESSOR_WIDTHS),
             saved.get("ensemble_size", DEFAULT_REGRESSOR_ENSEMBLE), saved.get("dropout", DEFAULT_REGRESSOR_DROPOUT),
             meta_widths=tuple(saved.get("meta_widths", DEFAULT_META_WIDTHS)),
+            xy_dim=saved.get("xy_dim", 2),
         )
     if saved.get("import_architecture") == IMPORT_REGRESSOR_ARCH:
         from import_regressor import (
@@ -585,27 +594,66 @@ def build_import_regressor(saved, feature_dim):
     return head
 
 
+def standalone_encoder_signature(saved):
+    signature = saved.get("encoder_signature") or saved.get("encoder")
+    if not signature:
+        raise ValueError("В чекпойнте импорта отсутствует сигнатура энкодера.")
+    return signature
+
+
 def load_import_regressor(saved, encoder):
-    head = build_import_regressor(saved, encoder.spec.token_dim)
+    feature_dim = encoder.spec.token_dim
+    if saved.get("xy_dim", 2) == 0:
+        if saved.get("score_model") is not None or saved.get("has_xy", False):
+            raise ValueError("Автономная модель импорта несовместима с головой X/Y.")
+        if (standalone_encoder_signature(saved) != encoder.signature
+                or saved.get("feature_dim", feature_dim) != feature_dim):
+            raise ValueError("Чекпойнт импорта несовместим с энкодером.")
+    head = build_import_regressor(saved, feature_dim)
     head.load_state_dict(saved["model"])
     if isinstance(head, RatingImportHead) and (classifier := saved.get("image_rating")) is not None:
-        head.image_rating = image_rating_model(classifier, encoder.signature, encoder.spec.token_dim)
+        head.image_rating = image_rating_model(classifier, encoder.signature, feature_dim)
     return head.eval().to(encoder.device)
 
 
 def import_features(embeddings, xy):
+    if xy is None:
+        return embeddings
     return torch.cat((embeddings, xy * 2 - 1), dim=1)
 
 
 class ImportMapHead(nn.Module):
     def __init__(self, encoder, saved):
         super().__init__()
-        self.score_head, _, self.blocks = load_head(saved["score_model"], encoder)
         self.regressor = load_import_regressor(saved, encoder)
+        self.xy_dim = getattr(self.regressor, "xy_dim", 2)
+        self.has_xy = self.xy_dim == 2
+        self.has_rank = getattr(self.regressor, "has_rank", False)
+        if self.has_xy:
+            self.score_head, _, self.blocks = load_head(saved["score_model"], encoder)
+        else:
+            self.score_head = None
+            self.blocks = tuple(saved.get("blocks", FUSION_BLOCKS))
 
-    def forward(self, embeddings):
+    def features(self, embeddings):
         embeddings = embeddings.float()
-        return self.regressor(import_features(embeddings, self.score_head(embeddings))).squeeze(-1)
+        if self.score_head is None:
+            return embeddings
+        return import_features(embeddings, self.score_head(embeddings))
+
+    def forward(self, embeddings, ratings=None, *, detach_rank=True):
+        inputs = self.features(embeddings)
+        if self.has_rank:
+            return self.regressor(inputs, ratings, detach_rank=detach_rank).squeeze(-1)
+        return self.regressor(inputs).squeeze(-1)
+
+    def rank_scores(self, embeddings, ratings=None):
+        return self.regressor.rank_scores(self.features(embeddings), ratings).squeeze(-1)
+
+
+def load_import_model(saved, encoder):
+    """Load the complete scoring pipeline for raw fusion embeddings."""
+    return ImportMapHead(encoder, saved).eval()
 
 
 def runtime_embeddings(cache, signature, dimensions, rows):
@@ -656,7 +704,7 @@ def runtime_embeddings(cache, signature, dimensions, rows):
 
 
 def import_inputs(args, rows, encoder, score_model, source, *, use_oof_xy=False):
-    score_head, _, _ = load_head(score_model, encoder)
+    score_head = load_head(score_model, encoder)[0] if score_model is not None else None
 
     def original(row):
         data = source.original(row.image_id, row.gallery)
@@ -674,6 +722,8 @@ def import_inputs(args, rows, encoder, score_model, source, *, use_oof_xy=False)
     if not rows:
         raise ValueError("Нет изображений с двумя эмбеддингами.")
     features = torch.stack([embeddings[row.md5] for row in rows]).float()
+    if score_head is None:
+        return rows, features, None
     with torch.no_grad():
         scores = torch.cat([score_head(batch.to(encoder.device)).cpu() for batch in features.split(256)])
     if not torch.isfinite(scores).all():
@@ -824,7 +874,7 @@ def fit_rating_ensemble(
 def import_scores(model, inputs, device, ratings=None):
     checked_head_state(model.state_dict())
     if isinstance(model, RatingImportHead) and ratings is None and model.image_rating is not None:
-        ratings = visual_ratings(model.image_rating, inputs, device)
+        ratings = visual_ratings(model.image_rating, inputs, device, has_xy=model.has_xy)
     if isinstance(model, RatingImportHead) and ratings is not None:
         scores = torch.cat([
             model(batch.to(device), codes.to(device)).squeeze(-1).cpu()
@@ -995,7 +1045,16 @@ def predict_import(args, encoder, saved, source):
     model = load_import_regressor(saved, encoder)
     rows, inputs, coordinates = import_inputs(args, rows, encoder, saved["score_model"], source)
     ratings = torch.tensor([row.rating for row in rows]) if isinstance(model, RatingImportHead) and model.image_rating is None else None
-    scores = import_scores(model, inputs, encoder.device, ratings)
-    report(args.report, rows, scores, coordinates, threshold)
+    if isinstance(model, RatingImportHead) and model.has_rank:
+        from import_regressor import _two_head_predictions
+
+        checked_head_state(model.state_dict())
+        if ratings is None:
+            ratings = visual_ratings(model.image_rating, inputs, encoder.device, has_xy=model.has_xy)
+        (scores, _, std), (rank, _, rank_std) = _two_head_predictions(model, inputs, ratings, encoder.device)
+        report(args.report, rows, scores, coordinates, threshold, import_std=std, rank_scores=rank, rank_std=rank_std)
+    else:
+        scores = import_scores(model, inputs, encoder.device, ratings)
+        report(args.report, rows, scores, coordinates, threshold)
     recommended = int((scores.double() >= threshold).sum())
     print(f"Рекомендовано к импорту при пороге {threshold:.10g} · {recommended} из {len(rows)}", flush=True)

@@ -9,6 +9,7 @@ legacy = []
 v02 = ["legacy"]
 v05 = []
 v06 = []
+v07 = ["v06"]
 metal = ["candle-core/metal", "candle-nn/metal", "dep:objc2-metal"]
 
 [dependencies]

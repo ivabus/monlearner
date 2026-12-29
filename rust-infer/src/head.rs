@@ -12,7 +12,7 @@ const MAX_RBF_SUPPORTS: usize = 65_536;
 pub const MOE_EXPERTS: usize = 4;
 const LEGACY_MOE_STACK_WIDTHS: [usize; 2] = [32, 32];
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Architecture {
     pub version: String,
     pub head_format: String,
@@ -41,8 +41,35 @@ impl ScoreMode {
 }
 
 pub struct RegressorSpec {
+    pub xy_dim: usize,
     pub members: usize,
     pub meta_widths: Option<Vec<usize>>,
+}
+
+impl RegressorSpec {
+    pub fn member(&self, index: usize) -> String {
+        if self.xy_dim == 0 {
+            format!("m{index}")
+        } else {
+            format!("members.{index}")
+        }
+    }
+
+    pub fn meta(&self) -> &'static str {
+        if self.xy_dim == 0 {
+            "meta"
+        } else {
+            "meta_head"
+        }
+    }
+
+    pub fn residual(&self) -> &'static str {
+        if self.xy_dim == 0 {
+            "residual"
+        } else {
+            "import_residual"
+        }
+    }
 }
 
 pub struct ImportSpec {
@@ -88,17 +115,18 @@ impl Architecture {
             "0.3" => include_str!("../model/architecture-v0.3.json"),
             "0.5" => include_str!("../model/architecture-v0.5.json"),
             "0.6" => include_str!("../model/architecture-v0.6.json"),
-            _ => anyhow::bail!("use --architecture 0.1, 0.2, 0.3, 0.5, or 0.6"),
+            "0.7" => include_str!("../model/architecture-v0.7.json"),
+            _ => anyhow::bail!("use --architecture 0.1, 0.2, 0.3, 0.5, 0.6, or 0.7"),
         };
         serde_json::from_str(spec).context("read embedded architecture")
     }
 
     pub fn uses_fusion_v03(&self) -> bool {
-        matches!(self.version.as_str(), "0.3" | "0.5" | "0.6")
+        matches!(self.version.as_str(), "0.3" | "0.5" | "0.6" | "0.7")
     }
 
-    pub fn read_head(&self, path: &Path) -> Result<(Vec<u8>, Option<ImportSpec>)> {
-        let max_bytes = if matches!(self.version.as_str(), "0.5" | "0.6") {
+    pub fn read_head(&self, path: &Path) -> Result<(Self, Vec<u8>, Option<ImportSpec>)> {
+        let max_bytes = if matches!(self.version.as_str(), "0.5" | "0.6" | "0.7") {
             MAX_LARGE_HEAD_BYTES
         } else {
             MAX_LEGACY_HEAD_BYTES
@@ -118,13 +146,13 @@ impl Architecture {
             "head file exceeds {} MiB",
             max_bytes >> 20
         );
-        let import = self
+        let (architecture, import) = self
             .validate_head(&data)
             .with_context(|| format!("invalid head {}", path.display()))?;
-        Ok((data, import))
+        Ok((architecture, data, import))
     }
 
-    fn validate_head(&self, data: &[u8]) -> Result<Option<ImportSpec>> {
+    pub(crate) fn validate_head(&self, data: &[u8]) -> Result<(Self, Option<ImportSpec>)> {
         let (_, header) =
             SafeTensors::read_metadata(data).context("read safetensors head header")?;
         let metadata = header
@@ -132,13 +160,37 @@ impl Architecture {
             .as_ref()
             .context("head has no architecture metadata")?;
         let version = metadata
-            .get("architecture")
+            .get("architecture_version")
+            .or_else(|| metadata.get("architecture"))
             .context("head has no architecture version")?;
         ensure!(
-            version == &self.version,
-            "head architecture mismatch: engine expects {}, head declares {version}",
-            self.version,
+            metadata.get("architecture").is_none_or(|v| v == version),
+            "conflicting head architecture versions"
         );
+        // Resolve compatible heads from the same bytes we validate and load.
+        let architecture = match (self.version.as_str(), version.as_str()) {
+            ("0.6", "0.7") | ("0.7", "0.6") => {
+                let other = Self::embedded(version)?;
+                ensure!(
+                    other.encoder_signature == self.encoder_signature,
+                    "incompatible encoder"
+                );
+                other
+            }
+            (expected, actual) if expected == actual => self.clone(),
+            (expected, actual) => anyhow::bail!(
+                "head architecture mismatch: engine expects {expected}, head declares {actual}"
+            ),
+        };
+        let import = architecture.validate_tensors(data, metadata)?;
+        Ok((architecture, import))
+    }
+
+    fn validate_tensors(
+        &self,
+        data: &[u8],
+        metadata: &std::collections::HashMap<String, String>,
+    ) -> Result<Option<ImportSpec>> {
         ensure!(
             metadata.get("head_format") == Some(&self.head_format),
             "head format mismatch: expected {}",
@@ -150,9 +202,23 @@ impl Architecture {
             self.version,
         );
         let tensors = SafeTensors::deserialize(data).context("read safetensors head")?;
-        let import_rating = metadata.get("import_rating").map(String::as_str);
+        let standalone = self.version == "0.7";
+        let field = |legacy, current| metadata.get(if standalone { current } else { legacy });
+        let import_rating = field("import_rating", "import_architecture").map(String::as_str);
         let mode = metadata.get("import_score_mode").map(String::as_str);
-        let score_mode = if self.version == "0.6" {
+        let score_mode = if standalone {
+            let flag = |name| metadata.get(name).map(String::as_str);
+            ensure!(
+                flag("architecture_version") == Some("0.7")
+                    && flag("has_xy") == Some("false")
+                    && flag("xy_dim") == Some("0")
+                    && flag("has_rank") == Some("true")
+                    && import_rating == Some("two-head-import-regressor-v1")
+                    && mode == Some("regression"),
+                "v0.7 requires a standalone Rank/Import regressor with xy_dim=0"
+            );
+            ScoreMode::Regression
+        } else if self.version == "0.6" {
             ensure!(
                 matches!(
                     import_rating,
@@ -190,7 +256,9 @@ impl Architecture {
             .map(|value| serde_json::from_str(value))
             .transpose()
             .context("read import MoE Platt calibration")?;
-        let mut linears = if self.head_hidden == 0 {
+        let mut linears = if standalone {
+            Vec::new()
+        } else if self.head_hidden == 0 {
             vec![("head".to_owned(), self.head_inputs, self.head_outputs)]
         } else {
             ["x", "y"]
@@ -205,11 +273,12 @@ impl Architecture {
                 .collect()
         };
         let import = match (
-            metadata.get("import_widths"),
+            field("import_widths", "hidden_widths"),
             metadata.get("import_threshold"),
         ) {
             (None, None) => {
                 ensure!(self.version != "0.5", "v0.5 requires an RBF import head");
+                ensure!(!standalone, "v0.7 requires an import head");
                 ensure!(
                     !metadata.contains_key("import_band")
                         && !metadata.contains_key("import_rating")
@@ -235,6 +304,7 @@ impl Architecture {
                 ensure!(range.contains(&threshold), "invalid import threshold");
                 let band: Option<[f64; 2]> = metadata
                     .get("import_band")
+                    .filter(|value| !standalone || *value != "null")
                     .map(|band| serde_json::from_str(band))
                     .transpose()
                     .context("read import band")?;
@@ -295,8 +365,7 @@ impl Architecture {
                     .transpose()
                     .context("read visual rating widths")?;
                 let regressor = if score_mode == ScoreMode::Regression {
-                    let members = metadata
-                        .get("import_regressor_members")
+                    let members = field("import_regressor_members", "ensemble_size")
                         .context("missing import regressor member count")?
                         .parse::<usize>()
                         .context("read import regressor member count")?;
@@ -306,13 +375,12 @@ impl Architecture {
                     );
                     ensure!(!widths.is_empty(), "missing import regressor hidden layers");
                     let meta_widths = if import_rating == Some("two-head-import-regressor-v1") {
-                        let raw = metadata
-                            .get("import_meta_widths")
+                        let raw = field("import_meta_widths", "meta_widths")
                             .context("missing two-head import_meta_widths")?;
                         let parsed: Vec<usize> =
                             serde_json::from_str(raw).context("read import_meta_widths")?;
                         ensure!(
-                            !parsed.is_empty() && parsed.iter().all(|w| *w > 0),
+                            (standalone || !parsed.is_empty()) && parsed.iter().all(|w| *w > 0),
                             "invalid two-head import_meta_widths"
                         );
                         Some(parsed)
@@ -324,6 +392,7 @@ impl Architecture {
                         None
                     };
                     Some(RegressorSpec {
+                        xy_dim: self.head_outputs,
                         members,
                         meta_widths,
                     })
@@ -331,7 +400,9 @@ impl Architecture {
                     None
                 };
                 ensure!(
-                    (moe.is_none() && !rbf && regressor.is_none()) || image_rating_widths.is_some(),
+                    standalone
+                        || (moe.is_none() && !rbf && regressor.is_none())
+                        || image_rating_widths.is_some(),
                     "import head requires visual rating"
                 );
                 if let Some(widths) = &image_rating_widths {
@@ -376,10 +447,10 @@ impl Architecture {
                     extra_tensors += 2;
                 } else if let Some(spec) = &regressor {
                     for member in 0..spec.members {
-                        let prefix = format!("import.members.{member}");
+                        let prefix = format!("import.{}", spec.member(member));
                         validate_tensor(&tensors, &format!("{prefix}.rating.weight"), &[5, 4])?;
                         extra_tensors += 1;
-                        let mut inputs = self.head_inputs + 2 + 5 + 4;
+                        let mut inputs = self.head_inputs + spec.xy_dim + 5 + 4;
                         if let Some(meta_widths) = &spec.meta_widths {
                             for (index, outputs) in widths.iter().copied().enumerate() {
                                 linears.push((
@@ -391,18 +462,18 @@ impl Architecture {
                             }
                             let trunk_out = *widths.last().unwrap();
                             linears.push((format!("{prefix}.rank_head"), trunk_out, 1));
-                            let mut meta_in = 2 + 1 + 5;
+                            let mut meta_in = spec.xy_dim + 1 + 5;
                             for (index, outputs) in
                                 meta_widths.iter().copied().chain([1]).enumerate()
                             {
                                 linears.push((
-                                    format!("{prefix}.meta_head.{}", index * 3 + 1),
+                                    format!("{prefix}.{}.{}", spec.meta(), index * 3 + 1),
                                     meta_in,
                                     outputs,
                                 ));
                                 meta_in = outputs;
                             }
-                            linears.push((format!("{prefix}.import_residual"), trunk_out, 1));
+                            linears.push((format!("{prefix}.{}", spec.residual()), trunk_out, 1));
                         } else {
                             for (index, outputs) in widths.iter().copied().chain([1]).enumerate() {
                                 linears.push((
@@ -505,7 +576,15 @@ pub fn rating_revision(data: &[u8]) -> Result<String> {
             name.starts_with("x.") || name.starts_with("y.") || name.starts_with("head.")
         })
         .collect();
-    ensure!(!names.is_empty(), "head contains no X/Y tensors");
+    if names.is_empty() {
+        // Standalone heads have no independent X/Y revision.
+        names = tensors
+            .names()
+            .into_iter()
+            .filter(|name| name.starts_with("import.") || name.starts_with("image_rating."))
+            .collect();
+        ensure!(!names.is_empty(), "head contains no scoring tensors");
+    }
     names.sort_unstable();
     let mut hash = Sha256::new();
     for name in names {
@@ -568,6 +647,103 @@ pub(crate) mod tests {
         safetensors::serialize(tensors, Some(metadata)).unwrap()
     }
 
+    pub(crate) fn standalone_fixture(
+        overrides: &[(&str, &str)],
+        trunk_inputs: usize,
+        meta_inputs: usize,
+    ) -> anyhow::Result<Vec<u8>> {
+        use candle_core::{Device, Tensor};
+        let arch = Architecture::embedded("0.7")?;
+        let metadata: HashMap<String, String> = [
+            ("architecture_version", "0.7"),
+            ("head_format", &arch.head_format),
+            ("encoder_signature", &arch.encoder_signature),
+            ("has_xy", "false"),
+            ("has_rank", "true"),
+            ("xy_dim", "0"),
+            ("import_architecture", "two-head-import-regressor-v1"),
+            ("import_score_mode", "regression"),
+            ("hidden_widths", "[1]"),
+            ("meta_widths", "[1]"),
+            ("ensemble_size", "2"),
+            ("import_threshold", "0.0"),
+            ("import_band", "null"),
+            ("import_calibration", r#"{"a":1,"b":0}"#),
+            ("revision", "test"),
+        ]
+        .into_iter()
+        .chain(overrides.iter().copied())
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect();
+        let cpu = &Device::Cpu;
+        let mut tensors = HashMap::new();
+        for index in 0..2 {
+            let prefix = format!("import.m{index}");
+            let mut rating = vec![0f32; 20];
+            rating[0] = 0.5;
+            rating[16] = -0.25;
+            tensors.insert(
+                format!("{prefix}.rating.weight"),
+                Tensor::from_vec(rating, (5, 4), cpu)?,
+            );
+            let mut trunk = vec![0f32; trunk_inputs];
+            trunk[0] = 0.02;
+            trunk[1792] = -0.01;
+            trunk[1797] = 0.015;
+            let mut meta = vec![0f32; meta_inputs];
+            meta[..2].copy_from_slice(&[0.4, -0.2]);
+            let i = index as f32;
+            for (name, weight, bias) in [
+                ("trunk.1", trunk, 0.),
+                ("rank_head", vec![0.3 + i * 0.2], -0.2 + i * 0.3),
+                ("meta.1", meta, 0.),
+                ("meta.4", vec![0.5], 0.),
+                ("residual", vec![-0.3 + i * 0.2], 0.),
+            ] {
+                tensors.insert(
+                    format!("{prefix}.{name}.weight"),
+                    Tensor::from_slice(&weight, (1, weight.len()), cpu)?,
+                );
+                tensors.insert(format!("{prefix}.{name}.bias"), Tensor::new(&[bias], cpu)?);
+            }
+        }
+        Ok(safetensors::serialize(tensors, Some(metadata))?)
+    }
+
+    #[test]
+    fn standalone_requires_rank_without_xy_and_checks_both_input_shapes() -> anyhow::Result<()> {
+        let arch = Architecture::embedded("0.7")?;
+        assert!(arch.uses_fusion_v03());
+        assert_eq!(
+            arch.encoder_signature,
+            Architecture::embedded("0.6")?.encoder_signature
+        );
+        assert_eq!((arch.head_inputs, arch.head_outputs), (1792, 0));
+        let data = standalone_fixture(&[], 1801, 6)?;
+        let spec = arch.validate_head(&data)?.1.unwrap();
+        assert_eq!(spec.regressor.unwrap().xy_dim, 0);
+        assert_eq!(spec.band, None);
+        assert_eq!(rating_revision(&data)?.len(), 64);
+        for (trunk, meta, layer) in [(1803, 6, "trunk.1"), (1801, 8, "meta.1")] {
+            let bad = standalone_fixture(&[], trunk, meta)?;
+            let err = arch.validate_head(&bad).err().unwrap();
+            assert!(err.to_string().contains(layer), "{err}");
+        }
+        for field in [
+            ("xy_dim", "2"),
+            ("has_xy", "true"),
+            ("has_rank", "false"),
+            ("import_architecture", "xy-style-import-regressor-v1"),
+            ("ensemble_size", "0"),
+        ] {
+            assert!(
+                arch.validate_head(&standalone_fixture(&[field], 1801, 6)?)
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn rejects_xy_only_v05_head() -> anyhow::Result<()> {
         for version in ["0.3", "0.5"] {
@@ -578,7 +754,7 @@ pub(crate) mod tests {
                 let error = arch.validate_head(&data).err().unwrap();
                 assert!(error.to_string().contains("requires an RBF import head"));
             } else {
-                assert!(arch.validate_head(&data)?.is_none());
+                assert!(arch.validate_head(&data)?.1.is_none());
             }
         }
         Ok(())
@@ -595,7 +771,7 @@ pub(crate) mod tests {
                 ("import_band", "[-1.9999995231628418, 0.5]"),
             ],
         );
-        let spec = arch.validate_head(&data)?.unwrap();
+        let spec = arch.validate_head(&data)?.1.unwrap();
         assert_eq!(spec.threshold, -1.9999995231628418);
         assert_eq!(spec.band, Some([spec.threshold, 0.5]));
         Ok(())
@@ -609,7 +785,7 @@ pub(crate) mod tests {
         assert_eq!(arch.head_hidden, 512);
         arch.head_hidden = 4; // Keep the synthetic X/Y layers small.
         let data = head_fixture(&arch, &[]);
-        let spec = arch.validate_head(&data)?.unwrap();
+        let spec = arch.validate_head(&data)?.1.unwrap();
         let head = crate::vision::ImportHead::load(
             &data,
             &spec,

@@ -4,6 +4,9 @@ import MonLearnerCore
 import Observation
 import SwiftUI
 
+// An ideal-size pass must not reserve space for every thumbnail or the full toolbar.
+private let reviewIdealWidth: CGFloat = 320
+
 public struct ImportReviewView: View {
     @Environment(AppState.self) private var appState
     @ViewState private var filters = ReviewFilters()
@@ -23,6 +26,8 @@ public struct ImportReviewView: View {
                     .id(appState.sfwNonce)
             }
         }
+        .frame(minWidth: 0, idealWidth: reviewIdealWidth, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+        .clipped()
         .onChange(of: filters) { previous, current in current.saveChanges(from: previous) }
     }
 }
@@ -121,8 +126,8 @@ private struct ReviewCard: Decodable, Identifiable, Sendable {
     }
 
     struct Point: Decodable, Sendable {
-        let x: Double
-        let y: Double
+        let x: Double?
+        let y: Double?
     }
 
     let image_id: String
@@ -154,11 +159,12 @@ private struct ReviewCard: Decodable, Identifiable, Sendable {
         return !ratings.isEmpty && ratings.allSatisfy { $0.name.lowercased() == "general" }
     }
 
-    func inspection(score: Double?) -> InspectedImage {
+    func inspection(prediction: ReviewPrediction?) -> InspectedImage {
         InspectedImage(
             md5: md5, imageID: image_id, gallery: gallery,
             previewURL: thumbnail, originalURL: original, pageURL: page,
-            rating: rating, modelScore: score, sfwVerified: generalOnly
+            rating: rating, modelScore: prediction?.value ?? import_score,
+            modelRank: prediction?.rank ?? rank, sfwVerified: generalOnly
         )
     }
 }
@@ -185,7 +191,8 @@ private struct ReviewRow: Layout {
     }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout [CGSize]) -> CGSize {
-        arrange(width: proposal.width ?? .infinity, subviews: subviews, sizes: cache)
+        let width = proposal.width ?? reviewIdealWidth
+        return arrange(width: width.isFinite ? max(0, width) : reviewIdealWidth, subviews: subviews, sizes: cache)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout [CGSize]) {
@@ -193,30 +200,31 @@ private struct ReviewRow: Layout {
     }
 
     private func arrange(width: CGFloat, subviews: Subviews, sizes: [CGSize], origin: CGPoint? = nil) -> CGSize {
-        var result = CGSize.zero
+        var result = CGSize(width: width, height: 0)
         var start = 0
         while start < sizes.count {
             var end = start
             var line = CGSize.zero
             while end < sizes.count {
                 let gap = end == start ? 0 : spacing
-                if end > start && line.width + gap + sizes[end].width > width { break }
-                let size = sizes[end].width > width
-                    ? subviews[end].sizeThatFits(.init(width: width, height: nil)) : sizes[end]
-                line.width += gap + size.width
-                line.height = max(line.height, size.height)
+                let itemWidth = min(sizes[end].width, width)
+                if end > start && line.width + gap + itemWidth > width { break }
+                let height = sizes[end].width > width
+                    ? subviews[end].sizeThatFits(.init(width: itemWidth, height: nil)).height : sizes[end].height
+                line.width += gap + itemWidth
+                line.height = max(line.height, height)
                 end += 1
             }
             if let origin {
                 var x = origin.x
                 for index in start..<end {
-                    let proposal = ProposedViewSize(width: sizes[index].width > width ? width : nil, height: nil)
+                    let itemWidth = min(sizes[index].width, width)
+                    let proposal = ProposedViewSize(width: itemWidth, height: nil)
                     subviews[index].place(at: CGPoint(x: x, y: origin.y + result.height + line.height / 2),
                                           anchor: .leading, proposal: proposal)
-                    x += sizes[index].width + spacing
+                    x += itemWidth + spacing
                 }
             }
-            result.width = max(result.width, line.width)
             result.height += line.height + (end < sizes.count ? 4 : 0)
             start = end
         }
@@ -422,12 +430,11 @@ private struct SwipeCardStage<Content: View>: View {
 
         ZStack {
             content
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
                 .rotationEffect(.degrees(reduceMotion ? 0 : Double(offset) * 0.015))
                 .offset(x: offset)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .clipped()
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
         .overlay(alignment: .top) {
             Label(accepting ? ReviewDecision.accept.title : ReviewDecision.reject.title,
                   systemImage: accepting ? "checkmark.circle.fill" : "xmark.circle.fill")
@@ -442,6 +449,7 @@ private struct SwipeCardStage<Content: View>: View {
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
         }
+        .clipped()
     }
 }
 
@@ -524,8 +532,13 @@ private struct ReviewSession: View {
             if let card = current {
                 viewer(card)
                 if showFilmstrip {
-                    Divider()
-                    filmstrip
+                    ViewThatFits(in: .vertical) {
+                        VStack(spacing: 0) {
+                            Divider()
+                            filmstrip
+                        }
+                        Color.clear.frame(height: 0)
+                    }
                 }
             } else if let pageError {
                 HIGEmptyState("Лента недоступна", symbol: "wifi.exclamationmark",
@@ -537,6 +550,7 @@ private struct ReviewSession: View {
                 ProgressView("Загружаю карточки…").frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
         .background(HIGColor.windowBackground)
         .sheet(isPresented: $showFilters) { compactFilters }
         .defaultFocus($viewerFocused, true)
@@ -572,9 +586,6 @@ private struct ReviewSession: View {
             UserDefaults.standard.set(enabled, forKey: ReviewSetting.loupe.key)
         }
         #endif
-        .onChange(of: showFilmstrip) { _, shown in
-            if !shown { stripNearEnd = false }
-        }
     }
 
     private var filterButton: some View {
@@ -661,9 +672,9 @@ private struct ReviewSession: View {
                 metadata(card)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, compactWidth ? 8 : 12)
         .padding(.vertical, compactWidth ? 4 : 8)
+        .frame(minWidth: 0, idealWidth: reviewIdealWidth, maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder private func forecast(_ card: ReviewCard) -> some View {
@@ -735,8 +746,11 @@ private struct ReviewSession: View {
         return ScrollView {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Изображение №\(card.image_id)").font(.headline)
-                if let point = card.point {
-                    Text(String(format: "X %+.2f   Y %+.2f", point.x, point.y))
+                if let point = card.point, point.x != nil || point.y != nil {
+                    HStack {
+                        if let x = point.x { Text(String(format: "X %+.2f", x)) }
+                        if let y = point.y { Text(String(format: "Y %+.2f", y)) }
+                    }
                 }
                 if let threshold = prediction?.threshold ?? card.threshold {
                     Text(percent ? String(format: "Порог %.2f%%", threshold * 100) : String(format: "Порог %+.2f", threshold))
@@ -766,7 +780,6 @@ private struct ReviewSession: View {
         HStack(spacing: 4) { sortFields($filters).labelStyle(.iconOnly) }
             .labelsHidden()
             .controlSize(.small)
-            .fixedSize()
             .disabled(submitting || pendingDecision != nil)
     }
 
@@ -836,8 +849,12 @@ private struct ReviewSession: View {
                 .padding(.horizontal, compactWidth ? 6 : 12)
                 .padding(.top, 6)
             decisionControls(card)
+                .frame(minWidth: 0, idealWidth: reviewIdealWidth, maxWidth: .infinity)
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.bottom, compactWidth ? 4 : 6)
         }
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+        .clipped()
         .focusable()
         .focusEffectDisabled()
         .focused($viewerFocused)
@@ -894,6 +911,7 @@ private struct ReviewSession: View {
     private func imageStage(_ card: ReviewCard) -> some View {
         SwipeCardStage(swipe: swipe, threshold: Self.swipeThreshold, reduceMotion: reduceMotion) {
             if let currentImage {
+                // The native viewer fits proportionally inside its viewport and owns zoom and pan.
                 ZoomableImageView(
                     cgImage: currentImage,
                     loupe100: loupe && currentImageIsOriginal,
@@ -923,7 +941,7 @@ private struct ReviewSession: View {
             decisionBar(card, compact: true)
         } else {
             ViewThatFits(in: .horizontal) {
-                decisionBar(card, compact: false).fixedSize()
+                decisionBar(card, compact: false)
                 decisionBar(card, compact: true)
             }
         }
@@ -1101,6 +1119,7 @@ private struct ReviewSession: View {
                 .padding(.horizontal, 12)
             }
             .scrollIndicators(.hidden)
+            .frame(minWidth: 0, idealWidth: reviewIdealWidth, maxWidth: .infinity)
             .frame(height: 78)
             .disabled(submitting || confirmingDelete || pendingDecision != nil)
             .onScrollGeometryChange(for: Bool.self) { geometry in
@@ -1119,6 +1138,7 @@ private struct ReviewSession: View {
             .onChange(of: current?.id, initial: true) { _, id in
                 if let id { reader.scrollTo(id) }
             }
+            .onDisappear { stripNearEnd = false }
         }
     }
 
@@ -1306,7 +1326,7 @@ private struct ReviewSession: View {
     }
 
     private func inspection(_ card: ReviewCard) -> InspectedImage {
-        card.inspection(score: scores[card.id]?.value ?? card.import_score)
+        card.inspection(prediction: scores[card.id])
     }
 
     private func syncInspector() {

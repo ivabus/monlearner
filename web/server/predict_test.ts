@@ -1,9 +1,124 @@
 import assert from "node:assert/strict";
-import { HttpError } from "./http.ts";
-import { Inference, type ModelInfo } from "./inference.ts";
+import { HttpError, Router } from "./http.ts";
+import { Inference, type ModelInfo, parseScorerItem } from "./inference.ts";
+import { registerModels } from "./model-routes.ts";
 import { Monbooru } from "./monbooru.ts";
+import { deepHealth, SlaTracker } from "./observability.ts";
 import { guardedNdjson, importCategory, importFrame, Predictions } from "./predict.ts";
 import { DEFAULT_SOURCE } from "./storage.ts";
+
+const standalone: ModelInfo = {
+  revision: "import", checkpoint_sha256: "checkpoint", import_mode: "regression",
+  encoder_name: "test", image_size: 384, fusion: true, backbone: "fusion-v03",
+  axes: null, has_xy: false, has_rank: true, oof_available: false, threshold: 1, uncertainty: [0, 2],
+};
+
+Deno.test("v0.7 scorer preserves Import and Rank without X/Y across cache hits, misses and deep health", async () => {
+  const worker = new Inference(".", [], { scorerUrl: "http://scorer" });
+  const source = new Monbooru(DEFAULT_SOURCE, []);
+  const predictions = new Predictions(worker, () => source, () => source);
+  const rows = ["1", "2", "3"].map(image_id => ({ md5: image_id.repeat(32), image_id }));
+  const [a, b, c] = rows.map(row => row.md5);
+  const item = { revision: "rust", x: null, y: null, import_score: 0, import_std: 0.1, rank: -4, rank_std: 0 };
+  assert.deepEqual(parseScorerItem(item, "regression"), {
+    x: null, y: null, import_score: 0, import_std: 0.1, rank: -4, rank_std: 0,
+  });
+  const originalFetch = globalThis.fetch;
+  const local: string[] = [];
+  try {
+    globalThis.fetch = url => {
+      if (url === "http://scorer/health") return Promise.resolve(Response.json({
+        status: "ok", architecture: "0.7", revision: "rust", rating_revision: null,
+        import_score_mode: "regression", python_checkpoint_sha256: "checkpoint", has_xy: false, has_rank: true,
+      }));
+      assert.equal(url, "http://scorer/score-batch");
+      return Promise.resolve(Response.json({ revision: "rust", results: [
+        item, { revision: "rust", rank: 0, rank_std: 0.2 }, { cache_miss: true },
+      ] }));
+    };
+    Object.assign(worker, { call: ({ op, kind, rows }: { op: string; kind: string; rows: { md5: string }[] }) => {
+      if (op === "info") return Promise.resolve({ xy: null, import: { ...standalone } });
+      assert.equal(kind, "import");
+      local.push(...rows.map(row => row.md5));
+      return Promise.resolve({
+        values: { [c]: { x: null, y: null, import_score: -2, import_std: 0, rank: 3, rank_std: 0.4 } }, problem: null,
+      });
+    } });
+    source.original = () => assert.fail("A rank-only hit must not download the image");
+    const result = await predictions.run("import", rows);
+    assert.deepEqual(local, [c]);
+    assert.equal(result.problem, null);
+    assert.deepEqual({ ...result.values }, { [a]: 0, [c]: -2 });
+    assert.deepEqual(result.std, { [a]: 0.1, [c]: 0 });
+    assert.deepEqual(result.rank, { [a]: -4, [b]: 0, [c]: 3 });
+    assert.deepEqual(result.rank_std, { [a]: 0, [b]: 0.2, [c]: 0.4 });
+    const { services } = await deepHealth(new SlaTracker(), {
+      worker, arenaDir: "absent-test-dir", scorerUrl: "http://scorer",
+    });
+    assert.equal(services.python_worker.ok, true);
+    assert.equal(services.python_worker.xy, false);
+    assert.equal(services.python_worker.import, true);
+    assert.equal(services.python_worker.has_rank, true);
+    assert.equal(services.scorer.ok, true);
+    assert.equal(services.scorer.architecture, "0.7");
+    assert.equal(services.scorer.has_xy, false);
+    assert.equal(services.scorer.has_rank, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+    worker.close();
+  }
+});
+
+Deno.test("standalone inference inspects Import, exposes Rank and rejects only explicit X/Y heatmaps", async () => {
+  const worker = new Inference(".", []);
+  const source = new Monbooru(DEFAULT_SOURCE, []);
+  const router = new Router();
+  registerModels(router, worker, () => source, () => source);
+  Object.assign(worker, { call: (request: { op: string; kind: string; head: string; rows: { md5: string }[] }) => {
+    switch (request.op) {
+      case "info": return Promise.resolve({ xy: null, import: { ...standalone } });
+      case "preview": return Promise.resolve("AQ==");
+      case "inspect":
+        assert.equal(request.kind, "import");
+        return Promise.resolve({
+          activations: { import: [] }, problem: null,
+          values: { [request.rows[0].md5]: { x: null, y: null, score: 0, std: 0, rank: 4, rank_std: 0.2 } },
+        });
+      case "patch_heatmap": return Promise.resolve({ available: true, head: request.head });
+      case "weights": return Promise.resolve({
+        xy: null, import: { revision: standalone.revision, layers: { import: [] }, graphs: { import: [] } },
+      });
+      default: return assert.fail("Unexpected operation " + request.op);
+    }
+  } });
+  const url = "http://localhost/api/inference/";
+  const result = await (await router.respond(new Request(url + "image", {
+    method: "POST", headers: { "content-type": "application/octet-stream" }, body: new Uint8Array([1]),
+  }))).json();
+  assert.equal(result.x, null);
+  assert.equal(result.y, null);
+  assert.equal(result.has_xy, false);
+  assert.equal(result.has_rank, true);
+  assert.equal(result.import_score, 0);
+  assert.equal(result.import_std, 0);
+  assert.equal(result.rank, 4);
+  assert.equal(result.rank_std, 0.2);
+  assert.equal(result.recommendation.category, "uncertain");
+  assert.equal(result.threshold, 1);
+  assert.deepEqual(result.uncertainty_band, [0, 2]);
+  const weights = await (await router.respond(new Request(url + "weights"))).json();
+  assert.equal(weights.xy, null);
+  assert.equal(weights.has_xy, false);
+  assert.equal(weights.has_rank, true);
+  assert.equal(weights.import.revision, standalone.revision);
+  const heatmap = (head?: string) => router.respond(new Request(url + "heatmap", {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ head, data: "AQ==" }),
+  }));
+  for (const head of [undefined, "import", "rank"]) {
+    assert.equal((await (await heatmap(head)).json()).head, head ?? "import");
+  }
+  for (const head of ["x", "y"]) await assert.rejects(heatmap(head), { status: 409 });
+});
 
 Deno.test("import frames use model-specific defaults and preserve custom bounds and uncertainty", () => {
   const model: ModelInfo = {

@@ -114,15 +114,18 @@ def _frozen(module, device):
 
 def _target(model, z, axis, xy=None, ratings=None, xy_head=None):
     if axis in ("import", "rank"):
-        if xy is None:
-            xy = xy_head(z) if xy_head is not None else z.new_full((len(z), 2), .5)
-        inputs = import_features(z, xy)
+        inputs = z
+        if getattr(model, "xy_dim", 2) != 0:
+            if xy is None:
+                xy = xy_head(z) if xy_head is not None else z.new_full((len(z), 2), .5)
+            inputs = import_features(z, xy)
+        if isinstance(model, TwoHeadRegressorEnsemble):
+            imports, ranks = model.member_both_scores(inputs, ratings, detach_rank=False)
+            return denormalize((ranks if axis == "rank" else imports).mean(dim=0)).flatten()
         if axis == "rank":
             if not hasattr(model, "rank_scores"):
                 raise ValueError("Активная модель импорта не поддерживает ось Rank.")
             return (model.rank_scores(inputs) if ratings is None else model.rank_scores(inputs, ratings)).flatten()
-        if isinstance(model, TwoHeadRegressorEnsemble):
-            return model(inputs, ratings, detach_rank=False).flatten()
         return (model(inputs) if ratings is None else model(inputs, ratings)).flatten()
     outputs = denormalize(model(z))
     if axis == "x-y":
@@ -131,7 +134,7 @@ def _target(model, z, axis, xy=None, ratings=None, xy_head=None):
 
 
 def _branches(model, axis):
-    if axis == "import":
+    if axis in ("import", "rank"):
         if not hasattr(model, "members"):
             raise ValueError("Import concept discovery requires an ensemble.")
         return [member.trunk if hasattr(member, "trunk") else member.head for member in model.members]
@@ -145,7 +148,7 @@ def _branches(model, axis):
 def _responses(head_model, z, axis, xy, ratings, xy_head, device):
     """Differentiate independent rows in batches. Hooks live only on our private copy."""
     model = _frozen(head_model, device)
-    if xy_head is not None:
+    if xy_head is not None and getattr(model, "xy_dim", 2) != 0:
         xy_head = _frozen(xy_head, device)
     captured = []
     for branch in _branches(model, axis):
@@ -349,10 +352,11 @@ def discover_concepts(head_model, Z, md5s, *, axis="x", xy=None, ratings=None, s
 
     Z can be a dense matrix or a mapping of MD5s to unstacked vectors.
     xy contains normalized [0, 1] XY predictions as in import_features. Pass
-    xy_head instead for end-to-end derivatives. Missing XY defaults to neutral.
+    xy_head instead for end-to-end derivatives. Missing XY defaults to neutral
+    for legacy models. Models with xy_dim=0 take the embeddings directly.
     scores, if provided, are scalar targets for orientation and correlation.
     """
-    if axis not in ("x", "y", "x-y", "import"):
+    if axis not in ("x", "y", "x-y", "import", "rank"):
         raise ValueError("Unknown concept axis.")
     if n_axes < 1 or max_samples < 2 or len(md5s) < 2:
         raise ValueError("Concept discovery needs at least two images and one axis.")
@@ -382,7 +386,7 @@ def discover_concepts(head_model, Z, md5s, *, axis="x", xy=None, ratings=None, s
     predictions, gradients, hidden = _responses(head_model, z, axis, xy, ratings, xy_head, device)
     scores = predictions if scores is None else _column(scores, size)[indices]
     report = {
-        "available": True, "problem": None, "head": "import" if axis == "import" else "xy", "axis": axis,
+        "available": True, "problem": None, "head": "import" if axis in ("import", "rank") else "xy", "axis": axis,
         "revision": revision, "analyzed": len(z), "axes": [], "blind_spots": [],
         **_gradient_stats(z, gradients, predictions),
     }
@@ -557,7 +561,8 @@ def compute_patch_heatmap(
         model = _frozen(head_model, device)
         xy = fixed_rating = None
         if head_kind in ("import", "rank"):
-            xy = _frozen(xy_head, device) if xy_head is not None else None
+            if xy_head is not None and getattr(model, "xy_dim", 2) != 0:
+                xy = _frozen(xy_head, device)
             if rating is not None:
                 code = RATINGS.index(rating) if isinstance(rating, str) else rating
                 if code not in range(len(RATINGS)):

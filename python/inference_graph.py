@@ -8,7 +8,7 @@ from import_model import (
     StackedVisualImportMoE, VisualImportMoE, build_image_rating, build_import_regressor,
 )
 from import_regressor import ImportRegressorEnsemble, TwoHeadRegressorEnsemble
-from model import BACKBONES, FUSION_PRESETS, LEGACY_BLOCKS, SeparateMLPHead, build_score_head
+from model import BACKBONES, FUSION_BLOCKS, FUSION_PRESETS, LEGACY_BLOCKS, SeparateMLPHead, build_score_head
 
 
 def graph_layer(label, detail="", name=None, width=None, sources=()):
@@ -52,9 +52,10 @@ def regressor_layers(head, prefix="", *, member_scores=False):
 
 def rating_layers(member, prefix, context, rating):
     width = member.rating.embedding_dim
+    detail = f"Rating · {member.rating.num_embeddings} + {width}" if getattr(member, "xy_dim", 2) == 0 else ""
     return [
         graph_layer("Эмбеддинг rating", str(width), f"{prefix}rating", width, (rating,)),
-        graph_layer("Concat + one-hot", sources=(context, rating)),
+        graph_layer("Concat + one-hot", detail, sources=(context, rating)),
     ]
 
 
@@ -120,7 +121,8 @@ class ModelGraph:
                                 layers=[linear_layer(f"{prefix}import_residual", member.import_residual)])
             # MetaMLP consumes the raw rank logit, before the per-member sigmoid.
             meta = self.add(f"{prefix}meta", "MetaMLP", *scores, rank, rating, layers=[
-                graph_layer("Concat", "X/Y + логит Rank + one-hot rating", width=3 + member.rating.num_embeddings),
+                graph_layer("Concat", ("X/Y + " if scores else "") + "логит Rank + one-hot rating",
+                            width=len(scores) + 1 + member.rating.num_embeddings),
                 *module_layers(member.meta_head, f"{prefix}meta_head."),
             ])
             imports.append(self.add(f"{prefix}sum", "Импорт", meta, residual, tone="merge", layers=[
@@ -134,7 +136,11 @@ class ModelGraph:
 
     def import_model(self, head, saved):
         features, context = self.features, self.features
-        if not isinstance(head, EmbeddingRatingImportHead):
+        scores = []
+        if isinstance(head, TwoHeadRegressorEnsemble) and getattr(head, "xy_dim", 2) == 0:
+            context = self.add("context", "Признаки импорта", features, tone="merge",
+                               layers=[graph_layer("Эмбеддинг", str(self.dimension), "context", self.dimension)])
+        elif not isinstance(head, EmbeddingRatingImportHead):
             scores = [
                 self.add(f"score.{axis}", f"Модель {axis.upper()}", features, tone="encoder",
                          detail=f"Оценка {axis.upper()}")
@@ -214,11 +220,14 @@ class ModelGraph:
 
 
 def model_graphs(kind, saved, backbone, size):
-    score = saved if kind == "xy" else saved["score_model"]
+    score = saved if kind == "xy" else saved.get("score_model")
     with torch.device("meta"):
-        scorer, blocks = build_score_head(score, backbone, size)
         if kind == "import":
             regressor = build_import_regressor(saved, BACKBONES[backbone].token_dim)
+        if kind == "import" and getattr(regressor, "xy_dim", 2) == 0:
+            blocks = tuple(saved.get("blocks") or FUSION_BLOCKS)
+        else:
+            scorer, blocks = build_score_head(score, backbone, size)
     if kind == "xy":
         return {axis: ModelGraph(backbone, size, blocks).axis(scorer, axis, score["axes"][axis]) for axis in ("x", "y")}
     return {"import": ModelGraph(backbone, size, blocks).import_model(regressor, saved)}

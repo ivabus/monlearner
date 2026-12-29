@@ -451,8 +451,19 @@ def recompute_arena_files(directory, mode, prior_std=arena_data.BT_PRIOR_STD):
     return scale
 
 
+def import_training_architecture(args, *, has_xy):
+    if not getattr(args, "architecture_explicit", True):
+        return "regressor"
+    architecture = getattr(args, "architecture", "mlp" if has_xy else "regressor")
+    if not has_xy and architecture != "regressor":
+        raise ValueError("Для --architecture mlp или rbf укажите --checkpoint с головой X/Y.")
+    return architecture
+
+
 def train_import(args, encoder, score_model, source, *, rows=None, full_validation=False, _paths=None):
-    architecture = getattr(args, "architecture", "mlp")
+    if getattr(args, "no_xy", False):
+        score_model = None
+    architecture = import_training_architecture(args, has_xy=score_model is not None)
     paths = _paths or validate_import_training_paths(args, regression=architecture == "regressor", offline=source is None)
     if architecture == "regressor":
         from import_regressor import regressor_weights, train_import_regressor

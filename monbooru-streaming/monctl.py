@@ -95,11 +95,35 @@ def backup_sqlite(source, target):
         src.backup(dst)
 
 
-# The release installer's status mode opens a lock file, even for a shared lock.
-DOCTOR_PROBE = """
-import hashlib, json, plistlib
-from http.client import HTTPException
+SCORER_CONFIG = """
+import json, plistlib
 from pathlib import Path
+plist = Path('/Library/LaunchDaemons/org.nixos.monlearner-scorer.plist')
+if not plist.is_file():
+    plist = Path.home() / 'Library/LaunchAgents/dev.ivabus.monlearner-scorer.plist'
+config = plistlib.loads(plist.read_bytes())
+args = config['ProgramArguments']
+root = Path(args[0]).resolve(strict=True).parent
+"""
+
+SCORER_PROBE = SCORER_CONFIG + """
+import subprocess, sys
+active = (root / 'current').resolve(strict=True)
+if active.parent != root / 'releases' or active.name != sys.argv[1]:
+    sys.exit('Active scorer release changed during check')
+try:
+    info = json.loads(subprocess.check_output(
+        [active / 'scorer', '--architecture', sys.argv[2], '--model-info'], timeout=30,
+    ))
+except (OSError, ValueError, subprocess.SubprocessError):
+    info = {}
+print(json.dumps(info.get('architecture')))
+"""
+
+# The release installer's status mode opens a lock file, even for a shared lock.
+DOCTOR_PROBE = SCORER_CONFIG + """
+import hashlib
+from http.client import HTTPException
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 """ + inspect.getsource(release.health) + inspect.getsource(release.sha256) + """
 class NoRedirect(HTTPRedirectHandler):
@@ -107,14 +131,8 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 HTTP = build_opener(ProxyHandler({}), NoRedirect())
-plist = Path('/Library/LaunchDaemons/org.nixos.monlearner-scorer.plist')
-if not plist.is_file():
-    plist = Path.home() / 'Library/LaunchAgents/dev.ivabus.monlearner-scorer.plist'
-config = plistlib.loads(plist.read_bytes())
-args = config['ProgramArguments']
 http = args.index('--http')
 token = Path(args[http + 3]).read_text().strip()
-root = Path(args[0]).resolve(strict=True).parent
 head = root / 'current/head.safetensors'
 pending = root / 'pending'
 embed = config.get('EnvironmentVariables', {}).get('MONEMBEDDB_URL', 'http://127.0.0.1:18458')
@@ -131,13 +149,19 @@ print(json.dumps({
 
 def doctor(remote):
     xy, imp = release.ROOT / 'head.pt', release.DEFAULT_IMPORT_CHECKPOINT
-    issues = [f'Нет чекпойнта {path}' for path in (xy, imp) if not path.is_file()]
+    issues = []
     local = {'checkpoint': str(xy), 'import_checkpoint': str(imp), 'compatible': False}
-    if not issues:
+    if not imp.is_file():
+        issues.extend(f'Нет чекпойнта {path}' for path in (xy, imp) if not path.is_file())
+    else:
         try:
             compatible, architecture, _ = release.checkpoints_compatible(xy, imp)
             local.update(compatible=compatible, architecture=architecture)
-            if not compatible:
+            if architecture == '0.7':
+                local['checkpoint'] = None
+            elif not xy.is_file():
+                issues.append(f'Нет чекпойнта {xy}')
+            elif not compatible:
                 issues.append('Активные чекпойнты X/Y и импорта несовместимы.')
         except Exception as error:
             # torch.load can raise format-specific pickle and archive errors.
@@ -290,11 +314,14 @@ class Console:
         print(f'  {mark}  {key:<22} {value if value is not None else "—"}', flush=True)
 
 
-def remote_status():
+def remote_status(target_arch=None):
     output = release.deploy(release.INSTALL, ('status',), subprocess.DEVNULL, capture=True)
     status = json.loads(output)
     if status.get('busy'):
         raise RuntimeError('Идёт другая операция с релизом скорера. Повторите проверку позже.')
+    if target_arch:
+        output = release.deploy(SCORER_PROBE, (status['release'], target_arch), subprocess.DEVNULL, capture=True)
+        status['binary_architecture'] = json.loads(output)
     return status
 
 
@@ -312,9 +339,11 @@ def inspect_local(args):
             subprocess.run([binary, '--device', 'cpu', '--head', staged, '--stream'],
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True, timeout=30)
         return {
-            'checkpoint': str(args.checkpoint), 'import_checkpoint': str(args.import_checkpoint),
+            'checkpoint': None if architecture == '0.7' else str(args.checkpoint),
+            'import_checkpoint': str(args.import_checkpoint),
             'architecture': architecture,
-            'import_score_mode': 'regression' if architecture == '0.6' else 'classification',
+            'has_xy': architecture != '0.7',
+            'import_score_mode': 'regression' if architecture in ('0.6', '0.7') else 'classification',
             'binary_architecture': binary_architecture,
             'metal_enabled': info.get('metal_enabled') if binary else None,
             'head_sha256': release.sha256(staged), 'model_fingerprint': release.model_fingerprint(staged),
@@ -342,23 +371,30 @@ def blocking_issues(remote, local=None):
     ) if bad]
     head_arch = remote.get('head_architecture') or remote.get('architecture')
     if not release.score_mode_matches(head_arch, remote):
-        issues.append('Режим импорта в /health не соответствует голове. Для v0.6 нужен import_score_mode=regression.')
+        issues.append('Режим импорта в /health не соответствует голове. Для v0.6 и v0.7 нужен import_score_mode=regression.')
     if local and local.get('architecture'):
         if local.get('binary_architecture') and remote.get('expected_device') == 'metal' and local.get('metal_enabled') is not True:
             issues.append('Для службы Metal нужен скорер с поддержкой Metal (metal_enabled=true).')
-        target_arch = local.get('binary_architecture') or remote.get('architecture')
-        if target_arch and target_arch != local['architecture']:
+        binary_arch = local.get('binary_architecture') or remote.get('binary_architecture') or remote.get('architecture')
+        if binary_arch != local['architecture']:
             issues.append(
-                f"Архитектура кандидата v{local['architecture']} не совпадает со скорером v{target_arch}: "
-                f"передайте совместимый --scorer-binary."
+                f"Не удалось подтвердить поддержку v{local['architecture']} активным скорером: "
+                "передайте совместимый --scorer-binary."
             )
     return issues
 
 
-def unpromoted_trained_warnings(args):
+def unpromoted_trained_warnings(args, architecture=None):
     warnings = []
     for label, active in (('X/Y', args.checkpoint), ('рекомендатель', args.import_checkpoint)):
+        if active is None:
+            continue
         trained = active.parent / '.trained' / active.name
+        if label == 'X/Y' and trained.is_file() and (
+            architecture == '0.7' or (architecture is None and args.import_checkpoint.is_file()
+                                      and release.standalone_import(release.load_import_checkpoint(args.import_checkpoint)))
+        ):
+            continue
         if release.trained_checkpoint_differs(trained, active):
             warnings.append(f'Есть неактивированный чекпойнт {label} в {trained} (monctl использует {active}).')
     return warnings
@@ -378,7 +414,8 @@ def short_release(value):
 def render(console, data):
     if local := data.get('local'):
         console.group('Кандидат')
-        console.row('X/Y ↔ import', 'совместимы', ok=True)
+        if local['architecture'] != '0.7':
+            console.row('X/Y ↔ import', 'совместимы', ok=True)
         console.row('Архитектура', f'v{local["architecture"]} · {local["import_score_mode"]}')
         console.row('Отпечаток модели', brief(local['model_fingerprint']))
         console.row('SHA-256 головы', brief(local['head_sha256']))
@@ -519,7 +556,7 @@ def export_csv(args):
 
 
 def model_args(parser, *, binary=True):
-    parser.add_argument('--checkpoint', type=Path, default=None, help='чекпойнт X/Y (по умолчанию head.pt)')
+    parser.add_argument('--checkpoint', type=Path, default=None, help='чекпойнт X/Y для версий до v0.7 (по умолчанию head.pt)')
     parser.add_argument('--import-checkpoint', type=Path, default=None,
                         help='чекпойнт модели импорта (по умолчанию .monlearner/import-model.pt)')
     if binary:
@@ -689,7 +726,7 @@ def main(argv=None):
             if as_json:
                 print(json.dumps(data, ensure_ascii=False))
             else:
-                console.row('X/Y ↔ import', data['local'].get('architecture'), ok=data['local']['compatible'])
+                console.row('Модель импорта', data['local'].get('architecture'), ok=data['local']['compatible'])
                 if args.remote:
                     for key, value in data['remote'].items():
                         console.row(key, value)
@@ -704,10 +741,12 @@ def main(argv=None):
             data = {'host': release.HOST}
             if args.mode == 'check':
                 data['local'] = inspect_local(args)
-                if warnings := unpromoted_trained_warnings(args):
+                if warnings := unpromoted_trained_warnings(args, data['local'].get('architecture')):
                     data['warnings'] = warnings
             if not getattr(args, 'local', False):
-                remote = data['remote'] = remote_status()
+                local = data.get('local', {})
+                target_arch = None if local.get('binary_architecture') else local.get('architecture')
+                remote = data['remote'] = remote_status(target_arch)
                 data['issues'] = blocking_issues(remote, data.get('local'))
                 if 'local' in data:
                     data['plan'] = compare(data['local'], remote)
@@ -723,7 +762,9 @@ def main(argv=None):
             for warning in unpromoted_trained_warnings(args):
                 console.row('Внимание', warning, ok=False)
             # A path starting with "--" must stay a path when release.main parses it again.
-            command = [str(args.checkpoint.absolute()), '--import-checkpoint', str(args.import_checkpoint.absolute())]
+            command = ['--import-checkpoint', str(args.import_checkpoint.absolute())]
+            if args.checkpoint is not None and args.checkpoint != release.ROOT / 'head.pt':
+                command.insert(0, str(args.checkpoint.absolute()))
             if args.mode == 'deploy-head' and args.dry_run:
                 command.append('--dry-run')
             if args.mode == 'deploy' and args.scorer_binary:

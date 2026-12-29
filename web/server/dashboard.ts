@@ -2,7 +2,7 @@ import type { DashboardAlert, DashboardResponse } from "../client/contracts.d.ts
 import { type ArenaStore, distribution, recomputeArenaRatings, VARIANT_HARD_SIMILARITY } from "./arena-storage.ts";
 import { buildVariantCandidateClusters } from "./arena.ts";
 import { json, type Router } from "./http.ts";
-import type { Inference } from "./inference.ts";
+import { activeXY, type Inference } from "./inference.ts";
 import type { Monbooru } from "./monbooru.ts";
 import { exists, type ImportReviews, type Ratings, ratingTime, type SourceConfig } from "./storage.ts";
 
@@ -226,7 +226,8 @@ export async function buildDashboard(
     modelInfo = deps.worker.cachedInfo() ?? { xy: null, import: null };
   }
   const imp = modelInfo.import;
-  const xy = modelInfo.xy;
+  const xy = activeXY(modelInfo);
+  const capabilities = { has_xy: Boolean(xy), has_rank: imp?.has_rank === true };
   const impVal = rec(imp?.metrics?.validation) ?? rec(imp?.metrics?.oof);
   const impTrain = rec(imp?.metrics?.train);
   const impPairwiseRaw = impTrain?.pairwise_accuracy;
@@ -371,6 +372,7 @@ export async function buildDashboard(
 
   return {
     generated_at: now.toISOString(),
+    ...capabilities,
     sfw,
     axes: xy?.axes ?? sourceConfig.axes ?? { x: "X", y: "Y" },
     alerts,
@@ -435,7 +437,9 @@ export async function buildDashboard(
       rejected_total: reviewSummary.rejected_total,
     },
     models: {
+      ...capabilities,
       import_model: {
+        ...capabilities,
         loaded: Boolean(imp),
         mode: imp?.import_mode ?? null,
         architecture: imp?.import_architecture ?? null,

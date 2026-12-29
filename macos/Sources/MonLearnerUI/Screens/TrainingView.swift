@@ -6,7 +6,7 @@ private enum ModelKind: String, CaseIterable, Sendable {
     case recommender = "import"
     case xy
 
-    var title: String { self == .xy ? "Оценки X/Y" : "Рекомендации к импорту" }
+    var title: String { self == .xy ? "Оценки X/Y" : "Rank / Import (v0.7)" }
     var symbol: String { self == .xy ? "chart.xyaxis.line" : "sparkles" }
     var path: String { self == .xy ? "/api/training" : "/api/training/import" }
 }
@@ -70,8 +70,9 @@ private struct RuntimeResult: Decodable, Sendable {
 }
 
 private extension ReloadResult {
-    var failures: [String] {
+    func failures(hasXY: Bool) -> [String] {
         ModelKind.allCases.compactMap { kind in
+            guard kind != .xy || hasXY else { return nil }
             let reason: String
             switch models[kind.rawValue] {
             case "loaded", "current": return nil
@@ -118,6 +119,7 @@ private struct TrainingSession: View {
     @Environment(AppState.self) private var appState
     @ViewState private var jobs: [ModelKind: TrainingState] = [:]
     @ViewState private var errors: [ModelKind: String] = [:]
+    @ViewState private var showXYTraining = false
     @ViewState private var confirmRestart = false
     @ViewState private var generation = 0
     @ViewState private var commandProgress: String?
@@ -125,40 +127,45 @@ private struct TrainingSession: View {
     @ViewState private var notice: String?
     @ViewState private var noticeIsError = false
 
-    private var running: Bool { jobs.values.contains { $0.status == .running } }
+    private struct StatusRequest: Equatable {
+        let generation: Int
+        let hasXY: Bool
+    }
+
+    private var hasXY: Bool { appState.config?.hasXY == true }
+    private var statusRequest: StatusRequest { StatusRequest(generation: generation, hasXY: hasXY) }
+    private var running: Bool {
+        jobs[.recommender]?.status == .running || (hasXY && jobs[.xy]?.status == .running)
+    }
     private var locked: Bool { commandProgress != nil || loadingStatus || running }
     private var progress: String? {
         commandProgress ?? (loadingStatus ? "Получаю состояние моделей…" : nil)
     }
 
     var body: some View {
-        GeometryReader { geometry in
-            let layout = geometry.size.width >= 1_040
-                ? AnyLayout(HStackLayout(alignment: .top, spacing: 16))
-                : AnyLayout(VStackLayout(spacing: 16))
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    if let progress {
-                        HStack(spacing: 8) {
-                            ProgressView().controlSize(.small)
-                            Text(progress).foregroundStyle(.secondary)
-                        }
-                    } else if let notice {
-                        Label(notice, systemImage: noticeIsError ? "exclamationmark.triangle" : "checkmark.circle")
-                            .foregroundStyle(noticeIsError ? Color.orange : Color.secondary)
-                            .textSelection(.enabled)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                if let progress {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(progress).foregroundStyle(.secondary)
                     }
-                    layout {
-                        ForEach(ModelKind.allCases, id: \.self) { kind in
-                            TrainingCard(kind: kind, job: jobs[kind], error: errors[kind],
-                                         locked: locked, perform: submit)
-                        }
+                } else if let notice {
+                    Label(notice, systemImage: noticeIsError ? "exclamationmark.triangle" : "checkmark.circle")
+                        .foregroundStyle(noticeIsError ? Color.orange : Color.secondary)
+                        .textSelection(.enabled)
+                }
+                trainingCard(.recommender)
+                if hasXY {
+                    DisclosureGroup("Обучение X/Y", isExpanded: $showXYTraining) {
+                        trainingCard(.xy)
+                            .padding(.top, 8)
                     }
                 }
-                .padding(20)
-                .frame(maxWidth: 1_480, alignment: .leading)
-                .frame(maxWidth: .infinity)
             }
+            .padding(20)
+            .frame(maxWidth: 1_040, alignment: .leading)
+            .frame(maxWidth: .infinity)
         }
         .toolbar {
             ToolbarItem(placement: .automatic) {
@@ -188,7 +195,11 @@ private struct TrainingSession: View {
         } message: {
             Text("Во время перезапуска модели будут временно недоступны. Текущие запросы могут прерваться.")
         }
-        .task(id: generation) { await monitor() }
+        .task(id: statusRequest) { [request = statusRequest] in await monitor(request) }
+    }
+
+    private func trainingCard(_ kind: ModelKind) -> some View {
+        TrainingCard(kind: kind, job: jobs[kind], error: errors[kind], locked: locked, perform: submit)
     }
 
     private func submit(_ command: TrainingCommand) {
@@ -210,15 +221,15 @@ private struct TrainingSession: View {
         }
     }
 
-    private func monitor() async {
+    private func monitor(_ request: StatusRequest) async {
         while !Task.isCancelled, commandProgress == nil {
             let nextPoll = ContinuousClock.now.advanced(by: .milliseconds(1_500))
             async let importJob = fetch(.recommender)
-            async let xyJob = fetch(.xy)
-            let results = await [importJob, xyJob]
-            guard !Task.isCancelled, commandProgress == nil else { return }
+            let xyJob = request.hasXY ? await fetch(.xy) : nil
+            let results: [JobResponse?] = await [importJob, xyJob]
+            guard !Task.isCancelled, request == statusRequest, commandProgress == nil else { return }
             var completed = false
-            for result in results {
+            for case let result? in results {
                 switch result {
                 case let .loaded(kind, job):
                     errors[kind] = nil
@@ -239,7 +250,7 @@ private struct TrainingSession: View {
                 }
             }
             if completed { await appState.refreshConfig() }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, request == statusRequest else { return }
             loadingStatus = false
             guard running else { return }
             do { try await Task.sleep(until: nextPoll, clock: .continuous) }
@@ -287,7 +298,10 @@ private struct TrainingSession: View {
                 if let warning = deployment.warning { message += " " + warning }
                 commandProgress = "Обновляю локальные модели…"
                 let reload: ReloadResult = try await client.post("/api/models/reload")
-                let failures = reload.failures
+                guard !Task.isCancelled, client === appState.client else { return }
+                await appState.refreshConfig()
+                refreshConfig = false
+                let failures = reload.failures(hasXY: hasXY)
                 if !failures.isEmpty {
                     failed = true
                     message += " " + failures.joined(separator: ". ")

@@ -1,6 +1,7 @@
-import { HttpError, request } from "./api.js";
-import type { ExplainResult, HeatmapHead, InferenceResult, PatchHeatmapResult } from "./contracts.js";
+import { HttpError, json, request } from "./api.js";
+import type { ExplainResult, HeatmapHead, InferenceResponse, InferenceResult, ModelConfig, PatchHeatmapResult } from "./contracts.js";
 import { errorMessage, get } from "./dom.js";
+import { setXYNavigation } from "./map.js";
 import { setupInspector } from "./inference-inspector.js";
 import { checkpointChanged, onSfwChange, renderCheckpoint } from "./ui.js";
 
@@ -26,6 +27,26 @@ const heatmapHead = get("heatmap-head", "select");
 let explainMd5: string | null = null;
 let explainRequest: AbortController | null = null;
 const inspect = setupInspector();
+let hasXY = true;
+const config = json<ModelConfig>("/api/config").catch(() => null);
+
+function selectGraph(hasX: boolean, hasY: boolean, hasRank: boolean) {
+  const heads = get("inspector-heads");
+  for (const control of heads.querySelectorAll("input")) {
+    const label = control.closest("label")!;
+    label.hidden = control.disabled = control.value === "x" ? !hasX : control.value === "y" && !hasY;
+    if (control.value === "import") label.querySelector("span")!.textContent = hasRank ? "Import / Rank" : "Import";
+  }
+  // The import graph contains both outputs and their shared layers.
+  if (!heads.querySelector("input:checked:enabled")) heads.querySelector<HTMLInputElement>('[value="import"]')!.click();
+}
+
+void config.then(model => {
+  if (preview.hasAttribute("src")) return;
+  hasXY = (model?.has_xy ?? model?.active_import?.has_xy) !== false;
+  setXYNavigation(hasXY);
+  selectGraph(hasXY, hasXY, model?.has_rank ?? model?.active_import?.has_rank ?? !hasXY);
+});
 const resetHeatmap = setupHeatmap(heatmapHead);
 let busy = false;
 let predictionRequest: AbortController | null = null;
@@ -202,9 +223,7 @@ function setupHeatmap(head: HTMLSelectElement) {
         event.altKey || (event.code !== "KeyH" && event.key.toLowerCase() !== "h") || document.querySelector("dialog[open]") ||
         (event.target instanceof HTMLElement && (event.target.isContentEditable || event.target.matches("input, textarea, select")))) return;
     event.preventDefault();
-    const hasImport = Boolean(source.result.recommendation?.revision);
-    const hasRank = hasImport && source.result.recommendation?.rank != null;
-    const heads = ["off", "x", "y", ...(hasImport ? ["import"] : []), ...(hasRank ? ["rank"] : [])];
+    const heads = [...head.options].filter(option => !option.disabled && !option.hidden).map(option => option.value);
     head.value = heads[(heads.indexOf(head.value) + 1) % heads.length];
     void selectHead();
   });
@@ -219,31 +238,49 @@ function setupHeatmap(head: HTMLSelectElement) {
     data = null;
     source = next;
     head.disabled = !source;
-    const importOption = head.querySelector<HTMLOptionElement>('option[value="import"]');
-    const rankOption = head.querySelector<HTMLOptionElement>('option[value="rank"]');
-    if (importOption) importOption.disabled = !source?.result.recommendation?.revision;
-    if (rankOption) rankOption.disabled = !(source?.result.recommendation?.revision && source.result.recommendation.rank != null);
-    head.value = "off";
+    const result = source?.result;
+    const recommendation = result?.recommendation;
+    const hasImport = Boolean(recommendation?.revision);
+    for (const option of head.options) {
+      const target = option.value;
+      if (target === "x" || target === "y") {
+        option.hidden = option.disabled = !result?.model_revision || result[target] == null;
+      } else if (target === "import" || target === "rank") {
+        option.disabled = !hasImport || (target === "rank" && recommendation?.rank == null);
+      }
+    }
+    head.value = result && result.x == null && result.y == null && hasImport ? "import" : "off";
     canvas.width = 0;
     void selectHead();
   };
 }
 
-function recommendationText(recommendation: NonNullable<InferenceResult["recommendation"]>) {
-  const { mode, category, calibrated, threshold } = recommendation;
-  const regression = mode === "regression";
+function renderRecommendation(recommendation: InferenceResult["recommendation"]) {
+  const regression = recommendation?.mode === "regression" || (recommendation?.mode == null && recommendation?.rank != null);
   const format = (value: number) => regression ? score.format(value).replace("-", "−") : percent.format(value);
-  const label = !regression && calibrated ? "вероятность" : "Import";
-  const cutoff = threshold != null && (regression || calibrated) ? ` (порог ${format(threshold)})` : "";
-  const std = recommendation.std;
-  const uncertainty = std != null && Number.isFinite(std)
-    ? ` ± ${std.toLocaleString("ru", { maximumFractionDigits: 3 })}` : "";
-  const rank = recommendation.rank;
-  const rankStd = recommendation.rank_std;
-  const rankPart = rank != null && Number.isFinite(rank)
-    ? ` · Rank ${format(rank)}${rankStd != null && Number.isFinite(rankStd) ? ` ± ${rankStd.toLocaleString("ru", { maximumFractionDigits: 3 })}` : ""}`
-    : "";
-  return `${labels[category]} · ${label} ${format(recommendation.score)}${uncertainty}${cutoff}${rankPart}`;
+  const rank = recommendation?.rank;
+  get("inference-import-card").style.gridColumn = rank == null ? "1 / -1" : "";
+  get("inference-rank-card").hidden = rank == null;
+  get("inference-import").textContent = recommendation ? format(recommendation.score) : "—";
+  get("inference-rank").textContent = rank == null ? "—" : score.format(rank).replace("-", "−");
+  for (const [head, std] of [["import", recommendation?.std], ["rank", recommendation?.rank_std]] as const) {
+    get(`inference-${head}-std`).textContent = std != null && Number.isFinite(std)
+      ? `± ${std.toLocaleString("ru", { maximumFractionDigits: 3 })}` : "";
+  }
+  const category = get("inference-category");
+  get("inference-decision").hidden = !recommendation;
+  if (!recommendation) {
+    category.textContent = get("inference-cutoff").textContent = "";
+    return;
+  }
+  category.dataset.recommendation = recommendation.category;
+  category.textContent = labels[recommendation.category];
+  const { threshold } = recommendation;
+  const band = recommendation.uncertainty ?? recommendation.uncertainty_band;
+  get("inference-cutoff").textContent = [
+    threshold != null && Number.isFinite(threshold) && `Порог ${format(threshold)}`,
+    band?.length === 2 && band.every(Number.isFinite) && `Зона сомнения ${format(band[0])}…${format(band[1])}`,
+  ].filter(Boolean).join(" · ");
 }
 
 function resetExplanation(md5: string | null) {
@@ -302,7 +339,7 @@ explanation.addEventListener("toggle", async () => {
       info.append(name, ` · ${percent.format(item.similarity)}`);
       const details = [
         item.label == null ? "" : item.label ? "Импорт" : "Отклонено",
-        item.x != null && item.y != null ? `X/Y ${score.format(item.x)} / ${score.format(item.y)}` : "",
+        hasXY && data.has_xy !== false && item.has_xy !== false && item.x != null && item.y != null ? `X/Y ${score.format(item.x)} / ${score.format(item.y)}` : "",
         item.import_score != null ? `Import ${score.format(item.import_score)}` : "",
         item.rank != null ? `Rank ${score.format(item.rank)}` : "",
       ].filter(Boolean);
@@ -341,15 +378,20 @@ function render(result: InferenceResult | null, file?: File) {
     const name = axes?.[axis];
     if (name) heatmapHead.querySelector(`option[value="${axis}"]`)!.textContent = `${axis.toUpperCase()} · ${name}`;
     get(`inference-label-${axis}`).textContent = name ?? axis.toUpperCase();
-    get(`inference-${axis}`).textContent = result ? score.format(result[axis]).replace("-", "−") : "—";
+    const value = result?.[axis];
+    get(`inference-${axis}-card`).hidden = value == null;
+    get(`inference-${axis}`).textContent = value == null ? "—" : score.format(value).replace("-", "−");
   }
   const recommendation = result?.recommendation;
-  const recommendationOutput = get("inference-import");
-  recommendationOutput.textContent = recommendation ? recommendationText(recommendation) : "—";
-  recommendationOutput.dataset.recommendation = recommendation?.category ?? "";
-  model.textContent = result ? `${result.encoder_name} · ${result.image_size}×${result.image_size}` : "";
-  model.title = result?.model_revision ?? "";
-  model.hidden = !result;
+  renderRecommendation(recommendation ?? null);
+  if (result) {
+    hasXY = result.x != null || result.y != null;
+    setXYNavigation(hasXY);
+    selectGraph(result.x != null, result.y != null, result.has_rank ?? (recommendation?.rank != null));
+  }
+  model.textContent = result ? [result.encoder_name, result.image_size > 0 && `${result.image_size}×${result.image_size}`].filter(Boolean).join(" · ") : "";
+  model.title = (hasXY ? result?.model_revision : recommendation?.revision) ?? "";
+  model.hidden = !model.textContent;
   // Keep the displayed prediction tied to the revision that produced it, even across reloads.
   if (result) {
     checkpoint.removeAttribute("data-active-checkpoint");
@@ -391,14 +433,32 @@ async function predict(file?: File) {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ query: input.value }), signal,
       });
-    const result: InferenceResult = await response.json();
+    const raw: InferenceResponse = await response.json();
+    const model = raw.has_xy == null ? await config : null;
     if (token !== predictionToken) return;
+    const xy = raw.has_xy ?? raw.recommendation?.has_xy ?? model?.has_xy ?? model?.active_import?.has_xy;
+    const hasRank = raw.has_rank ?? raw.recommendation?.has_rank ?? model?.has_rank ?? model?.active_import?.has_rank;
+    const rank = raw.recommendation?.rank ?? raw.rank;
+    const result: InferenceResult = {
+      ...raw,
+      x: xy !== false && raw.x != null && Number.isFinite(raw.x) ? raw.x : undefined,
+      y: xy !== false && raw.y != null && Number.isFinite(raw.y) ? raw.y : undefined,
+      has_rank: hasRank,
+      recommendation: raw.recommendation && {
+        ...raw.recommendation,
+        threshold: raw.recommendation.threshold ?? raw.threshold ?? null,
+        uncertainty_band: raw.recommendation.uncertainty_band ?? raw.uncertainty_band,
+        std: raw.recommendation.std ?? raw.std,
+        rank: hasRank !== false && Number.isFinite(rank) ? rank : null,
+        rank_std: raw.recommendation.rank_std ?? raw.rank_std,
+      },
+    };
     render(result, file);
     inspect(result);
     status.dataset.error = String(!!result.recommendation_error);
     status.textContent = result.recommendation_error
-      ? "Прогноз X/Y готов. Не удалось рассчитать рекомендацию к импорту."
-      : result.recommendation ? "Прогноз готов." : "Прогноз X/Y готов.";
+      ? "Не удалось рассчитать рекомендацию к импорту."
+      : result.recommendation || hasXY ? "Прогноз готов." : "Нет доступных прогнозов.";
   } catch (error) {
     if (token !== predictionToken || clearIfForbidden(error)) return;
     if (!replacing) inspect(null);

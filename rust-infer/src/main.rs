@@ -38,9 +38,9 @@ impl fmt::Display for ImageTooLarge {
 impl std::error::Error for ImageTooLarge {}
 
 const HELP: &str = "MonLearner inference engine
-Usage: monlearner-infer [--architecture 0.1|0.2|0.3|0.5|0.6] [--device cpu|metal] [--dtype fp32|fp16] [--weights-dir DIR] --head HEAD.safetensors [--] IMAGE [IMAGE ...]
-       monlearner-infer [--architecture 0.1|0.2|0.3|0.5|0.6] [--device cpu|metal] [--dtype fp32|fp16] [--weights-dir DIR] --head HEAD.safetensors --stream
-       monlearner-infer [--architecture 0.1|0.2|0.3|0.5|0.6] [--device cpu|metal] [--dtype fp32|fp16] --model-info
+Usage: monlearner-infer [--architecture 0.1|0.2|0.3|0.5|0.6|0.7] [--device cpu|metal] [--dtype fp32|fp16] [--weights-dir DIR] --head HEAD.safetensors [--] IMAGE [IMAGE ...]
+       monlearner-infer [--architecture 0.1|0.2|0.3|0.5|0.6|0.7] [--device cpu|metal] [--dtype fp32|fp16] [--weights-dir DIR] --head HEAD.safetensors --stream
+       monlearner-infer [--architecture 0.1|0.2|0.3|0.5|0.6|0.7] [--device cpu|metal] [--dtype fp32|fp16] --model-info
        monlearner-infer --licenses
 
 Encoder weights (dinov3.safetensors + siglip2-*.safetensors) are loaded via mmap from
@@ -58,13 +58,13 @@ Each line yields an unrounded prediction or an object with an error on stdout.
 With --parallel-stream 1..4, send objects with id, file and sha256 instead.
 Responses carry the same id and can arrive out of order.
 With --http HOST:PORT JOBS TOKEN_FILE, run a loopback HTTP scorer.
-x is «Нравится стиль», y is «Нравится картинка». Both range from -10 to 10.";
+x is «Нравится стиль», y is «Нравится картинка». Both range from -10 to 10 and are null for v0.7.";
 
 #[derive(Serialize)]
 struct Prediction<'a> {
     file: &'a str,
-    x: f64,
-    y: f64,
+    x: Option<f64>,
+    y: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     import_score: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -167,23 +167,16 @@ fn predict<'a>(
         path,
         device,
     )?;
-    let xy = head.normalized_scores(&embedding)?;
-    let scores = xy.squeeze(0)?.to_vec1::<f32>()?;
-    ensure!(
-        scores.iter().all(|value| value.is_finite()),
-        "non-finite prediction"
-    );
-    let import_score = import
-        .map(|head| -> Result<_> {
-            let score = head.scores(&embedding, &xy, &[rating])?[0];
-            ensure!(score.is_valid(head.score_mode), "invalid import score");
-            Ok(score)
-        })
-        .transpose()?;
+    let scores = head
+        .scores(&embedding, &[rating])?
+        .pop()
+        .context("missing prediction")?;
+    ensure!(scores.is_valid(import), "invalid prediction");
+    let import_score = scores.import;
     Ok(Prediction {
         file,
-        x: f64::from(scores[0] * 20.0 - 10.0),
-        y: f64::from(scores[1] * 20.0 - 10.0),
+        x: scores.x,
+        y: scores.y,
         import_score: import_score.map(|s| s.score),
         import_std: import_score.and_then(|s| s.std),
         rank: import_score.and_then(|s| s.rank),
@@ -351,7 +344,9 @@ fn run() -> Result<bool> {
             (version.to_str().context("invalid architecture")?, args)
         }
         args => (
-            if cfg!(feature = "v06") {
+            if cfg!(feature = "v07") {
+                "0.7"
+            } else if cfg!(feature = "v06") {
                 "0.6"
             } else if cfg!(feature = "v05") {
                 "0.5"
@@ -409,7 +404,12 @@ fn run() -> Result<bool> {
                     "head_source": "--head",
                     "metal_enabled": cfg!(feature = "metal"),
                     "dtype": options.dtype,
-                    "axes": {"x": "Нравится стиль", "y": "Нравится картинка"},
+                    "has_xy": architecture.head_outputs != 0,
+                    "axes": if architecture.head_outputs == 0 {
+                        serde_json::json!({"rank": "Ранг", "import": "Импорт"})
+                    } else {
+                        serde_json::json!({"x": "Нравится стиль", "y": "Нравится картинка"})
+                    },
                 })
             );
             return Ok(true);
@@ -513,7 +513,7 @@ fn run() -> Result<bool> {
         );
     }
 
-    let (head, import_spec) = architecture.read_head(Path::new(head_path))?;
+    let (architecture, head, import_spec) = architecture.read_head(Path::new(head_path))?;
     let encoder_assets = assets::resolve(weights_dir.as_deref(), architecture.uses_fusion_v03())?;
     let device = if options.metal {
         #[cfg(feature = "metal")]
@@ -601,8 +601,9 @@ fn run() -> Result<bool> {
             &device,
         ) {
             Ok(mut prediction) => {
-                prediction.x = (prediction.x * 100.0).round_ties_even() / 100.0;
-                prediction.y = (prediction.y * 100.0).round_ties_even() / 100.0;
+                let round = |value: f64| (value * 100.0).round_ties_even() / 100.0;
+                prediction.x = prediction.x.map(round);
+                prediction.y = prediction.y.map(round);
                 serde_json::to_writer(&mut output, &prediction)?;
                 writeln!(output)?;
             }

@@ -35,6 +35,15 @@ public enum AppSection: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    fileprivate func availableSection(hasXY: Bool) -> Self {
+        guard !hasXY else { return self }
+        switch self {
+        case .axisView: return .map
+        case .outliers, .annotation: return .importOutliers
+        default: return self
+        }
+    }
+
     public var title: String {
         switch self {
         case .dashboard, .arena, .importReview: workspace.title
@@ -42,7 +51,7 @@ public enum AppSection: String, CaseIterable, Identifiable, Sendable {
         case .map: "Карта"
         case .axisView: "Оси"
         case .similar: "Похожие"
-        case .importOutliers: "Выбросы Import"
+        case .importOutliers: "Выбросы"
         case .outliers: "Выбросы X/Y"
         case .annotation: "Разметка X/Y"
         case .inference: "Инференс"
@@ -52,7 +61,6 @@ public enum AppSection: String, CaseIterable, Identifiable, Sendable {
 
     public var subTabTitle: String {
         switch self {
-        case .importOutliers: "Import"
         case .outliers: "X/Y"
         case .annotation: "Разметка"
         default: title
@@ -125,13 +133,16 @@ public enum AppWorkspace: String, CaseIterable, Identifiable, Sendable {
     public static let primaryWorkspaces = allCases.filter { $0.group == .primary }
     public static let exploreWorkspaces = allCases.filter { $0.group == .explore }
 
-    public var sections: [AppSection] {
+    // The macOS command menu has no model context. Only expose universal destinations there.
+    public var sections: [AppSection] { sections(hasXY: false) }
+
+    public func sections(hasXY: Bool) -> [AppSection] {
         switch self {
         case .dashboard: [.dashboard]
         case .arena: [.arena]
         case .inbox: [.importReview]
-        case .collection: [.viewer, .map, .axisView]
-        case .audit: [.similar, .importOutliers, .outliers, .annotation]
+        case .collection: hasXY ? [.viewer, .map, .axisView] : [.viewer, .map]
+        case .audit: hasXY ? [.similar, .importOutliers, .outliers, .annotation] : [.similar, .importOutliers]
         case .models: [.inference, .training]
         }
     }
@@ -141,15 +152,15 @@ public enum AppWorkspace: String, CaseIterable, Identifiable, Sendable {
     private var lastSectionKey: String { "monlearner.workspace.\(rawValue).lastSection" }
 
     fileprivate func remember(_ section: AppSection) {
-        guard sections.count > 1 else { return }
+        guard sections.count > 1, section.workspace == self else { return }
         UserDefaults.standard.set(section.rawValue, forKey: lastSectionKey)
     }
 
-    var rememberedSection: AppSection {
+    func rememberedSection(hasXY: Bool) -> AppSection {
         guard sections.count > 1,
               let raw = UserDefaults.standard.string(forKey: lastSectionKey),
               let section = AppSection(rawValue: raw), section.workspace == self else { return defaultSection }
-        return section
+        return section.availableSection(hasXY: hasXY)
     }
 }
 
@@ -207,16 +218,23 @@ public final class AppState {
     }
 
     public func selectWorkspace(_ workspace: AppWorkspace) {
-        selectedSection = workspace.rememberedSection
+        selectedSection = workspace.rememberedSection(hasXY: hasXY)
     }
 
-    public var selectedSection: AppSection = .arena {
-        didSet {
+    private var currentSection: AppSection = .arena
+    private var pendingRestoredSection: AppSection?
+
+    public var selectedSection: AppSection {
+        get { currentSection }
+        set {
+            pendingRestoredSection = nil
             showingMoreRoot = false
-            guard selectedSection != oldValue else { return }
+            let section = newValue.availableSection(hasXY: hasXY)
+            guard section != currentSection else { return }
+            currentSection = section
             clearInspector()
-            selectedSection.workspace.remember(selectedSection)
-            UserDefaults.standard.set(selectedSection.rawValue, forKey: "monlearner.selectedSection")
+            section.workspace.remember(section)
+            UserDefaults.standard.set(section.rawValue, forKey: "monlearner.selectedSection")
         }
     }
     public var arenaTab: ArenaSubTab = .battle {
@@ -248,7 +266,17 @@ public final class AppState {
     public let serverManager = ServerManager()
 
     public var serverStatus: ServerStatus = .disconnected
-    public var config: ModelConfig?
+    public var hasXY: Bool { config?.hasXY ?? false }
+    public var config: ModelConfig? {
+        didSet {
+            if let pendingRestoredSection, config != nil {
+                selectedSection = pendingRestoredSection
+            } else if oldValue?.hasXY == true && !hasXY {
+                let fallback = selectedSection.availableSection(hasXY: false)
+                if fallback != selectedSection { selectedSection = fallback }
+            }
+        }
+    }
     public private(set) var sfw: Bool = false
     public private(set) var sfwVersion: Int = 0
     public private(set) var sfwEpoch: String = ""
@@ -303,8 +331,14 @@ public final class AppState {
         let savedCache = UserDefaults.standard.object(forKey: "monlearner.imageCacheLimitMB") as? Int ?? 256
         if let rawSection = UserDefaults.standard.string(forKey: "monlearner.selectedSection"),
            let restored = AppSection(rawValue: rawSection) {
-            self.selectedSection = restored
-            restored.workspace.remember(restored)
+            // Wait for the first config before restoring an X/Y screen.
+            let section = restored.availableSection(hasXY: false)
+            self.currentSection = section
+            if section != restored {
+                self.pendingRestoredSection = restored
+            } else {
+                restored.workspace.remember(restored)
+            }
         }
         if let rawTab = UserDefaults.standard.string(forKey: "monlearner.arenaTab"),
            let restoredTab = ArenaSubTab(rawValue: rawTab) {

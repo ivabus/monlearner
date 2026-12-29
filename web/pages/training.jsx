@@ -8,7 +8,7 @@ function TrainingJob({kind, title, action, href, review}) {
   const epochs = kind === 'xy' ? [['epochs_x', 'Эпохи X'], ['epochs_y', 'Эпохи Y']] : [['epochs', 'Эпохи']];
   const groups = kind === 'xy' ? ['X', 'Y'] : ['MLP 1/3', 'MLP 2/3', 'MLP 3/3', 'MLP 1/1'];
   return (
-    <Panel className="model-job" data-training={kind}>
+    <Panel className="model-job" data-training={kind} hidden={kind === 'xy'}>
       <Text as="h2" variant="subheader-2">{title}</Text>
       <dl className="model-info"></dl>
       <details className="metrics-summary" hidden>
@@ -71,7 +71,7 @@ function TrainingJob({kind, title, action, href, review}) {
         <p id={`${kind}-embeddings-help`}>MonEmbedDB отдаёт готовые эмбеддинги; недостающие считаются локально.</p>
       </details>
       {kind === 'import' && <p>
-        Следующее обучение соберёт регрессор Арены от −10 до +10. Вес BT задаёт вклад парных сравнений в обучение.{' '}
+        Обучение v0.7 не требует X/Y. Rank учитывает парные сравнения на Арене, Import даёт оценку для отбора по шкале от −10 до +10.{' '}
         <a href="/arena">Открыть Арену</a>
       </p>}
       <p className="status" role="status" data-status="">Получаю состояние модели…</p>
@@ -134,8 +134,8 @@ function TasteVocabulary() {
           <thead>
             <tr>
               <th scope="col">Пара понятий</th>
-              <th scope="col">X</th>
-              <th scope="col">Y</th>
+              <th scope="col" data-taste-xy="">X</th>
+              <th scope="col" data-taste-xy="">Y</th>
               <th scope="col">Import</th>
             </tr>
           </thead>
@@ -153,9 +153,9 @@ export default function Page() {
         <div className="toolbar-actions"><ReloadModels /></div>
       </PageToolbar>
       <div className="model-jobs">
-        <TrainingJob kind="xy" title="Оценки X/Y" action="Переобучить модель X/Y" href="/outliers" review="Проверить расхождения X/Y" />
-        <TrainingJob kind="import" title="Рекомендации к импорту" action="Переобучить рекомендатель"
+        <TrainingJob kind="import" title="Модель Rank / Import" action="Обучить Rank / Import"
           href="/import-outliers" review="Отчёт" />
+        <TrainingJob kind="xy" title="Оценки X/Y" action="Переобучить модель X/Y" href="/outliers" review="Проверить расхождения X/Y" />
       </div>
       <ModelConcepts />
       <TasteVocabulary />

@@ -24,7 +24,7 @@ with open(sys.argv[1], "rb") as stream:
     if not 0 < size <= 1024 * 1024:
         sys.exit("Invalid scorer head header size")
     version = json.loads(stream.read(size)).get("__metadata__", {}).get("architecture", "")
-    if version not in ("", "0.3", "0.5", "0.6"):
+    if version not in ("", "0.3", "0.5", "0.6", "0.7"):
         sys.exit(f"Unsupported scorer head architecture: {version!r}")
     print(version)
 PY

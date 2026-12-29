@@ -53,7 +53,7 @@ public struct DashboardView: View {
                         progress
                     }
                     if let data {
-                        alertsSection(data.alerts)
+                        alertsSection(data)
                         kpiGrid(data)
                     }
                     if let healthError {
@@ -108,25 +108,33 @@ public struct DashboardView: View {
 
     @ViewBuilder
     private func details(_ dash: DashboardDTO) -> some View {
+        let annotations = dash.hasXY ? dash.annotations : nil
+        let axes = dash.axes ?? Axes()
         if isCompact {
             VStack(spacing: 14) {
+                modelsCard(dash)
                 arenaCard(dash.arena)
-                activityCard(dash.activity_14d)
+                activityCard(dash.activity_14d, hasXY: dash.hasXY)
                 breakdownCard(dash.arena)
-                modelsCard(dash.models, axes: dash.axes)
-                annotationsCard(dash.annotations, axes: dash.axes)
+                if let annotations { annotationsCard(annotations, axes: axes) }
                 servicesCard(dash.services, review: dash.review)
             }
         } else {
+            if let annotations {
+                Grid(horizontalSpacing: 14) {
+                    GridRow {
+                        modelsCard(dash)
+                        annotationsCard(annotations, axes: axes)
+                    }
+                }
+            } else {
+                modelsCard(dash)
+            }
             arenaCard(dash.arena)
             Grid(horizontalSpacing: 14, verticalSpacing: 14) {
                 GridRow {
-                    activityCard(dash.activity_14d)
+                    activityCard(dash.activity_14d, hasXY: dash.hasXY)
                     breakdownCard(dash.arena)
-                }
-                GridRow {
-                    modelsCard(dash.models, axes: dash.axes)
-                    annotationsCard(dash.annotations, axes: dash.axes)
                 }
             }
             servicesCard(dash.services, review: dash.review)
@@ -167,9 +175,23 @@ public struct DashboardView: View {
 
     // MARK: - Actionable Alerts
 
-    private func alertsSection(_ alerts: [DashboardAlertDTO]) -> some View {
-        VStack(spacing: 8) {
+    private func alertsSection(_ dashboard: DashboardDTO) -> some View {
+        let hasXY = dashboard.hasXY
+        // The server can still report an old audit or a combined candidate notice.
+        // Keep service warnings even when they link to a retired screen.
+        let alerts = dashboard.alerts.filter { alert in
+            guard !hasXY, alert.level == "info" else { return true }
+            switch alert.action_section {
+            case "annotation", "outliers": return false
+            case "training" where dashboard.models.xy_model?.candidate_ready == true:
+                return dashboard.models.import_model.candidate_ready
+            default: return true
+            }
+        }
+        return VStack(spacing: 8) {
             ForEach(alerts) { alert in
+                let rankCandidate = !hasXY && alert.level == "info" && alert.action_section == "training"
+                    && dashboard.models.import_model.candidate_ready
                 let tint: Color = switch alert.level {
                 case "warning": .red
                 case "ok": .green
@@ -185,17 +207,18 @@ public struct DashboardView: View {
                         .foregroundStyle(tint)
                         .font(.body)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(alert.title)
+                        Text(rankCandidate ? "Готов кандидат Rank / Import" : alert.title)
                             .font(.subheadline.weight(.semibold))
                         Text(alert.detail)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 0)
-                    if let label = alert.action_label, alert.action_section != nil {
+                    if let label = alert.action_label, let section = alert.action_section,
+                       hasXY || (section != "annotation" && section != "outliers") {
                         Button(label) {
                             HIGHaptics.selection()
-                            appState.openDashboardAction(alert.action_section)
+                            appState.openDashboardAction(section)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -221,44 +244,71 @@ public struct DashboardView: View {
             ? min(100, Int(round(Double(arena.today_matches) / Double(arena.daily_goal) * 100)))
             : 0
 
-        let t1 = kpiTile(
+        let coverageTile = kpiTile(
             title: "Покрытие Арены",
             value: String(format: "%.1f%%", arena.compared_pct),
             subtitle: "\(arena.compared.formatted()) / \(arena.pool.formatted()) · пружины \(String(format: "%.1f%%", arena.effective_pct))",
             tint: arena.compared_pct >= 50 ? .green : .accentColor
         )
-        let t2 = kpiTile(
+        let battlesTile = kpiTile(
             title: "Бои сегодня",
             value: "\(arena.today_matches.formatted()) / \(arena.daily_goal.formatted())",
             subtitle: "\(goalPct)% цели · всего \(arena.active_matches.formatted())",
             tint: arena.today_matches >= arena.daily_goal ? .green : .blue
         )
-        let t3 = kpiTile(
-            title: "Регрессор импорта",
+        let importTile = kpiTile(
+            title: "Import",
             value: imp.validation_auc.map { String(format: "AUC %.3f", $0) } ?? (imp.loaded ? "Активен" : "Нет модели"),
             subtitle: imp.loaded
-                ? "ρ \(Self.fmt(imp.validation_spearman, 3)) · парн. \(Self.pct(imp.train_pairwise_acc))"
+                ? "Auto-Precision \(Self.pct(imp.validation_auto_prec)) · P@50 \(Self.pct(imp.validation_p50))"
                 : "Обучите в «Модели»",
             tint: (imp.validation_auc ?? 0) >= 0.9 ? .green : .secondary
-        )
-        let t4 = kpiTile(
-            title: "Разметка X/Y",
-            value: dash.annotations.total.formatted(),
-            subtitle: "pHash \(String(format: "%.0f%%", dash.annotations.phash_pct)) · Лента 24ч: \(dash.review.saved_24h.formatted())",
-            tint: .teal
         )
 
         return Group {
             if isCompact {
                 Grid(horizontalSpacing: 10, verticalSpacing: 10) {
-                    GridRow { t1; t2 }
-                    GridRow { t3; t4 }
+                    GridRow {
+                        importTile
+                        companionModelTile(dash)
+                    }
+                    GridRow {
+                        coverageTile
+                        battlesTile
+                    }
                 }
             } else {
                 Grid(horizontalSpacing: 12, verticalSpacing: 12) {
-                    GridRow { t1; t2; t3; t4 }
+                    GridRow {
+                        importTile
+                        companionModelTile(dash)
+                        coverageTile
+                        battlesTile
+                    }
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func companionModelTile(_ dash: DashboardDTO) -> some View {
+        let imp = dash.models.import_model
+        if dash.hasRank || !dash.hasXY {
+            kpiTile(
+                title: "Rank",
+                value: dash.hasRank
+                    ? imp.validation_spearman.map { String(format: "ρ %.3f", $0) } ?? "Активен"
+                    : "Нет модели",
+                subtitle: dash.hasRank ? "Парная точность (train) \(Self.pct(imp.train_pairwise_acc))" : "Обучите в «Модели»",
+                tint: dash.hasRank ? .teal : .secondary
+            )
+        } else if let annotations = dash.annotations {
+            kpiTile(
+                title: "Разметка X/Y",
+                value: annotations.total.formatted(),
+                subtitle: "pHash \(String(format: "%.0f%%", annotations.phash_pct)) · Лента за 24 ч \(dash.review.saved_24h.formatted())",
+                tint: .teal
+            )
         }
     }
 
@@ -406,9 +456,9 @@ public struct DashboardView: View {
 
     // MARK: - 14-Day Activity Chart (Swift Charts)
 
-    private func activityCard(_ days: [DashboardDTO.ActivityDay]) -> some View {
+    private func activityCard(_ days: [DashboardDTO.ActivityDay], hasXY: Bool) -> some View {
         let totalArena = days.reduce(0) { $0 + $1.arena_matches }
-        let totalRatings = days.reduce(0) { $0 + $1.ratings }
+        let totalRatings = days.reduce(0) { $0 + ($1.ratings ?? 0) }
         let totalReviews = days.reduce(0) { $0 + $1.review_decisions }
 
         struct Point: Identifiable {
@@ -419,11 +469,14 @@ public struct DashboardView: View {
         }
         let points: [Point] = days.flatMap { d in
             let label = String(d.date.suffix(2))
-            return [
+            var daily = [
                 Point(id: "\(d.date)-a", day: label, series: "Бои", count: d.arena_matches),
-                Point(id: "\(d.date)-r", day: label, series: "X/Y", count: d.ratings),
-                Point(id: "\(d.date)-v", day: label, series: "Лента", count: d.review_decisions),
             ]
+            if hasXY {
+                daily.append(Point(id: "\(d.date)-r", day: label, series: "X/Y", count: d.ratings ?? 0))
+            }
+            daily.append(Point(id: "\(d.date)-v", day: label, series: "Лента", count: d.review_decisions))
+            return daily
         }
 
         return VStack(alignment: .leading, spacing: 10) {
@@ -462,7 +515,7 @@ public struct DashboardView: View {
 
             HStack(spacing: 12) {
                 legendDot(.green, "Бои \(totalArena.formatted())")
-                legendDot(.blue, "X/Y \(totalRatings.formatted())")
+                if hasXY { legendDot(.blue, "X/Y \(totalRatings.formatted())") }
                 legendDot(.orange, "Лента \(totalReviews.formatted())")
             }
             .font(.caption2.monospacedDigit())
@@ -530,13 +583,12 @@ public struct DashboardView: View {
 
     // MARK: - Models & Quality
 
-    private func modelsCard(_ models: DashboardDTO.ModelsOverview, axes: Axes) -> some View {
-        let imp = models.import_model
-        let xy = models.xy_model
+    private func modelsCard(_ dash: DashboardDTO) -> some View {
+        let imp = dash.models.import_model
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Модели и качество")
+                Text(dash.hasRank || !dash.hasXY ? "Модель Rank / Import" : "Модели и качество")
                     .font(.headline)
                 Spacer()
                 Button("Модели") {
@@ -550,7 +602,7 @@ public struct DashboardView: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
-                    Text(imp.mode == "regression" ? "Регрессор импорта" : "Классификатор импорта")
+                    Text("Import")
                         .font(.subheadline.weight(.semibold))
                     if imp.candidate_ready {
                         MetricPill("Кандидат", tint: .orange)
@@ -564,9 +616,13 @@ public struct DashboardView: View {
                 }
                 if imp.loaded {
                     kvRow("Val ROC-AUC / BalAcc", "\(Self.fmt(imp.validation_auc, 3)) / \(Self.fmt(imp.validation_bal_acc, 3))")
-                    kvRow("Val Spearman / MAE", "\(Self.fmt(imp.validation_spearman, 3)) / \(Self.fmt(imp.validation_mae, 3))")
                     kvRow("Val Auto-Prec / P@50", "\(Self.pct(imp.validation_auto_prec)) / \(Self.pct(imp.validation_p50))")
-                    kvRow("Train парная / AUC", "\(Self.pct(imp.train_pairwise_acc)) / \(Self.fmt(imp.train_auc, 3))")
+                    if dash.hasRank {
+                        kvRow("Train ROC-AUC", Self.fmt(imp.train_auc, 3))
+                    } else {
+                        kvRow("Val Spearman / MAE", "\(Self.fmt(imp.validation_spearman, 3)) / \(Self.fmt(imp.validation_mae, 3))")
+                        kvRow("Train парная / AUC", "\(Self.pct(imp.train_pairwise_acc)) / \(Self.fmt(imp.train_auc, 3))")
+                    }
                     if let thr = imp.threshold {
                         let band = imp.uncertainty.flatMap { u -> String? in
                             guard u.count == 2 else { return nil }
@@ -581,36 +637,51 @@ public struct DashboardView: View {
                 }
             }
 
-            Divider()
-
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    Text("Голова X/Y")
+            if dash.hasRank {
+                Divider()
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Rank")
                         .font(.subheadline.weight(.semibold))
-                    if xy.candidate_ready {
-                        MetricPill("Кандидат", tint: .orange)
-                    }
-                    Spacer()
-                    if let enc = xy.encoder_name {
-                        Text("\(enc) · \(xy.image_size ?? 0)px")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
+                    kvRow("Spearman (val / train)", "\(Self.fmt(imp.validation_spearman, 3)) / \(Self.fmt(imp.train_spearman, 3))")
+                    kvRow("Парная точность (train)", Self.pct(imp.train_pairwise_acc))
                 }
-                if xy.loaded {
-                    kvRow("OOF MAE (\(axes.x) / \(axes.y))", "\(Self.fmt(xy.oof_mae_x, 3)) / \(Self.fmt(xy.oof_mae_y, 3))")
-                    kvRow("Train MAE (\(axes.x) / \(axes.y))", "\(Self.fmt(xy.train_mae_x, 3)) / \(Self.fmt(xy.train_mae_y, 3))")
-                } else {
-                    Text("Голова X/Y не загружена")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+            }
+
+            if dash.hasXY, let xy = dash.models.xy_model {
+                Divider()
+                xyModelSummary(xy, axes: dash.axes ?? Axes())
             }
             Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .padding(14)
         .higContentCard(cornerRadius: 12)
+    }
+
+    private func xyModelSummary(_ xy: DashboardDTO.XYModelOverview, axes: Axes) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text("Голова X/Y")
+                    .font(.subheadline.weight(.semibold))
+                if xy.candidate_ready {
+                    MetricPill("Кандидат", tint: .orange)
+                }
+                Spacer()
+                if let enc = xy.encoder_name {
+                    Text("\(enc) · \(xy.image_size ?? 0)px")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if xy.loaded {
+                kvRow("OOF MAE (\(axes.x) / \(axes.y))", "\(Self.fmt(xy.oof_mae_x, 3)) / \(Self.fmt(xy.oof_mae_y, 3))")
+                kvRow("Train MAE (\(axes.x) / \(axes.y))", "\(Self.fmt(xy.train_mae_x, 3)) / \(Self.fmt(xy.train_mae_y, 3))")
+            } else {
+                Text("Голова X/Y не загружена")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 
     // MARK: - Annotations & Audit
@@ -918,7 +989,7 @@ private struct ServerHealthCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Состояние сервера и SLA")
+            Text("Состояние сервера, SLA и резервные копии")
                 .font(.headline)
             ForEach(health.alerts, id: \.key) { alert in
                 let color = tint(alert.severity)

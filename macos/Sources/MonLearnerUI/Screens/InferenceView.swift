@@ -91,14 +91,18 @@ private struct Prediction: Decodable, Sendable {
         }
     }
 
-    let x, y: Double
-    let axes: AxisNames
-    let md5, name, encoder_name, model_revision: String
+    let x, y: Double?
+    let has_xy: Bool?
+    let axes: AxisNames?
+    let md5, name, encoder_name: String
+    let model_revision: String?
     let gallery, image_id, page, recommendation_error: String?
     let image_size: Int
     let preview: Data
     let recommendation: Recommendation?
-    let activations: [String: [Tensor]]
+    let activations: [String: [Tensor]]?
+
+    var hasXY: Bool { has_xy != false && (x != nil || y != nil) }
 
     func revision(for head: PredictionHead) -> String? {
         head == .recommendation ? recommendation?.revision : model_revision
@@ -106,7 +110,8 @@ private struct Prediction: Decodable, Sendable {
 
     func heatmapRevision(for head: HeatmapHead) -> String? {
         let revision: String? = switch head {
-        case .x, .y: model_revision
+        case .x: x != nil ? model_revision : nil
+        case .y: y != nil ? model_revision : nil
         case .recommendation: recommendation?.revision
         case .rank: recommendation?.rank != nil ? recommendation?.revision : nil
         }
@@ -124,7 +129,7 @@ private struct Prediction: Decodable, Sendable {
         }
         return InspectedImage(
             md5: md5, imageID: image_id ?? name, gallery: gallery ?? "",
-            previewURL: path, pageURL: page, modelScore: recommendation?.score,
+            previewURL: path, pageURL: page, modelScore: recommendation?.score, modelRank: recommendation?.rank,
             sfwVerified: sfwVerified
         )
     }
@@ -307,6 +312,18 @@ private struct InferenceWorkspace: View {
         return appState.pendingInferenceTarget.map { "\($0.gallery)/\($0.md5)" }
     }
 
+    private var hasXY: Bool {
+        if let prediction = result?.prediction {
+            return prediction.hasXY && appState.config?.hasXY != false
+        }
+        return appState.config?.hasXY == true
+    }
+
+    private var predictionMessage: String {
+        hasXY ? "После расчёта здесь появятся оценки X и Y и рекомендация к импорту."
+            : "После расчёта здесь появятся оценки Import и Rank."
+    }
+
     var body: some View {
         Group {
             if isCompactPhone {
@@ -458,15 +475,17 @@ private struct InferenceWorkspace: View {
             switch tab {
             case .result:
                 if let result {
-                    PredictionSummary(prediction: result.prediction)
+                    PredictionSummary(prediction: result.prediction, hasXY: hasXY)
                 } else {
                     HIGEmptyState("Нет прогноза", symbol: "chart.xyaxis.line",
-                                  message: "После расчёта здесь появятся оценки X и Y и рекомендация к импорту.")
+                                  message: predictionMessage)
                 }
             case .layers:
-                NetworkPanel(prediction: result?.prediction) { reader.scrollTo("inference.inspector", anchor: .top) }
+                NetworkPanel(prediction: result?.prediction, hasXY: hasXY) {
+                    reader.scrollTo("inference.inspector", anchor: .top)
+                }
             case .compare:
-                ComparisonPanel(forbidden: forbidden)
+                ComparisonPanel(hasXY: hasXY, forbidden: forbidden)
             }
         }
     }
@@ -525,7 +544,8 @@ private struct InferenceWorkspace: View {
     private var stage: some View {
         ZStack {
             if let result {
-                PreviewStage(result: result, loading: request != nil, editing: focusedField != nil, forbidden: forbidden)
+                PreviewStage(result: result, hasXY: hasXY, loading: request != nil,
+                             editing: focusedField != nil, forbidden: forbidden)
                     .id(result.id)
             } else if request == nil {
                 VStack(spacing: 10) {
@@ -591,15 +611,15 @@ private struct InferenceWorkspace: View {
                     switch tab {
                     case .result:
                         if let result {
-                            PredictionSummary(prediction: result.prediction)
+                            PredictionSummary(prediction: result.prediction, hasXY: hasXY)
                         } else {
                             HIGEmptyState("Нет прогноза", symbol: "chart.xyaxis.line",
-                                          message: "После расчёта здесь появятся оценки X и Y и рекомендация к импорту.")
+                                          message: predictionMessage)
                         }
                     case .layers:
-                        NetworkPanel(prediction: result?.prediction) { reader.scrollTo("inference.inspector") }
+                        NetworkPanel(prediction: result?.prediction, hasXY: hasXY) { reader.scrollTo("inference.inspector") }
                     case .compare:
-                        ComparisonPanel(forbidden: forbidden)
+                        ComparisonPanel(hasXY: hasXY, forbidden: forbidden)
                     }
                 }
             }
@@ -1014,6 +1034,7 @@ private struct PreviewStage: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     #endif
     let result: PredictionResult
+    let hasXY: Bool
     let loading: Bool
     let editing: Bool
     let forbidden: (String) -> Void
@@ -1032,8 +1053,16 @@ private struct PreviewStage: View {
     @ViewState private var problem: String?
     @ViewState private var retry = 0
 
+    private var displayedHeads: [HeatmapHead] {
+        hasXY ? HeatmapHead.allCases : [.recommendation, .rank]
+    }
+
+    private var availableHeads: [HeatmapHead] {
+        displayedHeads.filter { result.prediction.heatmapRevision(for: $0) != nil }
+    }
+
     private var head: HeatmapHead {
-        result.prediction.heatmapRevision(for: preferredHead) == nil ? .x : preferredHead
+        availableHeads.contains(preferredHead) ? preferredHead : availableHeads.first ?? .recommendation
     }
 
     private var headSelection: Binding<HeatmapHead> {
@@ -1076,33 +1105,26 @@ private struct PreviewStage: View {
                 .accessibilityLabel(result.prediction.name)
                 .frame(maxWidth: .infinity, minHeight: isCompactPhone ? 240 : nil, maxHeight: isCompactPhone ? 360 : .infinity)
                 .overlay(alignment: .bottom) {
-                    if !loading && !isCompactPhone { controls.padding(.bottom, 8) }
+                    if !loading && !isCompactPhone && !availableHeads.isEmpty { controls.padding(.bottom, 8) }
                 }
-            if !loading && isCompactPhone {
+            if !loading && isCompactPhone && !availableHeads.isEmpty {
                 compactControls
             }
-            if visible && !loading { feedback }
+            if visible && !loading && !availableHeads.isEmpty { feedback }
         }
         .padding(8)
         .onChange(of: visible) { UserDefaults.standard.set(visible, forKey: "monlearner.inference.heatmapVisible") }
         .onChange(of: opacity) { UserDefaults.standard.set(opacity, forKey: "monlearner.inference.opacity") }
         .onChange(of: edgeGuided) { UserDefaults.standard.set(edgeGuided, forKey: "monlearner.inference.edgeGuided") }
-        .task(id: "\(visible && !loading)-\(head)-\(retry)") {
-            if visible && !loading { await load() }
+        .task(id: "\(visible && !loading && !availableHeads.isEmpty)-\(head)-\(retry)") {
+            if visible && !loading && !availableHeads.isEmpty { await load() }
         }
     }
 
     private var compactControls: some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
-                Picker("Прогноз", selection: headSelection) {
-                    ForEach(HeatmapHead.allCases, id: \.self) { target in
-                        Text(target.title).tag(target).disabled(result.prediction.heatmapRevision(for: target) == nil)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .onChange(of: head) { visible = true }
+                headPicker
 
                 Picker("Слой", selection: layerSelection) {
                     ForEach(AttributionLayer.allCases, id: \.self) { item in
@@ -1226,10 +1248,10 @@ private struct PreviewStage: View {
         #if os(macOS)
         guard !(NSApp.keyWindow?.firstResponder is NSTextView) else { return }
         #endif
-        let available = HeatmapHead.allCases.filter { result.prediction.heatmapRevision(for: $0) != nil }
-        guard !available.isEmpty else { visible = false; return }
+        let available = availableHeads
+        guard let first = available.first else { return }
         if !visible {
-            preferredHead = available[0]
+            preferredHead = first
             visible = true
         } else if let idx = available.firstIndex(of: head), idx + 1 < available.count {
             preferredHead = available[idx + 1]
@@ -1238,15 +1260,20 @@ private struct PreviewStage: View {
         }
     }
 
+    private var headPicker: some View {
+        Picker("Прогноз", selection: headSelection) {
+            ForEach(displayedHeads, id: \.self) { target in
+                Text(target.title).tag(target).disabled(!availableHeads.contains(target))
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .onChange(of: head) { visible = true }
+    }
+
     private var selectors: some View {
         Group {
-            Picker("Прогноз", selection: headSelection) {
-                ForEach(HeatmapHead.allCases, id: \.self) { target in
-                    Text(target.title).tag(target).disabled(result.prediction.heatmapRevision(for: target) == nil)
-                }
-            }
-            .pickerStyle(.segmented).fixedSize()
-            .onChange(of: head) { visible = true }
+            headPicker.fixedSize()
             Picker("Слой хитмапа", selection: layerSelection) {
                 ForEach(AttributionLayer.allCases, id: \.self) { item in
                     Text(item.rawValue).tag(item).disabled(map?.values(item) == nil)
@@ -1360,6 +1387,7 @@ private func decimal(_ value: Double) -> String {
 private struct PredictionSummary: View {
     @Environment(AppState.self) private var appState
     let prediction: Prediction
+    let hasXY: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -1385,16 +1413,24 @@ private struct PredictionSummary: View {
                 .fixedSize()
                 .layoutPriority(1)
             }
-            HStack(spacing: 24) {
-                plane.frame(width: 142, height: 142)
-                VStack(alignment: .leading, spacing: 14) {
-                    score("X", prediction.axes.x, prediction.x)
-                    score("Y", prediction.axes.y, prediction.y)
+            if hasXY {
+                HStack(spacing: 24) {
+                    if let x = prediction.x, let y = prediction.y {
+                        plane(x: x, y: y).frame(width: 142, height: 142)
+                    }
+                    VStack(alignment: .leading, spacing: 14) {
+                        if let x = prediction.x {
+                            score("X", prediction.axes?.x ?? "X", x)
+                        }
+                        if let y = prediction.y {
+                            score("Y", prediction.axes?.y ?? "Y", y)
+                        }
+                    }
+                    Spacer(minLength: 0)
                 }
-                Spacer(minLength: 0)
+                .padding(12)
+                .higContentCard()
             }
-            .padding(12)
-            .higContentCard()
             if let recommendation = prediction.recommendation {
                 recommendationCard(recommendation)
             } else {
@@ -1405,9 +1441,11 @@ private struct PredictionSummary: View {
             Divider()
             VStack(alignment: .leading, spacing: 6) {
                 LabeledContent("Энкодер", value: "\(prediction.encoder_name) · \(prediction.image_size)×\(prediction.image_size)")
-                LabeledContent("Версия X/Y", value: prediction.model_revision)
+                if hasXY, let revision = prediction.model_revision {
+                    LabeledContent("Версия X/Y", value: revision)
+                }
                 if let recommendation = prediction.recommendation {
-                    LabeledContent("Версия импорта", value: recommendation.revision)
+                    LabeledContent(hasXY ? "Версия импорта" : "Версия Rank / Import", value: recommendation.revision)
                     if let architecture = recommendation.import_architecture {
                         LabeledContent("Архитектура", value: architecture)
                     }
@@ -1431,7 +1469,7 @@ private struct PredictionSummary: View {
     private func recommendationCard(_ recommendation: Prediction.Recommendation) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
-                Text("Импорт").font(.headline)
+                Text(recommendation.rank != nil ? "Rank / Import" : "Импорт").font(.headline)
                 Spacer()
                 MetricPill(recommendation.title, tint: HIGScoreColor.forCategory(recommendation.category),
                            monospaced: false)
@@ -1453,7 +1491,7 @@ private struct PredictionSummary: View {
             if let rank = recommendation.rank {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text("Rank").foregroundStyle(.secondary)
-                    Text(recommendation.format(rank)).font(.title3.weight(.semibold)).foregroundStyle(.purple)
+                    Text(signed(rank)).font(.title3.weight(.semibold)).foregroundStyle(.purple)
                     if let rankStd = recommendation.rank_std {
                         Text("± \(decimal(rankStd))").foregroundStyle(.secondary)
                     }
@@ -1466,7 +1504,7 @@ private struct PredictionSummary: View {
         .higContentCard()
     }
 
-    private var plane: some View {
+    private func plane(x xValue: Double, y yValue: Double) -> some View {
         Canvas { context, size in
             let side = min(size.width, size.height) - 16
             let mid = side / 2 + 8
@@ -1481,14 +1519,14 @@ private struct PredictionSummary: View {
             }
             context.draw(Text("X").font(.caption2), at: CGPoint(x: side + 2, y: mid + 9))
             context.draw(Text("Y").font(.caption2), at: CGPoint(x: mid - 9, y: 14))
-            let x = mid + min(10, max(-10, prediction.x)) * side / 20
-            let y = mid - min(10, max(-10, prediction.y)) * side / 20
+            let x = mid + min(10, max(-10, xValue)) * side / 20
+            let y = mid - min(10, max(-10, yValue)) * side / 20
             let dot = Path(ellipseIn: CGRect(x: x - 5, y: y - 5, width: 10, height: 10))
             context.fill(dot, with: .color(.accentColor))
             context.stroke(dot, with: .color(.primary.opacity(0.5)))
         }
         .accessibilityLabel("Плоскость X и Y от −10 до +10")
-        .accessibilityValue("X \(signed(prediction.x)), Y \(signed(prediction.y))")
+        .accessibilityValue("X \(signed(xValue)), Y \(signed(yValue))")
     }
 }
 
@@ -1603,8 +1641,9 @@ private struct ModelWeights: Decodable, Sendable {
         let graphs: [String: [ModelGraphNode]]?
     }
     let xy, recommender: Snapshot?
+    let has_xy: Bool?
     private enum CodingKeys: String, CodingKey {
-        case xy, recommender = "import"
+        case xy, recommender = "import", has_xy
     }
 }
 
@@ -1617,10 +1656,11 @@ private struct ModelFlow: Sendable {
     let members: [String]
     let dinoShare: Double?
 
-    init(head: PredictionHead, prediction: Prediction?, snapshot: ModelWeights.Snapshot?) {
+    init(head: PredictionHead, prediction: Prediction?, snapshot: ModelWeights.Snapshot?, hasXY: Bool) {
         self.head = head
         self.prediction = prediction
-        let trace = prediction?.activations[head.rawValue] ?? []
+        let pure = head == .recommendation && !hasXY
+        let trace = prediction?.activations?[head.rawValue] ?? []
         let parameters = snapshot?.layers[head.rawValue] ?? []
         activations = Dictionary(trace.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
         weights = Dictionary(parameters.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
@@ -1629,8 +1669,11 @@ private struct ModelFlow: Sendable {
         let tensors = (trace + parameters).filter { seen.insert($0.name).inserted }
         let graph = snapshot?.graphs?[head.rawValue] ?? []
         let reported = Set(graph.flatMap { $0.layers.compactMap(\.name) })
-        if graph.isEmpty || !seen.isSubset(of: reported) {
-            nodes = Self.inferredNodes(tensors, head: head, prediction: prediction)
+        let pureGraph = graph.contains { $0.id == "rankOutput" } && !graph.contains { node in
+            ([node.id] + node.inputs).contains { $0 == "score.x" || $0 == "score.y" }
+        }
+        if graph.isEmpty || (pure ? !pureGraph : !seen.isSubset(of: reported)) {
+            nodes = Self.inferredNodes(tensors, head: head, prediction: prediction, pure: pure)
         } else {
             var pipeline = graph.filter { $0.id != "image" }
             if head == .recommendation, prediction?.recommendation?.rank != nil,
@@ -1643,8 +1686,8 @@ private struct ModelFlow: Sendable {
         }
         members = nodes.map(\.id).filter { $0.hasPrefix("members.") && $0.split(separator: ".").count == 2 }
 
-        // Only the first 1792 values belong to fusion-v03. Import appends X/Y and rating.
-        let vector = trace.first(where: { $0.name == "context" && $0.values.count == 1794 })?.values
+        let contextWidth = pure ? 1792 : 1794
+        let vector = trace.first(where: { $0.name == "context" && $0.values.count == contextWidth })?.values
             ?? trace.lazy.compactMap { $0.input?.values }.first(where: { $0.count >= 1792 })
         if let vector, nodes.contains(where: { $0.id == "dino" && $0.detail.contains("768") }),
            nodes.contains(where: { $0.id == "siglip" && $0.detail.contains("1024") }) {
@@ -1656,17 +1699,22 @@ private struct ModelFlow: Sendable {
         }
     }
 
-    private static func inferredNodes(_ tensors: [Tensor], head: PredictionHead, prediction: Prediction?) -> [ModelGraphNode] {
-        guard !tensors.isEmpty else { return [] }
+    private static func inferredNodes(
+        _ tensors: [Tensor], head: PredictionHead, prediction: Prediction?, pure: Bool
+    ) -> [ModelGraphNode] {
+        guard pure || !tensors.isEmpty else { return [] }
         var result: [ModelGraphNode] = []
-        let fusion = tensors.contains { tensor in
+        let fusion = pure || tensors.contains { tensor in
             let count = tensor.input?.values.count ?? tensor.shape.last ?? 0
             return count >= 1792
         }
         if fusion {
             result.append(.init("dino", "DINOv3 ViT-B/16", detail: "768d", tone: "encoder"))
             result.append(.init("siglip", "SigLIP 2 Large", detail: "1024d", tone: "encoder"))
-            result.append(.init("features", "LayerNorm + Concat", detail: "1792", tone: "merge", inputs: ["dino", "siglip"]))
+            if !pure {
+                result.append(.init("features", "LayerNorm + Concat", detail: "1792", tone: "merge",
+                                    inputs: ["dino", "siglip"]))
+            }
         } else {
             result.append(.init("features", prediction?.encoder_name ?? "Эмбеддинг", tone: "encoder"))
         }
@@ -1690,6 +1738,33 @@ private struct ModelFlow: Sendable {
         }
         let ids = grouped.keys.filter { !$0.isEmpty }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
         let sharedTensors = grouped["", default: []]
+        if pure {
+            let memberIDs = ids.isEmpty ? ["trunk"] : ids
+            var ranks: [String] = [], imports: [String] = []
+            for (index, id) in memberIDs.enumerated() {
+                let member = ids.isEmpty ? sharedTensors : grouped[id, default: []]
+                let rank = member.filter { $0.name.split(separator: ".").contains("rank_head") }
+                let importer = member.filter {
+                    let path = $0.name.split(separator: ".")
+                    return path.contains("import_head") || path.contains("import_residual") || path.contains("meta_head")
+                }
+                let trunk = member.filter { $0.name.split(separator: ".").contains("trunk") }
+                let title = memberIDs.count == 1 ? "Trunk" : "Trunk \(index + 1)"
+                result.append(.init(id, title, inputs: ["dino", "siglip"],
+                                    layers: [.operation("LayerNorm + Concat", "1792")] + trunk.map(layer)))
+                let rankID = memberIDs.count == 1 ? "rankOutput" : id + ".rank"
+                let importID = memberIDs.count == 1 ? "output" : id + ".import"
+                result.append(.init(rankID, "Rank", tone: "io", inputs: [id], layers: rank.map(layer)))
+                result.append(.init(importID, "Import", tone: "io", inputs: [id], layers: importer.map(layer)))
+                ranks.append(rankID)
+                imports.append(importID)
+            }
+            if memberIDs.count > 1 {
+                result.append(.init("rankOutput", "Rank", tone: "io", inputs: ranks))
+                result.append(.init("output", "Import", tone: "io", inputs: imports))
+            }
+            return result
+        }
         let context = sharedTensors.filter { $0.name == "context" }
         let classifier = sharedTensors.filter { $0.name.hasPrefix("image_rating.") }
         let hasRating = !classifier.isEmpty || tensors.contains { $0.name.hasSuffix(".rating") || $0.name.hasSuffix(".rank_head") }
@@ -1790,11 +1865,15 @@ private struct ModelFlow: Sendable {
 private struct NetworkPanel: View {
     @Environment(AppState.self) private var appState
     let prediction: Prediction?
+    let hasXY: Bool
     let revealInspector: () -> Void
-    @AppStorage("monlearner.inference.networkHead") private var head = PredictionHead.x
+    @AppStorage("monlearner.inference.networkHead") private var preferredHead = PredictionHead.x
     @ViewState private var weights: ModelWeights?
     @ViewState private var problem: String?
     @ViewState private var retry = 0
+
+    private var showXY: Bool { hasXY && weights?.has_xy != false }
+    private var head: PredictionHead { showXY ? preferredHead : .recommendation }
 
     private var snapshot: ModelWeights.Snapshot? {
         head == .recommendation ? weights?.recommender : weights?.xy
@@ -1804,13 +1883,17 @@ private struct NetworkPanel: View {
         let stale = snapshot.map { snapshot in
             prediction?.revision(for: head).map { $0 != snapshot.revision } ?? false
         } ?? false
-        let flow = ModelFlow(head: head, prediction: prediction, snapshot: stale ? nil : snapshot)
+        let flow = ModelFlow(head: head, prediction: prediction, snapshot: stale ? nil : snapshot, hasXY: showXY)
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Picker("Прогноз", selection: $head) {
-                    ForEach(PredictionHead.allCases, id: \.self) { Text($0.title).tag($0) }
+                if showXY {
+                    Picker("Прогноз", selection: $preferredHead) {
+                        ForEach(PredictionHead.allCases, id: \.self) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.segmented).labelsHidden()
+                } else {
+                    Spacer()
                 }
-                .pickerStyle(.segmented).labelsHidden()
                 Button("Обновить веса", systemImage: "arrow.clockwise") { retry += 1 }
                     .labelStyle(.iconOnly)
                     .help("Обновить веса")
@@ -1829,7 +1912,7 @@ private struct NetworkPanel: View {
                 Text(prediction == nil ? "Рассчитайте прогноз, чтобы увидеть активации." : "Нет активаций для этой модели.")
                     .foregroundStyle(.secondary)
             }
-            if !flow.nodes.isEmpty {
+            if !flow.nodes.isEmpty, prediction != nil || snapshot != nil {
                 ModelArchitectureCanvas(flow: flow, revealInspector: revealInspector)
                     .id(head)
             }
@@ -2290,8 +2373,10 @@ private struct Comparison: Decodable, Sendable {
 
 private struct ComparisonPanel: View {
     @Environment(AppState.self) private var appState
+    let hasXY: Bool
     let forbidden: (String) -> Void
-    @ViewState private var kind = "import"
+    @ViewState private var preferredKind = "import"
+    private var kind: String { hasXY ? preferredKind : "import" }
     @ViewState private var comparison: Comparison?
     @ViewState private var problem: String?
     @ViewState private var retry = 0
@@ -2300,11 +2385,16 @@ private struct ComparisonPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Picker("Модель", selection: $kind) {
-                    Text("Импорт").tag("import")
-                    Text("X/Y").tag("xy")
+                if hasXY {
+                    Picker("Модель", selection: $preferredKind) {
+                        Text("Импорт").tag("import")
+                        Text("X/Y").tag("xy")
+                    }
+                    .pickerStyle(.segmented).labelsHidden()
+                } else {
+                    Text("Rank / Import").font(.headline)
+                    Spacer()
                 }
-                .pickerStyle(.segmented).labelsHidden()
                 Button("Обновить сравнение", systemImage: "arrow.clockwise") { retry += 1 }
                     .labelStyle(.iconOnly)
                     .help("Обновить сравнение")

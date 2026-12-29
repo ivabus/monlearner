@@ -32,8 +32,8 @@ from import_regressor import (
     validate_oof_options,
 )
 from import_training import (
-    IMPORT_ENSEMBLE_WIDTHS, IMPORT_EPOCHS, IMPORT_TRAIN_TAG_MULTIPLIER, recompute_arena_files, train_import,
-    validate_import_training_paths,
+    IMPORT_ENSEMBLE_WIDTHS, IMPORT_EPOCHS, IMPORT_TRAIN_TAG_MULTIPLIER, import_training_architecture,
+    recompute_arena_files, train_import, validate_import_training_paths,
 )
 from model import (
     BACKBONES,
@@ -68,6 +68,7 @@ SCORER = ROOT.parent / "monscorer"
 if not _safe_is_dir(SCORER):
     SCORER = ROOT / ".monlearner"
 DEFAULT_CHECKPOINT = ROOT / "head.pt"
+DEFAULT_RATING_CHECKPOINT = ROOT / ".monlearner" / "rating-model.pt"
 DEFAULT_CACHE = ROOT / ".monlearner" / "embeddings"
 DEFAULT_IMPORT_MODEL = ROOT / ".monlearner" / "import-model.pt"
 DEFAULT_IMPORT_REPORT = ROOT / ".monlearner" / "import-validation.csv"
@@ -81,6 +82,14 @@ def positive_int(value):
     if number < 1:
         raise argparse.ArgumentTypeError("Нужно целое число больше нуля.")
     return number
+
+
+class ImportArchitecture(argparse.Action):
+    """Keep the legacy parser default distinguishable from an explicit --architecture mlp."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        namespace.architecture = values
+        namespace.architecture_explicit = True
 
 
 def make_parser():
@@ -130,10 +139,12 @@ def make_parser():
     recompute.add_argument("--prior-std", type=float, default=BT_PRIOR_STD)
     for command in (init_arena, sync_variants):
         command.add_argument("--prior-std", type=float, default=None)
+    init_arena.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT, help="Голова для расчёта X/Y.")
+    init_arena.set_defaults(rating_checkpoint=DEFAULT_RATING_CHECKPOINT)
+    train_promotion.add_argument("--checkpoint", type=Path, help="Голова X/Y для обучения v0.6. По умолчанию v0.7 без X/Y.")
+    train_promotion.add_argument("--no-xy", action="store_true", help="Игнорировать --checkpoint и обучить Rank / Import без X/Y.")
     for command in (init_arena, train_promotion):
-        command.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT, help="Голова для расчёта X/Y.")
-        command.add_argument("--rating-checkpoint", type=Path, default=ROOT / ".monlearner" / "rating-model.pt",
-                             help="Визуальный классификатор rating.")
+        command.add_argument("--rating-checkpoint", type=Path, help="Визуальный классификатор rating.")
         command.add_argument("--offline", action="store_true", help="Обучить по локальным данным и кешам.")
         command.add_argument("--dataset", type=Path, help="Входной CSV разметки для --offline.")
         command.add_argument("--seed", type=int, default=42)
@@ -159,8 +170,10 @@ def make_parser():
         "--hidden-widths", type=positive_int, nargs="+", default=None, metavar="N",
         help="Размеры скрытых слоёв MLP (32 32 для классификатора, 256 256 для регрессора).",
     )
+    train_promotion.set_defaults(architecture_explicit=False)
     train_promotion.add_argument("--architecture", choices=("mlp", "rbf", "regressor"), default="mlp",
-                                 help="Классификатор MLP, совместная полная RBF или регрессор оценок Арены.")
+                                 action=ImportArchitecture,
+                                 help="По умолчанию regressor (Rank / Import). Для mlp и rbf нужен --checkpoint.")
     train_promotion.add_argument(
         "--no-oof", action="store_true", default=False,
         help="Пропустить OOF-фолды и обучить итоговый регрессор сразу с полными метриками по train и validation",
@@ -312,12 +325,17 @@ def read_config(path):
 def run_import_command(args, config, token):
     training = args.command == "train-import"
     bootstrap = args.command == "init-arena"
+    standalone = training and (args.checkpoint is None or getattr(args, "no_xy", False))
+    if training:
+        args.architecture = import_training_architecture(args, has_xy=not standalone)
     regression = training and args.architecture == "regressor"
-    uses_xy_checkpoint = training or bootstrap
-    offline = uses_xy_checkpoint and args.offline
+    fitting = training or bootstrap
+    offline = fitting and args.offline
     offline_classifier = offline and training and not regression
     if training:
         validate_oof_options(args)
+        if args.rating_checkpoint is None and (not standalone or DEFAULT_RATING_CHECKPOINT.is_file()):
+            args.rating_checkpoint = DEFAULT_RATING_CHECKPOINT
         if args.no_oof and not regression:
             raise ValueError("--no-oof применяется с --architecture regressor.")
         if args.binary_aux_weight is None:
@@ -340,7 +358,7 @@ def run_import_command(args, config, token):
             args.lr = DEFAULT_REGRESSOR_LR if regression else DEFAULT_IMPORT_LR
         if args.hidden_widths is None:
             args.hidden_widths = DEFAULT_REGRESSOR_WIDTHS if regression else IMPORT_ENSEMBLE_WIDTHS
-    if uses_xy_checkpoint and (not math.isfinite(args.lr) or args.lr <= 0):
+    if fitting and (not math.isfinite(args.lr) or args.lr <= 0):
         raise ValueError("Требуется конечный --lr > 0.")
     if (bootstrap or regression) and not 0 <= args.dropout < 1:
         raise ValueError("Требуется 0 <= --dropout < 1.")
@@ -357,7 +375,7 @@ def run_import_command(args, config, token):
             raise ValueError("Требуются конечные положительные --clip-z и --prior-std.")
     if training and (not math.isfinite(args.train_tag_multiplier) or args.train_tag_multiplier <= 0):
         raise ValueError("Требуется конечный --train-tag-multiplier > 0.")
-    if uses_xy_checkpoint and args.dataset and not offline:
+    if fitting and args.dataset and not offline:
         raise ValueError("--dataset применяется с --offline.")
     if offline and not regression and (args.dataset is None or (
         offline_classifier and args.dataset.resolve() == DEFAULT_IMPORT_REPORT.resolve()
@@ -365,7 +383,7 @@ def run_import_command(args, config, token):
         args.dataset = default_import_dataset(
             DEFAULT_IMPORT_REPORT, DEFAULT_IMPORT_DATASET, require_binary_labels=offline_classifier,
         )
-    if uses_xy_checkpoint:
+    if fitting:
         training_paths = validate_import_training_paths(args, regression=regression, bootstrap=bootstrap, offline=offline)
         args.dataset = training_paths.dataset
         if bootstrap:
@@ -377,10 +395,12 @@ def run_import_command(args, config, token):
         if args.command == "evaluate-import":
             paths.append(args.sample)
         validate_distinct_paths(*paths)
-    checkpoint = args.checkpoint.read_bytes()
-    revision = hashlib.sha256(checkpoint).hexdigest()
-    saved = torch.load(io.BytesIO(checkpoint), map_location="cpu", weights_only=True)
-    if not uses_xy_checkpoint and saved.get("kind") != IMPORT_MODEL_KIND:
+    saved = revision = None
+    if not standalone:
+        checkpoint = args.checkpoint.read_bytes()
+        revision = hashlib.sha256(checkpoint).hexdigest()
+        saved = torch.load(io.BytesIO(checkpoint), map_location="cpu", weights_only=True)
+    if not fitting and saved.get("kind") != IMPORT_MODEL_KIND:
         raise ValueError("Укажите чекпойнт модели импорта, созданный командой train-import.")
     if args.command == "predict-import":
         args.threshold = resolve_import_threshold(saved, args.threshold)
@@ -390,12 +410,19 @@ def run_import_command(args, config, token):
         training_fallback=True,
     )
     if args.command == "sample-import":
+        # sample_import expects an iterable of X/Y training examples.
+        if saved.get("xy_training_samples") == 0:
+            saved["xy_training_samples"] = ()
         sample_import(args, saved, source, revision)
         return
-    score_model = saved if uses_xy_checkpoint else saved["score_model"]
-    backbone, image_size = checkpoint_settings(score_model)
+    score_model = saved if fitting else saved["score_model"]
+    if saved is None:
+        backbone = FUSION_V03_BACKBONE
+        image_size = FUSION_PRESETS[backbone].image_size
+    else:
+        backbone, image_size = checkpoint_settings(score_model if score_model is not None else saved)
     if backbone not in FUSION_PRESETS:
-        raise ValueError("Для модели импорта нужна голова X/Y со связкой DINOv3 и SigLIP 2.")
+        raise ValueError("Для модели импорта нужна связка DINOv3 и SigLIP 2.")
     offline_rows = None
     if offline_classifier:
         offline_rows = read_import_dataset(args.dataset)

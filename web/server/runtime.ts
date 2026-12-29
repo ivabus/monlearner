@@ -1,6 +1,7 @@
 import { basename, dirname, join } from "node:path";
+import type { ReloadResult } from "../client/contracts.d.ts";
 import { type Context, digest, HttpError, json, readJson, requireJson, type Router } from "./http.ts";
-import { Inference, type ModelKind } from "./inference.ts";
+import { activeXY, hasCheckpoint, Inference, type ModelKind } from "./inference.ts";
 import { resolveMonEmbedDB } from "./main.ts";
 import { monbooruEndpoint } from "./monbooru.ts";
 import { type Options, ROOT } from "./options.ts";
@@ -39,6 +40,7 @@ type TrainingOptions = {
   batchSize?: number;
   noOof?: boolean;
   externalEmbeddings?: boolean;
+  useXY?: boolean;
 };
 
 export function trainingOutput(active: string) {
@@ -71,7 +73,7 @@ export function stageImportCandidate(candidate: string, target: string) {
 }
 
 export function scorerBinary(architecture?: string | null) {
-  if (architecture !== "0.3" && architecture !== "0.5" && architecture !== "0.6") return null;
+  if (architecture !== "0.3" && architecture !== "0.5" && architecture !== "0.6" && architecture !== "0.7") return null;
   return join(ROOT, `rust-infer/dist/monlearner-v${architecture}-metal`);
 }
 
@@ -111,9 +113,13 @@ export function trainingHyperparameters(body: Record<string, unknown>, kind: Mod
   if (body.no_oof !== undefined && (kind !== "import" || typeof body.no_oof !== "boolean")) {
     throw new HttpError(400, "Поле no_oof доступно только для импорта и должно быть логическим значением.");
   }
+  if (body.use_xy !== undefined && (kind !== "import" || typeof body.use_xy !== "boolean")) {
+    throw new HttpError(400, "Поле use_xy доступно только для импорта и должно быть логическим значением.");
+  }
   return {
     learningRate,
     noOof: body.no_oof,
+    useXY: body.use_xy,
     pairwiseWeight: readImportNumber("pairwise_weight", "Вес парного BT"),
     dropout,
     playedWeight: readImportNumber("played_weight", "Вес сыгравших"),
@@ -409,6 +415,7 @@ export function registerRuntime(
 ) {
   let runtimeBusy = false, reloadBusy = false;
   let activeTraining: Deno.ChildProcess | undefined;
+  let liveScorerHead: string | undefined;
   let closed = false;
 
   async function reload(kinds: ModelKind[], candidate?: string) {
@@ -506,6 +513,54 @@ export function registerRuntime(
     return after;
   }
 
+  async function reloadStandaloneScorer(revision: string) {
+    const url = settings.scorerUrl;
+    if (!url) return;
+    if (!["localhost", "127.0.0.1", "[::1]"].includes(new URL(url).hostname)) {
+      return "Модель активирована в Python. Для обновления удалённого скорера разверните модель на рантайме.";
+    }
+    try {
+      if (!/^[a-f0-9]{24}$/.test(revision)) throw new Error("Некорректная ревизия чекпойнта.");
+      const directory = join(dirname(settings.importCheckpoint), ".scorer");
+      const head = join(directory, `${basename(settings.importCheckpoint)}-${revision}.safetensors`);
+      const [program, args] = pythonCommand([
+        "rust-infer/export_head.py", "--architecture", "0.7",
+        "--import-checkpoint", settings.importCheckpoint, "--output", head,
+      ]);
+      await command(program, args, "Не удалось экспортировать модель для скорера.", 60_000);
+      const checksum = digest(await Deno.readFile(head), "sha256");
+      const headers = new Headers({ "content-type": "application/json" });
+      if (settings.scorerTokenFile) {
+        headers.set("Authorization", `Bearer ${(await Deno.readTextFile(settings.scorerTokenFile)).trim()}`);
+      }
+      const response = await fetch(url + "/admin/reload-head", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ head }),
+        redirect: "error",
+        signal: AbortSignal.timeout(90_000),
+      });
+      if (!response.ok) {
+        await response.body?.cancel();
+        throw new Error(`Скорер вернул HTTP ${response.status}.`);
+      }
+      const result = await response.json();
+      if (result?.ok !== true || result.revision !== checksum) {
+        throw new Error("Скорер не подтвердил новую ревизию.");
+      }
+      const previous = liveScorerHead;
+      liveScorerHead = head;
+      if (previous && previous !== head) {
+        await Deno.remove(previous).catch(error => {
+          if (!(error instanceof Deno.errors.NotFound)) console.warn("Удаление предыдущих весов скорера", error);
+        });
+      }
+    } catch (error) {
+      console.warn("Обновление локального скорера", error);
+      return "Модель активирована в Python. Локальный скорер не подтвердил загрузку новой ревизии.";
+    }
+  }
+
   async function promotePair(cleanup: AsyncDisposableStack, xy: Prepared, importer: Prepared) {
     const destinations = [xy.active, importer.active, ...(importer.validation ? [settings.report] : [])];
     const backups = new Map<string, string>();
@@ -576,17 +631,19 @@ export function registerRuntime(
     await Promise.all([consumeTrained(xy), consumeTrained(importer)]);
   }
 
-  async function preflightDeployment(checkpoint: string, importer: string, preparedSha?: string | null) {
-    // Smoke-test the selected pair together without publishing either head to the live worker.
+  async function preflightDeployment(checkpoint: string | null, importer: string, preparedSha?: string | null) {
+    // Smoke-test the selected heads without publishing them to the live worker.
+    const kinds: ModelKind[] = checkpoint === null ? ["import"] : ["xy", "import"];
     const probe = new Inference(ROOT, [
-      "--checkpoint", checkpoint, "--import-checkpoint", importer,
+      ...(checkpoint === null ? [] : ["--checkpoint", checkpoint]),
+      "--import-checkpoint", importer,
       "--cache", settings.cache, "--device", settings.device,
       ...(settings.weights ? ["--weights", settings.weights] : []),
     ]);
     try {
-      const outcomes = await probe.reload(["xy", "import"]);
+      const outcomes = await probe.reload(kinds);
       const info = probe.cachedInfo();
-      for (const kind of ["xy", "import"] as const) {
+      for (const kind of kinds) {
         if (outcomes[kind] !== "loaded" || !info?.[kind]?.smoke_ok) {
           throw new HttpError(422, "Чекпойнт не прошёл проверку перед развёртыванием.");
         }
@@ -664,9 +721,8 @@ export function registerRuntime(
             args.push("--gallery", gallery);
           }
         } else {
+          if (options.useXY && hasCheckpoint(settings.checkpoint)) args.push("--checkpoint", settings.checkpoint);
           args.push(
-            "--checkpoint",
-            settings.checkpoint,
             "--output",
             candidate,
             "--report",
@@ -752,13 +808,9 @@ export function registerRuntime(
       throw new HttpError(409, "Дождитесь завершения фонового расчёта или обучения.");
     }
     const metadata = await inference.info();
-    const supportsExternal = !settings.noMonembeddb && (kind === "xy" || metadata.xy?.backbone === "fusion-v03");
+    const supportsExternal = !settings.noMonembeddb;
     if (externalEmbeddings && (offline || !supportsExternal)) {
       throw new HttpError(400, "Внешние эмбеддинги доступны для онлайн-обучения с энкодером fusion-v03.");
-    }
-    const canTrain = kind === "xy" || metadata.xy?.backbone === "fusion-v03";
-    if (start && !canTrain) {
-      throw new HttpError(409, "Переобучение в этом процессе недоступно.");
     }
     const model = metadata[kind];
     let dataset = settings.importDataset ?? settings.report;
@@ -792,9 +844,7 @@ export function registerRuntime(
     } else {
       candidate = exists(output) ? await candidateRevision(output) : null;
     }
-    const state = canTrain
-      ? job.status(false)
-      : { status: "unavailable", message: "", log: [], run_id: null, loss: [] };
+    const state = job.status(false);
     const source = getSource();
     const routing = model?.import_routing;
     const stack = model?.import_stack;
@@ -805,7 +855,9 @@ export function registerRuntime(
       : reg?.objective === "direct_bce" ? "BCE" : null;
     const supportsSampleWeights = kind === "import" && !directObjective;
     const isTwoHead = model?.import_architecture === "two-head-import-regressor-v1";
+    const capabilities = { has_xy: model?.has_xy ?? model != null, has_rank: model?.has_rank === true };
     const info = {
+      ...capabilities,
       model_type: kind === "xy" ? "Регрессор X/Y [−10…+10]"
         : !model ? null
         : isTwoHead ? "Import + Rank [−10…+10]"
@@ -867,7 +919,7 @@ export function registerRuntime(
       activates: false,
     };
     return json(
-      { ...state, model_revision: model?.revision ?? "", info },
+      { ...state, ...capabilities, model_revision: model?.revision ?? "", info },
       start && state.status === "running" ? 202 : 200,
     );
   }
@@ -888,13 +940,17 @@ export function registerRuntime(
   router.post("/api/models/reload", async ({ request }) => {
     requireJson(request);
     if (runtimeBusy) throw new HttpError(409, "Дождитесь завершения операции с рантаймом.");
-    const models = await reload(["xy", "import"]);
+    const importOnly = inference.cachedInfo()?.import?.has_xy === false || !hasCheckpoint(settings.checkpoint);
+    const models = await reload(importOnly ? ["import"] : ["xy", "import"]);
     const metadata = await inference.info();
+    const xy = activeXY(metadata);
     return json({
-      models,
-      model_revision: metadata.xy?.revision ?? "",
+      models: importOnly ? { ...models, xy: "missing" } : models,
+      has_xy: !!xy,
+      has_rank: metadata.import?.has_rank === true,
+      model_revision: xy?.revision ?? "",
       import_revision: metadata.import?.revision ?? "",
-    });
+    } satisfies ReloadResult);
   });
 
   async function activate({ request }: Context) {
@@ -914,15 +970,21 @@ export function registerRuntime(
       const prepared = await prepareTrained(cleanup, kind, undefined, expected_revision);
       if (!prepared) return json({ error: "Кандидат обновился — обновите страницу перед активацией" }, 409);
       const active = await promoteTrained(prepared);
+      const warning = kind === "import" && active.has_xy === false
+        ? await reloadStandaloneScorer(active.revision)
+        : undefined;
       const metadata = await inference.info();
       return json({
         ok: true,
         kind,
         model_revision: metadata.xy?.revision ?? "",
         import_revision: metadata.import?.revision ?? "",
+        has_xy: active.has_xy ?? true,
+        has_rank: active.has_rank === true,
         activated_at: active.activated_at,
         import_mode: kind === "import" ? active.import_mode ?? "classification" : null,
         trained_at: active.trained_at,
+        ...(warning ? { warning } : {}),
       });
     } finally {
       runtimeBusy = false;
@@ -980,14 +1042,13 @@ export function registerRuntime(
         }
         prepared.set(kind, candidate);
       }
-      const deployXy = prepared.get("xy")?.candidatePath ?? settings.checkpoint;
+      const deployXy = resolved.architecture === "0.7" ? null : prepared.get("xy")?.candidatePath ?? settings.checkpoint;
       const deployImp = prepared.get("import")?.candidatePath ?? settings.importCheckpoint;
       await preflightDeployment(deployXy, deployImp, prepared.get("import")?.sha);
       const deployScriptArgs = [
         "monbooru-streaming/monctl.py",
         "deploy",
-        "--checkpoint",
-        deployXy,
+        ...(deployXy === null ? [] : ["--checkpoint", deployXy]),
         "--import-checkpoint",
         deployImp,
       ];

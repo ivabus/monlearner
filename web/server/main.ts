@@ -7,7 +7,7 @@ import { ArenaStore } from "./arena-storage.ts";
 import { type ChallengerScores, registerArena } from "./arena.ts";
 import { registerDashboard } from "./dashboard.ts";
 import { HttpError, json, readJson, Router } from "./http.ts";
-import { base64, Inference } from "./inference.ts";
+import { base64, hasPrediction, Inference } from "./inference.ts";
 import { registerMaps } from "./maps.ts";
 import { registerModels } from "./model-routes.ts";
 import { Monbooru, monbooruEndpoint } from "./monbooru.ts";
@@ -242,8 +242,7 @@ export function createApp(settings: Options) {
   const getMonbooru = () => new Monbooru(source(), settings.galleries, settings.forward, isSfw);
   const initialMonEmbedDB = resolveMonEmbedDB(settings, source().url, envMonEmbedDB);
   const worker = new Inference(ROOT, [
-    "--checkpoint",
-    settings.checkpoint,
+    ...(settings.checkpoint ? ["--checkpoint", settings.checkpoint] : []),
     "--import-checkpoint",
     settings.importCheckpoint,
     "--arena-bootstrap",
@@ -260,16 +259,13 @@ export function createApp(settings: Options) {
     store,
     settings.galleries,
     async (md5, sha256, bytes) => {
-      const { xy } = await worker.info();
-      if (xy) {
-        const cached = await worker.predictXY([{ md5, sha256 }], xy.revision, { background: true });
-        if (!cached.values[md5]) {
-          await worker.predictXY(
-            [{ md5, sha256, data: base64(bytes) }],
-            xy.revision,
-            { background: true },
-          );
-        }
+      const { xy, import: recommender } = await worker.info();
+      const model = xy ?? recommender;
+      if (!model) return;
+      const predict = xy ? worker.predictXY.bind(worker) : worker.predictImport.bind(worker);
+      const cached = await predict([{ md5, sha256 }], model.revision, { background: true });
+      if (!hasPrediction(cached, md5)) {
+        await predict([{ md5, sha256, data: base64(bytes) }], model.revision, { background: true });
       }
     },
     reviews,

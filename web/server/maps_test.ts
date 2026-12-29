@@ -126,6 +126,11 @@ Deno.test("JSON maps pin predictions to the captured models and propagate a mid-
       const result = await (await get(name)).json();
       const frame = name === "import" ? result : result.recommendations;
       assert.equal(reads, 1);
+      if (name !== "import") {
+        assert.equal(result.has_xy, true);
+        assert.deepEqual(result.axes, { x: "X", y: "Y" });
+        assert.deepEqual(result.ratings.map(({ x, y }: { x: number; y: number }) => [x, y]), [[1, 2]]);
+      }
       assert.equal(frame.model_revision, "classifier");
       assert.equal(frame.mode, "classification");
       assert.deepEqual(frame.predictions[md5], { score: 0.55, category: "rejected" });
@@ -141,6 +146,119 @@ Deno.test("JSON maps pin predictions to the captured models and propagate a mid-
     reviews.close();
     await Deno.remove(directory, { recursive: true });
   }
+});
+
+Deno.test("standalone gallery and recommender maps use Import and Rank in JSON and streams", async () => {
+  const dir = await Deno.makeTempDir();
+  const reviews = new ImportReviews(join(dir, "reviews.sqlite"));
+  try {
+    const rows = ["1", "2", "3"].map(image_id => ({
+      image_id, md5: image_id.repeat(32), sha256: image_id.repeat(64), gallery: "default" as const, label: 1,
+    }));
+    const [first, second, third] = rows;
+    const source = new Monbooru(DEFAULT_SOURCE, ["default"]);
+    source.scan = async function* () {
+      await Promise.resolve();
+      for (const row of rows) {
+        yield {
+          ...row, id: row.image_id,
+          tags: [{ category: "style", name: "3" }, { category: "quality", name: "4" }],
+        };
+      }
+    };
+    source.original = md5 => Promise.resolve({
+      row: { id: second.image_id, md5 }, bytes: new Uint8Array([1]), mime: "image/png", page: "",
+    });
+    const worker = new Inference(dir, []);
+    const model: ModelInfo = {
+      ...testXY, revision: "v0.7", import_mode: "regression", has_rank: true, has_xy: false,
+    };
+    const activeModels: { xy: ModelInfo | null; import: ModelInfo }[] = [
+      { xy: testXY, import: model },
+      { xy: null, import: { ...model, has_xy: undefined } },
+    ];
+    let advertised = activeModels[0];
+    worker.info = () => Promise.resolve(advertised);
+    worker.predictXY = () => assert.fail("Import/Rank maps cannot score X/Y");
+    const scored: string[] = [];
+    worker.predictImport = (inputs, revision) => {
+      assert.equal(revision, model.revision);
+      if (inputs[0].data) {
+        assert.deepEqual(inputs.map(({ md5 }) => md5), [second.md5]);
+        scored.push(second.md5);
+        return Promise.resolve({
+          values: { [second.md5]: -2 }, rank: { [second.md5]: -3 },
+          std: { [second.md5]: 0.4 }, rank_std: { [second.md5]: 0 }, problem: null,
+        });
+      }
+      assert.deepEqual(inputs.map(({ md5 }) => md5), rows.map(({ md5 }) => md5));
+      scored.push(first.md5, third.md5);
+      return Promise.resolve({
+        values: { [first.md5]: 0, [third.md5]: 1 }, rank: { [first.md5]: 0, [third.md5]: 2 },
+        std: { [first.md5]: 0 }, rank_std: { [first.md5]: 0.2 }, problem: null,
+      });
+    };
+    const predictions = new Predictions(worker, () => source, () => source);
+    const recommendations = new Recommendations(() => source, predictions, reviews, "", "", false);
+    recommendations.trainingImages = () => Promise.resolve(rows);
+    const router = new Router();
+    registerMaps(router, new Annotation(new Ratings(dir), [], async () => {}), recommendations, predictions);
+    Object.assign(worker, {
+      discoverConcepts: ({ head, axis }: { head: string; axis: string }) => Promise.resolve({ head, axis }),
+    });
+    for (const axis of [undefined, "rank"]) {
+      const concepts = await (await postJson(router, "concepts/discover", { axis })).json();
+      assert.deepEqual(concepts, { head: "import", axis: axis ?? "import" });
+    }
+    const expected = [
+      { x: 0, y: 0, import_score: 0, rank: 0, std: 0, rank_std: 0.2 },
+      { x: -2, y: -3, import_score: -2, rank: -3, std: 0.4, rank_std: 0 },
+      { x: 1, y: 2, import_score: 1, rank: 2, std: null, rank_std: null },
+    ];
+    for (const info of activeModels) {
+      advertised = info;
+      for (const collection of ["default", "recommender"]) {
+        for (const stream of [false, true]) {
+          for (const colors of [false, true]) {
+            scored.length = 0;
+            const response = await router.respond(new Request(
+              `http://localhost/api/map/${collection}?stream=${Number(stream)}&colors=${Number(colors)}`,
+            ));
+            assert.equal(response.status, 200);
+            const frames = stream
+              ? (await response.text()).trim().split("\n").map(line => JSON.parse(line))
+              : [await response.json()];
+            const [meta] = frames;
+            const points = stream ? frames.filter(frame => frame.kind === "map-points") : [meta];
+            assert.deepEqual(meta.axes, { x: "Import", y: "Rank" });
+            assert.equal(meta.has_xy, false);
+            assert.equal(meta.has_rank, true);
+            assert.equal(points.at(-1).total, rows.length);
+            assert.equal(points.at(-1).warning, null);
+            const ratings = points.flatMap(frame => frame.ratings).sort((a, b) => a.md5.localeCompare(b.md5));
+            assert.deepEqual(ratings.map(row => row.md5), rows.map(({ md5 }) => md5));
+            assert.deepEqual(ratings.map(({ x, y, import_score, rank, std, rank_std }) =>
+              ({ x, y, import_score, rank, std, rank_std })), expected);
+            assert(ratings.every(row => !("sha256" in row) && !("xy_source" in row)));
+            const forecasts = stream ? frames.filter(frame => frame.kind === "import") : [meta.recommendations].filter(Boolean);
+            assert.equal(forecasts.length > 0, colors);
+            if (colors) {
+              const scores = Object.assign({}, ...forecasts.map(frame => frame.predictions));
+              assert.equal(scores[second.md5].rank_std, 0);
+              assert.equal(scores[first.md5].std, 0);
+              if (stream) assert.equal(forecasts.at(-1).pending, 0);
+            }
+            assert.deepEqual(scored, [first.md5, third.md5, second.md5]);
+          }
+        }
+      }
+    }
+    advertised = { xy: null, import: testXY };
+    const legacy = await router.respond(new Request("http://localhost/api/map/default?colors=0"));
+    const { ratings } = await legacy.json();
+    assert.deepEqual(ratings.map(({ x, y, xy_source }: { x: number; y: number; xy_source: string }) =>
+      [x, y, xy_source]), rows.map(() => [3, 4, "tags"]));
+  } finally { reviews.close(); await Deno.remove(dir, { recursive: true }); }
 });
 
 Deno.test("map streams tagged points before scoring originals and cancels queued scoring", async () => {
@@ -710,6 +828,7 @@ Deno.test("heatmaps verify Monbooru originals and recheck global SFW after infer
     return Promise.resolve({ bytes, mime: "image/png" });
   };
   const worker = new Inference(".", []);
+  worker.info = () => Promise.resolve({ xy: testXY, import: null });
   const router = new Router();
   registerModels(router, worker, () => source, () => source);
   const heatmap = (body: object) => postJson(router, "inference/heatmap", body);
@@ -991,6 +1110,7 @@ Deno.test("concept metadata reuses only complete non-SFW scans for 30 seconds in
       return current;
     };
     const worker = new Inference(dir, []), router = new Router();
+    worker.info = () => Promise.resolve({ xy: testXY, import: null });
     const predictions = new Predictions(worker, source, source);
     registerMaps(router, new Annotation(new Ratings(dir), [], async () => {}),
       new Recommendations(source, predictions, reviews, "", "", false), predictions, () => sfw, () => version);

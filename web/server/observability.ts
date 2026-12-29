@@ -291,7 +291,7 @@ export class SlaTracker {
 
 interface WorkerInfo {
   xy: object | null;
-  import: { has_rank?: boolean } | null;
+  import: { has_xy?: boolean; has_rank?: boolean } | null;
 }
 
 export interface HealthOptions {
@@ -315,6 +315,7 @@ interface Probe {
   latency_ms: number;
   detail: string;
   xy?: boolean;
+  has_xy?: boolean;
   import?: boolean;
   has_rank?: boolean;
   architecture?: string | null;
@@ -391,6 +392,7 @@ async function httpProbe(
     detail: "ok",
     architecture: typeof health.architecture === "string" ? health.architecture : null,
     device: typeof health.device === "string" ? health.device : null,
+    has_xy: typeof health.has_xy === "boolean" ? health.has_xy : Boolean(health.rating_revision),
     has_rank: health.has_rank === true,
   };
 }
@@ -480,7 +482,7 @@ export async function deepHealth(tracker: SlaTracker, options: HealthOptions) {
       return {
         ok: true,
         detail: "ok",
-        xy: Boolean(info.xy),
+        xy: Boolean(info.xy) && info.import?.has_xy !== false,
         import: Boolean(info.import),
         has_rank: info.import?.has_rank === true,
       };

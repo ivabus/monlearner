@@ -1,6 +1,21 @@
 import type { request } from "./api.js";
 import { readJsonLines } from "./api.js";
-import type { Axes, ImportBand, ImportMode, ImportPrediction, MapData, MapImport, MapRating, MapUpdate, Point, SemanticSearchResult } from "./contracts.js";
+import type {
+  Axes, ImportBand, ImportMode, ImportPrediction, MapImport, MapRating as MapRow,
+  MapResponse, MapUpdate, Point, PredictionPoint, SemanticSearchResult,
+} from "./contracts.js";
+
+type MapRating = MapRow & Point;
+
+export function hasCoordinates(point: PredictionPoint): point is Point {
+  return Number.isFinite(point.x) && Number.isFinite(point.y);
+}
+
+export function setXYNavigation(hasXY: boolean) {
+  for (const link of document.querySelectorAll<HTMLAnchorElement>(".app-section-link")) {
+    if (["/", "/?view=axis", "/outliers"].includes(link.getAttribute("href") ?? "")) link.hidden = !hasXY;
+  }
+}
 
 type Dataset = "manual" | "recommender" | "default";
 type View = Point & { zoom: number };
@@ -43,8 +58,8 @@ const semanticBatchSize = 25_000;
 const semanticGradient: ColorStop[] = [[0, "#526582"], [0.6, "#3095bc"], [0.9, "#20d8ac"], [1, "#ffcb45"]];
 const datasetAriaLabels = {
   manual: "Точки ручных оценок от −10 до +10 по каждой оси",
-  recommender: "Прогнозы X/Y для датасета рекомендателя",
-  default: "Прогнозы X/Y для всей галереи default",
+  recommender: "Прогнозы для датасета рекомендателя",
+  default: "Прогнозы для всей галереи default",
 };
 
 function importGradient(colors: ImportColors, threshold: number, band: ImportBand | null, range: [number, number] = [0, 1]): ColorStop[] {
@@ -153,6 +168,7 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
   let previewRequest: AbortController | null = null;
   let refreshRequest: AbortController | null = null;
   let axes = { x: "X", y: "Y" };
+  let hasXY = true;
   let modelAxes: Axes | null = null;
   let capturedAxes: Axes | null = null;
   let view: View = { x: 0, y: 0, zoom: 1 };
@@ -172,7 +188,7 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
   const buttons = new Map<string, HTMLButtonElement>();
 
   function label(rating: MapRating) {
-    const labels = rating.xy_source === "tags" ? axes : modelAxes ?? axes;
+    const labels = rating.xy_source === "tags" ? capturedAxes ?? axes : modelAxes ?? capturedAxes ?? axes;
     return `${labels.x} ${formatScore(rating.x)} · ${labels.y} ${formatScore(rating.y)}`;
   }
 
@@ -455,7 +471,7 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
       if (controller.signal.aborted) return;
       hoverURL = URL.createObjectURL(image);
       hoverImage.src = hoverURL;
-      get("map-hover-label").textContent = `${name(entry)} · ${formatScore(entry.x)} / ${formatScore(entry.y)}`;
+      get("map-hover-label").textContent = `${name(entry)} · ${label(entry)}`;
       get("map-hover-import").textContent = importLabel(entry);
       hoverCard.hidden = false;
       positionHoverCard();
@@ -470,7 +486,7 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
     const items = nearby ?? visible;
     const quantity = visible.length === ratings.length ? String(ratings.length) : `${visible.length} из ${ratings.length}`;
     const fromModel = dataset !== "manual";
-    const coverage = fromModel && total > ratings.length ? ` · без X/Y — ${total - ratings.length}` : "";
+    const coverage = fromModel && total > ratings.length ? ` · без координат — ${total - ratings.length}` : "";
     get("map-count").textContent = `${fromModel ? "Изображений" : "Оценок"} — ${quantity}${coverage}`;
     const fragment = document.createDocumentFragment();
     const lastPage = Math.max(0, Math.ceil(items.length / pageSize) - 1);
@@ -496,7 +512,7 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
       empty.className = "empty-results";
       empty.textContent = importPending && color.checked && category.value ? "Результаты появятся по мере расчёта прогнозов."
         : ratings.length || galleryQuery || search.value.trim() ? "Совпадений нет."
-        : fromModel ? "Нет изображений с прогнозом X/Y." : "Сохранённых оценок пока нет.";
+        : fromModel ? "Нет изображений с обеими оценками." : "Сохранённых оценок пока нет.";
       fragment.append(empty);
     }
     buttons.clear();
@@ -530,7 +546,7 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
     if (!selected) return;
     const forecast = importLabel(selected);
     const datasetLabel = dataset === "recommender" ? `Метка: ${selected.label ? "импорт" : "оставить"}` : "";
-    const source = dataset === "manual" ? "Ручная оценка" : selected.xy_source === "tags" ? "X/Y из тегов monbooru" : "Прогноз X/Y";
+    const source = dataset === "manual" ? "Ручная оценка" : selected.xy_source === "tags" ? "Из тегов monbooru" : "Прогноз";
     const match = semantic.get(selected.md5);
     get("map-selected-label").textContent = [name(selected), `${source} · ${label(selected)}`,
       match && `Сходство · ${importNumber.format(match.score)}`,
@@ -731,7 +747,7 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
     refreshRequest = controller;
     const status = get("map-status");
     const fromModel = dataset !== "manual";
-    status.textContent = fromModel ? "Загружаю изображения и рассчитываю X/Y…"
+    status.textContent = fromModel ? "Загружаю изображения и рассчитываю прогнозы…"
       : targetQuery ? "Ищу оценки по запросу monbooru…" : "Загружаю оценки…";
     status.dataset.error = "false";
     applyQueryButton.disabled = true;
@@ -746,9 +762,9 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
       status.textContent = [
         galleryQuery && `Фильтр галереи: ${galleryQuery}.`,
         galleryQuery && !fromModel && "Локальные файлы исключены.",
-        dataset === "default" && "X/Y из тегов или модели. GIF исключены.",
+        dataset === "default" && "GIF исключены.",
         fromModel && (pointsPending
-          ? `На карте ${ratings.length} · загружаю X/Y…`
+          ? `На карте ${ratings.length} · загружаю прогнозы…`
           : `На карте ${ratings.length} из ${total}.`),
         pointsWarning,
       ].filter(Boolean).join(" ");
@@ -756,7 +772,19 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
       restoreSelection();
     }
 
-    function renderMap(data: MapData, loading = false) {
+    function mapPoints(rows: MapRow[]): MapRating[] {
+      const points: MapRating[] = [];
+      for (const row of rows) {
+        if (hasCoordinates(row)) points.push(row);
+        else if (!hasXY && row.import_score != null && row.rank != null &&
+            Number.isFinite(row.import_score) && Number.isFinite(row.rank)) {
+          points.push({ ...row, x: row.import_score, y: row.rank });
+        }
+      }
+      return points;
+    }
+
+    function renderMap(data: MapResponse, loading = false) {
       resetSemantic();
       nearby = null;
       mapReady = true;
@@ -764,10 +792,13 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
       pointsWarning = data.warning;
       galleryQuery = targetQuery;
       queryInput.value = galleryQuery;
-      ratings = data.ratings;
-      total = data.total ?? ratings.length;
-      capturedAxes = fromModel ? data.axes ?? null : null;
-      modelAxes = fromModel ? data.model_axes ?? data.axes ?? null : null;
+      if (data.has_xy != null) setHasXY(data.has_xy);
+      ratings = mapPoints(data.ratings);
+      total = data.total ?? data.ratings.length;
+      capturedAxes = data.axes ?? data.model_axes ?? null;
+      modelAxes = fromModel && hasXY ? data.model_axes ?? null : null;
+      const labels = capturedAxes ?? axes;
+      canvas.setAttribute("aria-label", `${datasetAriaLabels[dataset]} · ${labels.x} / ${labels.y}`);
       if (!fromModel) count(data.gallery_count);
       resetImport(color.checked);
       applyQueryButton.disabled = false;
@@ -789,7 +820,7 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
         await readJsonLines<MapUpdate>(response, controller.signal, data => {
           if (data.kind === "map") renderMap(data, data.loading);
           if (data.kind === "map-points") {
-            ratings.push(...data.ratings);
+            ratings.push(...mapPoints(data.ratings));
             total = data.total;
             pointsPending = data.loading;
             pointsWarning = data.warning;
@@ -805,7 +836,7 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
         if (!controller.signal.aborted && pointsPending) throw new Error("Подключение прервалось при загрузке точек.");
         if (!controller.signal.aborted && importPending) importError("Подключение прервалось. Обновите карту для продолжения.");
       } else {
-        const data: MapData = await response.json();
+        const data: MapResponse = await response.json();
         if (controller.signal.aborted) return;
         renderMap(data);
         if (color.checked && data.recommendations) renderImport(data.recommendations);
@@ -961,8 +992,16 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
     }
   }
 
+  function setHasXY(enabled: boolean) {
+    hasXY = enabled;
+    get("edit-selection").hidden = !enabled;
+    for (const input of datasetInputs) {
+      if (input.value === "manual") input.closest("label")!.hidden = input.disabled = !enabled;
+    }
+  }
+
   function setDataset(value: string | null) {
-    const next = value === "recommender" || value === "default" ? value : "manual";
+    const next = value === "recommender" || value === "default" ? value : hasXY ? "manual" : "recommender";
     for (const input of datasetInputs) {
       const checked = input.value === next;
       input.checked = checked;
@@ -1198,7 +1237,7 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
   get("zoom-out", "button").addEventListener("click", () => { zoomBy(1 / 1.5); updateUrl(); });
   get("reset-view", "button").addEventListener("click", () => { setView(0, 0, 1); updateUrl(); });
   get("edit-selection", "button").addEventListener("click", () => {
-    if (selected && selectionBlob) {
+    if (hasXY && selected && selectionBlob) {
       const source = dataset === "manual" ? "manual" : selected.xy_source === "tags" ? "tags" : "model";
       edit(selected, selectionBlob, selectionPage, source);
     }
@@ -1238,6 +1277,7 @@ export function createMap({ request, formatScore, count, edit }: MapActions) {
       editorBusy = value;
       get("edit-selection", "button").disabled = value || !selectionBlob;
     },
+    setHasXY,
     setAxes(value: Axes) {
       axes = value;
       updateSelectionLabel();

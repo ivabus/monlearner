@@ -2,7 +2,7 @@ use candle_core::{Context, DType, Device, Result, Tensor};
 use candle_nn::{LayerNorm, Linear, Module, VarBuilder, layer_norm, linear, linear_no_bias, ops};
 use std::sync::{Arc, Mutex};
 
-use crate::head::{Architecture, ImportSpec, MOE_EXPERTS, ScoreMode};
+use crate::head::{Architecture, ImportSpec, MOE_EXPERTS, RegressorSpec, ScoreMode};
 
 const PATCH: usize = 16;
 const DINO_DIM: usize = 768;
@@ -405,9 +405,32 @@ pub struct Model {
     v03: bool,
 }
 
-pub struct ScoringHead {
+struct XyHeads {
     fusion_norm: BareNorm,
     head: Head,
+}
+
+pub struct Scores {
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+    pub import: Option<ImportScore>,
+}
+
+impl Scores {
+    pub fn is_valid(&self, import: Option<&ImportHead>) -> bool {
+        self.x.is_none_or(f64::is_finite)
+            && self.y.is_none_or(f64::is_finite)
+            && match (self.import, import) {
+                (Some(score), Some(head)) => score.is_valid(head.score_mode),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+pub struct ScoringHead {
+    pub version: String,
+    xy_heads: Option<XyHeads>,
     pub import: Option<ImportHead>,
 }
 
@@ -421,48 +444,79 @@ impl ScoringHead {
         let import = import_spec
             .map(|spec| ImportHead::load(head, spec, architecture.head_inputs, device))
             .transpose()?;
-        let head_weights = VarBuilder::from_slice_safetensors(head, DType::F32, device)?;
         let inputs = architecture.head_inputs;
         let hidden = architecture.head_hidden;
-        let head = if hidden == 0 {
-            Head::Linear(linear(
-                inputs,
-                architecture.head_outputs,
-                head_weights.pp("head"),
-            )?)
+        let xy_heads = if architecture.head_outputs == 0 {
+            None
         } else {
-            Head::Separate(Box::new([
-                AxisHead::load(head_weights.pp("x"), inputs, hidden)?,
-                AxisHead::load(head_weights.pp("y"), inputs, hidden)?,
-            ]))
+            let weights = VarBuilder::from_slice_safetensors(head, DType::F32, device)?;
+            let head = if hidden == 0 {
+                Head::Linear(linear(
+                    inputs,
+                    architecture.head_outputs,
+                    weights.pp("head"),
+                )?)
+            } else {
+                Head::Separate(Box::new([
+                    AxisHead::load(weights.pp("x"), inputs, hidden)?,
+                    AxisHead::load(weights.pp("y"), inputs, hidden)?,
+                ]))
+            };
+            Some(XyHeads {
+                fusion_norm: BareNorm::new(inputs, device)?,
+                head,
+            })
         };
         Ok(Self {
-            fusion_norm: BareNorm::new(inputs, device)?,
-            head,
+            version: architecture.version.clone(),
+            xy_heads,
             import,
         })
     }
 
-    pub fn normalized_scores(&self, embedding: &Tensor) -> Result<Tensor> {
-        self.head.forward(&self.fusion_norm.forward(embedding)?)
+    pub fn has_xy(&self) -> bool {
+        self.xy_heads.is_some()
+    }
+
+    pub fn scores(&self, embedding: &Tensor, ratings: &[Option<&str>]) -> Result<Vec<Scores>> {
+        let rows = embedding.dim(0)?;
+        let xy = self
+            .xy_heads
+            .as_ref()
+            .map(|axes| axes.head.forward(&axes.fusion_norm.forward(embedding)?))
+            .transpose()?;
+        let imports = self
+            .import
+            .as_ref()
+            .map(|head| head.scores(embedding, xy.as_ref(), ratings))
+            .transpose()?;
+        if imports.as_ref().is_some_and(|v| v.len() != rows) {
+            candle_core::bail!("unexpected import batch size");
+        }
+        let pairs = xy
+            .map(|xy| {
+                if xy.dims2()? != (rows, 2) {
+                    candle_core::bail!("unexpected X/Y batch shape");
+                }
+                xy.flatten_all()?.to_vec1::<f32>()
+            })
+            .transpose()?;
+        Ok((0..rows)
+            .map(|row| {
+                let pair = pairs.as_ref().map(|values| values.as_chunks::<2>().0[row]);
+                Scores {
+                    x: pair.map(|[x, _]| f64::from(x * 20. - 10.)),
+                    y: pair.map(|[_, y]| f64::from(y * 20. - 10.)),
+                    import: imports.as_ref().map(|values| values[row]),
+                }
+            })
+            .collect())
     }
 
     pub fn warm_up(&self, inputs: usize, device: &Device) -> Result<()> {
         let embedding = Tensor::zeros((1, inputs), DType::F32, device)?;
-        let xy = self.normalized_scores(&embedding)?;
-        if !xy
-            .squeeze(0)?
-            .to_vec1::<f32>()?
-            .iter()
-            .all(|v| v.is_finite())
-        {
-            candle_core::bail!("invalid X/Y prediction during warm-up");
-        }
-        if let Some(import) = &self.import {
-            let score = import.scores(&embedding, &xy, &[None])?[0];
-            if !score.is_valid(import.score_mode) {
-                candle_core::bail!("invalid import prediction during warm-up");
-            }
+        if !self.scores(&embedding, &[None])?[0].is_valid(self.import.as_ref()) {
+            candle_core::bail!("invalid prediction during warm-up");
         }
         Ok(())
     }
@@ -638,15 +692,16 @@ impl ImportRegressor {
         weights: VarBuilder<'_>,
         dim: usize,
         widths: &[usize],
-        count: usize,
-        meta_widths: Option<&[usize]>,
+        spec: &RegressorSpec,
     ) -> Result<Self> {
-        let inputs = dim + 2 + 5 + 4;
-        let kind = if let Some(meta_widths) = meta_widths {
+        let count = spec.members;
+        let inputs = dim + spec.xy_dim + 5 + 4;
+        let kind = if let Some(meta_widths) = &spec.meta_widths {
+            let meta_inputs = spec.xy_dim + 1 + 5;
             let trunk_out = *widths.last().context("empty trunk widths")?;
             let mut members = Vec::with_capacity(count);
             for index in 0..count {
-                let member = weights.pp(format!("members.{index}"));
+                let member = weights.pp(spec.member(index));
                 let mut trunk = Vec::with_capacity(widths.len());
                 let mut prev = inputs;
                 for (i, &w) in widths.iter().enumerate() {
@@ -662,27 +717,23 @@ impl ImportRegressor {
                     trunk,
                     rank_head: candle_nn::linear(trunk_out, 1, member.pp("rank_head"))?,
                     meta_head: load_dense_head(
-                        member.pp("meta_head"),
-                        2 + 1 + 5,
+                        member.pp(spec.meta()),
+                        meta_inputs,
                         meta_widths,
                         1,
                         1,
                     )?,
-                    import_residual: candle_nn::linear(
-                        trunk_out,
-                        1,
-                        member.pp("import_residual"),
-                    )?,
+                    import_residual: candle_nn::linear(trunk_out, 1, member.pp(spec.residual()))?,
                 });
             }
             RegressorKind::TwoHead {
-                meta_norm: BareNorm::new(2 + 1 + 5, weights.device())?,
+                meta_norm: BareNorm::new(meta_inputs, weights.device())?,
                 members,
             }
         } else {
             let mut members = Vec::with_capacity(count);
             for index in 0..count {
-                let member = weights.pp(format!("members.{index}"));
+                let member = weights.pp(spec.member(index));
                 members.push(ImportRegressorMember {
                     rating_embed: member.get((5, 4), "rating.weight")?,
                     // mlp_axis starts with a parameter-free LayerNorm at index 0.
@@ -704,12 +755,13 @@ impl ImportRegressor {
     fn scores(
         &self,
         embedding: &Tensor,
-        xy: &Tensor,
+        xy: Option<&Tensor>,
         codes: &Tensor,
         rating_indices: &Tensor,
     ) -> Result<Vec<ImportScore>> {
         match &self.kind {
             RegressorKind::SingleHead(members) => {
+                let xy = xy.context("single-head import requires X/Y")?;
                 let mut scores = Vec::with_capacity(members.len());
                 for member in members {
                     let rating = member.rating_embed.embedding(rating_indices)?;
@@ -720,27 +772,42 @@ impl ImportRegressor {
                 Self::statistics(&Tensor::stack(&scores, 0)?)
             }
             RegressorKind::TwoHead { meta_norm, members } => {
-                let mut imp_probs = Vec::with_capacity(members.len());
-                let mut rank_probs = Vec::with_capacity(members.len());
+                let mut imp_logits = Vec::with_capacity(members.len());
+                let mut rank_logits = Vec::with_capacity(members.len());
                 for member in members {
                     let rating = member.rating_embed.embedding(rating_indices)?;
-                    let z = Tensor::cat(&[embedding, xy, codes, &rating], 1)?;
+                    let z = match xy {
+                        Some(xy) => Tensor::cat(&[embedding, xy, codes, &rating], 1)?,
+                        None => Tensor::cat(&[embedding, codes, &rating], 1)?,
+                    };
                     let mut h = self.input_norm.forward(&z)?;
                     for layer in &member.trunk {
                         h = layer.forward(&h)?.gelu_erf()?;
                     }
                     let rank_logit = member.rank_head.forward(&h)?;
-                    let meta_in = Tensor::cat(&[xy, &rank_logit, codes], 1)?;
+                    let meta_in = match xy {
+                        Some(xy) => Tensor::cat(&[xy, &rank_logit, codes], 1)?,
+                        None => Tensor::cat(&[&rank_logit, codes], 1)?,
+                    };
                     let meta_normed = meta_norm.forward(&meta_in)?;
                     let imp_logit = (dense_logits(&member.meta_head, meta_normed)?
                         + member.import_residual.forward(&h)?)?;
-                    imp_probs.push(ops::sigmoid(&imp_logit)?);
-                    rank_probs.push(ops::sigmoid(&rank_logit)?);
+                    imp_logits.push(imp_logit);
+                    rank_logits.push(rank_logit);
                 }
-                Self::statistics_two_head(
-                    &Tensor::stack(&imp_probs, 0)?,
-                    &Tensor::stack(&rank_probs, 0)?,
-                )
+                if xy.is_none() && embedding.device().is_metal() {
+                    // Read both small logit matrices once. CPU sigmoid and reductions
+                    // avoid Metal fast-math rounding in the signed scores.
+                    imp_logits.extend(rank_logits);
+                    let logits = Tensor::stack(&imp_logits, 0)?.to_device(&Device::Cpu)?;
+                    let probs = ops::sigmoid(&logits)?.reshape((2, members.len(), (), 1))?;
+                    Self::statistics_two_head(&probs.get(0)?, &probs.get(1)?)
+                } else {
+                    Self::statistics_two_head(
+                        &ops::sigmoid(&Tensor::stack(&imp_logits, 0)?)?,
+                        &ops::sigmoid(&Tensor::stack(&rank_logits, 0)?)?,
+                    )
+                }
             }
         }
     }
@@ -771,7 +838,10 @@ impl ImportRegressor {
             .collect())
     }
 
-    fn statistics_two_head(imp_members: &Tensor, rank_members: &Tensor) -> Result<Vec<ImportScore>> {
+    fn statistics_two_head(
+        imp_members: &Tensor,
+        rank_members: &Tensor,
+    ) -> Result<Vec<ImportScore>> {
         let imp_mean = imp_members.mean(0)?.affine(20., -10.)?;
         let imp_s = imp_members.affine(20., -10.)?;
         let imp_std = imp_s
@@ -992,15 +1062,7 @@ impl ImportHead {
         let regressor = spec
             .regressor
             .as_ref()
-            .map(|r| {
-                ImportRegressor::load(
-                    weights.clone(),
-                    dim,
-                    &spec.widths,
-                    r.members,
-                    r.meta_widths.as_deref(),
-                )
-            })
+            .map(|r| ImportRegressor::load(weights.clone(), dim, &spec.widths, r))
             .transpose()?;
         let layers = if kernel.is_some() || regressor.is_some() {
             Vec::new()
@@ -1035,7 +1097,9 @@ impl ImportHead {
     }
 
     pub fn has_rank(&self) -> bool {
-        self.regressor.as_ref().is_some_and(ImportRegressor::has_rank)
+        self.regressor
+            .as_ref()
+            .is_some_and(ImportRegressor::has_rank)
     }
 
     pub fn uses_stacked_moe(&self) -> bool {
@@ -1097,10 +1161,10 @@ impl ImportHead {
     pub fn scores(
         &self,
         embedding: &Tensor,
-        normalized_xy: &Tensor,
+        normalized_xy: Option<&Tensor>,
         ratings: &[Option<&str>],
     ) -> Result<Vec<ImportScore>> {
-        let xy = normalized_xy.affine(2.0, -1.0)?;
+        let xy = normalized_xy.map(|v| v.affine(2.0, -1.0)).transpose()?;
         let logits = if self.rating {
             let rating_indices = self.rating_indices(embedding, ratings)?;
             let mut codes = vec![0f32; ratings.len() * 5];
@@ -1110,8 +1174,9 @@ impl ImportHead {
             let codes = Tensor::from_vec(codes, (ratings.len(), 5), embedding.device())?;
             if let Some(regressor) = &self.regressor {
                 let indices = Tensor::from_vec(rating_indices, ratings.len(), embedding.device())?;
-                return regressor.scores(embedding, &xy, &codes, &indices);
+                return regressor.scores(embedding, xy.as_ref(), &codes, &indices);
             }
+            let xy = xy.context("classifier requires X/Y")?;
             if let Some(kernel) = &self.kernel {
                 kernel.logits(embedding, &xy, &codes)?
             } else {
@@ -1124,6 +1189,7 @@ impl ImportHead {
                 }
             }
         } else {
+            let xy = xy.context("classifier requires X/Y")?;
             dense_logits(&self.layers, Tensor::cat(&[embedding, &xy], 1)?)?
         };
         Ok(ops::sigmoid(&logits)?
@@ -1318,6 +1384,51 @@ mod tests {
     }
 
     #[test]
+    fn standalone_scores_match_pytorch_without_xy() -> anyhow::Result<()> {
+        check_standalone_scores(&Device::Cpu)?;
+        #[cfg(feature = "metal")]
+        if !objc2_metal::MTLCopyAllDevices().is_empty() {
+            check_standalone_scores(&Device::new_metal(0)?)?;
+        }
+        Ok(())
+    }
+
+    fn check_standalone_scores(device: &Device) -> anyhow::Result<()> {
+        let arch = Architecture::embedded("0.7")?;
+        let data = crate::head::tests::standalone_fixture(&[], 1801, 6)?;
+        let (arch, spec) = arch.validate_head(&data)?;
+        let head = ScoringHead::load(&data, &arch, spec.as_ref(), device)?;
+        head.warm_up(1792, device)?;
+        assert!(!head.has_xy());
+        let mut embeddings = vec![0f32; 2 * 1792];
+        embeddings[0] = 1.;
+        embeddings[1792] = -0.5;
+        let features = Tensor::from_vec(embeddings, (2, 1792), device)?;
+        let scores = head.scores(&features, &[Some("general"), None])?;
+        // TwoHeadRegressorEnsemble.eval(), xy_dim=0, rating codes [0, 4].
+        // For each output p: mean(p)*20-10 and std(p*20-10, unbiased=False).
+        let expected = [
+            [-0.7133712769, 0.2165985107, 0.4246997833, 0.9153871536],
+            [-0.0309600830, 0.0285220146, -0.5570106506, 0.6693677902],
+        ];
+        assert_eq!(scores.len(), expected.len());
+        for (row, reference) in scores.iter().zip(expected) {
+            assert_eq!((row.x, row.y), (None, None));
+            let score = row.import.unwrap();
+            let actual = [
+                score.score,
+                score.std.unwrap(),
+                score.rank.unwrap(),
+                score.rank_std.unwrap(),
+            ];
+            for (value, target) in actual.into_iter().zip(reference) {
+                assert!((value - target).abs() < 1e-6, "{actual:?} vs {reference:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn regression_uses_population_std_in_score_units() -> Result<()> {
         let members = Tensor::new(&[[[0.25f32], [0.5]], [[0.75], [0.25]]], &Device::Cpu)?;
         let scores = ImportRegressor::statistics(&members)?;
@@ -1392,7 +1503,7 @@ mod tests {
             Some("explicit"),
             Some("unknown"),
         ];
-        let scores = head.scores(&embedding, &xy, &ratings)?;
+        let scores = head.scores(&embedding, Some(&xy), &ratings)?;
         // ImportRegressorEnsemble.eval() with the same tensors and codes [0, 1, 2, 3, 4].
         let expected = [-1.436164, -0.26150513, 1.7547655, -3.3716564, -1.727129];
         assert_eq!(scores.len(), expected.len());
@@ -1485,17 +1596,31 @@ mod tests {
             Some("explicit"),
             Some("unknown"),
         ];
-        let scores = head.scores(&embedding, &xy, &ratings)?;
+        let scores = head.scores(&embedding, Some(&xy), &ratings)?;
         let exp_imp = [6.651192, 6.179018, -1.16115, 0.077719, 2.430164];
         let exp_imp_std = [0.765169, 0.080225, 1.701974, 1.518975, 1.222176];
         let exp_rank = [-1.019486, 2.555864, 4.838373, -1.391235, 1.176543];
         let exp_rank_std = [6.021497, 2.189893, 1.181488, 1.838343, 0.242291];
         for (i, actual) in scores.iter().enumerate() {
             assert!(actual.is_valid(ScoreMode::Regression));
-            assert!((actual.score - exp_imp[i]).abs() < 1e-4, "imp[{i}]: {}", actual.score);
-            assert!((actual.std.unwrap() - exp_imp_std[i]).abs() < 1e-4, "imp_std[{i}]");
-            assert!((actual.rank.unwrap() - exp_rank[i]).abs() < 1e-4, "rank[{i}]: {}", actual.rank.unwrap());
-            assert!((actual.rank_std.unwrap() - exp_rank_std[i]).abs() < 1e-4, "rank_std[{i}]");
+            assert!(
+                (actual.score - exp_imp[i]).abs() < 1e-4,
+                "imp[{i}]: {}",
+                actual.score
+            );
+            assert!(
+                (actual.std.unwrap() - exp_imp_std[i]).abs() < 1e-4,
+                "imp_std[{i}]"
+            );
+            assert!(
+                (actual.rank.unwrap() - exp_rank[i]).abs() < 1e-4,
+                "rank[{i}]: {}",
+                actual.rank.unwrap()
+            );
+            assert!(
+                (actual.rank_std.unwrap() - exp_rank_std[i]).abs() < 1e-4,
+                "rank_std[{i}]"
+            );
         }
         Ok(())
     }

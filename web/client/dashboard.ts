@@ -1,6 +1,7 @@
 import { HttpError, request } from "./api.js";
 import type { DashboardAlert, DashboardResponse } from "./contracts.d.ts";
 import { errorMessage } from "./dom.js";
+import { setXYNavigation } from "./map.js";
 import { checkpointDate, onSfwChange } from "./ui.js";
 
 const updatedEl = document.querySelector<HTMLElement>("[data-dash-updated]");
@@ -114,7 +115,7 @@ function renderAlerts(alerts: DashboardAlert[]) {
   }
 }
 
-function renderKpis(data: DashboardResponse) {
+function renderKpis(data: DashboardResponse, hasXY: boolean, hasRank: boolean) {
   if (!kpisEl) return;
   kpisEl.replaceChildren();
   const { arena, models, annotations, review } = data;
@@ -135,17 +136,21 @@ function renderKpis(data: DashboardResponse) {
       tone: arena.today_matches >= arena.daily_goal ? "good" : undefined,
     },
     {
-      label: "Качество регрессора",
-      value: imp.validation_auc !== null ? `AUC ${numFmt(imp.validation_auc)}` : (imp.loaded ? "Загружен" : "Нет модели"),
+      label: hasRank ? "Качество Rank / Import" : "Качество регрессора",
+      value: imp.validation_auc != null ? `AUC ${numFmt(imp.validation_auc)}` : (imp.loaded ? "Загружен" : "Нет модели"),
       sub: imp.loaded
         ? `Val Spearman ${numFmt(imp.validation_spearman)} · Pairwise ${pctFmt(imp.train_pairwise_acc)}`
         : "Обучите модель в разделе «Модели и обучение»",
       tone: (imp.validation_auc ?? 0) >= 0.9 ? "good" : undefined,
     },
-    {
+    hasXY && annotations ? {
       label: "Разметка X/Y и Лента",
       value: intFmt.format(annotations.total),
       sub: `pHash ${annotations.phash_pct.toFixed(0)}% · Лента за 24ч: ${intFmt.format(review.saved_24h)}`,
+    } : {
+      label: "Решения в Ленте за сутки",
+      value: intFmt.format(review.saved_24h),
+      sub: `Всего решений ${intFmt.format(review.saved_total)} · В очереди ${intFmt.format(review.pending_ops)}`,
     },
   ];
 
@@ -225,15 +230,19 @@ function legendItem(kind: string, text: string) {
   return wrap;
 }
 
-function renderActivity(data: DashboardResponse) {
+function renderActivity(data: DashboardResponse, hasXY: boolean) {
   if (!activityEl) return;
   activityEl.replaceChildren();
-  const rows = data.activity_14d;
+  const rows = data.activity_14d.map(row => ({ ...row, ratings: hasXY ? row.ratings ?? 0 : 0 }));
   const totalArena = rows.reduce((s, r) => s + r.arena_matches, 0);
   const totalRatings = rows.reduce((s, r) => s + r.ratings, 0);
   const totalReview = rows.reduce((s, r) => s + r.review_decisions, 0);
   if (activityTotalEl) {
-    activityTotalEl.textContent = `Бои ${intFmt.format(totalArena)} · X/Y ${intFmt.format(totalRatings)} · Лента ${intFmt.format(totalReview)}`;
+    activityTotalEl.textContent = [
+      `Бои ${intFmt.format(totalArena)}`,
+      hasXY && `X/Y ${intFmt.format(totalRatings)}`,
+      `Лента ${intFmt.format(totalReview)}`,
+    ].filter(Boolean).join(" · ");
   }
 
   const maxTotal = Math.max(1, ...rows.map((r) => r.arena_matches + r.ratings + r.review_decisions));
@@ -241,7 +250,8 @@ function renderActivity(data: DashboardResponse) {
   for (const row of rows) {
     const sum = row.arena_matches + row.ratings + row.review_decisions;
     const col = el("div", "dashboard-spark-col");
-    col.title = `${row.date}: бои ${row.arena_matches}, разметка ${row.ratings}, лента ${row.review_decisions}`;
+    col.title = [`${row.date}: бои ${row.arena_matches}`, hasXY && `разметка ${row.ratings}`,
+      `лента ${row.review_decisions}`].filter(Boolean).join(", ");
     const stack = el("div", "dashboard-spark-stack");
     const h = (n: number) => `${((n / maxTotal) * 100).toFixed(1)}%`;
     if (row.review_decisions > 0) {
@@ -265,11 +275,9 @@ function renderActivity(data: DashboardResponse) {
   }
 
   const legend = el("div", "dashboard-legend");
-  legend.append(
-    legendItem("arena", `Бои (${intFmt.format(totalArena)})`),
-    legendItem("rating", `Разметка X/Y (${intFmt.format(totalRatings)})`),
-    legendItem("review", `Лента (${intFmt.format(totalReview)})`),
-  );
+  legend.append(legendItem("arena", `Бои (${intFmt.format(totalArena)})`));
+  if (hasXY) legend.append(legendItem("rating", `Разметка X/Y (${intFmt.format(totalRatings)})`));
+  legend.append(legendItem("review", `Лента (${intFmt.format(totalReview)})`));
   activityEl.append(chart, legend);
 }
 
@@ -316,7 +324,7 @@ function renderBreakdown(data: DashboardResponse) {
   breakdownEl.append(table, chips);
 }
 
-function renderModels(data: DashboardResponse) {
+function renderModels(data: DashboardResponse, hasXY: boolean, hasRank: boolean) {
   if (!modelsEl) return;
   modelsEl.replaceChildren();
   const { import_model: imp, xy_model: xy } = data.models;
@@ -326,14 +334,14 @@ function renderModels(data: DashboardResponse) {
     el(
       "div",
       "dashboard-subhead",
-      `Импорт · ${imp.loaded ? (imp.mode === "regression" ? "Регрессор [−10…+10]" : "Классификатор") : "не загружен"}${imp.candidate_ready ? " · есть кандидат" : ""}`,
+      `${hasRank ? "Rank / Import" : "Импорт"} · ${imp.loaded ? (imp.mode === "regression" ? "Регрессор [−10…+10]" : "Классификатор") : "не загружен"}${imp.candidate_ready ? " · есть кандидат" : ""}`,
     ),
   );
   if (imp.loaded) {
     const dl = el("dl", "dashboard-dl");
     const rows: Array<[string, string]> = [
       ["Ревизия / обучен", `${(imp.revision ?? "—").slice(0, 10)} · ${checkpointDate(imp.trained_at, true)}`],
-      ["Порог / зона сомнения", imp.threshold !== null
+      ["Порог / зона сомнения", imp.threshold != null
         ? `${imp.threshold.toFixed(3)}${imp.uncertainty ? ` · [${imp.uncertainty[0].toFixed(2)}, ${imp.uncertainty[1].toFixed(2)}]` : ""}`
         : "—"],
       ["Val ROC-AUC / BalAcc", `${numFmt(imp.validation_auc)} / ${numFmt(imp.validation_bal_acc)}`],
@@ -345,6 +353,8 @@ function renderModels(data: DashboardResponse) {
     impBox.append(dl);
   }
 
+  modelsEl.append(impBox);
+  if (!hasXY || !xy) return;
   const xyBox = el("div", "dashboard-model-box");
   xyBox.append(
     el(
@@ -364,7 +374,7 @@ function renderModels(data: DashboardResponse) {
     xyBox.append(dl);
   }
 
-  modelsEl.append(impBox, xyBox);
+  modelsEl.append(xyBox);
 }
 
 function renderAnnotations(data: DashboardResponse) {
@@ -624,13 +634,29 @@ async function loadOverview() {
     if (updatedEl) {
       updatedEl.textContent = `Обновлено ${checkpointDate(data.generated_at, true)}${data.sfw ? " · Только SFW" : ""}`;
     }
-    renderAlerts(data.alerts);
-    renderKpis(data);
+    const imp = data.models.import_model;
+    const hasXY = (data.has_xy ?? data.models.has_xy ?? imp.has_xy) !== false;
+    const hasRank = data.has_rank ?? data.models.has_rank ?? imp.has_rank ?? false;
+    setXYNavigation(hasXY);
+    const xyCard = document.querySelector<HTMLElement>("[data-dash-xy]");
+    if (xyCard) xyCard.hidden = !hasXY || !data.annotations;
+    renderAlerts(hasXY ? data.alerts : data.alerts.flatMap(alert => {
+      // Connection warnings share the annotation link with legacy audit reminders.
+      if (alert.action_section === "annotation" && alert.level === "warning") {
+        return [{ ...alert, action_href: "/?view=map#map-settings" }];
+      }
+      if (alert.action_section === "annotation" || alert.action_href === "/" || alert.action_href === "/outliers") return [];
+      if (alert.action_section === "training" && alert.title.includes("X/Y")) {
+        return imp.candidate_ready ? [{ ...alert, title: "Готов кандидат Rank / Import" }] : [];
+      }
+      return [alert];
+    }));
+    renderKpis(data, hasXY, hasRank);
     renderArena(data);
-    renderActivity(data);
+    renderActivity(data, hasXY);
     renderBreakdown(data);
-    renderModels(data);
-    renderAnnotations(data);
+    renderModels(data, hasXY, hasRank);
+    if (hasXY && data.annotations) renderAnnotations(data);
     renderServices(data);
   } catch (error) {
     if (generation === dashboardGeneration && updatedEl) updatedEl.textContent = `Ошибка: ${errorMessage(error)}`;

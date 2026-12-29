@@ -13,8 +13,8 @@ function HeatmapControls() {
         Карта влияния
         <select id="heatmap-head" data-heatmap-head="" defaultValue="off" disabled>
           <option value="off">Выкл</option>
-          <option value="x">X · Стиль</option>
-          <option value="y">Y · Картинка</option>
+          <option value="x" hidden disabled>X</option>
+          <option value="y" hidden disabled>Y</option>
           <option value="import">Import</option>
           <option value="rank">Rank</option>
         </select>
@@ -51,8 +51,8 @@ function ModelInspector() {
         <header className="model-graph-toolbar">
           <h2 id="inspector-title">Граф модели</h2>
           <fieldset className="inspector-switch" id="inspector-heads" aria-label="Модель">
-            {[['x', 'Ось X'], ['y', 'Ось Y'], ['import', 'Импорт']].map(([head, label]) => (
-              <label key={head}><input type="radio" name="inspector-head" value={head} defaultChecked={head === 'x'} /><span>{label}</span></label>
+            {[['import', 'Import / Rank'], ['x', 'Ось X'], ['y', 'Ось Y']].map(([head, label]) => (
+              <label key={head} hidden={head !== 'import'}><input type="radio" name="inspector-head" value={head} defaultChecked={head === 'x'} /><span>{label}</span></label>
             ))}
           </fieldset>
           <div className="model-graph-controls" hidden>
@@ -187,12 +187,21 @@ export default function Inference() {
           reference={<HeatmapControls />} />
         <AnnotationControls title="Прогноз модели" titleId="inference-results-title">
           <dl className="inference-scores">
-            <div><dt id="inference-label-x">X</dt><dd id="inference-x">—</dd></div>
-            <div><dt id="inference-label-y">Y</dt><dd id="inference-y">—</dd></div>
-            <div className="inference-recommendation">
-              <dt>Рекомендация к импорту</dt>
-              <dd id="inference-import">—</dd>
+            <div id="inference-import-card">
+              <dt>Import</dt><dd id="inference-import">—</dd>
+              <span className="plot-hint" id="inference-import-std"></span>
             </div>
+            <div id="inference-rank-card">
+              <dt>Rank</dt><dd id="inference-rank">—</dd>
+              <span className="plot-hint" id="inference-rank-std"></span>
+            </div>
+            <div className="inference-recommendation" id="inference-decision" hidden>
+              <dt>Рекомендация к импорту</dt>
+              <dd id="inference-category"></dd>
+              <span className="plot-hint" id="inference-cutoff"></span>
+            </div>
+            <div id="inference-x-card" hidden><dt id="inference-label-x">X</dt><dd id="inference-x">—</dd></div>
+            <div id="inference-y-card" hidden><dt id="inference-label-y">Y</dt><dd id="inference-y">—</dd></div>
           </dl>
           <p id="inference-model" className="plot-hint" hidden></p>
           <div id="inference-checkpoint" className="checkpoint-badge" data-active-checkpoint="details" role="status">

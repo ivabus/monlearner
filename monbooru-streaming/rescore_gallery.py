@@ -118,7 +118,12 @@ class Scorer:
             raise ValueError("invalid recommendation device")
         self.head = head
         self.revision = hashlib.sha256(f"http:score-v1:{device}:{head}".encode()).hexdigest()
-        self.mode = "regression" if health.get("import_score_mode") == "regression" else "classification"
+        standalone = health.get("architecture") == "0.7" or health.get("has_xy") is False
+        self.mode = health.get("import_score_mode", "regression" if standalone else "classification")
+        if not isinstance(self.mode, str) or self.mode not in RANGES or (standalone and self.mode != "regression"):
+            raise ValueError("invalid scorer /health import_score_mode")
+        self.threshold = health.get("import_threshold")
+        self.band = health.get("import_band")
         self.has_rank = bool(health.get("has_rank"))
         cache = health.get("cache_batch_limit", health.get("batch_limit", 1))
         encoder = health.get("encoder_batch", 1)
@@ -236,6 +241,9 @@ class Gallery:
         if scorer.mode == "regression" and not self.with_mode:
             raise ValueError(f"{path}: regression requires image_recommendations.score_mode. "
                              "Start Monbooru first to migrate the gallery database.")
+        if scorer.has_rank and not self.with_rank:
+            raise ValueError(f"{path}: scorer with has_rank=true requires image_recommendations.rank. "
+                             "Start Monbooru first to migrate the gallery database.")
 
         eligible = """i.is_missing = 0 AND i.sha256 <> ''
             AND i.file_type IN ('jpeg','png','webp','avif','jxl','gif')"""
@@ -249,7 +257,7 @@ class Gallery:
             if self.with_mode:
                 eligible += " AND COALESCE(NULLIF(r.score_mode, ''), 'classification') = ?"
                 self.params += (scorer.mode,)
-            if self.with_rank and scorer.has_rank:
+            if scorer.has_rank:
                 eligible += " AND r.rank IS NOT NULL"
             eligible += ")"
         # Keep keyset pages on the rowid b-tree, even with file_type indexes.
@@ -306,7 +314,8 @@ class Gallery:
                 if result.get("import_score_mode") not in (None, "", scorer.mode):
                     raise ValueError("import_score_mode differs from /health")
                 score = result.get("import_score")
-                value, color = classify(score, result.get("import_threshold"), result.get("import_band"), scorer.mode)
+                value, color = classify(score, result.get("import_threshold", scorer.threshold),
+                                        result.get("import_band", scorer.band), scorer.mode)
             except ValueError as exc:
                 progress.errors += 1
                 if progress.errors <= 10:

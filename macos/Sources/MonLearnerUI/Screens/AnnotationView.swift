@@ -10,6 +10,22 @@ private struct RatingPoint: Codable, Equatable, Sendable {
     var isValid: Bool { (-10...10).contains(x) && (-10...10).contains(y) }
 }
 
+private struct RatingPrediction: Decodable, Sendable {
+    let x: Double?
+    let y: Double?
+}
+
+private extension Axes {
+    var manualRatingAxes: Axes {
+        let xName = x.trimmingCharacters(in: .whitespacesAndNewlines)
+        let yName = y.trimmingCharacters(in: .whitespacesAndNewlines)
+        return Axes(
+            x: ["", "x", "style", "import"].contains(xName.lowercased()) ? "Стиль" : xName,
+            y: ["", "y", "quality", "rank"].contains(yName.lowercased()) ? "Качество" : yName
+        )
+    }
+}
+
 private struct RatedImage: Codable, Identifiable, Sendable {
     let image_id: String
     let md5: String
@@ -438,7 +454,9 @@ public struct AnnotationView: View {
 
     public var body: some View {
         ZStack {
-            if appState.isTogglingSfw {
+            if !appState.hasXY {
+                ContentUnavailableView("Разметка X/Y недоступна", systemImage: "photo.on.rectangle")
+            } else if appState.isTogglingSfw {
                 ProgressView()
             } else {
                 AnnotationWorkspace(audit: $audit)
@@ -446,7 +464,7 @@ public struct AnnotationView: View {
                     .transition(.identity)
             }
         }
-        .onAppear { appState.suppressInspector = audit }
+        .onAppear { appState.suppressInspector = appState.hasXY && audit }
         .onChange(of: audit) {
             appState.suppressInspector = audit
             UserDefaults.standard.set(audit, forKey: "monlearner.annotation.audit")
@@ -697,7 +715,8 @@ private struct AnnotationWorkspace: View {
                             .contentTransition(reduceMotion ? .identity : .numericText())
                             .animation(reduceMotion ? nil : HIGMotion.snappy, value: draft.point)
                     }
-                    RatingPlane(draft: $draft, axes: state?.axes ?? appState.axes, modelPoint: audit ? nil : modelPoint)
+                    RatingPlane(draft: $draft, axes: (state?.axes ?? appState.axes).manualRatingAxes,
+                                modelPoint: audit ? nil : modelPoint)
                         .disabled(image == nil || busy)
                     RatingFields(draft: $draft, focusedAxis: $focusedAxis)
                         .disabled(image == nil || busy)
@@ -1044,13 +1063,19 @@ private extension AnnotationWorkspace {
     }
 
     func predict(_ current: AnnotationImage) async {
+        guard appState.hasXY else { return }
         let key = current.entry
         var body = ["image_id": key.image_id, "md5": key.md5]
         if !key.gallery.isEmpty { body["gallery"] = key.gallery }
         do {
-            let point: RatingPoint = try await appState.client.post("/api/predict/gallery", body: body)
-            guard !Task.isCancelled, image?.id == current.id, !audit else { return }
-            modelPoint = point
+            let prediction: RatingPrediction = try await appState.client.post("/api/predict/gallery", body: body)
+            guard !Task.isCancelled, image?.id == current.id, !audit, appState.hasXY else { return }
+            guard let x = prediction.x, let y = prediction.y else {
+                modelPoint = nil
+                predictionError = "Модель не вернула прогноз X/Y."
+                return
+            }
+            modelPoint = RatingPoint(x: x, y: y)
         } catch {
             guard !Task.isCancelled, image?.id == current.id else { return }
             predictionError = error.localizedDescription
@@ -1332,7 +1357,9 @@ public struct AxisView: View {
     public init() {}
 
     public var body: some View {
-        if appState.isTogglingSfw {
+        if !appState.hasXY {
+            ContentUnavailableView("Оси X/Y недоступны", systemImage: "slider.horizontal.3")
+        } else if appState.isTogglingSfw {
             ProgressView()
         } else {
             AxisGallery(filters: $filters)
@@ -1622,7 +1649,7 @@ private struct AxisRatingEditor: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Оценка #\(row.image_id)").font(.headline)
-            RatingPlane(draft: $draft, axes: appState.axes, modelPoint: nil)
+            RatingPlane(draft: $draft, axes: appState.axes.manualRatingAxes, modelPoint: nil)
             RatingFields(draft: $draft, focusedAxis: $focusedAxis)
                 .onSubmit {
                     if draft.point != nil, draft.point != row.point { saving = true }

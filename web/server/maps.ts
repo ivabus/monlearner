@@ -1,4 +1,4 @@
-import type { ConceptDiscoveryResult, TasteVocabularyResult } from "../client/contracts.d.ts";
+import type { TasteVocabularyResult } from "../client/contracts.d.ts";
 import { type Annotation, newest } from "./annotation.ts";
 import {
   boundedText,
@@ -13,7 +13,10 @@ import {
   readJson,
   type Router,
 } from "./http.ts";
-import type { Inference, ModelInfo } from "./inference.ts";
+import {
+  activeXY, type DiscoveryResult, IMPORT_RANK_AXES, type Inference, type ModelInfo, type ModelInput,
+  type Prediction, standaloneImport,
+} from "./inference.ts";
 import { type Monbooru, searchQuery, type Tag } from "./monbooru.ts";
 import {
   type Candidate,
@@ -30,10 +33,17 @@ import { assertSfwAllowed, isGeneralRating, SFW_QUERY, withSfwQuery } from "./sf
 
 export { guardSfwRoutes, routerSfw } from "./predict.ts";
 
-type MapRow = Point & Candidate & {
+type MapPosition = Point & {
+  xy_source?: "tags";
+  import_score?: number;
+  std?: number | null;
+  rank?: number;
+  rank_std?: number | null;
+};
+
+type MapRow = MapPosition & Candidate & {
   name?: string;
   label?: number | null;
-  xy_source?: "tags";
   manual_rating?: Point;
 };
 
@@ -219,16 +229,21 @@ export function registerMaps(
   router.post("/api/concepts/discover", guard(async ({ request }, sfw, checkSfw) => {
     const body = await readJson(request);
     checkSfw();
+    const { n_axes = 12 } = body;
+    if (typeof n_axes !== "number" || !Number.isSafeInteger(n_axes) || n_axes < 1) {
+      throw new HttpError(400, "Проверьте модель, ось и число концептов.");
+    }
+    const defaultImport = body.axis === "import" || body.axis === "rank" ||
+      (body.head === undefined && body.axis === undefined && !!standaloneImport(await worker.info()));
+    checkSfw();
     const {
-      head = body.axis === "import" ? "import" : "xy",
+      head = defaultImport ? "import" : "xy",
       axis = head === "import" ? "import" : "x",
-      n_axes = 12,
     } = body;
     if (
       (head !== "xy" && head !== "import") ||
-      (axis !== "x" && axis !== "y" && axis !== "x-y" && axis !== "import") ||
-      (head === "import") !== (axis === "import") ||
-      typeof n_axes !== "number" || !Number.isSafeInteger(n_axes) || n_axes < 1
+      (axis !== "x" && axis !== "y" && axis !== "x-y" && axis !== "import" && axis !== "rank") ||
+      (head === "import") !== (axis === "import" || axis === "rank")
     ) throw new HttpError(400, "Проверьте модель, ось и число концептов.");
 
     const { signal } = request;
@@ -241,7 +256,7 @@ export function registerMaps(
         available: false, problem: "Нет доступных изображений с рейтингом general.", head, axis,
         revision: null, analyzed: 0, global_r2: null, mean_grad_cosine: null, effective_rank: null,
         encoder_share: { dino: 0, siglip: 0 }, axes: [], blind_spots: [],
-      } satisfies ConceptDiscoveryResult);
+      } satisfies DiscoveryResult);
     }
     // On unrestricted requests extra gallery keys supplement local/checkpoint
     // keys. Only candidate_md5s is an allowlist.
@@ -447,7 +462,9 @@ export function registerMaps(
         "Запрос monbooru",
       );
       const source = recommendations.source();
-      const { xy, import: model } = await worker.info();
+      const models = await worker.info();
+      const xy = activeXY(models), model = models.import, rankModel = standaloneImport(models);
+      const colors = url.searchParams.get("colors") !== "0";
       checkSfw();
       type Row = Candidate & { label: number | null; tagged?: Point | null };
       async function* candidates(signal: AbortSignal): AsyncGenerator<Row> {
@@ -458,7 +475,7 @@ export function registerMaps(
             checkSfw();
             if (row.is_missing || !row.md5 || (sfw && !isGeneralRating(row))) continue;
             const { md5 } = identity(row.id, row.md5);
-            yield { ...candidate(row, md5), label: null, tagged: coordinates(row.tags) };
+            yield { ...candidate(row, md5), label: null, tagged: rankModel ? undefined : coordinates(row.tags) };
           }
         } else {
           // A cached training snapshot may contain rows that are no longer general.
@@ -475,30 +492,68 @@ export function registerMaps(
       try {
         stored = new Map([...annotation.store.read().values()].map(row => [row.md5, row]));
       } catch { /* Corrupt ratings.csv should not break non-manual map collections. */ }
-      function points(rows: Row[], scores: Record<string, Point> = {}): MapRow[] {
-        return rows.flatMap(({ tagged, ...row }) => {
-          const point = tagged ?? scores[row.md5];
+      function project(rows: Row[], position: (row: Row) => MapPosition | undefined): MapRow[] {
+        return rows.flatMap(row => {
+          const point = position(row);
           if (!point) return [];
-          const manual = stored.get(row.md5);
+          const { tagged: _, ...candidate } = row;
+          const manual = stored.get(candidate.md5);
           return [{
-            ...row,
+            ...candidate,
             ...point,
-            name: `${row.gallery} #${row.image_id}`,
-            ...(tagged ? { xy_source: "tags" } : {}),
+            name: `${candidate.gallery} #${candidate.image_id}`,
             ...(manual ? { manual_rating: { x: manual.x, y: manual.y } } : {}),
           }];
         });
       }
-      const meta = {
+      function points(rows: Row[], scores: Record<string, Point> = {}) {
+        return project(rows, ({ tagged, md5 }) => tagged ? { ...tagged, xy_source: "tags" } : scores[md5]);
+      }
+      function rankPoints(rows: Row[], result: Prediction<number>) {
+        return project(rows, ({ md5 }) => {
+          const score = result.values[md5], rank = result.rank?.[md5];
+          if (score == null || rank == null) return;
+          return {
+            x: score, y: rank, import_score: score, rank,
+            std: result.std?.[md5] ?? null, rank_std: result.rank_std?.[md5] ?? null,
+          };
+        });
+      }
+      async function* scoreBatches<T>(
+        rows: Row[],
+        predict: (inputs: ModelInput[]) => Promise<Prediction<T>>,
+        signal: AbortSignal,
+      ) {
+        const order = new Map<Row, number>();
+        const byMd5 = Map.groupBy(rows, (row, index) => {
+          order.set(row, index);
+          return row.md5;
+        });
+        for await (const result of predictions.batches(rows, predict, 4, signal, checkSfw)) {
+          const scored = Object.keys(result.values).flatMap(md5 => byMd5.get(md5) ?? []);
+          // A score can cover several non-adjacent rows. Keep the original page order.
+          scored.sort((a, b) => order.get(a)! - order.get(b)!);
+          yield { scored, result };
+        }
+      }
+      function scoreFrame(result?: Prediction<number> | null) {
+        return importFrame(model, result?.values, result?.problem, result?.std, result?.rank, result?.rank_std);
+      }
+      const meta = rankModel ? {
+        axes: IMPORT_RANK_AXES,
+        has_xy: false,
+        has_rank: true,
+      } : {
         axes: annotation.store.config.axes,
         model_axes: xy?.axes,
+        has_xy: true,
       };
       const missingHead = "Чекпойнт модели X/Y отсутствует.";
       if (url.searchParams.get("stream") === "1") {
         return guardedNdjson(async function* (signal) {
-          const ratings: MapRow[] | undefined = url.searchParams.get("colors") === "0" ? undefined : [];
+          const ratings: MapRow[] | undefined = colors && !rankModel ? [] : undefined;
           let total = 0;
-          let warning = xy ? null : missingHead;
+          let warning = xy || rankModel ? null : missingHead;
           const pageSize = collection === "recommender" ? 1024 : 200;
           const byPage = async function* () {
             let page: Row[] = [];
@@ -518,21 +573,26 @@ export function registerMaps(
           try {
             for await (const page of byPage()) {
               total += page.length;
+              if (rankModel) {
+                for await (const { scored, result } of scoreBatches(
+                  page, inputs => worker.predictImport(inputs, rankModel.revision, { background: true, signal }), signal,
+                )) {
+                  warning ??= result.problem;
+                  const batch = rankPoints(scored, result);
+                  if (batch.length) yield frame(batch);
+                  if (colors && batch.length) {
+                    yield { ...scoreFrame(result), kind: "import", pending: result.pending, total };
+                  }
+                }
+                continue;
+              }
               yield frame(points(page));
               if (!xy) continue;
               const missing = page.filter((row) => !row.tagged);
-              const order = new Map<Row, number>();
-              const byMd5 = Map.groupBy(missing, (row, index) => {
-                order.set(row, index);
-                return row.md5;
-              });
-              for await (const result of predictions.batches(
-                missing, (inputs) => worker.predictXY(inputs, xy.revision, { background: true, signal }), 4, signal, checkSfw,
+              for await (const { scored, result } of scoreBatches(
+                missing, inputs => worker.predictXY(inputs, xy.revision, { background: true, signal }), signal,
               )) {
                 warning ??= result.problem;
-                const scored = Object.keys(result.values).flatMap(md5 => byMd5.get(md5) ?? []);
-                // A score can cover several non-adjacent rows. Keep the original page order.
-                scored.sort((a, b) => order.get(a)! - order.get(b)!);
                 const batch = points(scored, result.values);
                 if (batch.length) yield frame(batch);
               }
@@ -547,6 +607,7 @@ export function registerMaps(
             }
           }
           yield { kind: "map-points", ratings: [], total, warning, loading: false };
+          if (colors && rankModel) yield { ...importFrame(rankModel, {}, warning), kind: "import", pending: 0, total };
           if (!ratings) return;
           try {
             for await (const result of recommendationUpdates(predictions, model, ratings, 4, signal, checkSfw)) {
@@ -562,13 +623,23 @@ export function registerMaps(
       }
       const rows = await Array.fromAsync(candidates(request.signal));
       checkSfw();
+      if (rankModel) {
+        const scores = await predictions.run("import", rows, request.signal, rankModel, checkSfw);
+        return json({
+          ...meta,
+          ratings: rankPoints(rows, scores).map(publicRow),
+          total: rows.length,
+          warning: scores.problem,
+          recommendations: colors ? scoreFrame(scores) : null,
+        });
+      }
       const result = xy ? await predictions.run("xy", rows.filter((row) => !row.tagged), request.signal, xy, checkSfw) : {
         values: {},
         problem: missingHead,
       };
       const ratings = points(rows, result.values);
       const data = { ...meta, ratings, total: rows.length, warning: result.problem };
-      if (url.searchParams.get("colors") === "0") {
+      if (!colors) {
         return json({
           ...data,
           ratings: ratings.map(publicRow),
@@ -579,7 +650,7 @@ export function registerMaps(
       return json({
         ...data,
         ratings: ratings.map(publicRow),
-        recommendations: importFrame(model, scores?.values, scores?.problem, scores?.std, scores?.rank, scores?.rank_std),
+        recommendations: scoreFrame(scores),
       });
     }));
   }

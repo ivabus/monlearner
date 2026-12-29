@@ -1,4 +1,4 @@
-"""Deploy the MonLearner X/Y and import heads to the shared scorer on effundam-x."""
+"""Deploy the MonLearner import model, with optional X/Y, to the shared scorer."""
 
 import argparse
 import hashlib
@@ -73,10 +73,10 @@ def health(url, headers=None):
 
 
 def score_mode_matches(head_architecture, live):
-    if head_architecture == "0.6":
-        return live.get("architecture") == "0.6" and live.get("import_score_mode") == "regression"
+    if head_architecture in ("0.6", "0.7"):
+        return live.get("architecture") == head_architecture and live.get("import_score_mode") == "regression"
     # Older classifiers do not advertise a score mode.
-    return live.get("architecture") != "0.6" and live.get("import_score_mode") != "regression"
+    return live.get("architecture") not in ("0.6", "0.7") and live.get("import_score_mode") != "regression"
 
 
 def check_binary_device(info, device):
@@ -320,7 +320,7 @@ def install(expected_digest="", head_size="", binary_digest="", expects_image_ra
         if not score_mode_matches(architecture, live):
             raise RuntimeError(
                 f"Head v{architecture} does not match scorer /health: architecture={live.get('architecture')!r}, "
-                f"import_score_mode={live.get('import_score_mode')!r} (v0.6 requires regression)"
+                f"import_score_mode={live.get('import_score_mode')!r} (v0.6 and v0.7 require regression)"
             )
         return live
 
@@ -457,6 +457,7 @@ def install(expected_digest="", head_size="", binary_digest="", expects_image_ra
                 "live_revision": live.get("revision"),
                 "hot_reload": live.get("hot_reload") is True,
                 "rating_revision": live.get("rating_revision"),
+                "has_xy": live.get("has_xy"),
                 "architecture": live.get("architecture"),
                 "head_architecture": head_architecture,
                 "import_score_mode": live.get("import_score_mode"),
@@ -529,7 +530,7 @@ def install(expected_digest="", head_size="", binary_digest="", expects_image_ra
                 required_arch = head_metadata(staged_head).get("architecture")
                 if expects_moe == "rbf":
                     required_arch = "0.5"
-                if required_arch in ("0.5", "0.6"):
+                if required_arch in ("0.5", "0.6", "0.7"):
                     try:
                         info = json.loads(subprocess.check_output(
                             [old / "scorer", "--architecture", required_arch, "--model-info"], timeout=30,
@@ -765,12 +766,32 @@ def deploy_runtime(head, *, dry_run):
         deploy(INSTALL_RUNTIME, (json.dumps(manifest),), archive)
 
 
-def checkpoints_compatible(checkpoint, import_checkpoint):
+def load_import_checkpoint(import_checkpoint):
     import torch
 
     torch.set_num_threads(4)
-    saved = torch.load(import_checkpoint, map_location="cpu", weights_only=True)
+    return torch.load(import_checkpoint, map_location="cpu", weights_only=True)
+
+
+def standalone_import(saved):
+    return saved.get("kind") == "streaming-import-v1" and (
+        saved.get("xy_dim") == 0 or saved.get("score_model") is None
+        or saved.get("has_xy") is False or saved.get("architecture_version") == "0.7"
+    )
+
+
+def checkpoints_compatible(checkpoint, import_checkpoint):
+    return rating_compatible(checkpoint, load_import_checkpoint(import_checkpoint))
+
+
+def rating_compatible(checkpoint, saved):
+    import torch
+
+    if standalone_import(saved):
+        return True, "0.7", saved.get("validation_report_sha256")
     if saved.get("kind") != "streaming-import-v1":
+        return False, None, None
+    if checkpoint is None or not checkpoint.is_file():
         return False, None, None
     rating = torch.load(checkpoint, map_location="cpu", weights_only=True)
     frozen = saved["score_model"]
@@ -794,27 +815,35 @@ def checkpoints_compatible(checkpoint, import_checkpoint):
 
 
 def checkpoint_report_sha256(import_checkpoint):
-    import torch
-
-    saved = torch.load(import_checkpoint, map_location="cpu", weights_only=True)
-    return saved.get("validation_report_sha256")
+    return load_import_checkpoint(import_checkpoint).get("validation_report_sha256")
 
 
 def trained_checkpoint_differs(trained, active):
-    return trained.is_file() and (
-        not active.is_file() or trained.stat().st_size != active.stat().st_size or sha256(trained) != sha256(active)
+    return trained is not None and trained.is_file() and (
+        active is None or not active.is_file() or trained.stat().st_size != active.stat().st_size
+        or sha256(trained) != sha256(active)
     )
 
 
 def select_deploy_pair(active_xy, trained_xy, active_imp, trained_imp):
-    has_new_xy = trained_checkpoint_differs(trained_xy, active_xy)
     has_new_imp = trained_checkpoint_differs(trained_imp, active_imp)
+    target = trained_imp if has_new_imp else active_imp
+    if not target.is_file():
+        return {"error": "Не найден чекпойнт рекомендателя."}
+    saved = load_import_checkpoint(target)
+    if standalone_import(saved):
+        return {
+            "promote": ["import"] if has_new_imp else [], "architecture": "0.7",
+            "import_report_sha256": saved.get("validation_report_sha256") if has_new_imp else None,
+            "warning": None,
+        }
+    has_new_xy = trained_checkpoint_differs(trained_xy, active_xy)
     if has_new_xy and has_new_imp:
-        ok, arch, report_sha = checkpoints_compatible(trained_xy, trained_imp)
+        ok, arch, report_sha = rating_compatible(trained_xy, saved)
         if ok:
             return {"promote": ["xy", "import"], "architecture": arch, "import_report_sha256": report_sha, "warning": None}
-        if active_xy.is_file():
-            ok, arch, report_sha = checkpoints_compatible(active_xy, trained_imp)
+        if active_xy is not None and active_xy.is_file():
+            ok, arch, report_sha = rating_compatible(active_xy, saved)
             if ok:
                 return {
                     "promote": ["import"],
@@ -827,7 +856,7 @@ def select_deploy_pair(active_xy, trained_xy, active_imp, trained_imp):
                 }
         if active_imp.is_file():
             ok, arch, _ = checkpoints_compatible(trained_xy, active_imp)
-            if ok:
+            if ok and arch != "0.7":
                 return {
                     "promote": ["xy"],
                     "architecture": arch,
@@ -841,24 +870,22 @@ def select_deploy_pair(active_xy, trained_xy, active_imp, trained_imp):
             ),
         }
     if has_new_imp:
-        if active_xy.is_file():
-            ok, arch, report_sha = checkpoints_compatible(active_xy, trained_imp)
-            if ok:
-                return {"promote": ["import"], "architecture": arch, "import_report_sha256": report_sha, "warning": None}
+        ok, arch, report_sha = rating_compatible(active_xy, saved)
+        if ok:
+            return {"promote": ["import"], "architecture": arch, "import_report_sha256": report_sha, "warning": None}
         return {"error": "Обученный рекомендатель не совпадает с активной моделью X/Y. Переобучите рекомендатель."}
     if has_new_xy:
-        if active_imp.is_file():
-            ok, arch, _ = checkpoints_compatible(trained_xy, active_imp)
-            if ok:
-                return {"promote": ["xy"], "architecture": arch, "import_report_sha256": None, "warning": None}
+        ok, arch, _ = rating_compatible(trained_xy, saved)
+        if ok:
+            return {"promote": ["xy"], "architecture": arch, "import_report_sha256": None, "warning": None}
         return {
             "error": (
                 "Новая модель X/Y в .trained/head.pt отличается от весов X/Y внутри рекомендателя. "
                 "Сначала активируйте X/Y на странице обучения и переобучите рекомендатель."
             ),
         }
-    if active_xy.is_file() and active_imp.is_file():
-        ok, arch, _ = checkpoints_compatible(active_xy, active_imp)
+    if active_xy is not None and active_xy.is_file():
+        ok, arch, _ = rating_compatible(active_xy, saved)
         if ok:
             return {"promote": [], "architecture": arch, "import_report_sha256": None, "warning": None}
         return {"error": "Активный рекомендатель не совпадает с активной моделью X/Y. Переобучите рекомендатель."}
@@ -868,31 +895,46 @@ def select_deploy_pair(active_xy, trained_xy, active_imp, trained_imp):
 def verify_rating_head(import_checkpoint, checkpoint):
     ok, arch, _ = checkpoints_compatible(checkpoint, import_checkpoint)
     if not ok:
+        if checkpoint is None or not checkpoint.is_file():
+            raise SystemExit("This import model requires an X/Y checkpoint (head.pt).")
         raise SystemExit(f"The import model was trained with different X/Y weights. Retrain it with {checkpoint}.")
     return arch
 
 
 def export_shared_head(checkpoint, import_checkpoint, staged, *, quiet=False):
-    snapshot = staged.with_name("import-model.pt")
-    shutil.copyfile(import_checkpoint, snapshot)
-    architecture = verify_rating_head(snapshot, checkpoint)
-    export_head(staged, "--import-checkpoint", str(snapshot), quiet=quiet, architecture=architecture)
-    if architecture == "0.6" and not score_mode_matches(architecture, head_metadata(staged)):
-        raise SystemExit("Expected a v0.6 head with import_score_mode=regression.")
+    with TemporaryDirectory(dir=staged.parent) as temp:
+        snapshot = Path(temp) / "import-model.pt"
+        shutil.copyfile(import_checkpoint, snapshot)
+        architecture = verify_rating_head(snapshot, checkpoint)
+        export_head(staged, "--import-checkpoint", str(snapshot), quiet=quiet, architecture=architecture)
+    if architecture in ("0.6", "0.7") and not score_mode_matches(architecture, head_metadata(staged)):
+        raise SystemExit(f"Expected a v{architecture} head with import_score_mode=regression.")
     return architecture
 
 
 def export_head(staged, *args, quiet=False, architecture=ARCHITECTURE):
+    arch_args = [] if architecture == "0.7" else ["--architecture", architecture]
     subprocess.run([
-        sys.executable, str(ROOT / "rust-infer/export_head.py"), "--architecture", architecture,
+        sys.executable, str(ROOT / "rust-infer/export_head.py"), *arch_args,
         *args, "--output", str(staged),
     ], check=True, stdout=subprocess.DEVNULL if quiet else None)
+    if architecture == "0.7":
+        # Safetensors randomizes metadata order. Keep the wire SHA reproducible
+        # without changing the header span or any tensor offsets.
+        with staged.open("r+b") as file:
+            header = read_header(file)
+            size = file.tell() - 8
+            data = json.dumps(header, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+            if len(data) > size:
+                raise RuntimeError("Canonical Safetensors header exceeds its original size")
+            file.seek(8)
+            file.write(data.ljust(size))
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("checkpoint", nargs="?", type=Path, default=ROOT / "head.pt",
-                        help="X/Y checkpoint used to train the import model (default: head.pt)")
+    parser.add_argument("checkpoint", nargs="?", type=Path, help="legacy X/Y checkpoint (default: head.pt)")
+    parser.add_argument("--checkpoint", dest="xy_checkpoint", type=Path, help="legacy X/Y checkpoint")
     parser.add_argument("--import-checkpoint", type=Path, help="import model (default: .monlearner/import-model.pt)")
     parser.add_argument("--scorer-binary", type=Path, help="optionally upgrade the shared scorer binary atomically with the head")
     parser.add_argument("--dry-run", action="store_true", help="export and validate locally")
@@ -903,6 +945,9 @@ def main(argv=None):
     parser.add_argument("--trained-import-checkpoint", type=Path, help="trained import checkpoint candidate")
     parser.add_argument("--checkpoint-report-sha256", type=Path, help="print validation_report_sha256 of an import checkpoint")
     args = parser.parse_args(argv)
+    if args.checkpoint and args.xy_checkpoint:
+        parser.error("provide the X/Y checkpoint only once")
+    args.checkpoint = args.xy_checkpoint or args.checkpoint or ROOT / "head.pt"
     if args.checkpoint_report_sha256 is not None:
         print(json.dumps({"sha256": checkpoint_report_sha256(args.checkpoint_report_sha256)}))
         return
@@ -941,7 +986,8 @@ def main(argv=None):
                     [scorer_binary, "--device", "cpu", "--head", staged, "--stream"],
                     stdin=subprocess.DEVNULL, check=True, timeout=30,
                 )
-            print(f"Validated both heads from {args.checkpoint} and {import_checkpoint} for {HOST}\nSHA-256 {digest}")
+            inputs = str(import_checkpoint) if architecture == "0.7" else f"{args.checkpoint} and {import_checkpoint}"
+            print(f"Validated v{architecture} from {inputs} for {HOST}\nSHA-256 {digest}")
             return
         header = head_metadata(staged)
         expects_image_rating = "yes" if "image_rating_widths" in header else "no"

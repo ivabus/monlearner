@@ -211,6 +211,31 @@ class ConceptTests(unittest.TestCase):
         torch.testing.assert_close(gradients, grad)
         torch.testing.assert_close(hidden, expected)
 
+    def test_v07_both_targets_use_raw_embeddings_and_shared_trunk_hooks(self):
+        head = TwoHeadRegressorEnsemble(DIM, (8,), member_count=2, xy_dim=0, meta_widths=()).eval()
+        z = features(8).requires_grad_()
+        codes = torch.arange(len(z)) % len(RATINGS)
+        with torch.no_grad():
+            for member in head.members:
+                # The only route from import to the embedding is through Rank.
+                member.import_residual.weight.zero_()
+                member.meta_head[-1].weight.zero_()
+                member.meta_head[-1].weight[0, 0] = 1.
+            expected = torch.cat([m.encode(z, codes)[0] for m in head.members], dim=1)
+        for axis in ("import", "rank"):
+            with self.subTest(axis=axis), patch("concepts.import_features", side_effect=AssertionError):
+                output = head(z, codes, detach_rank=False) if axis == "import" else head.rank_scores(z, codes)
+                grad, = torch.autograd.grad(output.sum(), z)
+                self.assertGreater(grad.abs().max().item(), 0.)
+                scores, gradients, hidden = concepts._responses(head, z, axis, None, codes, None, "cpu")
+                torch.testing.assert_close(scores, output.flatten())
+                torch.testing.assert_close(gradients, grad)
+                torch.testing.assert_close(hidden, expected)
+                report, _ = concepts.discover_concepts(head, z, keys(len(z)), axis=axis, ratings=codes, n_axes=2)
+                self.assertEqual((report["head"], report["axis"]), ("import", axis))
+                self.assertEqual(len(report["axes"]), 2)
+                json.dumps(report, allow_nan=False)
+
     def test_subsample_alignment_and_supplied_scores(self):
         z = signal(190)
         ids = keys(len(z))
@@ -614,6 +639,24 @@ class HeatmapTests(unittest.TestCase):
                     encode.assert_not_called()
                     self.assertFalse(classified)
                 self.assertEqual(used, [2 if rating is None else RATINGS.index(rating)] * 4)
+
+    def test_v07_subpixel_maps_without_score_head(self):
+        encoder = FakeFusion()
+        head = TwoHeadRegressorEnsemble(DIM, (8,), member_count=1, xy_dim=0, meta_widths=()).eval()
+        with torch.no_grad():
+            head.members[0].import_residual.weight.zero_()
+            head.members[0].meta_head[-1].weight.zero_()
+            head.members[0].meta_head[-1].weight[0, 0] = 1.
+        for axis in ("import", "rank"):
+            with self.subTest(axis=axis), torch.inference_mode(), patch("concepts.import_features", side_effect=AssertionError):
+                result = concepts.compute_patch_heatmap(
+                    encoder, head, image_bytes((32, 32)), head_kind=axis, subpixel=2,
+                )
+                self.assertTrue(result["available"], result["problem"])
+                self.assertEqual((result["grid_rows"], result["grid_cols"]), (48, 48))
+                self.assertEqual(len(result["combined"]), 48 * 48)
+                self.assertTrue(any(result["combined"]))
+                json.dumps(result, allow_nan=False)
 
     def test_two_head_rank_heatmap_differs_from_import_and_rejects_single_head(self):
         encoder = FakeFusion()

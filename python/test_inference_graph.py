@@ -107,6 +107,39 @@ class InferenceGraphTest(unittest.TestCase):
             self.assertEqual(nodes[output]["tone"], "io")
             self.assertEqual(nodes[output]["layers"][0]["detail"], "−10…+10")
 
+    def test_v07_graph_has_raw_context_and_no_xy_dependencies(self):
+        saved = dict(self.saved, architecture_version="0.7", score_model=None, xy_dim=0, has_xy=False,
+                     encoder="fusion-test", blocks=[12], backbone="fusion-v03", image_size=384,
+                     hidden_widths=[256, 256], ensemble_size=1)
+        head = TwoHeadRegressorEnsemble(DIM, [256, 256], member_count=1, meta_widths=[5], xy_dim=0).eval()
+        saved["model"] = head.state_dict()
+        with patch("inference.checkpoint_file_revision", return_value=(1, 2, 3, 4)):
+            model = LoadedModel(None, "import", saved)
+        worker = SimpleNamespace(models={"xy": None, "import": model})
+        response = json.loads(json.dumps(Inference.execute(worker, {"op": "weights"}), allow_nan=False))
+        self.assertIsNone(response["xy"])
+        nodes = self.check_graph(response["import"], "import")
+        for label in ("score.x", "score.y", "X/Y"):
+            self.assertNotIn(label, json.dumps(nodes))
+        self.assertEqual(nodes["dino"]["detail"], "Эмбеддинг · 768")
+        self.assertEqual(nodes["siglip"]["detail"], "Эмбеддинг · 1024")
+        self.assertEqual(nodes["features"]["inputs"], ["dino", "siglip"])
+        self.assertEqual(nodes["context"]["inputs"], ["features"])
+        self.assertEqual(nodes["context"]["layers"][0]["width"], DIM)
+        self.assertEqual(nodes["members.0"]["inputs"], ["context", "rating"])
+        self.assertEqual(nodes["members.0.meta"]["inputs"], ["members.0.rank", "rating"])
+        self.assertEqual(nodes["members.0.meta"]["layers"][0]["width"], 1 + len(RATINGS))
+        self.assertEqual(nodes["members.0.sum"]["inputs"], ["members.0.meta", "members.0.residual"])
+        self.assertEqual(nodes["rankOutput"]["inputs"], ["rankAggregate"])
+        self.assertEqual(nodes["output"]["inputs"], ["aggregate"])
+        layers = {layer["name"]: layer for node in nodes.values() for layer in node["layers"] if layer["name"]}
+        self.assertEqual(layers["members.0.trunk.1"]["detail"], "1801 → 256")
+        self.assertEqual(layers["members.0.trunk.4"]["detail"], "256 → 256")
+        with capture_head("import", SimpleNamespace(regressor=head)) as recorded:
+            head(torch.randn(1, DIM))
+        self.assertEqual({name: value.numel() for name, value, _, _ in recorded["import"]},
+                         {name: layer["width"] for name, layer in layers.items()})
+
     def test_graph_matches_activation_hooks_without_rating_classifier_or_rank_flag(self):
         del self.saved["has_rank"]
         nodes = self.check_graph(self.weights(self.saved)["import"], "import")

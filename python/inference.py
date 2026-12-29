@@ -34,6 +34,7 @@ from images import MAX_BYTES, ImageError, decode_image, md5_bytes
 from import_model import (
     ENSEMBLE_SIZE, KIND, LEGACY_HIDDEN_WIDTHS, RATING_ENSEMBLE, RATINGS, TWO_HEAD_REGRESSOR_ARCH, ImportMapHead,
     KernelRidgeImportHead, import_features, is_regression_checkpoint, resolve_import_threshold, runtime_embeddings,
+    standalone_encoder_signature,
 )
 from import_regressor import (
     DEFAULT_META_WIDTHS, DEFAULT_REGRESSOR_ENSEMBLE, DEFAULT_REGRESSOR_WIDTHS,
@@ -42,7 +43,7 @@ from import_regressor import (
 from inference_graph import model_graphs
 from inference_inspection import activation_view, capture_head, connection_matrix, weight_tensors, weight_views
 from model import (
-    ALL_BLOCKS, BACKBONES, FEATURE_DIM, FUSION_BLOCKS, FUSION_PRESETS, IMAGE_SIZE, LEGACY_BLOCKS,
+    ALL_BLOCKS, BACKBONES, FEATURE_DIM, FUSION_BLOCKS, FUSION_PRESETS, FUSION_V03_BACKBONE, IMAGE_SIZE, LEGACY_BLOCKS,
     checkpoint_file_revision, checkpoint_settings,
     denormalize, fuse_features, load_head, make_encoder, pick_device,
 )
@@ -244,10 +245,24 @@ class LoadedModel:
                 raise ValueError("Для рекомендаций нужен чекпойнт, созданный командой train-import.")
             low, high = (-10.0, 10.0) if is_regression_checkpoint(self.saved) else (0.0, 1.0)
             _validate_import_metadata(self.saved, low, high)
-        self.score = self.saved if kind == "xy" else self.saved["score_model"]
+        self.score = self.saved if kind == "xy" else self.saved.get("score_model")
+        self.has_xy = self.score is not None
+        if not self.has_xy:
+            architecture = self.saved.get("import_architecture", self.saved.get("architecture"))
+            if kind != "import" or architecture != TWO_HEAD_REGRESSOR_ARCH or self.saved.get("xy_dim", 0) != 0:
+                raise ValueError("В чекпойнте отсутствует модель X/Y.")
+            # Only encoder metadata is shared with the XY path. Import OOF scores are scalars.
+            self.score = {
+                "encoder": standalone_encoder_signature(self.saved),
+                "backbone": self.saved.get("backbone", FUSION_V03_BACKBONE),
+                "image_size": self.saved.get("image_size", FUSION_PRESETS[FUSION_V03_BACKBONE].image_size),
+                "blocks": tuple(self.saved.get("blocks") or FUSION_BLOCKS),
+            }
+            self.saved = {**self.saved, **self.score, "import_architecture": architecture, "xy_dim": 0}
         self.backbone, self.size = checkpoint_settings(self.score)
-        self.axes = self.score.get("axes", {"x": "X", "y": "Y"})
-        self.encoder = self.head = self.blocks = None
+        self.axes = self.score.get("axes", {"x": "X", "y": "Y"}) if self.has_xy else None
+        self.encoder = self.head = None
+        self.blocks = None if self.has_xy else self.score["blocks"]
         self.predictions = OrderedDict()
         self.prediction_shas = {}
         self.activated_at = datetime.now(UTC).isoformat()
@@ -283,6 +298,7 @@ class LoadedModel:
             "image_size": self.size,
             "backbone": self.backbone,
             "fusion": self.backbone in FUSION_PRESETS,
+            "has_xy": self.has_xy,
             "axes": self.axes,
             "metrics": _info_metrics(self.saved.get("metrics")),
             "oof_available": bool(self.score.get("oof_predictions")),
@@ -348,16 +364,36 @@ class LoadedModel:
         regressor = getattr(getattr(self, "head", None), "regressor", None)
         if isinstance(regressor, TwoHeadRegressorEnsemble):
             embeddings = features.to(self.encoder.device, dtype=torch.float32)
-            inputs = import_features(embeddings, self.head.score_head(embeddings))
-            imp_members, rank_members = regressor.member_both_scores(inputs)
+            if getattr(regressor, "xy_dim", 2) == 0:
+                inputs = embeddings
+                ratings = regressor.rating_codes(inputs, None)
+            else:
+                if self.head.score_head is None:
+                    raise ValueError("Модель X/Y не загружена.")
+                inputs = import_features(embeddings, self.head.score_head(embeddings))
+                ratings = None
+            imp_members, rank_members = regressor.member_both_scores(inputs, ratings)
             scores = denormalize(imp_members.mean(dim=0)).flatten().tolist()
             stds = denormalize(imp_members).std(dim=0, unbiased=False).flatten().tolist()
             ranks = denormalize(rank_members.mean(dim=0)).flatten().tolist()
             rank_stds = denormalize(rank_members).std(dim=0, unbiased=False).flatten().tolist()
-            return [
+            predictions = [
                 {"score": score, "std": std, "rank": rank, "rank_std": rank_std}
                 for score, std, rank, rank_std in zip(scores, stds, ranks, rank_stds, strict=True)
             ]
+            if ratings is not None:
+                threshold = resolve_import_threshold(self.saved)
+                band = self.saved.get("uncertainty_band")
+                for prediction, code in zip(predictions, ratings.tolist(), strict=True):
+                    score = prediction["score"]
+                    category = "recommended" if score >= threshold else "rejected"
+                    if band is not None and band[0] <= score <= band[1]:
+                        category = "uncertain"
+                    prediction.update(
+                        x=None, y=None, import_score=score, import_std=prediction["std"],
+                        recommendation=category, threshold=threshold, uncertainty_band=band, rating=RATINGS[code],
+                    )
+            return predictions
         if not isinstance(regressor, ImportRegressorEnsemble):
             return self.evaluate(features)
         embeddings = features.to(self.encoder.device, dtype=torch.float32)
@@ -493,11 +529,20 @@ class ArenaBootstrapModel(LoadedModel):
         return elos.tolist()
 
 
+def _checkpoint_path(value):
+    return Path(value) if value is not None else None
+
+
 class Inference:
     def __init__(self, args):
-        self.paths = {"xy": args.checkpoint, "import": args.import_checkpoint}
+        self.paths = {
+            "xy": _checkpoint_path(getattr(args, "checkpoint", None)),
+            "import": _checkpoint_path(getattr(args, "import_checkpoint", None)),
+        }
+        model_path = self.paths["import"] or self.paths["xy"]
         self.arena_bootstrap_path = (
-            getattr(args, "arena_bootstrap", None) or args.import_checkpoint.parent / ARENA_BOOTSTRAP_FILENAME
+            getattr(args, "arena_bootstrap", None)
+            or (model_path.parent if model_path else args.cache) / ARENA_BOOTSTRAP_FILENAME
         )
         self.arena_bootstrap = None
         self.cache = args.cache
@@ -513,7 +558,7 @@ class Inference:
         self.validated_revisions: dict[str, str] = {}
         for kind, path in self.paths.items():
             self.models[kind] = None
-            if path.is_file():
+            if path is not None and path.is_file():
                 try:
                     model = LoadedModel(path, kind)
                     json.dumps(model.info(), allow_nan=False)
@@ -524,6 +569,15 @@ class Inference:
     def close(self):
         if getattr(self, "monembeddb", None) is not None:
             self.monembeddb.close()
+
+    def info(self):
+        xy, imp = self.models["xy"], self.models["import"]
+        import_info = imp.info() if imp else None
+        return {
+            "xy": xy.info() if xy else None, "import": import_info,
+            "has_xy": xy is not None, "axes": getattr(xy, "axes", None),
+            "checkpoint": self.paths["xy"].name if xy else None, "import_model": import_info,
+        }
 
     def initialize(self, model, *, local_files_only=False, smoke_test=False):
         if model.encoder is None:
@@ -632,7 +686,10 @@ class Inference:
                 except OSError as error:
                     print(f"Не удалось сохранить кеш эмбеддингов: {error}", file=sys.stderr)
         for prediction in values.values():
-            fields = prediction.values() if isinstance(prediction, dict) else (prediction,)
+            if isinstance(prediction, dict) and "import_score" in prediction:
+                fields = (prediction[key] for key in ("import_score", "import_std", "rank", "rank_std"))
+            else:
+                fields = prediction.values() if isinstance(prediction, dict) else (prediction,)
             if not all(map(math.isfinite, fields)):
                 raise ValueError("Неконечная оценка модели.")
         if use_predictions:
@@ -841,7 +898,7 @@ class Inference:
                              *, candidates=None, max_samples=MAX_BLIND_SPOT_SAMPLES):
         import concepts
 
-        predictions = model.saved.get("oof_predictions") or {}
+        predictions = model.saved.get("oof_rank_predictions" if axis == "rank" else "oof_predictions") or {}
         eligible = predictions.keys() & (vectors.keys() if candidates is None else candidates)
         if len(eligible) < 2:
             return []
@@ -861,7 +918,8 @@ class Inference:
 
             predictions = {key: project(*predictions[key]) for key in eligible}
             root = self.paths["xy"].parent
-            directories = (root.parent / "monscorer", self.paths["import"].parent, root / ".monlearner", root)
+            import_root = self.paths["import"].parent if self.paths["import"] else root
+            directories = (root.parent / "monscorer", import_root, root / ".monlearner", root)
             paths = [Path(ratings_path)] if ratings_path else []
             paths.extend(directory / "ratings.csv" for directory in directories)
             for path in paths:
@@ -911,7 +969,10 @@ class Inference:
 
     @torch.inference_mode(False)
     def discover_concepts(self, request):
-        kind, axis = request["head"], request["axis"]
+        kind = request["head"]
+        axis = request.get("axis", kind)
+        if kind == "rank":
+            kind = "import"
         model = self.models.get(kind)
         result = {"available": False, "problem": None, "head": kind, "axis": axis,
                   "revision": model.id if model else None, "analyzed": 0, "global_r2": None,
@@ -920,7 +981,7 @@ class Inference:
         try:
             import concepts
 
-            if axis not in ("x", "y", "x-y", "import") or (kind == "import") != (axis == "import"):
+            if axis not in ("x", "y", "x-y", "import", "rank") or (kind == "import") != (axis in ("import", "rank")):
                 raise ValueError("Ось не соответствует модели.")
             if model is None:
                 raise ValueError("Чекпойнт модели отсутствует.")
@@ -966,7 +1027,7 @@ class Inference:
                 head = model.head.regressor
                 if not hasattr(head, "members"):
                     raise ValueError("Для анализа импорта нужна ансамблевая модель.")
-                options["xy_head"] = model.head.score_head
+                options["xy_head"] = getattr(model.head, "score_head", None)
                 if ratings:
                     options["ratings"] = self._concept_ratings(head, vectors, keys, ratings)
             report, steering = concepts.discover_concepts(
@@ -1001,6 +1062,8 @@ class Inference:
             raise ValueError("Некорректное разрешение тепловой карты.")
         use_import = head in ("import", "rank")
         model = self.models["import" if use_import else "xy"]
+        if not use_import and model is None:
+            raise ValueError("Модель X/Y не загружена.")
         revision = model.id if model else None
         try:
             if "expected_revision" in request and request["expected_revision"] != revision:
@@ -1016,8 +1079,8 @@ class Inference:
             # The heatmap helper runs decode_image on these bytes before preparing either tower.
             result = concepts.compute_patch_heatmap(
                 model.encoder, model.head.regressor if use_import else model.head, raw,
-                head_kind=head, xy_head=model.head.score_head if use_import else None,
-                device=self.device, subpixel=subpixel,
+                head_kind=head, xy_head=getattr(model.head, "score_head", None) if use_import else None,
+                device=self.device, subpixel=subpixel, rating=request.get("rating"),
             )
             return {**result, "model_revision": revision}
         except ImageError:
@@ -1233,14 +1296,24 @@ class Inference:
         return result
 
     @torch.inference_mode()
-    def reload(self, kinds, candidate=None, offline=False):
+    def reload(self, kinds=None, candidate=None, offline=False, *, checkpoint=..., import_checkpoint=...):
         outcomes, smoke, staged, revisions = {}, {}, {}, {}
+        replaced = set()
+        paths = self.paths.copy()
+        for kind, value in (("xy", checkpoint), ("import", import_checkpoint)):
+            if value is not ...:
+                if candidate:
+                    raise ValueError("Для кандидата нельзя менять пути чекпойнтов.")
+                paths[kind] = _checkpoint_path(value)
         # Share staged encoders without publishing the replacement heads.
         staging = copy(self)
         staging.models = self.models.copy()
         release_cache = False
-        for kind in dict.fromkeys(kinds):
-            path = self.paths[kind]
+        for kind in dict.fromkeys(paths if kinds is None else kinds):
+            path = paths[kind]
+            if path is None:
+                outcomes[kind] = "missing"
+                continue
             try:
                 pending = path
                 if candidate:
@@ -1294,9 +1367,6 @@ class Inference:
                 replaced = {old.id for kind, old in self.models.items()
                             if kind in staged and old is not None and old.id != staged[kind].id}
                 self.models.update(staged)
-                for axis_id in list(self.concept_axes):
-                    if axis_id.partition(":")[0] in replaced:
-                        del self.concept_axes[axis_id]
                 self.validated_revisions.update({k: model.id for k, model in staged.items()})
                 outcomes.update(dict.fromkeys(staged, "loaded"))
                 if release_cache:
@@ -1309,7 +1379,21 @@ class Inference:
             if kind not in outcomes:
                 outcomes[kind] = "failed"
                 smoke[kind] = {"ok": False, "error": "Совместная загрузка моделей отменена."}
-        return {"outcomes": outcomes, "smoke": smoke, "info": self.execute({"op": "info"})}
+        for kind, outcome in outcomes.items():
+            if outcome in ("loaded", "current"):
+                self.paths[kind] = paths[kind]
+        # Explicitly switching to an import-only checkpoint must not discard
+        # the previous XY model if the replacement failed validation.
+        if checkpoint is None and outcomes.get("import") in ("loaded", "current") and "failed" not in outcomes.values():
+            old = self.models["xy"]
+            self.paths["xy"] = self.models["xy"] = None
+            self.validated_revisions.pop("xy", None)
+            if old:
+                replaced.add(old.id)
+        for axis_id in list(self.concept_axes):
+            if axis_id.partition(":")[0] in replaced:
+                del self.concept_axes[axis_id]
+        return {"outcomes": outcomes, "smoke": smoke, "info": self.info()}
 
     @torch.inference_mode()
     def execute(self, request):
@@ -1324,20 +1408,23 @@ class Inference:
                 )
             return {"ok": True}
         if operation == "info":
-            return {kind: model.info() if model else None for kind, model in self.models.items()}
+            return self.info()
         if operation == "weights":
             return {kind: model.weights if model else None for kind, model in self.models.items()}
         if operation == "reload":
-            return self.reload(request["kinds"], request.get("candidate"), request.get("offline", False))
+            return self.reload(
+                request.get("kinds"), request.get("candidate"), request.get("offline", False),
+                checkpoint=request.get("checkpoint", ...), import_checkpoint=request.get("import_checkpoint", ...),
+            )
         if operation == "predict_arena_init":
             return self.predict_arena_init(request)
         if operation == "neighbors":
             return self.neighbors(request)
-        if operation == "discover_concepts":
+        if operation in ("discover_concepts", "concepts_discover"):
             return self.discover_concepts(request)
         if operation == "search_concept_axis":
             return self.search_concept_axis(request)
-        if operation == "patch_heatmap":
+        if operation in ("patch_heatmap", "heatmap"):
             return self.patch_heatmap(request)
         if operation == "compare_models":
             return self.compare_models(request)
@@ -1346,7 +1433,8 @@ class Inference:
         if operation == "predict_import":
             operation = "predict"
             request = {**request, "kind": "import"}
-        model = self.models[request.get("kind", "xy")]
+        default_kind = "import" if operation == "predict" and self.models["xy"] is None else "xy"
+        model = self.models[request.get("kind", default_kind)]
         if model is None:
             raise ValueError("Чекпойнт модели отсутствует.")
         if operation == "neuron_links":
@@ -1407,8 +1495,9 @@ class Inference:
 def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--checkpoint", type=Path, required=True)
-    parser.add_argument("--import-checkpoint", type=Path, required=True)
+    parser.add_argument("command", nargs="?", choices=("serve",), default="serve")
+    parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument("--import-checkpoint", type=Path)
     parser.add_argument("--arena-bootstrap", type=Path)
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda", "mps"), default="auto")

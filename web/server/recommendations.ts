@@ -16,9 +16,9 @@ import {
   type Router,
 } from "./http.ts";
 import { imagePhash, type ImageRow, type Monbooru, searchQuery, type Tag } from "./monbooru.ts";
-import type { ModelInfo } from "./inference.ts";
+import { activeXY, type ModelInfo, standaloneImport } from "./inference.ts";
 import {
-  type Candidate, candidate, captureSfw, guardedNdjson, guardSfwRoutes, type Predictions, recommendationUpdates, routerSfw,
+  type Candidate, candidate, captureSfw, guardedNdjson, guardSfwRoutes, importCategory, type Predictions, recommendationUpdates, routerSfw,
 } from "./predict.ts";
 import { registerReviewActivity, reviewRecommendation, reviewVisitId } from "./review-activity.ts";
 import { assertSfwAllowed, isGeneralRating, SFW_QUERY, withSfwQuery } from "./sfw.ts";
@@ -382,6 +382,7 @@ type ReviewImage = ImageRow & {
   is_inbox?: boolean;
   import_threshold?: number | null;
   import_std?: number | null;
+  rank_std?: number | null;
   canonical_path?: string;
   aliases?: string[];
   source?: string;
@@ -1414,16 +1415,19 @@ export class Recommendations {
       { md5, sha256: target?.sha256 },
       ...visible.map(hit => ({ md5: hit.md5, sha256: byHash.get(hit.md5)?.sha256 ?? hit.sha256 ?? undefined })),
     ];
-    const { xy, import: model } = await worker.info();
+    const models = await worker.info();
+    const xy = activeXY(models), model = models.import;
+    const withoutXY = !!standaloneImport(models);
     const [points, scores] = await Promise.all([
       xy && worker.predictXY(inputs, xy.revision, { signal }),
       model && worker.predictImport(inputs, model.revision, { signal }),
     ]);
     const details = (hash: string, row?: ReviewImage) => {
-      const point = this.ratings?.getByMd5(hash) ?? coordinates(row?.tags) ?? points?.values[hash];
+      const point = withoutXY ? { x: null, y: null }
+        : this.ratings?.getByMd5(hash) ?? coordinates(row?.tags) ?? points?.values[hash];
       const score = scores?.values[hash];
-      const rank = scores?.rank?.[hash];
-      const rankStd = scores?.rank_std?.[hash];
+      const rank = scores?.rank?.[hash] ?? row?.rank;
+      const rankStd = scores?.rank?.[hash] == null ? row?.rank_std : scores.rank_std?.[hash];
       return {
         x: point?.x, y: point?.y,
         import_score: score ?? row?.import_score,
@@ -1529,10 +1533,16 @@ export class Recommendations {
       : targetId && target?.gallery
       ? `${source.url}/images/${encodeURIComponent(targetId)}?gallery=${encodeURIComponent(target.gallery)}`
       : null;
-    const axes = this.ratings?.config.axes ?? xy?.axes ?? null;
+    const axes = withoutXY ? null : this.ratings?.config.axes ?? xy?.axes ?? null;
+    const targetScore = scores?.values[md5] ?? target?.import_score;
+    const recommendation = model && targetScore != null ? importCategory(targetScore, model)
+      : target?.recommended === "true" ? "recommended"
+      : target?.recommended === "maybe" ? "uncertain"
+      : target?.recommended === "false" ? "rejected"
+      : null;
 
     assertSfwAllowed(sfw, this.isSfw());
-    return {
+    const explanation = {
       md5,
       available: result.available,
       problem: result.problem,
@@ -1545,8 +1555,13 @@ export class Recommendations {
       label: targetLabel,
       page: targetPage,
       threshold: typeof model?.threshold === "number" ? model.threshold : null,
+      uncertainty_band: model?.uncertainty ?? null,
+      recommendation,
+      has_xy: !!xy,
+      has_rank: model?.has_rank === true,
       axes,
       tags: sortedTags,
+      artist: artistNames[0] ?? null,
       arena: arenaInfo,
       ...details(md5, target),
       neighbors,
@@ -1554,6 +1569,7 @@ export class Recommendations {
       rejected_neighbors: neighbors.filter(row => row.label === 0),
       artist_stats,
     };
+    return explanation;
   }
 
   register(router: Router, sfwVersion = () => routerSfw.get(router)?.version() ?? 0) {

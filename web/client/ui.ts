@@ -1,6 +1,7 @@
 import { errorMessage } from "./dom.js";
 import type { ActiveImport, DeployModelsResult, ModelConfig, ReloadResult, SfwConfig } from "./contracts.js";
 import { json, request } from "./api.js";
+import { setXYNavigation } from "./map.js";
 
 export const annotationQueueSize = 8;
 
@@ -193,7 +194,10 @@ async function refreshCheckpoint(forceNotify = false) {
       applySfw(config.sfw, forceNotify, config.sfw_version, config.sfw_epoch);
     }
     if (request !== configRequest) return;
+    const hasXY = config.has_xy ?? config.active_import?.has_xy;
+    setXYNavigation(hasXY !== false);
     for (const badge of badges()) renderCheckpoint(badge, config.active_import, badge.dataset.activeCheckpoint === "details");
+    return hasXY;
   } catch (error) {
     if (request !== configRequest) return;
     for (const badge of badges()) {
@@ -205,7 +209,10 @@ async function refreshCheckpoint(forceNotify = false) {
 }
 
 const checkpointChanges = typeof BroadcastChannel === "function" ? new BroadcastChannel("monlearner-checkpoint") : null;
-checkpointChanges?.addEventListener("message", () => void refreshCheckpoint());
+checkpointChanges?.addEventListener("message", ({ data }) => {
+  if (typeof data?.has_xy === "boolean") setXYNavigation(data.has_xy);
+  void refreshCheckpoint();
+});
 globalThis.addEventListener("pageshow", event => {
   if (!event.persisted) return;
   document.head.append(sfwCover);
@@ -213,9 +220,10 @@ globalThis.addEventListener("pageshow", event => {
 });
 void refreshCheckpoint();
 
-export function checkpointChanged() {
-  checkpointChanges?.postMessage("refresh");
-  return refreshCheckpoint();
+export async function checkpointChanged(hasXY?: boolean) {
+  if (hasXY !== undefined) setXYNavigation(hasXY);
+  const updated = await refreshCheckpoint();
+  checkpointChanges?.postMessage({ has_xy: updated ?? hasXY });
 }
 
 export function renderQueueProgress(output: HTMLElement, ready: number, loading: boolean, ended: boolean, error = "") {
@@ -279,9 +287,13 @@ export function setupModelReload(refresh: (result: ReloadResult) => void | Promi
       return;
     }
 
+    let hasXY: boolean | undefined;
     try {
       const data = await json<ReloadResult>("/api/models/reload", {});
-      const outcomes = (["xy", "import"] as const).map(kind => [kind, data.models[kind]] as const);
+      hasXY = data.has_xy;
+      const outcomes = (["xy", "import"] as const)
+        .map(kind => [kind, data.models[kind]] as const)
+        .filter(([kind, outcome]) => !(kind === "xy" && hasXY === false && outcome === "missing"));
       if (outcomes.some(([, outcome]) => !["loaded", "current"].includes(outcome))) status.dataset.error = "true";
       const allCurrent = outcomes.every(([, outcome]) => outcome === "current");
       if (!(allCurrent && promotedCount > 0)) {
@@ -295,7 +307,7 @@ export function setupModelReload(refresh: (result: ReloadResult) => void | Promi
       status.dataset.error = "true";
       status.textContent += ` MonLearner: ${errorMessage(error)}`;
     } finally {
-      await checkpointChanged();
+      await checkpointChanged(hasXY);
     }
   });
 

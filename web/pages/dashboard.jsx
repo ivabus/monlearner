@@ -52,7 +52,7 @@ export default function DashboardPage() {
           <div data-dash-models=""></div>
         </Panel>
 
-        <Panel className="dashboard-card">
+        <Panel className="dashboard-card" data-dash-xy="" hidden>
           <div className="dashboard-card-head">
             <Text as="h2" variant="subheader-2">Разметка X/Y и калибровка</Text>
             <a href="/">Разметка</a>

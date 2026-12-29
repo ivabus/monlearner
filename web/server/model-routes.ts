@@ -1,3 +1,4 @@
+import type { HeadLayers, HeatmapHead } from "../client/contracts.d.ts";
 import {
   boundedText,
   checksum,
@@ -11,7 +12,7 @@ import {
   type Point,
   type Router,
 } from "./http.ts";
-import { base64, type Inference, type ModelInfo, type ModelInput, type ModelKind } from "./inference.ts";
+import { activeXY, base64, IMPORT_RANK_AXES, type Inference, type ModelInput, type ModelKind, standaloneImport } from "./inference.ts";
 import { generalMatches, guardSfwRoutes, routerSfw } from "./maps.ts";
 import { type ImageRow, type Monbooru, searchQuery } from "./monbooru.ts";
 import { importCategory } from "./predict.ts";
@@ -20,6 +21,7 @@ import { exists } from "./storage.ts";
 
 const MD5 = /^(?:(?:md5|hash):\s*)?("?)([a-f0-9]{32})\1$/i;
 const IMAGE_ID = /^(?:id:\s*)?([1-9]\d{0,18})$/i;
+const XY_AXES = { x: "X", y: "Y" };
 
 function imageDigests(bytes: Uint8Array) {
   return { md5: digest(bytes), sha256: digest(bytes, "sha256") };
@@ -73,25 +75,38 @@ export function registerModels(
   const guard = guardFor(source);
   const guardGallery = guardFor(annotationSource);
 
+  async function predictionModels(checkSfw: () => void) {
+    const models = await model.info();
+    checkSfw();
+    const xy = activeXY(models), recommender = models.import;
+    const metadata = xy ?? standaloneImport(models);
+    if (!metadata) throw new HttpError(409, "Чекпойнт модели X/Y отсутствует.");
+    return { xy, recommender, metadata };
+  }
+
   async function predictImage(
     bytes: Uint8Array,
     image: { md5: string; sha256: string; name: string; page: string | null; gallery?: string; image_id?: string },
-    xy: ModelInfo,
-    recommender: ModelInfo | null,
+    { xy, recommender, metadata }: Awaited<ReturnType<typeof predictionModels>>,
     signal: AbortSignal,
   ) {
     const { md5, sha256, name, page } = image;
     let encoded: string | undefined;
     const withData = (): ModelInput => ({ md5, sha256, data: encoded ??= base64(bytes) });
-    let result = await model.inspectImage<Point>("xy", { md5, sha256 }, xy.revision, { signal });
-    if (!result.values[md5]) {
-      result = await model.inspectImage<Point>("xy", withData(), xy.revision, { signal });
+    let point: { x: number | null; y: number | null } = { x: null, y: null };
+    let activations: HeadLayers = {};
+    if (xy) {
+      let result = await model.inspectImage<Point>("xy", { md5, sha256 }, xy.revision, { signal });
+      if (!result.values[md5]) {
+        result = await model.inspectImage<Point>("xy", withData(), xy.revision, { signal });
+      }
+      const prediction = result.values[md5];
+      if (!prediction) throw new HttpError(422, result.problem ?? "Не удалось рассчитать прогноз.");
+      point = prediction;
+      activations = result.activations;
     }
-    const point = result.values[md5];
-    if (!point) throw new HttpError(422, result.problem ?? "Не удалось рассчитать прогноз.");
 
     const preview = await model.previewBase64(bytes, 1440, { signal });
-    const activations = result.activations;
     let recommendation = null, recommendation_error: string | null = null;
     if (recommender) {
       try {
@@ -107,7 +122,8 @@ export function registerModels(
           let std = trace.std?.[md5];
           let rank = trace.rank?.[md5];
           let rank_std = trace.rank_std?.[md5];
-          if ((std === undefined || (recommender.has_rank && rank === undefined)) && recommender.import_mode === "regression") {
+          if (recommender.import_mode === "regression" &&
+            (std == null || (recommender.has_rank && (rank == null || rank_std == null)))) {
             try {
               const prediction = await model.predictImport([{ md5, sha256 }], recommender.revision, { signal });
               std ??= prediction.std?.[md5];
@@ -126,6 +142,9 @@ export function registerModels(
             mode: recommender.import_mode ?? "classification",
             calibrated: recommender.import_calibrated === true,
             threshold: recommender.threshold,
+            uncertainty_band: recommender.uncertainty,
+            has_xy: !!xy,
+            has_rank: recommender.has_rank === true,
             category: importCategory(score, recommender),
             revision: recommender.revision,
             import_trained_at: recommender.trained_at ?? null,
@@ -135,9 +154,14 @@ export function registerModels(
           activations.import = trace.activations.import;
         } else recommendation_error = problem ?? "Не удалось рассчитать рекомендацию к импорту.";
       } catch (error) {
+        signal.throwIfAborted();
         if (!(error instanceof HttpError)) throw error;
+        if (!xy) throw error;
         recommendation_error = error.message;
       }
+    }
+    if (!xy && !recommendation) {
+      throw new HttpError(422, recommendation_error ?? "Не удалось рассчитать рекомендацию к импорту.");
     }
     return json({
       ...point,
@@ -147,10 +171,19 @@ export function registerModels(
       preview,
       name,
       page,
-      axes: xy.axes,
-      encoder_name: xy.encoder_name,
-      image_size: xy.image_size,
-      model_revision: xy.revision,
+      axes: xy ? (xy.axes ?? XY_AXES) : IMPORT_RANK_AXES,
+      encoder_name: metadata.encoder_name,
+      image_size: metadata.image_size,
+      model_revision: metadata.revision,
+      has_xy: !!xy,
+      has_rank: recommender?.has_rank === true,
+      import_score: recommendation?.score ?? null,
+      import_std: recommendation?.std ?? null,
+      rank: recommendation?.rank ?? null,
+      std: recommendation?.std ?? null,
+      rank_std: recommendation?.rank_std ?? null,
+      threshold: recommender?.threshold ?? null,
+      uncertainty_band: recommender?.uncertainty ?? null,
       recommendation,
       recommendation_error,
       activations,
@@ -158,23 +191,30 @@ export function registerModels(
   }
 
   router.get("/api/config", async () => {
-    const { xy, import: recommender } = await model.info(), monbooru = source();
+    const models = await model.info(), monbooru = source();
+    const xy = activeXY(models), recommender = models.import;
+    const metadata = xy ?? standaloneImport(models);
+    const has_xy = metadata ? !!xy : models.xy?.has_xy;
     return json({
-      axes: xy?.axes ?? { x: "X", y: "Y" },
+      axes: xy?.axes ?? (has_xy === false ? IMPORT_RANK_AXES : XY_AXES),
+      has_xy,
+      has_rank: recommender?.has_rank === true,
       sfw: sfw?.enabled() ?? monbooru.sfw,
       sfw_version: sfw?.version() ?? 0,
       sfw_epoch: sfw?.epoch() ?? "",
       monbooru: !!monbooru.config.token,
       query: monbooru.config.query,
-      image_size: xy?.image_size ?? 0,
-      encoder_name: xy?.encoder_name ?? "",
-      model_revision: xy?.revision ?? "",
+      image_size: metadata?.image_size ?? 0,
+      encoder_name: metadata?.encoder_name ?? "",
+      model_revision: metadata?.revision ?? "",
       active_import: recommender ? {
         mode: recommender.import_mode ?? "classification",
         revision: recommender.revision,
         trained_at: recommender.trained_at ?? null,
         activated_at: recommender.activated_at ?? null,
         architecture: recommender.import_architecture ?? null,
+        has_xy: has_xy ?? recommender.has_xy,
+        has_rank: recommender.has_rank === true,
       } : null,
       active_xy: xy ? {
         revision: xy.revision,
@@ -217,8 +257,7 @@ export function registerModels(
     const id = identity(body.image_id, body.md5);
     const name = body.gallery === undefined ? undefined : boundedText(body.gallery, 256, "Галерея");
     if (name === "") throw new HttpError(400, "Укажите непустое имя галереи.");
-    const metadata = (await model.info()).xy;
-    if (!metadata) throw new HttpError(409, "Чекпойнт модели X/Y отсутствует.");
+    const { xy, metadata } = await predictionModels(checkSfw);
     const { signal } = request;
     const gallery = annotationSource();
     const rows = startedSfw ? await generalMatches(gallery, [id.md5], signal)
@@ -232,17 +271,47 @@ export function registerModels(
     const [row] = matches;
     assertSfwAllowed(!!row, startedSfw);
     if (!row) throw new HttpError(404, "Изображение не найдено в галерее.");
-    let { values, problem } = await model.predictXY([{ ...id, sha256: row.sha256 }], metadata.revision, { signal });
-    if (!values[id.md5]) {
+    const cached = { ...id, sha256: row.sha256 };
+    const original = async (): Promise<ModelInput> => {
       checkSfw();
       const file = await gallery.file(row, false, signal);
       checkSfw();
       const { sha256 } = verifyGalleryOriginal(file.bytes, row, id.md5);
-      ({ values, problem } = await model.predictXY([{
+      return {
         ...id,
         sha256,
         data: base64(file.bytes),
-      }], metadata.revision, { signal }));
+      };
+    };
+    const model_axes = xy ? (xy.axes ?? XY_AXES) : IMPORT_RANK_AXES;
+    if (!xy) {
+      let scored = await model.predictImport([cached], metadata.revision, { signal });
+      if (scored.values[id.md5] == null) {
+        scored = await model.predictImport([await original()], metadata.revision, { signal });
+      }
+      const score = scored.values[id.md5];
+      if (score == null) throw new HttpError(422, scored.problem ?? "Не удалось рассчитать рекомендацию к импорту.");
+      return json({
+        x: null,
+        y: null,
+        has_xy: false,
+        has_rank: metadata.has_rank === true,
+        import_score: score,
+        import_std: scored.std?.[id.md5] ?? null,
+        rank: scored.rank?.[id.md5] ?? null,
+        std: scored.std?.[id.md5] ?? null,
+        rank_std: scored.rank_std?.[id.md5] ?? null,
+        recommendation: importCategory(score, metadata),
+        threshold: metadata.threshold,
+        uncertainty_band: metadata.uncertainty,
+        md5: id.md5,
+        model_axes,
+        model_revision: metadata.revision,
+      });
+    }
+    let { values, problem } = await model.predictXY([cached], metadata.revision, { signal });
+    if (!values[id.md5]) {
+      ({ values, problem } = await model.predictXY([await original()], metadata.revision, { signal }));
     }
     const point = values[id.md5];
     if (!point) {
@@ -251,15 +320,15 @@ export function registerModels(
     return json({
       ...point,
       md5: id.md5,
-      model_axes: metadata.axes,
+      model_axes,
       model_revision: metadata.revision,
     });
   }));
   router.get("/api/inference/metrics", () => json(model.metrics()));
   router.post("/api/inference/heatmap", guard(async ({ request }, startedSfw, checkSfw) => {
-    const { head = "x", data, gallery, image_id, md5, expected_revision, subpixel = 2 } = await readJson(request, HEATMAP_BODY_LIMIT);
+    const { head, data, gallery, image_id, md5, expected_revision, subpixel = 2 } = await readJson(request, HEATMAP_BODY_LIMIT);
     checkSfw();
-    if (head !== "x" && head !== "y" && head !== "import" && head !== "rank") {
+    if (head !== undefined && head !== "x" && head !== "y" && head !== "import" && head !== "rank") {
       throw new HttpError(400, "Выберите модель X, Y, Import или Rank.");
     }
     if (expected_revision !== undefined && typeof expected_revision !== "string") {
@@ -270,6 +339,18 @@ export function registerModels(
     }
     const { signal } = request;
     const monbooru = source();
+    const heatmap = async (data: string) => {
+      let selectedHead: HeatmapHead = head ?? "x";
+      if (selectedHead === "x" || selectedHead === "y") {
+        const models = await model.info();
+        checkSfw();
+        if (models.xy?.has_xy === false || standaloneImport(models)) {
+          if (head !== undefined) throw new HttpError(409, "Активная модель не поддерживает оси X/Y.");
+          selectedHead = "import";
+        }
+      }
+      return json(await model.patchHeatmap({ head: selectedHead, data, expected_revision, subpixel }, { signal }));
+    };
     if (data !== undefined) {
       if (gallery !== undefined || image_id !== undefined || md5 !== undefined ||
         typeof data !== "string" || data.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) {
@@ -284,7 +365,7 @@ export function registerModels(
         await verifyGeneralUpload(monbooru, imageDigests(Uint8Array.fromBase64(data)), signal);
         checkSfw();
       }
-      return json(await model.patchHeatmap({ head, data, expected_revision, subpixel }, { signal }));
+      return heatmap(data);
     }
 
     const hash = checksum(md5);
@@ -308,21 +389,35 @@ export function registerModels(
     verifyGalleryOriginal(file.bytes, file.row, hash);
     const general = !file.row.is_missing && isGeneralRating(file.row) && !!(file.row.md5 || file.row.sha256);
     assertSfwAllowed(general, startedSfw);
-    return json(await model.patchHeatmap({ head, data: base64(file.bytes), expected_revision, subpixel }, { signal }));
+    return heatmap(base64(file.bytes));
   }));
   router.get("/api/inference/weights", async ({ request }) => {
-    return json(await model.weights({ signal: request.signal }));
+    const models = await model.info();
+    const weights = await model.weights({ signal: request.signal });
+    const current = model.cachedInfo() ?? models;
+    const has_xy = !!activeXY(current);
+    const has_rank = current.import?.has_rank === true;
+    let importWeights = weights.import;
+    if (importWeights && standaloneImport(current)) {
+      const { x: _xLayers, y: _yLayers, ...layers } = importWeights.layers;
+      const { x: _xGraph, y: _yGraph, ...graphs } = importWeights.graphs;
+      importWeights = { ...importWeights, layers, graphs };
+    }
+    return json({ xy: has_xy ? weights.xy : null, import: importWeights, has_xy, has_rank });
   });
   router.get("/api/inference/weights/links", async ({ request, url }) => {
     const params = url.searchParams;
     const head = params.get("head"), side = params.get("side"), layer = params.get("layer");
     const revision = params.get("revision"), index = params.get("index");
     if (
-      (head !== "x" && head !== "y" && head !== "import") || (side !== "input" && side !== "output") ||
+      (head !== "x" && head !== "y" && head !== "import" && head !== "rank") || (side !== "input" && side !== "output") ||
       !layer || !/^[a-z0-9_.]{1,100}$/.test(layer) || !revision || !/^[a-f0-9]{24}$/.test(revision) ||
       !index || !/^\d{1,8}$/.test(index)
     ) {
       throw new HttpError(400, "Укажите модель, слой и номер нейрона.");
+    }
+    if ((head === "x" || head === "y") && !activeXY(await model.info())) {
+      throw new HttpError(409, "Активная модель не поддерживает оси X/Y.");
     }
     const links = await model.neuronLinks(head, layer, side, Number(index), revision, { signal: request.signal });
     if (!links) throw new HttpError(404, "Такого нейрона в выбранном слое нет.");
@@ -343,9 +438,7 @@ export function registerModels(
     if (gallery && configured.some(Boolean) && !configured.includes(gallery)) {
       throw new HttpError(400, "Галерея не подключена.");
     }
-    const { xy, import: recommender } = await model.info();
-    checkSfw();
-    if (!xy) throw new HttpError(409, "Чекпойнт модели X/Y отсутствует.");
+    const models = await predictionModels(checkSfw);
     const md5 = MD5.exec(query)?.[2]?.toLowerCase(),
       id = IMAGE_ID.exec(query)?.[1];
     let row: ImageRow | undefined;
@@ -395,14 +488,13 @@ export function registerModels(
         name: `${monbooru.galleryFor(row) || "monbooru"} #${row.id}`,
         page: `${monbooru.endpoint}/i/${sha256}`,
       },
-      xy,
-      recommender,
+      models,
       signal,
     );
   });
   router.post("/api/inference/predict", predict);
   router.post("/api/inference", predict);
-  router.post("/api/inference/file", guard(async ({ request, url }, startedSfw, checkSfw) => {
+  const predictFile = guard(async ({ request, url }, startedSfw, checkSfw) => {
     if (request.headers.get("content-type") !== "application/octet-stream") {
       throw new HttpError(415, "Ожидается файл изображения.");
     }
@@ -414,9 +506,7 @@ export function registerModels(
       await verifyGeneralUpload(source(), hashes, request.signal);
       checkSfw();
     }
-    const { xy, import: recommender } = await model.info();
-    checkSfw();
-    if (!xy) throw new HttpError(409, "Чекпойнт модели X/Y отсутствует.");
+    const models = await predictionModels(checkSfw);
     const name = url.searchParams.get("name")?.split(/[/\\]/).at(-1)?.trim().slice(0, 255);
     return predictImage(
       bytes,
@@ -425,9 +515,12 @@ export function registerModels(
         name: name || "Локальное изображение",
         page: null,
       },
-      xy,
-      recommender,
+      models,
       request.signal,
     );
-  }));
+  });
+  router.post("/api/inference/file", predictFile);
+  router.post("/api/inference/image", context =>
+    context.request.headers.get("content-type") === "application/octet-stream" ? predictFile(context) : predict(context)
+  );
 }

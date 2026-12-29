@@ -17,6 +17,7 @@ export default function Page() {
         <AxisView />
         <footer className="session-footer">
           <p id="status" className="session-status" role="status"></p>
+          <Action id="map-settings" type="button" view="outlined" hidden>Настройки monbooru</Action>
           <span id="saved-count" aria-live="polite"></span>
           <span className="session-queue" id="annotation-queue" role="status" hidden></span>
           <a id="download" href="/ratings.csv" download hidden>

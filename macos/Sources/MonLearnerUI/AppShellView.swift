@@ -83,7 +83,7 @@ public struct AppShellView: View {
                                 }
                             }
                             .pickerStyle(.segmented)
-                        } else if appState.selectedWorkspace.sections.count > 1 {
+                        } else if appState.selectedWorkspace.sections(hasXY: appState.hasXY).count > 1 {
                             sectionPicker(appState.selectedWorkspace)
                         }
                     }
@@ -112,24 +112,30 @@ public struct AppShellView: View {
 
     // A cached iOS tab must never bind its picker to a different workspace's section.
     private func section(in workspace: AppWorkspace) -> AppSection {
-        appState.selectedWorkspace == workspace ? appState.selectedSection : workspace.rememberedSection
+        appState.selectedWorkspace == workspace
+            ? appState.selectedSection
+            : workspace.rememberedSection(hasXY: appState.hasXY)
     }
 
     private func sectionPicker(_ workspace: AppWorkspace) -> some View {
-        let selection = Binding<AppSection>(
-            get: { section(in: workspace) },
+        let sections = workspace.sections(hasXY: appState.hasXY)
+        let selection = Binding<AppSection?>(
+            get: {
+                let current = section(in: workspace)
+                return sections.contains(current) ? current : nil
+            },
             set: { section in
-                guard !appState.showingMoreRoot, appState.selectedWorkspace == workspace,
-                      section.workspace == workspace else { return }
+                guard let section, !appState.showingMoreRoot, appState.selectedWorkspace == workspace,
+                      sections.contains(section) else { return }
                 appState.selectedSection = section
             }
         )
         return Picker(workspace.title, selection: selection) {
-            ForEach(workspace.sections) { section in
+            ForEach(sections) { section in
                 Text(section.subTabTitle)
                     .accessibilityLabel(section.title)
                     .help(section.title)
-                    .tag(section)
+                    .tag(Optional(section))
             }
         }
         .pickerStyle(.segmented)
@@ -289,7 +295,7 @@ public struct AppShellView: View {
 
     private func compactDetail(_ workspace: AppWorkspace) -> some View {
         VStack(spacing: 0) {
-            if workspace.sections.count > 1 {
+            if workspace.sections(hasXY: appState.hasXY).count > 1 {
                 sectionPicker(workspace)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
@@ -393,7 +399,8 @@ public struct AppShellView: View {
                                 Image(systemName: "sparkles")
                                     .font(.caption2)
                                     .foregroundStyle(.tint)
-                                Text(active.mode == "regression" ? "Регрессор [−10…+10]" : "Классификатор")
+                                Text(appState.config?.hasRank == true ? "Rank / Import" :
+                                    (active.mode == "regression" ? "Регрессор [−10…+10]" : "Классификатор"))
                                     .font(.caption.weight(.semibold))
                                     .lineLimit(1)
                             }
