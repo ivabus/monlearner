@@ -961,6 +961,18 @@ struct UrlFeedView: View {
         .disabled(!feed.scanning && (feed.trimmedURL.isEmpty || !active))
         .help(feed.scanning ? "Остановить сканирование" : "Сканировать")
 
+        if feed.canLoadMore {
+            Button {
+                feed.scan(appState, more: true)
+            } label: {
+                Label("Ещё", systemImage: "plus")
+                    .lineLimit(1)
+            }
+            .higGlassButton()
+            .disabled(!active)
+            .help("Загрузить следующую страницу")
+        }
+
         if compact {
             Button { showFilters = true } label: {
                 Label("Фильтры", systemImage: "line.3.horizontal.decrease.circle")
@@ -1386,6 +1398,26 @@ struct UrlFeedView: View {
                         .accessibilityLabel(card.label)
                         .accessibilityAddTraits(selected ? .isSelected : [])
                         .help(card.label)
+                    }
+                    if feed.canLoadMore {
+                        Button {
+                            feed.scan(appState, more: true)
+                        } label: {
+                            VStack(spacing: 3) {
+                                Image(systemName: "plus")
+                                    .font(.callout.weight(.semibold))
+                                Text("Ещё")
+                                    .font(.caption2.weight(.medium))
+                            }
+                            .foregroundStyle(.secondary)
+                            .frame(width: 64, height: 56)
+                            .padding(2)
+                            .higContentCard(cornerRadius: 9)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!active)
+                        .accessibilityLabel("Загрузить ещё страницу")
+                        .help("Загрузить следующую страницу")
                     }
                 }
                 .padding(.horizontal, 12)
