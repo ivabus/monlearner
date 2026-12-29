@@ -90,6 +90,14 @@ private enum ReviewCategory: String, Codable, CaseIterable {
         }
     }
 
+    var badge: String {
+        switch self {
+        case .recommended: "Импорт"
+        case .uncertain: "Сомнение"
+        case .rejected: "Отклонить"
+        }
+    }
+
     var tint: Color { HIGScoreColor.forCategory(rawValue) }
 
     var symbol: String {
@@ -168,74 +176,80 @@ private struct ReviewPrediction: Decodable, Sendable {
     var value: Double? { score ?? probability }
 }
 
-private struct ReviewScorePill: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+// Measure each control at its natural width. Wrap whole controls before compressing text.
+private struct ReviewRow: Layout {
+    var spacing: CGFloat = 6
+
+    func makeCache(subviews: Subviews) -> [CGSize] {
+        subviews.map { $0.sizeThatFits(.unspecified) }
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout [CGSize]) -> CGSize {
+        arrange(width: proposal.width ?? .infinity, subviews: subviews, sizes: cache)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout [CGSize]) {
+        _ = arrange(width: bounds.width, subviews: subviews, sizes: cache, origin: bounds.origin)
+    }
+
+    private func arrange(width: CGFloat, subviews: Subviews, sizes: [CGSize], origin: CGPoint? = nil) -> CGSize {
+        var result = CGSize.zero
+        var start = 0
+        while start < sizes.count {
+            var end = start
+            var line = CGSize.zero
+            while end < sizes.count {
+                let gap = end == start ? 0 : spacing
+                if end > start && line.width + gap + sizes[end].width > width { break }
+                let size = sizes[end].width > width
+                    ? subviews[end].sizeThatFits(.init(width: width, height: nil)) : sizes[end]
+                line.width += gap + size.width
+                line.height = max(line.height, size.height)
+                end += 1
+            }
+            if let origin {
+                var x = origin.x
+                for index in start..<end {
+                    let proposal = ProposedViewSize(width: sizes[index].width > width ? width : nil, height: nil)
+                    subviews[index].place(at: CGPoint(x: x, y: origin.y + result.height + line.height / 2),
+                                          anchor: .leading, proposal: proposal)
+                    x += sizes[index].width + spacing
+                }
+            }
+            result.width = max(result.width, line.width)
+            result.height += line.height + (end < sizes.count ? 4 : 0)
+            start = end
+        }
+        return result
+    }
+}
+
+private struct ReviewScore: View {
     let title: String
     let value: Double?
     let tint: Color
     var percent = false
     var threshold: Double? = nil
 
-    private func position(_ number: Double) -> CGFloat {
-        CGFloat(min(1, max(0, percent ? number : (number + 10) / 20)))
-    }
-
     private func formatted(_ number: Double) -> String {
         percent ? String(format: "%.2f%%", number * 100) : String(format: "%+.2f", number)
     }
 
-    private var spokenValue: String {
-        let score = value.map { formatted($0) } ?? "Нет оценки"
-        guard let threshold else { return score }
-        return "\(score), порог \(formatted(threshold))"
-    }
-
     var body: some View {
-        VStack(spacing: 3) {
-            HStack(alignment: .firstTextBaseline, spacing: 5) {
-                Text(title).font(.caption.weight(.medium))
-                ZStack(alignment: .trailing) {
-                    Text(verbatim: percent ? "100.00%" : "+10.00").hidden()
-                    Text(value.map { formatted($0) } ?? "—")
-                        .contentTransition(reduceMotion ? .identity : .numericText())
-                }
-                .font(.callout.monospacedDigit().weight(.semibold))
-            }
-            .lineLimit(1)
-            .minimumScaleFactor(0.8)
-            .padding(.horizontal, 2)
-            .frame(maxWidth: .infinity)
-            GeometryReader { proxy in
-                let zero = position(0)
-                let end = position(value ?? 0)
-                let width = proxy.size.width
-                ZStack(alignment: .leading) {
-                    Capsule().fill(tint.opacity(0.18))
-                    Capsule().fill(tint)
-                        .frame(width: abs(end - zero) * width)
-                        .offset(x: min(zero, end) * width)
-                    if !percent {
-                        Rectangle().fill(.secondary)
-                            .frame(width: 1, height: 5)
-                            .offset(x: width / 2 - 0.5)
-                    }
-                    if let threshold {
-                        Capsule().fill(.primary)
-                            .frame(width: 2, height: 7)
-                            .offset(x: position(threshold) * max(0, width - 2))
-                    }
-                }
-                .frame(height: 3)
-            }
-            .frame(height: 3)
-            .accessibilityHidden(true)
+        let score = value.map { formatted($0) }
+        let spoken = (score ?? "Нет оценки") + (threshold.map { ", порог \(formatted($0))" } ?? "")
+        HStack(alignment: .firstTextBaseline, spacing: 4) {
+            Text(title).foregroundStyle(.secondary)
+            Text(score ?? "—").fontWeight(.semibold).monospacedDigit()
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(tint.opacity(0.10), in: Capsule())
+        .font(.caption)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(tint.opacity(0.13), in: Capsule())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(title)
-        .accessibilityValue(spokenValue)
+        .accessibilityValue(spoken)
+        .help("\(title) \(spoken)")
     }
 }
 
@@ -264,6 +278,50 @@ private struct ExpectedReview: Codable, Sendable {
 
     func permits(_ card: ReviewCard) -> Bool {
         (inbox || card.training_sample) && !importing && !rejecting && !default_importing && !default_rejecting
+    }
+}
+
+// A fast selection can promote the next card while its snapshot is still loading.
+// Keep that request alive across the change of SwiftUI task ownership.
+@MainActor
+private final class ReviewSnapshots {
+    private var requests: [String: Task<ExpectedReview, Error>] = [:]
+    private var warmed: (id: String, flags: ExpectedReview, expires: ContinuousClock.Instant)?
+
+    func fetch(_ card: ReviewCard, client: APIClient) async throws -> ExpectedReview {
+        try Task.checkCancellation()
+        if let request = requests[card.id] { return try await request.value }
+        let request = Task<ExpectedReview, Error> {
+            try await client.get("/api/import-outliers/decision/\(card.key)", query: [
+                URLQueryItem(name: "gallery", value: card.gallery),
+                URLQueryItem(name: "sha256", value: card.sha256)
+            ])
+        }
+        requests[card.id] = request
+        defer {
+            if requests[card.id] == request { requests[card.id] = nil }
+        }
+        return try await request.value
+    }
+
+    func warm(_ card: ReviewCard, client: APIClient) async {
+        guard let flags = try? await fetch(card, client: client), !Task.isCancelled else { return }
+        warmed = (card.id, flags, .now + .seconds(10))
+    }
+
+    func take(for card: ReviewCard?) -> ExpectedReview? {
+        defer { warmed = nil }
+        guard let card, let warmed, warmed.id == card.id, warmed.expires > .now,
+              warmed.flags.permits(card) else { return nil }
+        return warmed.flags
+    }
+
+    func retain(current: String?, next: String?) {
+        for (id, request) in requests where id != current && id != next {
+            request.cancel()
+            requests[id] = nil
+        }
+        if warmed?.id != next { warmed = nil }
     }
 }
 
@@ -347,7 +405,14 @@ private struct SwipeCardStage<Content: View>: View {
     let swipe: SwipeState
     let threshold: CGFloat
     let reduceMotion: Bool
-    @ViewBuilder let content: () -> Content
+    let content: Content
+
+    init(swipe: SwipeState, threshold: CGFloat, reduceMotion: Bool, @ViewBuilder content: () -> Content) {
+        self.swipe = swipe
+        self.threshold = threshold
+        self.reduceMotion = reduceMotion
+        self.content = content()
+    }
 
     var body: some View {
         let offset = swipe.offset
@@ -356,7 +421,7 @@ private struct SwipeCardStage<Content: View>: View {
         let badgeOpacity = distance <= 16 ? 0.0 : min(1.0, Double((distance - 16) / (threshold - 16)))
 
         ZStack {
-            content()
+            content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .rotationEffect(.degrees(reduceMotion ? 0 : Double(offset) * 0.015))
                 .offset(x: offset)
@@ -364,14 +429,13 @@ private struct SwipeCardStage<Content: View>: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
         .overlay(alignment: .top) {
-            // Keep the glass pill pre-mounted at opacity 0 so Liquid Glass never stalls mid-swipe.
             Label(accepting ? ReviewDecision.accept.title : ReviewDecision.reject.title,
                   systemImage: accepting ? "checkmark.circle.fill" : "xmark.circle.fill")
                 .font(.headline)
                 .foregroundStyle(accepting ? Color.green : Color.red)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
-                .floatingGlassChrome(in: Capsule())
+                .background(HIGColor.windowBackground, in: Capsule())
                 .scaleEffect(reduceMotion ? 1 : (0.94 + 0.06 * badgeOpacity))
                 .opacity(badgeOpacity)
                 .padding(.top, 24)
@@ -419,15 +483,16 @@ private struct ReviewSession: View {
     @AppStorage(ReviewSetting.showFilmstrip.key) private var regularFilmstrip = true
     @AppStorage(ReviewSetting.compactFilmstrip.key) private var compactFilmstrip = false
     @ViewState private var showFilters = false
+    @ViewState private var showDetails = false
     @ViewState private var draftFilters = ReviewFilters()
     @ViewState private var swipe = SwipeState()
     @ViewState private var currentImage: CGImage?
     @ViewState private var currentImageIsOriginal = false
     @ViewState private var expected: ExpectedReview?
+    @ViewState private var snapshots = ReviewSnapshots()
+    @ViewState private var sendingCardID: String?
     @ViewState private var preparationError: String?
     @ViewState private var retryRevision = 0
-    @ViewState private var imports = 0
-    @ViewState private var rejections = 0
     @FocusState private var viewerFocused: Bool
 
     private var compactWidth: Bool {
@@ -442,12 +507,11 @@ private struct ReviewSession: View {
     private var needsPage: Bool {
         !ended && pageError == nil && ((showFilmstrip && stripNearEnd) || cards.count - index <= 5)
     }
-    private var nextImages: [String] { cards.dropFirst(index + 1).prefix(4).map(\.image) }
+    private var upcoming: ArraySlice<ReviewCard> { cards.dropFirst(index + 1).prefix(4) }
     private var active: Bool { nonce == appState.sfwNonce && !appState.isTogglingSfw && client === appState.client }
-    private var motion: Animation? { reduceMotion ? nil : HIGMotion.snappy }
     private var readyToSubmit: Bool {
         active && checkedOperations && currentImage != nil && expected != nil
-            && !submitting && !confirmingDelete && !showOperations
+            && !submitting && !confirmingDelete && !showOperations && !showDetails
     }
     private var canDecide: Bool { readyToSubmit && pendingDecision == nil }
     private var canSwipe: Bool { canDecide && !loupe && !showFilters }
@@ -455,7 +519,7 @@ private struct ReviewSession: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if compactWidth { compactHeader } else { header }
+            header
             Divider()
             if let card = current {
                 viewer(card)
@@ -479,21 +543,30 @@ private struct ReviewSession: View {
         .task(id: pollRevision) { await pollOperations() }
         .task(id: needsPage) { await loadPages() }
         .task(id: scoreBatches.first?.first?.id) { await loadScores() }
-        .task(id: nextImages) {
-            if active && !Task.isCancelled {
-                appState.imageCache.prefetch(paths: nextImages, maxPixelSize: 1600)
-            }
+        .onChange(of: upcoming.map(\.id), initial: true) { previous, updated in
+            guard active else { return }
+            snapshots.retain(current: current?.id, next: updated.first)
+            let added = previous == updated ? updated : updated.filter { !previous.contains($0) }
+            let paths = upcoming.filter { added.contains($0.id) }.map(\.image)
+            appState.imageCache.prefetch(paths: paths, maxPixelSize: 1600)
         }
-        .onChange(of: current?.inspection(score: nil).identity, initial: true) { _, _ in
+        .task(id: upcoming.first?.id) {
+            guard active, let next = upcoming.first else { return }
+            await snapshots.warm(next, client: client)
+        }
+        .onDisappear { snapshots.retain(current: nil, next: nil) }
+        .onChange(of: current?.id, initial: true) { _, id in
+            snapshots.retain(current: id, next: upcoming.first?.id)
             swipe.reset()
             syncInspector()
         }
-        .onChange(of: appState.sfwNonce) { _, _ in swipe.reset() }
         .onChange(of: canSwipe) { _, enabled in
-            if !enabled { withAnimation(motion) { swipe.reset() } }
+            if !enabled { swipe.reset() }
         }
-        .onChange(of: appState.showInspector) { _, _ in syncInspector() }
         .onChange(of: appState.selectedSection) { _, _ in syncInspector() }
+        .onChange(of: appState.showInspector) { _, open in
+            if open { syncInspector() }
+        }
         #if os(macOS)
         .onChange(of: loupe) { _, enabled in
             UserDefaults.standard.set(enabled, forKey: ReviewSetting.loupe.key)
@@ -504,28 +577,6 @@ private struct ReviewSession: View {
         }
     }
 
-    private var compactHeader: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                if verticalSizeClass == .compact, let card = current {
-                    filterButton.labelStyle(.iconOnly)
-                    forecast(card)
-                } else {
-                    filterButton
-                    Spacer(minLength: 0)
-                    if let card = current { forecastBadge(card) }
-                }
-                refreshButton
-                operationsPill
-            }
-            if verticalSizeClass != .compact, let card = current {
-                scorePair(card)
-                    .padding(.bottom, 6)
-            }
-        }
-        .padding(.horizontal, 12)
-    }
-
     private var filterButton: some View {
         Button {
             draftFilters = filters
@@ -534,6 +585,7 @@ private struct ReviewSession: View {
             Label("Фильтры", systemImage: "line.3.horizontal.decrease.circle")
                 .frame(minWidth: 44, minHeight: 44)
         }
+        .buttonStyle(.borderless)
         .disabled(submitting || pendingDecision != nil)
     }
 
@@ -561,8 +613,8 @@ private struct ReviewSession: View {
                     sourceFields($draftFilters)
                 }
                 Toggle("Миниатюры", systemImage: "filmstrip", isOn: $compactFilmstrip)
-                if let card = current {
-                    Section("Изображение") { cardDetails(card) }
+                if verticalSizeClass == .compact, let card = current {
+                    Section("Изображение") { metadata(card) }
                 }
             }
             .pickerStyle(.menu)
@@ -581,78 +633,55 @@ private struct ReviewSession: View {
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 10) {
-                    sortControls
-                    Divider().frame(height: 18)
-                    ratingAndCategory
-                    sourceAndGallery
-                    Spacer(minLength: 0)
-                    headerActions
-                }
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 8) {
-                        sortControls
-                        Spacer(minLength: 0)
-                        headerActions
+        VStack(alignment: .leading, spacing: 5) {
+            ReviewRow(spacing: compactWidth ? 4 : 8) {
+                sortControls
+                if compactWidth {
+                    filterButton.labelStyle(.iconOnly)
+                } else {
+                    Menu("Фильтры", systemImage: "line.3.horizontal.decrease.circle") {
+                        ratingFields($filters)
+                        sourceFields($filters)
                     }
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 10) {
-                            ratingAndCategory
-                            sourceAndGallery
-                        }
-                        VStack(alignment: .leading, spacing: 6) {
-                            ratingAndCategory
-                            sourceAndGallery
-                        }
-                    }
+                    .pickerStyle(.menu)
+                    .controlSize(.small)
+                    .disabled(submitting || pendingDecision != nil)
+                    Toggle("Миниатюры", systemImage: "filmstrip", isOn: $regularFilmstrip)
+                        .toggleStyle(.button)
+                        .labelStyle(.iconOnly)
+                        .frame(minHeight: 24)
+                        .help(showFilmstrip ? "Скрыть миниатюры" : "Показать миниатюры")
                 }
+                operationsPill
+                refreshButton
+                if verticalSizeClass == .compact, let card = current { forecast(card) }
             }
-            if let card = current {
-                forecast(card)
-                cardDetails(card)
+            if verticalSizeClass != .compact, let card = current {
+                ReviewRow { forecast(card) }
+                metadata(card)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, compactWidth ? 8 : 12)
+        .padding(.vertical, compactWidth ? 4 : 8)
     }
 
-    private func forecast(_ card: ReviewCard) -> some View {
-        HStack(spacing: 8) {
-            scorePair(card)
-                .frame(maxWidth: compactWidth ? .infinity : 320)
-            forecastBadge(card)
-        }
-    }
-
-    private func scorePair(_ card: ReviewCard) -> some View {
+    @ViewBuilder private func forecast(_ card: ReviewCard) -> some View {
         let prediction = scores[card.id]
         let category = prediction?.category ?? card.recommendation
         let percent = (prediction?.mode ?? card.import_score_mode) == "classification"
-        return HStack(spacing: 6) {
-            ReviewScorePill(title: "Import", value: prediction?.value ?? card.import_score,
-                            tint: category?.tint ?? .secondary, percent: percent,
-                            threshold: prediction?.threshold ?? card.threshold)
-            ReviewScorePill(title: "Rank", value: prediction?.rank ?? card.rank, tint: .purple)
-        }
-    }
-
-    @ViewBuilder private func forecastBadge(_ card: ReviewCard) -> some View {
-        let category = scores[card.id]?.category ?? card.recommendation
+        ReviewScore(title: "Import", value: prediction?.value ?? card.import_score,
+                    tint: category?.tint ?? .secondary, percent: percent,
+                    threshold: prediction?.threshold ?? card.threshold)
+        ReviewScore(title: "Rank", value: prediction?.rank ?? card.rank, tint: .indigo)
         if let category {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 4) {
-                    Image(systemName: category.symbol).foregroundStyle(category.tint)
-                    Text(category.title)
-                }
-                Text(category == .uncertain ? "Сомнение" : category.title)
+            HStack(spacing: 4) {
                 Image(systemName: category.symbol).foregroundStyle(category.tint)
+                Text(category.badge)
             }
             .font(.caption.weight(.semibold))
-            .lineLimit(1)
             .padding(.horizontal, 7)
-            .padding(.vertical, 5)
+            .padding(.vertical, 3)
             .background(category.tint.opacity(0.12), in: Capsule())
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(category.title)
@@ -666,72 +695,78 @@ private struct ReviewSession: View {
         }
     }
 
-    private func cardDetails(_ card: ReviewCard) -> some View {
-        ScrollView(.horizontal) {
-            HStack(spacing: 8) {
-                Text("#\(card.image_id)").fontWeight(.medium)
-                let inArena = addedToArena.contains(card.id)
-                Button(inArena ? "В Арене" : "В Арену", systemImage: inArena ? "checkmark" : "plus") {
-                    ingest(card)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(!canDecide || inArena)
-                .help("Добавить изображение в Арену без решения об импорте")
-                scoreDetails(card)
-                if let point = card.point {
-                    Text(String(format: "X %+.2f   Y %+.2f", point.x, point.y))
-                        .foregroundStyle(.secondary)
-                }
-                if card.training_sample {
-                    MetricPill("Для обучения", tint: .blue, monospaced: false)
-                }
-                tags(card)
+    private func metadata(_ card: ReviewCard) -> some View {
+        let inArena = addedToArena.contains(card.id)
+        return ReviewRow {
+            Text("#\(card.image_id)").fontWeight(.medium)
+            if let rating = card.rating {
+                MetricPill(rating, tint: HIGScoreColor.forRating(rating), monospaced: false)
             }
-            .font(.caption.monospacedDigit())
-            .fixedSize()
+            Text(card.gallery).foregroundStyle(.secondary)
+            if card.training_sample {
+                MetricPill("Для обучения", tint: .blue, monospaced: false)
+            }
+            Button(inArena ? "В Арене" : "В Арену", systemImage: inArena ? "checkmark" : "plus") {
+                ingest(card)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(!canDecide || inArena)
+            .help("Добавить изображение в Арену без решения об импорте")
+            Button {
+                showDetails = true
+            } label: {
+                Label("Сведения об изображении", systemImage: "info.circle")
+                    .labelStyle(.iconOnly)
+                    .font(.body)
+                    .frame(minWidth: compactWidth ? 44 : 22, minHeight: compactWidth ? 44 : 20)
+            }
+            .buttonStyle(.borderless)
+            .help("Оценки и теги")
+            .popover(isPresented: $showDetails) { details(card) }
         }
-        .scrollIndicators(.hidden)
-        .fixedSize(horizontal: false, vertical: true)
-        .id(card.id)
+        .font(.caption.monospacedDigit())
     }
 
-    private func scoreDetails(_ card: ReviewCard) -> some View {
+    private func details(_ card: ReviewCard) -> some View {
         let prediction = scores[card.id]
         let percent = (prediction?.mode ?? card.import_score_mode) == "classification"
         let deviation = prediction?.import_std ?? prediction?.std ?? card.import_std ?? card.std
-        return HStack(spacing: 8) {
-            if let threshold = prediction?.threshold ?? card.threshold {
-                Text(percent ? String(format: "Порог %.2f%%", threshold * 100) : String(format: "Порог %+.2f", threshold))
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Изображение №\(card.image_id)").font(.headline)
+                if let point = card.point {
+                    Text(String(format: "X %+.2f   Y %+.2f", point.x, point.y))
+                }
+                if let threshold = prediction?.threshold ?? card.threshold {
+                    Text(percent ? String(format: "Порог %.2f%%", threshold * 100) : String(format: "Порог %+.2f", threshold))
+                }
+                if let deviation, deviation > 0 {
+                    Text(percent ? String(format: "Import ±%.2f%%", deviation * 100) : String(format: "Import ±%.2f", deviation))
+                }
+                if let rankDev = prediction?.rank_std ?? card.rank_std, rankDev > 0 {
+                    Text(String(format: "Rank ±%.2f", rankDev))
+                }
+                ForEach(card.tags.indices, id: \.self) { position in
+                    let tag = card.tags[position]
+                    if tag.category == "artist" || tag.category == "character" {
+                        Text("\(tag.category):\(tag.name)").foregroundStyle(.secondary)
+                    }
+                }
             }
-            if let deviation, deviation > 0 {
-                Text(percent ? String(format: "Import ±%.2f%%", deviation * 100) : String(format: "Import ±%.2f", deviation))
-            }
-            if let rankDev = prediction?.rank_std ?? card.rank_std, rankDev > 0 {
-                Text(String(format: "Rank ±%.2f", rankDev))
-            }
+            .font(.callout.monospacedDigit())
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding()
         }
-        .foregroundStyle(.secondary)
-    }
-
-    @ViewBuilder private func tags(_ card: ReviewCard) -> some View {
-        Text(card.gallery).foregroundStyle(.secondary)
-        if let rating = card.rating {
-            MetricPill(rating, tint: HIGScoreColor.forRating(rating), monospaced: false)
-        }
-        ForEach(card.tags.indices, id: \.self) { position in
-            let tag = card.tags[position]
-            if tag.category == "artist" || tag.category == "character" {
-                MetricPill(tag.name, tint: tag.category == "artist" ? .blue : .secondary, monospaced: false)
-                    .help("\(tag.category):\(tag.name)")
-            }
-        }
+        .frame(idealWidth: 300, maxWidth: 340, idealHeight: 220, maxHeight: 360)
+        .presentationDetents([.medium, .large])
     }
 
     private var sortControls: some View {
         HStack(spacing: 4) { sortFields($filters).labelStyle(.iconOnly) }
             .labelsHidden()
             .controlSize(.small)
+            .fixedSize()
             .disabled(submitting || pendingDecision != nil)
     }
 
@@ -739,7 +774,7 @@ private struct ReviewSession: View {
         Picker("Сортировка", selection: selection.sort) {
             Text("По ID").tag("id")
             Text("По размеру").tag("filesize")
-            Text("По баллу импорта").tag("recommendation")
+            Text(compactWidth ? "По Import" : "По баллу импорта").tag("recommendation")
             Text("По Rank").tag("rank")
             Text("Случайно").tag("random")
         }
@@ -753,14 +788,6 @@ private struct ReviewSession: View {
         }
         .disabled(selection.wrappedValue.sort == "random")
         .help(ascending ? "По возрастанию. Сменить на убывание" : "По убыванию. Сменить на возрастание")
-    }
-
-    private var ratingAndCategory: some View {
-        HStack(spacing: 6) { ratingFields($filters) }
-            .pickerStyle(.menu)
-            .labelsHidden()
-            .controlSize(.small)
-            .disabled(submitting || pendingDecision != nil)
     }
 
     @ViewBuilder private func ratingFields(_ selection: Binding<ReviewFilters>) -> some View {
@@ -784,14 +811,6 @@ private struct ReviewSession: View {
         .help("Категория рекомендации")
     }
 
-    private var sourceAndGallery: some View {
-        HStack(spacing: 6) { sourceFields($filters) }
-            .pickerStyle(.menu)
-            .labelsHidden()
-            .controlSize(.small)
-            .disabled(submitting || pendingDecision != nil)
-    }
-
     @ViewBuilder private func sourceFields(_ selection: Binding<ReviewFilters>) -> some View {
         Picker("Источник", selection: selection.trainingOnly) {
             Text("Входящие").tag(false)
@@ -807,19 +826,6 @@ private struct ReviewSession: View {
         }
         .disabled(!trainingOnly)
         .help(trainingOnly ? "Галерея" : "Входящие доступны только в streaming")
-    }
-
-    private var headerActions: some View {
-        HStack(spacing: 8) {
-            Toggle("Миниатюры", systemImage: "filmstrip", isOn: $regularFilmstrip)
-                .toggleStyle(.button)
-                .labelStyle(.iconOnly)
-                .help(showFilmstrip ? "Скрыть миниатюры" : "Показать миниатюры")
-            Divider().frame(height: 18)
-            operationsPill
-            refreshButton
-        }
-        .fixedSize()
     }
 
     private func viewer(_ card: ReviewCard) -> some View {
@@ -838,7 +844,7 @@ private struct ReviewSession: View {
         .onKeyPress(keys: [.leftArrow, .rightArrow, .downArrow], phases: .down) { key in
             guard key.modifiers.intersection([.command, .control, .option, .shift]).isEmpty,
                   viewerFocused, !submitting, pendingDecision == nil, !confirmingDelete,
-                  !showFilters, !showOperations else { return .ignored }
+                  !showFilters, !showOperations, !showDetails else { return .ignored }
             switch key.key {
             case .rightArrow: submit(.accept, for: card)
             case .leftArrow: submit(.reject, for: card)
@@ -871,9 +877,18 @@ private struct ReviewSession: View {
 
     private func swipeEnded(_ finalX: CGFloat, for card: ReviewCard) {
         guard current?.id == card.id else { return }
-        withAnimation(motion) { swipe.reset() }
-        guard canSwipe, abs(finalX) >= Self.swipeThreshold else { return }
+        guard canSwipe, abs(finalX) >= Self.swipeThreshold else {
+            withAnimation(reduceMotion ? nil : HIGMotion.gentle) { swipe.reset() }
+            return
+        }
+        swipe.reset()
         submit(finalX > 0 ? .accept : .reject, for: card)
+    }
+
+    private struct PreparationID: Equatable {
+        let cardID: String
+        let retry: Int
+        let original: Bool
     }
 
     private func imageStage(_ card: ReviewCard) -> some View {
@@ -885,6 +900,7 @@ private struct ReviewSession: View {
                     onSwipeChanged: canSwipe ? { swipeChanged($0, for: card) } : nil,
                     onSwipeEnded: canSwipe ? { swipeEnded($0, for: card) } : nil
                 )
+                .id(card.id) // Reset native zoom and pan for a different image.
                 .accessibilityLabel("Изображение №\(card.image_id)")
             } else if let preparationError {
                 HIGEmptyState("Не удалось открыть карточку", symbol: "photo.badge.exclamationmark",
@@ -895,8 +911,9 @@ private struct ReviewSession: View {
                 ProgressView()
             }
         }
-        .task(id: "\(retryRevision)|\(loupe)") { await prepare(card) }
-        .id(card.id)
+        .task(id: PreparationID(cardID: card.id, retry: retryRevision, original: loupe)) {
+            await prepare(card)
+        }
     }
 
     @ViewBuilder private func decisionControls(_ card: ReviewCard) -> some View {
@@ -906,26 +923,23 @@ private struct ReviewSession: View {
             decisionBar(card, compact: true)
         } else {
             ViewThatFits(in: .horizontal) {
-                decisionBar(card, compact: false)
+                decisionBar(card, compact: false).fixedSize()
                 decisionBar(card, compact: true)
             }
         }
     }
 
     private func pendingBar(_ request: QueuedDecision, for card: ReviewCard) -> some View {
-        let layout = compactWidth ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
-        return layout {
+        ReviewRow(spacing: 8) {
             if submitting {
                 ProgressView().controlSize(.small)
                 Text("Сохраняю решение…")
             } else {
                 Text("Не подтверждено · \(request.decision.title)")
-                HStack {
-                    Button("Повторить") { submit(request.decision, for: card) }
-                        .disabled(!readyToSubmit)
-                    Button("Обновить ленту", action: reload)
-                        .help("Сверить состояние с сервером без повторной отправки")
-                }
+                Button("Повторить") { submit(request.decision, for: card) }
+                    .disabled(!readyToSubmit)
+                Button("Обновить ленту", action: reload)
+                    .help("Сверить состояние с сервером без повторной отправки")
             }
         }
         .padding(10)
@@ -937,7 +951,8 @@ private struct ReviewSession: View {
             Button(role: .destructive) {
                 submit(.reject, for: card)
             } label: {
-                decisionLabel("Отклонить", symbol: "xmark", key: "←", compact: compact, pulse: rejections)
+                decisionLabel("Отклонить", symbol: "xmark", key: "←", compact: compact)
+                    .foregroundStyle(.red)
             }
             .keyboardShortcut("2", modifiers: [])
             .higGlassButton()
@@ -952,13 +967,13 @@ private struct ReviewSession: View {
             }
             .keyboardShortcut(.space, modifiers: [])
             .higGlassButton()
-            .disabled(submitting || confirmingDelete || showOperations)
+            .disabled(submitting || confirmingDelete || showOperations || showDetails || showFilters)
             .help("Пропустить без решения (Пробел или ↓)")
 
             Button {
                 submit(.accept, for: card)
             } label: {
-                decisionLabel("Импортировать", symbol: "checkmark", key: "→", compact: compact, pulse: imports)
+                decisionLabel("Импортировать", symbol: "checkmark", key: "→", compact: compact)
             }
             .keyboardShortcut("1", modifiers: [])
             .higGlassButton(prominent: true)
@@ -966,7 +981,7 @@ private struct ReviewSession: View {
             .disabled(!canDecide)
             .help("Импортировать (1 или →)")
 
-            Menu(compactWidth ? "Ещё" : "Решения с обучением", systemImage: "ellipsis.circle") {
+            Menu(compact ? "Ещё" : "Решения с обучением", systemImage: "ellipsis.circle") {
                 Group {
                     Button(ReviewDecision.acceptTraining.title, systemImage: "checkmark") {
                         submit(.acceptTraining, for: card)
@@ -976,7 +991,7 @@ private struct ReviewSession: View {
                     }
                 }
                 .disabled(!canDecide)
-                if compactWidth {
+                if compact {
                     Divider()
                     cardActions(card)
                 }
@@ -985,8 +1000,8 @@ private struct ReviewSession: View {
             .menuStyle(.button)
             .menuIndicator(.hidden)
             .higGlassButton()
-            .disabled(!compactWidth && !canDecide)
-            .help(compactWidth ? "Другие действия" : "Решения с обучением")
+            .disabled(!compact && !canDecide)
+            .help(compact ? "Другие действия" : "Решения с обучением")
 
             #if os(macOS)
             Divider().frame(height: 20)
@@ -1002,7 +1017,7 @@ private struct ReviewSession: View {
             .help(loupe ? "Вписать в окно (L)" : "Лупа 100% (L)")
             #endif
 
-            if !compactWidth {
+            if !compact {
                 cardActions(card)
                     .labelStyle(.iconOnly)
                     .higGlassButton()
@@ -1032,14 +1047,13 @@ private struct ReviewSession: View {
     }
 
     private func decisionLabel(
-        _ title: String, symbol: String, key: String, compact: Bool, pulse: Int = 0
+        _ title: String, symbol: String, key: String, compact: Bool
     ) -> some View {
         HStack(spacing: 5) {
             Image(systemName: symbol)
-                .symbolEffect(.bounce, value: reduceMotion ? 0 : pulse)
             if !compact { Text(title).lineLimit(1) }
             #if os(macOS)
-            ActionKeycap(key)
+            if !compact { ActionKeycap(key) }
             #endif
         }
         .accessibilityElement(children: .ignore)
@@ -1073,13 +1087,11 @@ private struct ReviewSession: View {
                                 }
                                 .padding(2)
                                 .higContentCard(selected: selected, cornerRadius: 9)
-                                .animation(motion, value: selected)
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("#\(card.image_id) · \(category?.title ?? "Нет прогноза")")
                         .accessibilityAddTraits(selected ? .isSelected : [])
                         .help("#\(card.image_id) · \(category?.title ?? "Нет прогноза")")
-                        .id(card.id)
                     }
                     if let pageError {
                         Button("Повторить загрузку", systemImage: "arrow.clockwise") { self.pageError = nil }
@@ -1105,7 +1117,7 @@ private struct ReviewSession: View {
                 }
             }
             .onChange(of: current?.id, initial: true) { _, id in
-                if let id { withAnimation(motion) { reader.scrollTo(id, anchor: .center) } }
+                if let id { reader.scrollTo(id) }
             }
         }
     }
@@ -1118,10 +1130,10 @@ private struct ReviewSession: View {
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: "tray.full")
-                Text("\(pending)").contentTransition(.numericText())
+                Text("\(pending)")
                 if failed > 0 || operationsError != nil {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                    Text("\(failed)").contentTransition(.numericText()).foregroundStyle(.orange)
+                    Text("\(failed)").foregroundStyle(.orange)
                 }
             }
             .font(.callout.monospacedDigit().weight(.medium))
@@ -1238,58 +1250,49 @@ private struct ReviewSession: View {
                 "/api/import-review/recommendations", query: query
             )
             guard active, !Task.isCancelled else { return }
-            withAnimation(motion) {
-                for card in group where seenCardIDs.contains(card.id) {
-                    pendingScoreIDs.remove(card.id)
-                    scores[card.id] = result?[card.image_id]
-                }
+            for card in group where seenCardIDs.contains(card.id) {
+                pendingScoreIDs.remove(card.id)
+                scores[card.id] = result?[card.image_id]
             }
-            if appState.selectedSection == .importReview, let card = current {
-                let item = inspection(card)
-                if appState.inspectedImage?.identity == item.identity {
-                    appState.inspect(item, openPanel: false)
-                }
+            if let card = current, group.contains(where: { $0.id == card.id }),
+               let inspected = appState.inspectedImage, inspected.md5 == card.md5,
+               inspected.gallery == card.gallery, inspected.imageID == card.image_id {
+                syncInspector()
             }
         }
         scoreBatches.removeFirst()
     }
 
-    private func decisionState(for card: ReviewCard) async throws -> ExpectedReview {
-        // Loupe changes need a new bitmap but can reuse the current decision snapshot.
-        if let expected { return expected }
-        return try await client.get("/api/import-outliers/decision/\(card.key)", query: [
-            URLQueryItem(name: "gallery", value: card.gallery),
-            URLQueryItem(name: "sha256", value: card.sha256)
-        ])
-    }
-
     private func prepare(_ card: ReviewCard) async {
+        guard active, !Task.isCancelled, current?.id == card.id else { return }
         preparationError = nil
+        let loadOriginal = loupe
+        let needsImage = currentImage == nil || currentImageIsOriginal != loadOriginal
+        guard needsImage || expected == nil else { return }
         do {
-            async let state = decisionState(for: card)
-            let loadOriginal = loupe
-            let decoded: CGImage
-            do {
-                decoded = try await appState.imageCache.image(
-                    path: loadOriginal ? card.original : card.image,
-                    maxPixelSize: loadOriginal ? nil : 1600
-                )
-            } catch {
-                #if os(macOS)
-                if loadOriginal {
+            async let state = expected == nil ? snapshots.fetch(card, client: client) : nil
+            if needsImage {
+                do {
+                    let decoded = try await appState.imageCache.image(
+                        path: loadOriginal ? card.original : card.image,
+                        maxPixelSize: loadOriginal ? nil : 1600
+                    )
                     guard active, !Task.isCancelled, current?.id == card.id else { return }
-                    loupe = false
-                    appState.showToast("Оригинал недоступен. Лупа выключена.", isError: true)
-                    return
+                    currentImageIsOriginal = loadOriginal
+                    currentImage = decoded
+                } catch {
+                    #if os(macOS)
+                    if loadOriginal {
+                        guard active, !Task.isCancelled, current?.id == card.id else { return }
+                        loupe = false
+                        appState.showToast("Оригинал недоступен. Лупа выключена.", isError: true)
+                        return
+                    }
+                    #endif
+                    throw error
                 }
-                #endif
-                throw error
             }
-            guard active, !Task.isCancelled, current?.id == card.id else { return }
-            currentImageIsOriginal = loadOriginal
-            currentImage = decoded
-            let flags = try await state
-            guard active, !Task.isCancelled, current?.id == card.id else { return }
+            guard let flags = try await state, active, !Task.isCancelled, current?.id == card.id else { return }
             guard flags.permits(card) else {
                 remove([card.id])
                 return
@@ -1311,47 +1314,49 @@ private struct ReviewSession: View {
         if let current {
             let item = inspection(current)
             if appState.inspectedImage != item { appState.inspect(item, openPanel: false) }
-        } else {
+        } else if appState.inspectedImage != nil {
             appState.clearInspector()
         }
     }
 
     private func select(_ position: Int) {
-        guard position != index else { return }
-        withAnimation(motion) {
-            clearSelection()
-            index = position
-        }
+        guard position != index, cards.indices.contains(position) else { return }
+        index = position
+        resetSelection()
     }
 
-    private func clearSelection() {
-        currentImage = nil
-        currentImageIsOriginal = false
-        expected = nil
+    private func resetSelection() {
+        // Install a cache hit in the selection transaction, without a frame of progress UI.
+        currentImage = current.flatMap { card in
+            appState.imageCache.cachedImage(path: loupe ? card.original : card.image, maxPixelSize: loupe ? nil : 1600)
+        }
+        currentImageIsOriginal = loupe && currentImage != nil
+        expected = snapshots.take(for: current)
         preparationError = nil
         confirmingDelete = false
+        showDetails = false
         pendingDecision = nil
     }
 
     private func remove(_ ids: Set<String>) {
         guard !ids.isEmpty else { return }
         excludedCardIDs.formUnion(ids)
-        guard !seenCardIDs.isDisjoint(with: ids) else { return }
-        seenCardIDs.subtract(ids)
-        pendingScoreIDs.subtract(ids)
+        let removed = seenCardIDs.intersection(ids)
+        guard !removed.isEmpty else { return }
+        seenCardIDs.subtract(removed)
+        pendingScoreIDs.subtract(removed)
         let selected = current?.id
-        let prior = cards.prefix(index).filter { !ids.contains($0.id) }.count
-        withAnimation(motion) {
-            cards.removeAll { ids.contains($0.id) }
-            for id in ids { scores[id] = nil }
-            index = min(prior, max(0, cards.count - 1))
-            if current?.id != selected { clearSelection() }
-        }
+        let prior = cards.prefix(index).count { removed.contains($0.id) }
+        cards.removeAll { removed.contains($0.id) }
+        for id in removed { scores[id] = nil }
+        index = min(index - prior, max(0, cards.count - 1))
+        if current?.id != selected { resetSelection() }
     }
 
     private func skip(_ card: ReviewCard) {
         // There is no "skip" decision. Keep this hash out of the current session only.
-        guard current?.id == card.id, !submitting, pendingDecision == nil, !confirmingDelete, !showOperations else { return }
+        guard current?.id == card.id, !submitting, pendingDecision == nil, !confirmingDelete,
+              !showOperations, !showDetails, !showFilters else { return }
         remove([card.id])
     }
 
@@ -1390,8 +1395,15 @@ private struct ReviewSession: View {
             recommendation: scores[card.id]?.category ?? card.recommendation
         )
         submitting = true
+        sendingCardID = card.id
+        // Keep the original in the feed until the receipt arrives, so a failed POST
+        // can restore the exact card and retry payload. Only one write is in flight.
+        if pendingDecision == nil, index + 1 < cards.count { select(index + 1) }
         Task {
-            defer { submitting = false }
+            defer {
+                sendingCardID = nil
+                submitting = false
+            }
             do {
                 if let request {
                     let receipt: OperationReceipt = try await client.post("/api/import-review/operations", body: request)
@@ -1409,17 +1421,18 @@ private struct ReviewSession: View {
                 guard active else { return }
                 switch decision {
                 case .accept, .acceptTraining:
-                    imports += 1
                     HIGHaptics.notify(.success)
                 case .reject, .rejectTraining:
-                    rejections += 1
                     HIGHaptics.impact(.light)
                 }
                 remove([card.id])
                 pollRevision += 1
             } catch {
                 guard active else { return }
-                pendingDecision = request
+                if let original = cards.firstIndex(where: { $0.id == card.id }) {
+                    select(original)
+                    pendingDecision = request
+                }
                 checkedOperations = false
                 appState.showToast(error.localizedDescription, isError: true)
                 pollRevision += 1
@@ -1454,17 +1467,17 @@ private struct ReviewSession: View {
             do {
                 let rows: [ReviewOperation] = try await client.get("/api/import-review/operations")
                 guard active, !Task.isCancelled else { return }
-                operationsError = nil
+                if operationsError != nil { operationsError = nil }
                 let visible = rows.filter { $0.status == "failed" || $0.status == "pending" }
-                if operations != visible { withAnimation(motion) { operations = visible } }
+                if operations != visible { operations = visible }
                 var blocked = Set(rows.filter(\.blocksCard).map(\.md5))
-                if submitting, let current { blocked.remove(current.id) }
+                if submitting, let id = sendingCardID ?? current?.id { blocked.remove(id) }
                 remove(blocked)
-                checkedOperations = true
+                if !checkedOperations { checkedOperations = true }
             } catch {
                 guard active, !Task.isCancelled else { return }
-                checkedOperations = false
-                operationsError = error.localizedDescription
+                if checkedOperations { checkedOperations = false }
+                if operationsError != error.localizedDescription { operationsError = error.localizedDescription }
             }
             try? await Task.sleep(for: .seconds(2))
         }
