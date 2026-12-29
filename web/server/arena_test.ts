@@ -37,12 +37,13 @@ import {
   selectPairs,
 } from "./arena.ts";
 import { HttpError, Router } from "./http.ts";
-import { Inference } from "./inference.ts";
+import { Inference, type ModelInfo } from "./inference.ts";
 import { challengerScorer } from "./main.ts";
 import { Monbooru } from "./monbooru.ts";
-import { routerSfw } from "./predict.ts";
+import { Predictions, routerSfw } from "./predict.ts";
+import { Recommendations } from "./recommendations.ts";
 import { isGeneralRating, SfwState } from "./sfw.ts";
-import { DEFAULT_SOURCE } from "./storage.ts";
+import { DEFAULT_SOURCE, ImportReviews } from "./storage.ts";
 
 const extendedModes = ["placement", "gauntlet", "cold_spots", "disputes", "redemption", "same_artist"] as const;
 const testArtists = new Map([1, 2, 3, 4].map(id => [item(id).md5, ["test"]]));
@@ -917,6 +918,23 @@ Deno.test("Cold spots prefer embedding novelty and fall back to Elo distance fro
   assert.equal(fallback.cold_similarity, undefined);
 });
 
+Deno.test("Cold spots ignore the candidate itself but keep other played cards at the same Elo", () => {
+  const anchor = { ...item(1, 1500), matches: 4 };
+  const tied = { ...item(2, 1500), matches: 1 };
+  const isolated = { ...item(3, 1800), matches: 1 };
+  const [pair] = selectPairs([tied, anchor, isolated], [], { mode: "cold_spots", count: 1 });
+  assert.equal(pair.pair_id, pairId(isolated, anchor));
+});
+
+Deno.test("Disputes count a win on cooldown when finding cycles but never offer its rematch", () => {
+  const [a, b, c] = [1, 2, 3].map(id => ({ ...item(id), matches: 2 }));
+  const padding = Array.from({ length: 11 }, () => match(4, 5));
+  const history = [match(1, 2), match(2, 3), ...padding, match(3, 1)];
+  const pairs = selectPairs([a, b, c], history, { mode: "disputes" });
+  assert.deepEqual(pairs.map(pair => pair.pair_id).sort(), [pairId(a, b), pairId(b, c)]);
+  assert(pairs.every(pair => pair.reason === "cycle"));
+});
+
 Deno.test("Disputes surface old upsets, cycles, draws and model clashes outside cooldown", () => {
   const a = { ...item(1, 1200), matches: 4 }, b = { ...item(2, 1800), matches: 4 };
   const c = { ...item(3, 1500), matches: 4 };
@@ -1264,6 +1282,57 @@ Deno.test("Arena falls back to balanced and random when the smart shortlist cont
     const [pair] = selectPairs([...pool, far], [], { mode, count: 1, rng: () => 0.2 });
     assert.equal(pair.mode, "random");
     assert([pair.left, pair.right].includes(far));
+  }
+});
+
+const rankModel: ModelInfo = {
+  revision: "two-head", encoder_name: "test", image_size: 384, fusion: true, backbone: "test",
+  axes: { x: "X", y: "Y" }, oof_available: false, threshold: 0, uncertainty: null,
+  import_mode: "regression", has_rank: true,
+};
+
+Deno.test("Predictions.run preserves Rank and its dispersion across cached and original batches", async () => {
+  const worker = new Inference(".", []);
+  const source = new Monbooru(DEFAULT_SOURCE, ["default"]);
+  const predictions = new Predictions(worker, () => source, () => source);
+  const [a, b] = [item(1), item(2)];
+  source.original = () => Promise.resolve({ bytes: new Uint8Array([1]), mime: "test", row: { id: 2 }, page: "" });
+  worker.predictImport = ([input]) => {
+    const md5 = input.data ? b.md5 : a.md5;
+    return Promise.resolve({
+      values: { [md5]: 5 }, std: { [md5]: 1 },
+      rank: { [md5]: input.data ? -3 : 0 }, rank_std: { [md5]: input.data ? 0 : 0.2 }, problem: null,
+    });
+  };
+  const result = await predictions.run("import", [a, b], undefined, rankModel);
+  assert.deepEqual(result.rank, { [a.md5]: 0, [b.md5]: -3 });
+  assert.deepEqual(result.rank_std, { [a.md5]: 0.2, [b.md5]: 0 });
+  assert.deepEqual(result.std, { [a.md5]: 1, [b.md5]: 1 });
+  worker.predictImport = () => Promise.resolve({ values: { [a.md5]: 2 }, problem: null });
+  const legacy = await predictions.run("import", [a], undefined, { ...rankModel, has_rank: false });
+  assert.equal(legacy.rank, undefined);
+  assert.equal(legacy.rank_std, undefined);
+});
+
+Deno.test("Arena signals prefer Rank and fall back to Import per report row", async () => {
+  using temp = temporaryStore();
+  const worker = new Inference(temp.dir, []);
+  worker.cachedInfo = () => ({ xy: null, import: rankModel });
+  const source = () => new Monbooru(DEFAULT_SOURCE, ["default"]);
+  const path = join(temp.dir, "report.csv"), a = item(1).md5, b = item(2).md5;
+  Deno.writeTextFileSync(path, "gallery,image_id,md5,label,meta_validation,import_score,import_std,rank,rank_std,target_score\n" +
+    `default,1,${a},1,0,7,0.7,0,0.2,2\n` +
+    `default,2,${b},0,0,-4,0.5,,,1\n`);
+  const reviews = new ImportReviews(join(temp.dir, "reviews.sqlite"));
+  try {
+    const app = new Recommendations(source, new Predictions(worker, source, source), reviews, path, "", false);
+    const signals = await app.getArenaSignals();
+    assert.deepEqual(signals.disagreementByMd5, new Map([[a, 2], [b, 5]]));
+    assert.deepEqual(signals.uncertaintyByMd5, new Map([[a, 0.2], [b, 0.5]]));
+    assert.deepEqual(await app.getRankScoreMap(), new Map([[a, 0], [b, -4]]));
+    assert.deepEqual(await app.getModelScoreMap(), new Map([[a, 7], [b, -4]]));
+  } finally {
+    reviews.close();
   }
 });
 
@@ -2009,6 +2078,50 @@ Deno.test("Challenger scorer reads all movers and invalidates scores when the ca
   assert.equal((await getScores()).candidate[item(1).md5], 1);
   Deno.writeTextFileSync(path, "second");
   assert.equal((await getScores()).candidate[item(1).md5], 2);
+});
+
+Deno.test("Arena validation follows confirmed variants and pHash transitively across group revisions", async () => {
+  using temp = temporaryStore();
+  const [a, b, c, d, e] = [item(1), clone(2), clone(3), item(4), item(5)];
+  temp.store.upsertItems([a, b, c, d, e]);
+  Deno.writeTextFileSync(join(temp.dir, "arena-validation.json"), JSON.stringify({ validation_md5s: [a.md5] }));
+  const snapshot = (extraItems: ArenaItem[] = []) => temp.store.readSnapshot({ withValidation: true, extraItems });
+  assert.deepEqual(snapshot().validationMd5s, new Set([a.md5]));
+
+  const path = join(temp.dir, ARENA_VARIANT_GROUPS_FILENAME);
+  Deno.writeTextFileSync(path, JSON.stringify({
+    version: 1, groups: [variantGroup(b.md5, a.md5)], dismissed: [],
+  }));
+  const heldOut = new Set([a.md5, b.md5, c.md5]);
+  assert.deepEqual(snapshot().validationMd5s, heldOut);
+  const extra = { ...item(6), phash: c.phash };
+  assert.deepEqual(snapshot([extra]).validationMd5s, new Set([...heldOut, extra.md5]));
+  const scores = comparison([1, 5], [2, 4], [3, 3], [4, 2], [5, 1]);
+  await using client = api(temp, { getChallengerScores: () => Promise.resolve(scores) });
+  for (const mode of ["random", "challenger&include_validation=1"]) {
+    const { pairs } = await client.request(`pairs?mode=${mode}&count=1`);
+    assert.deepEqual(pairs.map((pair: { pair_id: string }) => pair.pair_id), [pairId(d, e)]);
+  }
+  Deno.removeSync(path);
+  assert.deepEqual(snapshot().validationMd5s, new Set([a.md5]));
+});
+
+Deno.test("External validation follows alternating pHash and variant links through a temporary card", () => {
+  using temp = temporaryStore();
+  const sample = clone(1), a = clone(2), b = { ...item(3), phash: "ffffffffffffffff" };
+  const bridge = { ...item(4), phash: "fffffffffffffffe" }, d = item(5);
+  temp.store.upsertItems([a, b, d, item(6)]);
+  Deno.writeTextFileSync(join(temp.dir, "arena-validation.json"), JSON.stringify({
+    validation_samples: [[sample.md5, sample.phash]],
+  }));
+  Deno.writeTextFileSync(join(temp.dir, ARENA_VARIANT_GROUPS_FILENAME), JSON.stringify({
+    version: 1, dismissed: [], groups: [
+      { ...variantGroup(d.md5, bridge.md5), id: "group2" }, variantGroup(a.md5, b.md5),
+    ],
+  }));
+  const { validationMd5s } = temp.store.readSnapshot({ withValidation: true, extraItems: [bridge] });
+  assert.deepEqual(validationMd5s, new Set([sample.md5, a.md5, b.md5, bridge.md5, d.md5]));
+  assert.deepEqual(temp.store.readSnapshot({ withValidation: true }).validationMd5s, new Set([sample.md5, a.md5, b.md5]));
 });
 
 Deno.test("Arena excludes validation MD5s and pHash groups unless opted in and keeps SFW active", async () => {
@@ -3167,6 +3280,28 @@ Deno.test("global SFW overrides Arena filters, restricts inbox and checks stored
   }
 });
 
+Deno.test("Arena retries skipped train_import tags and caches newly added and existing tags", async () => {
+  using temp = temporaryStore();
+  const [a, b] = [item(1), item(2)];
+  temp.store.upsertItems([a, b]);
+  const source = new Monbooru({ ...DEFAULT_SOURCE, token: "test" }, ["default"]);
+  const calls: string[] = [];
+  source.open = (path) => {
+    calls.push(path);
+    if (path === "images/1") return Promise.resolve(Response.json({ md5: a.md5, is_missing: calls.length === 1 }));
+    if (path === "images/2") {
+      return Promise.resolve(Response.json({ md5: b.md5, tags: [{ category: "meta", name: "train_import" }] }));
+    }
+    return Promise.resolve(Response.json({}));
+  };
+  await using client = api(temp, { getMonbooru: () => source });
+  const vote = () => client.request("vote", { left_md5: a.md5, right_md5: b.md5, outcome: "draw" });
+  assert.equal((await vote()).train_import_tagged, undefined);
+  assert.deepEqual((await vote()).train_import_tagged, [a.md5]);
+  assert.equal((await vote()).train_import_tagged, undefined);
+  assert.deepEqual(calls, ["images/1", "images/2", "images/1", "images/1/tags"]);
+});
+
 Deno.test("Arena Monbooru query filters pairs, promotes external default items on vote and tags meta:train_import", async () => {
   using temp = temporaryStore();
   temp.store.upsertItems([item(1), item(2), item(3)]);
@@ -3441,6 +3576,16 @@ Deno.test("Arena chains API groups match components, filters, expands details, a
   assert.deepEqual(sfwDetail.nodes.map((n: { image_id: string }) => n.image_id), ["1", "2"]);
   assert.equal(sfwDetail.edges.length, 1);
   await assert.rejects(client.request(`chain?id=${rows[2].md5}`), { status: 404 });
+});
+
+Deno.test("buildRuntimeElo averages ties at both empirical quantile boundaries", () => {
+  const played = [1300, 1500, 1700].map((elo, i) => ({ ...item(i + 1, elo), matches: 2 }));
+  const newcomer = item(4);
+  for (const [values, z, expected] of [[[1, 1, 3], 1, 1400], [[1, 3, 3], 3, 1600]] as const) {
+    const scores = new Map(played.map((row, i) => [row.md5, values[i]]));
+    scores.set(newcomer.md5, z);
+    assert.equal(buildRuntimeElo([...played, newcomer], scores)(newcomer), expected);
+  }
 });
 
 Deno.test("buildRuntimeElo maps unplayed items monotonically onto played Elo without altering played items", () => {

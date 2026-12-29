@@ -91,25 +91,39 @@ async function generalCandidates(source: Monbooru, signal: AbortSignal) {
   return [...allowed];
 }
 
+// Match the worker's MD5 order, with spare evidence for missing embeddings.
+const CONCEPT_TAG_LIMIT = 2 * 6144;
+
 // Keep the allowlist, naming evidence and links tied to the same gallery scan.
 async function conceptCandidates(source: Monbooru, signal: AbortSignal, sfw: boolean, gallery?: string) {
   let complete = true;
   const rows = new Map<string, Candidate>();
-  const tags_by_md5: Record<string, Tag[]> = {};
-  const artists_by_md5: Record<string, string[]> = {};
+  const evidence = new Map<string, Tag[]>();
+  let cutoff: string | undefined;
+  function trimEvidence() {
+    if (evidence.size <= CONCEPT_TAG_LIMIT) return;
+    const keys = [...evidence.keys()].sort();
+    cutoff = keys[CONCEPT_TAG_LIMIT - 1];
+    for (let i = CONCEPT_TAG_LIMIT; i < keys.length; i++) evidence.delete(keys[i]);
+  }
   for await (const { row, md5 } of galleryCandidates(source, signal, sfw, gallery, () => { complete = false; })) {
     if (!rows.has(md5) || row.gallery === "default") rows.set(md5, candidate(row, md5));
-    if (!gallery && row.tags?.length) {
-      const tags = row.tags.map(({ category, name }) => ({ category, name }));
-      // Copies in streaming and default can carry different tags. The
-      // worker counts tag support once per image.
-      if (tags_by_md5[md5]) tags_by_md5[md5].push(...tags);
-      else tags_by_md5[md5] = tags;
-      for (const { category, name } of tags) {
-        if (category !== "artist" || !name) continue;
-        const artists = artists_by_md5[md5] ??= [];
-        if (!artists.includes(name)) artists.push(name);
-      }
+    if (!gallery && row.tags?.length && (!cutoff || md5 <= cutoff)) {
+      // Merge copies from both galleries. The cutoff can only decrease.
+      const tags = evidence.get(md5) ?? [];
+      for (const { category, name } of row.tags) tags.push({ category, name });
+      evidence.set(md5, tags);
+      if (evidence.size >= CONCEPT_TAG_LIMIT + 2048) trimEvidence();
+    }
+  }
+  trimEvidence();
+  const tags_by_md5 = Object.fromEntries(evidence);
+  const artists_by_md5: Record<string, string[]> = {};
+  for (const [md5, tags] of evidence) {
+    for (const { category, name } of tags) {
+      if (category !== "artist" || !name) continue;
+      const artists = artists_by_md5[md5] ??= [];
+      if (!artists.includes(name)) artists.push(name);
     }
   }
   function enrich<T extends { md5: string }>(hits: T[]) {
@@ -229,10 +243,14 @@ export function registerMaps(
         encoder_share: { dino: 0, siglip: 0 }, axes: [], blind_spots: [],
       } satisfies ConceptDiscoveryResult);
     }
-    const result = await worker.discoverConcepts({
+    // On unrestricted requests extra gallery keys supplement local/checkpoint
+    // keys. Only candidate_md5s is an allowlist.
+    const params = {
       head, axis, n_axes, candidate_md5s, ratings_path: annotation.store?.csvPath,
+      gallery_md5s: !sfw && index && index.rows.size > CONCEPT_TAG_LIMIT ? [...index.rows.keys()] : undefined,
       tags_by_md5: index?.tags_by_md5, artists_by_md5: index?.artists_by_md5,
-    }, { signal });
+    } as const;
+    const result = await worker.discoverConcepts(params, { signal });
     if (!index) return json(result);
     return json({
       ...result,

@@ -6,12 +6,14 @@ import atexit
 import base64
 from collections import Counter
 from contextlib import aclosing, closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import fcntl
 import hashlib
-from http.client import BadStatusLine, IncompleteRead, RemoteDisconnected
+from http.client import BadStatusLine, HTTPResponse, IncompleteRead, RemoteDisconnected
+import io
 import json
 import logging
 from pathlib import Path
@@ -43,6 +45,9 @@ MONBOORU_PAGE_LIMIT = 200
 MAX_CACHE_BATCH = 512
 IMPORT_INTERVAL = 15 * 60
 MAX_FILE = 64 * 1024 * 1024
+DOWNLOAD_DEADLINE_SECONDS = 180.0
+DOWNLOAD_READ_TIMEOUT = 30.0
+DOWNLOAD_DEADLINE = ContextVar("download_deadline", default=None)
 MAX_RETRY_ATTEMPTS = 12
 TERMINAL_CDN_STATUSES = frozenset({403, 404, 410, 451})
 IMAGE_EXTENSIONS = {"avif", "bmp", "gif", "jpeg", "jpg", "jxl", "png", "tiff", "webp"}
@@ -56,6 +61,40 @@ LOG = logging.getLogger("monbooru-streaming")
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
+
+
+def download_timeout(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("download deadline exceeded")
+    return min(DOWNLOAD_READ_TIMEOUT, remaining)
+
+
+class DownloadReader(io.RawIOBase):
+    """Bound each socket read, including HTTP headers and chunk framing."""
+
+    def __init__(self, stream, sock, deadline):
+        self.stream, self.sock, self.deadline = stream, sock, deadline
+
+    def readable(self):
+        return True
+
+    def readinto(self, buf):
+        self.sock.settimeout(download_timeout(self.deadline))
+        # A normal readinto may keep issuing recv calls until the buffer fills.
+        return self.stream.readinto1(buf)
+
+    def close(self):
+        self.stream.close()
+        super().close()
+
+
+class StreamingResponse(HTTPResponse):
+    def __init__(self, sock, *args, **kwargs):
+        super().__init__(sock, *args, **kwargs)
+        # A pooled connection may serve downloads and JSON calls in any order.
+        if (deadline := DOWNLOAD_DEADLINE.get()) is not None:
+            self.fp = io.BufferedReader(DownloadReader(self.fp, sock, deadline))
 
 
 class KeepAliveHandler(HTTPHandler, HTTPSHandler):
@@ -104,6 +143,7 @@ class KeepAliveHandler(HTTPHandler, HTTPSHandler):
             reused = connection is not None
             if not reused:
                 connection = http_class(req.host, timeout=req.timeout, **kwargs)
+                connection.response_class = StreamingResponse
             try:
                 if reused:
                     connection.timeout = req.timeout
@@ -831,21 +871,32 @@ def score_forms(tags):
 
 def download_file(request, path, digest, *, terminal_statuses=TERMINAL_CDN_STATUSES):
     size = 0
+    deadline = time.monotonic() + DOWNLOAD_DEADLINE_SECONDS
+    token = DOWNLOAD_DEADLINE.set(deadline)
     try:
-        with HTTP.open(request, timeout=30) as response, path.open("wb") as file:
+        with HTTP.open(request, timeout=download_timeout(deadline)) as response, path.open("wb") as file:
             buf = memoryview(bytearray(256 * 1024))
-            while count := response.readinto(buf):
+            while True:
+                count = response.readinto(buf)
+                download_timeout(deadline)
+                if not count:
+                    break
                 size += count
                 if size > MAX_FILE:
                     raise SkipPost("original exceeds 64 MiB")
                 chunk = buf[:count]
                 digest.update(chunk)
                 file.write(chunk)
+    except TimeoutError:
+        path.unlink(missing_ok=True)
+        raise
     except HTTPError as error:
         if error.code in terminal_statuses:
             error.close()
             raise SkipPost(f"CDN HTTP {error.code}") from None
         raise
+    finally:
+        DOWNLOAD_DEADLINE.reset(token)
     return size, digest.hexdigest()
 
 

@@ -78,20 +78,21 @@ class RetryTests(unittest.TestCase):
         self.scorer = cli.Scorer.__new__(cli.Scorer)
         self.scorer.url, self.scorer.headers, self.scorer.timeout = "http://localhost", {}, 1
         self.scorer.http = Mock()
-        self.sleep = self.enterContext(patch.object(cli.time, "sleep"))
+        self.scorer.progress = cli.Progress()
+        self.wait_retry = self.enterContext(patch.object(self.scorer.progress, "wait_retry"))
 
     def test_transient_errors_retry_with_jitter(self):
         failures = [HTTPError("url", code, "busy", {}, None) for code in (429, 502, 503, 504)]
         failures.extend([TimeoutError(), URLError("reset"), HTTPException(), OSError()])
         for failure in failures:
             with self.subTest(failure=failure):
-                self.sleep.reset_mock()
+                self.wait_retry.reset_mock()
                 reply = io.BytesIO(b'{"status":"ok"}')
                 reply.status = 200
                 self.scorer.http.open.side_effect = [failure, reply]
                 with patch.object(cli.random, "uniform", return_value=1.2):
                     self.assertEqual(self.scorer.request("/health"), {"status": "ok"})
-                self.sleep.assert_called_once_with(.3)
+                self.wait_retry.assert_called_once_with(.3)
 
     def test_attempt_limit_and_permanent_errors(self):
         for error, expected, attempts in [
@@ -100,13 +101,38 @@ class RetryTests(unittest.TestCase):
             (HTTPError("url", 401, "unauthorized", {}, None), ValueError, 1),
         ]:
             with self.subTest(error=error), patch.object(cli.random, "uniform", return_value=1):
-                self.sleep.reset_mock()
+                self.wait_retry.reset_mock()
                 self.scorer.http.open.reset_mock()
                 self.scorer.http.open.side_effect = error
                 with self.assertRaises(expected):
                     self.scorer.request("/score-batch", [{"sha256": sha(1)}])
                 self.assertEqual(self.scorer.http.open.call_count, attempts)
-                self.assertEqual([call.args[0] for call in self.sleep.call_args_list], [.25, .5, 1, 2][:attempts-1])
+                self.assertEqual([call.args[0] for call in self.wait_retry.call_args_list], [.25, .5, 1, 2][:attempts-1])
+
+    def test_stop_before_attempt_or_during_failed_request_prevents_retry(self):
+        progress = self.scorer.progress
+
+        def stop_then_fail(*args, **kwargs):
+            progress.stop(signal.SIGTERM, None)
+            raise TimeoutError()
+
+        self.scorer.http.open.side_effect = stop_then_fail
+        with self.assertRaises(cli.RescoreStopped):
+            self.scorer.request("/health")
+        with self.assertRaises(cli.RescoreStopped):
+            self.scorer.request("/health")
+        self.scorer.http.open.assert_called_once()
+        self.wait_retry.assert_not_called()
+
+    def test_stop_during_backoff_interrupts_sleep_and_prevents_next_attempt(self):
+        progress = self.scorer.progress = cli.Progress()
+        self.scorer.http.open.side_effect = TimeoutError()
+        with patch.object(cli.time, "sleep", side_effect=lambda _: progress.stop(signal.SIGTERM, None)) as sleep:
+            with self.assertRaises(cli.RescoreStopped):
+                self.scorer.request("/health")
+        sleep.assert_called_once()
+        self.assertLessEqual(sleep.call_args.args[0], .05)
+        self.scorer.http.open.assert_called_once()
 
 
 class MockScorer(BaseHTTPRequestHandler):
@@ -221,7 +247,7 @@ class GalleryTests(unittest.TestCase):
         args = cli.arguments(["--token-file", str(self.token)])
         self.assertIsNone(args.recommendation_device)
         with patch.object(cli.Scorer, "request", return_value=self.server.health):
-            scorer = cli.Scorer(args, {}, self.root)
+            scorer = cli.Scorer(args, {}, self.root, cli.Progress())
         self.assertEqual(scorer.url, "http://127.0.0.1:18457")
         self.assertEqual(scorer.revision, REVISION)  # The service advertises Metal.
         path = self.gallery(1)
@@ -516,10 +542,19 @@ device = "cpu"
         self.invoke("--db", path)
         self.assertEqual(self.requested(), [[1, 2, 3], [4, 5, 6], [4, 5, 6]])
 
-    def test_sigint_and_sigterm_commit_inflight_batch_then_resume(self):
+    def test_prune_skipped_after_limit_or_scoring_error(self):
+        path = self.gallery(2)
+        self.seed(path, 2, "old")
+        self.invoke("--db", path, "--prune-stale", "--limit", 1)
+        self.server.scores[sha(2)] = dict(error="failed")
+        self.invoke("--db", path, "--prune-stale", status=1)
+        self.assertEqual(self.sql(path, "SELECT revision FROM image_recommendations WHERE image_id=2"), [("old",)])
+
+    def test_sigint_and_sigterm_commit_inflight_batch_skip_prune_then_resume(self):
         for sig in (signal.SIGINT, signal.SIGTERM):
             with self.subTest(signal=sig):
                 path = self.gallery(4, sig.name)
+                self.seed(path, 4, "old")
                 started, release = threading.Event(), threading.Event()
 
                 def pause(_):
@@ -527,7 +562,7 @@ device = "cpu"
                     release.wait(10)
 
                 self.server.on_batch = pause
-                with subprocess.Popen([sys.executable, cli.__file__, *self.auth, "--db", str(path)],
+                with subprocess.Popen([sys.executable, cli.__file__, *self.auth, "--db", str(path), "--prune-stale"],
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
                     try:
                         self.assertTrue(started.wait(10))
@@ -535,10 +570,12 @@ device = "cpu"
                     finally:
                         release.set()
                     out, err = proc.communicate(timeout=10)
-                self.assertEqual(proc.returncode, 0, err)
+                self.assertEqual(proc.returncode, 128 + sig, err)
                 self.assertIn("Stopped", out)
                 self.assertIn("resume", out)
-                self.assertEqual(self.sql(path, "SELECT count(*) FROM image_recommendations"), [(3,)])
+                self.assertNotIn("pruned", out)
+                self.assertEqual(self.sql(path, "SELECT revision FROM image_recommendations ORDER BY image_id"),
+                                 [(REVISION,)] * 3 + [("old",)])
                 self.server.on_batch = None
                 self.invoke("--db", path)
                 self.assertEqual(self.requested()[-1], [4])

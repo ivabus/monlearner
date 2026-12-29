@@ -901,9 +901,9 @@ function groupsByMember(groups: VariantGroup[]) {
   return byMember;
 }
 
-function readValidationMd5s(path: string, items: ArenaItem[]) {
+function readValidationMd5s(path: string, items: ArenaItem[], variantGroups: readonly VariantGroup[]) {
   const excluded = new Set<string>();
-  const samples: { phash: string }[] = [];
+  const samples: Pick<ArenaItem, "md5" | "phash">[] = [];
   try {
     const data = JSON.parse(Deno.readTextFileSync(path));
     if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error();
@@ -912,25 +912,44 @@ function readValidationMd5s(path: string, items: ArenaItem[]) {
     for (const md5 of validation_md5s) excluded.add(checksum(md5));
     for (const sample of validation_samples) {
       if (!Array.isArray(sample) || sample.length !== 2) throw new Error();
-      const [md5, phash] = sample;
-      excluded.add(checksum(md5));
+      const md5 = checksum(sample[0]), phash = sample[1];
+      excluded.add(md5);
       if (phash === "") continue;
       if (!validPhash(phash)) throw new Error();
-      samples.push({ phash });
+      samples.push({ md5, phash });
     }
   } catch (error) {
     if (error instanceof Deno.errors.NotFound) return excluded;
     throw new HttpError(500, "Не удалось прочитать arena-validation.json.");
   }
   if (!excluded.size) return excluded;
-  // Match training's connected groups, including validation samples outside the Arena.
-  const seeds = samples.map((_, i) => items.length + i);
-  for (let i = 0; i < items.length; i++) {
-    if (excluded.has(items[i].md5)) seeds.push(i);
+  // Use MD5 as the union-find node so copies with different pHashes stay connected.
+  // Confirmed groups are disjoint, so each starts as a tree rooted at its primary.
+  const parent = new Map<string, string>();
+  for (const { primary_md5, members } of variantGroups) {
+    for (const md5 of members) parent.set(md5, primary_md5);
   }
-  for (const group of activePhashGroups([...items, ...samples], seeds)) {
-    for (const i of group) if (i < items.length) excluded.add(items[i].md5);
+  function root(md5: string) {
+    let next = parent.get(md5) ?? md5;
+    while (next !== md5) {
+      const grandparent = parent.get(next) ?? next;
+      parent.set(md5, grandparent);
+      md5 = next;
+      next = grandparent;
+    }
+    return md5;
   }
+  // Only components touching a validation sample or a variant can reach the holdout.
+  const rows = [...items, ...samples], seeds: number[] = [];
+  for (const [i, { md5 }] of rows.entries()) {
+    if (excluded.has(md5) || parent.has(md5)) seeds.push(i);
+  }
+  for (const group of activePhashGroups(rows, seeds)) {
+    const first = root(rows[group[0]].md5);
+    for (const i of group) parent.set(root(rows[i].md5), first);
+  }
+  const heldOut = new Set(Array.from(excluded, root));
+  for (const { md5 } of items) if (heldOut.has(root(md5))) excluded.add(md5);
   return excluded;
 }
 
@@ -1674,11 +1693,13 @@ export class ArenaStore {
     const items = extras.length ? [...this.itemsCache, ...extras] : this.itemsCache;
     let validationMd5s: Set<string> | undefined;
     if (withValidation && extras.length) {
-      validationMd5s = readValidationMd5s(this.validationPath, items);
+      validationMd5s = readValidationMd5s(this.validationPath, items, this.readVariantGroupsLocked().groups);
     } else if (withValidation) {
-      const key = `${this.cachedRevision!.items.key}|${revision(this.validationPath).key}`;
+      const rev = this.cachedRevision!;
+      const key = `${rev.items.key}|${rev.variantGroups.key}|${revision(this.validationPath).key}`;
       if (this.validationCache?.key !== key) {
-        this.validationCache = { key, md5s: readValidationMd5s(this.validationPath, this.itemsCache) };
+        const md5s = readValidationMd5s(this.validationPath, items, this.readVariantGroupsLocked().groups);
+        this.validationCache = { key, md5s };
       }
       validationMd5s = new Set(this.validationCache.md5s);
     }

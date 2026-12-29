@@ -84,6 +84,14 @@ export function candidate(row: ImageRow, md5: string): Candidate {
 
 type Batch<T> = Prediction<T> & { pending: number; total: number };
 
+function mergePrediction<T>(target: Prediction<T>, batch: Prediction<T>) {
+  Object.assign(target.values, batch.values);
+  if (batch.std) Object.assign(target.std ??= {}, batch.std);
+  if (batch.rank) Object.assign(target.rank ??= {}, batch.rank);
+  if (batch.rank_std) Object.assign(target.rank_std ??= {}, batch.rank_std);
+  target.problem ??= batch.problem;
+}
+
 export class Predictions {
   constructor(
     readonly worker: Inference,
@@ -100,14 +108,12 @@ export class Predictions {
     model?: ModelInfo,
     checkSfw?: () => void,
   ): Promise<Prediction<Point | number>> {
-    const values: Record<string, Point | number> = Object.create(null);
-    let std: Record<string, number> | undefined;
-    let problem: string | null = null;
+    const result: Prediction<Point | number> = { values: Object.create(null), problem: null };
     const run = kind === "xy"
       ? this.worker.predictXY.bind(this.worker)
       : this.worker.predictImport.bind(this.worker);
     const revision = (model ?? (await this.worker.info())[kind])?.revision;
-    if (!revision) return { values, problem: "Чекпойнт модели отсутствует." };
+    if (!revision) return { values: result.values, problem: "Чекпойнт модели отсутствует." };
     for await (
       const batch of this.batches<Point | number>(
         rows,
@@ -117,11 +123,9 @@ export class Predictions {
         checkSfw,
       )
     ) {
-      Object.assign(values, batch.values);
-      if (batch.std) Object.assign(std ??= {}, batch.std);
-      problem ??= batch.problem;
+      mergePrediction(result, batch);
     }
-    return { values, problem, std };
+    return result;
   }
 
   async *batches<T>(
@@ -174,10 +178,7 @@ export class Predictions {
         if (retry.length) {
           const runtime = await predict(retry);
           checkSfw?.();
-          Object.assign(cached.values, runtime.values);
-          if (runtime.std) Object.assign(cached.std ??= {}, runtime.std);
-          if (runtime.rank) Object.assign(cached.rank ??= {}, runtime.rank);
-          if (runtime.rank_std) Object.assign(cached.rank_std ??= {}, runtime.rank_std);
+          mergePrediction(cached, runtime);
           problem ??= runtime.problem;
         }
       }

@@ -1,7 +1,20 @@
 import MonLearnerCore
 import SwiftUI
 
-// MARK: - Unified Apple HIG Image Inspector (macOS, iPadOS & iOS 27)
+// Model metadata can contain placeholder axis names. Keep the inspector and map in sync.
+extension Axes {
+    var styleAxisTitle: String {
+        let name = x.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "X · " + (["", "x", "style", "стиль"].contains(name.lowercased()) ? "Стиль" : name)
+    }
+
+    var qualityAxisTitle: String {
+        let name = y.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "Y · " + (["", "y", "quality", "качество"].contains(name.lowercased()) ? "Качество" : name)
+    }
+}
+
+// MARK: - Image Inspector
 
 public struct ImageInspectorView: View {
     @Environment(AppState.self) private var appState
@@ -12,7 +25,9 @@ public struct ImageInspectorView: View {
 
     @ViewState private var neighborFilter: NeighborFilter = .all
     @ViewState private var showAllTags: Bool = false
-    @ViewState private var copiedMD5: Bool = false
+    @ViewState private var copied: CopyField?
+
+    private enum CopyField { case id, md5 }
 
     public init(isSheet: Bool = false, onDismiss: (() -> Void)? = nil) {
         self.isSheet = isSheet
@@ -35,7 +50,7 @@ public struct ImageInspectorView: View {
                         .navigationBarTitleDisplayMode(.inline)
                         #endif
                         .toolbar {
-                            if !appState.inspectorHistory.isEmpty {
+                            if canGoBack {
                                 ToolbarItem(placement: .cancellationAction) {
                                     Button {
                                         HIGHaptics.selection()
@@ -64,19 +79,29 @@ public struct ImageInspectorView: View {
         .onChange(of: appState.inspectedImage?.identity) {
             neighborFilter = .all
             showAllTags = false
-            copiedMD5 = false
+            copied = nil
         }
+        .task(id: copied) {
+            guard copied != nil else { return }
+            do { try await Task.sleep(for: .seconds(1.4)) } catch { return }
+            copied = nil
+        }
+    }
+
+    private var canGoBack: Bool {
+        appState.inspectedImage?.hideScores != true && !appState.inspectorHistory.isEmpty
     }
 
     private var sheetTitle: String {
         guard let item = appState.inspectedImage else { return "Инспектор" }
+        guard !item.hideScores else { return "Инспектор" }
         let id = appState.explainResult?.image_id ?? item.imageID
         return id.isEmpty ? "Инспектор" : "#\(id)"
     }
 
     private var panelHeader: some View {
         HStack(spacing: 8) {
-            if !appState.inspectorHistory.isEmpty {
+            if canGoBack {
                 Button {
                     appState.popInspector()
                 } label: {
@@ -108,18 +133,25 @@ public struct ImageInspectorView: View {
 
     @ViewBuilder
     private var inspectorBody: some View {
-        if let item = appState.inspectedImage {
+        if appState.isTogglingSfw {
+            ProgressView("Изменение режима SFW…")
+        } else if let item = appState.inspectedImage {
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    heroPreview(item)
-                    identityAndActions(item)
-                    scoresSection(item)
-                    artistStatsSection
-                    tagsSection
-                    neighborsSection(item)
+                VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        heroPreview(item)
+                        if !item.hideScores { identityAndActions(item) }
+                    }
+                    if !item.hideScores {
+                        scoresSection(item)
+                        artistStatsSection
+                        tagsSection
+                        neighborsSection(item)
+                    }
                 }
                 .padding(14)
             }
+            .id(item.identity)
         } else {
             HIGEmptyState(
                 "Ничего не выбрано",
@@ -135,7 +167,12 @@ public struct ImageInspectorView: View {
     private func heroPreview(_ item: InspectedImage) -> some View {
         let explain = appState.explainResult
         let effectiveRating = item.rating ?? explain?.rating
-        let effectiveLabel = item.hideScores ? nil : (explain?.label ?? item.label)
+        let verifiedWithoutRating = appState.selectedSection != .map && effectiveRating == nil && item.sfwVerified
+        let canPreview = !appState.sfw || (
+            (effectiveRating == "general" || verifiedWithoutRating)
+                && (explain?.rating == nil || explain?.rating == "general")
+        )
+        let effectiveLabel = explain?.label ?? item.label
         let previewPath = !item.previewURL.isEmpty
             ? item.previewURL
             : (item.originalURL ?? "")
@@ -146,9 +183,12 @@ public struct ImageInspectorView: View {
                 .frame(maxWidth: .infinity)
                 .frame(height: 220)
                 .overlay {
-                    if !previewPath.isEmpty {
+                    if !canPreview {
+                        Label("Скрыто в режиме SFW", systemImage: "eye.slash")
+                            .font(.callout).foregroundStyle(.secondary)
+                    } else if !previewPath.isEmpty {
                         RemoteImageView(path: previewPath, maxPixelSize: 720, contentMode: .fit)
-                            .id(item.identity)
+                            .id(previewPath)
                             .padding(4)
                     } else {
                         Image(systemName: "photo")
@@ -163,19 +203,31 @@ public struct ImageInspectorView: View {
                 }
 
             HStack(spacing: 6) {
-                if let rating = effectiveRating, !rating.isEmpty {
-                    badgePill(rating, tint: HIGScoreColor.forRating(rating))
-                }
-                Spacer(minLength: 0)
-                if let label = effectiveLabel {
-                    badgePill(
-                        label == 1 ? "import" : "no_import",
-                        symbol: label == 1 ? "checkmark.circle.fill" : "xmark.circle.fill",
-                        tint: label == 1 ? .green : .red
-                    )
+                if item.hideScores {
+                    badgePill(blindTitle(item), symbol: "eye.slash", tint: .secondary)
+                } else {
+                    if let rating = effectiveRating, !rating.isEmpty {
+                        badgePill(rating, tint: HIGScoreColor.forRating(rating))
+                    }
+                    Spacer(minLength: 0)
+                    if let label = effectiveLabel {
+                        badgePill(
+                            label == 1 ? "Принято" : "Отклонено",
+                            symbol: label == 1 ? "checkmark.circle.fill" : "xmark.circle.fill",
+                            tint: label == 1 ? .green : .red
+                        )
+                    }
                 }
             }
             .padding(8)
+        }
+    }
+
+    private func blindTitle(_ item: InspectedImage) -> String {
+        guard appState.selectedSection == .arena else { return "Слепой режим" }
+        switch item.imageID {
+        case "A", "B": return "Слепой режим · \(item.imageID)"
+        default: return "Слепой режим · A / B"
         }
     }
 
@@ -200,6 +252,28 @@ public struct ImageInspectorView: View {
 
     // MARK: - Identity & Quick Actions
 
+    private func copyButton(_ field: CopyField, value: String) -> some View {
+        let title = field == .id ? "Скопировать ID" : "Скопировать MD5"
+        return Button {
+            HIGClipboard.copy(value)
+            HIGHaptics.selection()
+            copied = field
+        } label: {
+            Image(systemName: copied == field ? "checkmark" : "doc.on.doc")
+                .foregroundStyle(copied == field ? Color.green : Color.secondary)
+                .font(.callout)
+                #if os(iOS)
+                .frame(width: 44, height: 44)
+                #else
+                .frame(width: 22, height: 22)
+                #endif
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .help(title)
+    }
+
     private func identityAndActions(_ item: InspectedImage) -> some View {
         let explain = appState.explainResult
         let resolvedID = explain?.image_id ?? item.imageID
@@ -211,6 +285,9 @@ public struct ImageInspectorView: View {
                 Text(resolvedID.isEmpty ? "Изображение" : "#\(resolvedID)")
                     .font(.title3.weight(.semibold).monospacedDigit())
                     .lineLimit(1)
+                if !resolvedID.isEmpty {
+                    copyButton(.id, value: resolvedID)
+                }
                 if !resolvedGallery.isEmpty {
                     Text(resolvedGallery)
                         .font(.caption.weight(.medium))
@@ -232,56 +309,52 @@ public struct ImageInspectorView: View {
             }
 
             HStack(spacing: 6) {
+                Text("MD5").font(.caption2.weight(.medium))
                 Text(item.md5)
                     .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .textSelection(.enabled)
                 Spacer(minLength: 0)
-                Button {
-                    HIGClipboard.copy(item.md5)
-                    HIGHaptics.selection()
-                    copiedMD5 = true
-                    Task {
-                        try? await Task.sleep(for: .seconds(1.4))
-                        copiedMD5 = false
-                    }
-                } label: {
-                    Image(systemName: copiedMD5 ? "checkmark" : "doc.on.doc")
-                        .foregroundStyle(copiedMD5 ? Color.green : Color.secondary)
-                }
-                .buttonStyle(.borderless)
-                .controlSize(.small)
-                .accessibilityLabel("Скопировать MD5")
-                .help("Скопировать MD5")
+                copyButton(.md5, value: item.md5)
             }
+            .foregroundStyle(.secondary)
 
-            HStack(spacing: 8) {
-                Button {
-                    HIGHaptics.selection()
-                    appState.openInInference(md5: item.md5, gallery: resolvedGallery)
-                    if isSheet { onDismiss?() }
-                } label: {
-                    Label("Хитмап", systemImage: "scope")
-                        .frame(maxWidth: .infinity)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    quickActions(item, gallery: resolvedGallery, page: resolvedPage)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("Открыть в Инференсе и рассчитать 48×48 хитмап")
-
-                if let page = resolvedPage, !page.isEmpty {
-                    Button {
-                        appState.openExternalURL(page)
-                    } label: {
-                        Label("Monbooru", systemImage: "arrow.up.right.square")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help("Открыть страницу в Monbooru")
+                VStack(spacing: 6) {
+                    quickActions(item, gallery: resolvedGallery, page: resolvedPage)
                 }
             }
+            .higGlassButton()
+            #if os(macOS)
+            .controlSize(.small)
+            #endif
+        }
+    }
+
+    @ViewBuilder
+    private func quickActions(_ item: InspectedImage, gallery: String, page: String?) -> some View {
+        Button {
+            HIGHaptics.selection()
+            appState.openInInference(md5: item.md5, gallery: gallery)
+            if isSheet { onDismiss?() }
+        } label: {
+            Label("Хитмап", systemImage: "scope")
+                .frame(maxWidth: .infinity)
+        }
+        .help("Открыть в Инференсе и рассчитать 48×48 хитмап")
+
+        if let page, !page.isEmpty {
+            Button {
+                appState.openExternalURL(page)
+            } label: {
+                Label("Monbooru", systemImage: "arrow.up.right.square")
+                    .frame(maxWidth: .infinity)
+            }
+            .help("Открыть страницу в Monbooru")
         }
     }
 
@@ -301,155 +374,185 @@ public struct ImageInspectorView: View {
 
     @ViewBuilder
     private func scoresSection(_ item: InspectedImage) -> some View {
-        if item.hideScores {
-            HStack(spacing: 8) {
-                Image(systemName: "eye.slash")
-                    .foregroundStyle(.secondary)
-                Text("Слепой режим: оценки и прогноз модели скрыты.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(10)
-            .higContentCard(cornerRadius: 10)
-        } else {
-            let explain = appState.explainResult
-            let axes = explain?.axes ?? appState.axes
-            let threshold = explain?.threshold ?? 0.0
-            let xVal = explain?.x
-            let yVal = explain?.y
-            let modelScore = item.modelScore ?? explain?.import_score
-            let modelStd = explain?.import_std
-            let rankScore = explain?.rank
-            let rankStd = explain?.rank_std
-            let arena = explain?.arena
-            let elo = arena?.elo ?? item.elo
-            let arenaScore = arena?.score ?? item.score
-            let matches = arena?.matches ?? item.matches
+        let explain = appState.explainResult
+        let axes = explain?.axes ?? appState.axes
+        // Only init(arena:) sets score. Its modelScore is Rank, all other sources supply Import.
+        let importScore = explain?.import_score ?? (item.score == nil ? item.modelScore : nil)
+        let rank = explain?.rank ?? (item.score != nil ? item.modelScore : nil)
+        let importScale = ScoreScale(importMode: appState.config?.active_import?.mode)
+        let arena = explain?.arena
+        let elo = arena?.elo ?? item.elo
+        let arenaScore = arena?.score ?? item.score
+        let matches = arena?.matches ?? item.matches
 
-            if xVal != nil || yVal != nil || modelScore != nil || rankScore != nil || elo != nil || arenaScore != nil {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Оценки и модель")
-                        .font(.subheadline.weight(.semibold))
-
-                    VStack(spacing: 9) {
-                        if let xVal {
-                            bipolarGauge(title: "X · \(axes.x)", value: xVal, threshold: nil, tint: .blue)
-                        }
-                        if let yVal {
-                            bipolarGauge(title: "Y · \(axes.y)", value: yVal, threshold: nil, tint: .teal)
-                        }
-                        if let modelScore {
-                            let subtitle = modelStd.map { String(format: "±%.2f", $0) }
-                            bipolarGauge(
-                                title: "Import",
-                                value: modelScore,
-                                subtitle: subtitle,
-                                threshold: threshold,
-                                tint: HIGScoreColor.forScore(modelScore, threshold: threshold)
-                            )
-                        }
-                        if let rankScore {
-                            let subtitle = rankStd.map { String(format: "±%.2f", $0) }
-                            bipolarGauge(
-                                title: "Rank",
-                                value: rankScore,
-                                subtitle: subtitle,
-                                threshold: 0,
-                                tint: .purple
-                            )
-                        }
-                        if let arenaScore {
-                            let eloText = elo.map { String(format: "%.0f Elo", $0) }
-                            bipolarGauge(
-                                title: "Арена",
-                                value: arenaScore,
-                                subtitle: eloText,
-                                threshold: 0,
-                                tint: HIGScoreColor.forScore(arenaScore)
-                            )
-                        }
+        if explain?.x != nil || explain?.y != nil || importScore != nil || rank != nil {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("Оценки").font(.headline)
+                    Spacer(minLength: 4)
+                    if importScore == nil || importScale == .signed {
+                        Text("−10 … +10").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     }
+                }
+                if let x = explain?.x {
+                    scoreGauge(axes.styleAxisTitle, value: x, tint: .blue)
+                }
+                if let y = explain?.y {
+                    scoreGauge(axes.qualityAxisTitle, value: y, tint: .teal)
+                }
+                if let importScore {
+                    let threshold = explain?.threshold
+                    let tint: Color = importScale == .probability
+                        ? (importScore >= (threshold ?? 0.5) ? .green : .red)
+                        : HIGScoreColor.forScore(importScore, threshold: threshold ?? 0)
+                    scoreGauge(
+                        "Import", value: importScore, tint: tint,
+                        symbol: "tray.and.arrow.down", deviation: explain?.import_std,
+                        threshold: threshold, scale: importScale
+                    )
+                }
+                if let rank {
+                    scoreGauge("Rank", value: rank, tint: .purple,
+                                 symbol: "chart.bar.fill", deviation: explain?.rank_std)
+                }
+            }
+            .padding(12)
+            .higContentCard()
+        }
 
-                    if elo != nil || matches != nil {
-                        Divider()
-                        HStack(spacing: 12) {
-                            if let elo {
-                                compactMetric("Elo", String(format: "%.0f", elo))
+        if elo != nil || arenaScore != nil || matches != nil {
+            VStack(alignment: .leading, spacing: 10) {
+                if let arenaScore {
+                    scoreGauge("Арена", value: arenaScore, tint: HIGScoreColor.forScore(arenaScore),
+                                 symbol: "trophy")
+                } else {
+                    Text("Арена").font(.headline)
+                }
+                if elo != nil || matches != nil {
+                    Grid(alignment: .topLeading, horizontalSpacing: 10, verticalSpacing: 8) {
+                        GridRow {
+                            if let elo { compactMetric("Elo", String(format: "%.0f", elo)) }
+                            if let matches { compactMetric("Боёв", "\(matches)") }
+                        }
+                        if let arena {
+                            Divider().gridCellUnsizedAxes(.horizontal)
+                            GridRow {
+                                compactMetric("Побед", "\(arena.wins)")
+                                compactMetric("Поражений", "\(arena.losses)")
+                                compactMetric("Ничьих", "\(arena.draws)")
                             }
-                            if let arena {
-                                compactMetric("Боёв", "\(arena.matches) (\(arena.wins)В / \(arena.losses)П / \(arena.draws)Н)")
-                            } else if let matches {
-                                compactMetric("Боёв", "\(matches)")
-                            }
-                            Spacer(minLength: 0)
                         }
                     }
                 }
-                .padding(12)
-                .higContentCard(cornerRadius: 12)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
+            .higContentCard()
         }
     }
 
-    private func bipolarGauge(
-        title: String,
-        value: Double,
-        subtitle: String? = nil,
-        threshold: Double?,
-        tint: Color
+    private enum ScoreScale {
+        case signed, probability
+
+        init(importMode: String?) {
+            switch importMode?.lowercased() {
+            case "classification", "classifier", "probability": self = .probability
+            default: self = .signed
+            }
+        }
+
+        func format(_ value: Double, deviation: Bool = false) -> String {
+            switch self {
+            case .signed: String(format: deviation ? "±%.2f" : "%+.2f", value)
+            case .probability: (deviation ? "±" : "") + value.formatted(.percent.precision(.fractionLength(1)))
+            }
+        }
+
+        // Position measured from the left edge, including the zero baseline.
+        func fraction(_ value: Double) -> CGFloat {
+            let position = self == .probability ? value : (value + 10) / 20
+            return CGFloat(max(0, min(1, position)))
+        }
+    }
+
+    private func scoreGauge(
+        _ title: String, value: Double, tint: Color,
+        symbol: String? = nil, deviation: Double? = nil, threshold: Double? = nil,
+        scale: ScoreScale = .signed
     ) -> some View {
-        let clamped = max(-10.0, min(10.0, value))
-        let frac = (clamped + 10.0) / 20.0
-        let threshFrac = threshold.map { (max(-10.0, min(10.0, $0)) + 10.0) / 20.0 }
+        let readout = scale.format(value)
+        let uncertainty = deviation.map { scale.format($0, deviation: true) }
+        let heading = HStack(spacing: 5) {
+            if let symbol {
+                Image(systemName: symbol).foregroundStyle(tint).accessibilityHidden(true)
+            }
+            Text(title)
+        }
+        .font(.subheadline.weight(.medium))
+        let numbers = HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(readout)
+                .font(.body.weight(.semibold))
+                .contentTransition(reduceMotion ? .identity : .numericText())
+            if let uncertainty {
+                Text(uncertainty).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .monospacedDigit()
 
         return VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(title)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Spacer(minLength: 0)
-                if let subtitle {
-                    Text(subtitle)
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    heading
+                    Spacer(minLength: 0)
+                    numbers
                 }
-                Text(String(format: "%+.2f", value))
-                    .font(.caption.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(.primary)
-                    .contentTransition(reduceMotion ? .identity : .numericText())
+                VStack(alignment: .leading, spacing: 2) {
+                    heading
+                    numbers
+                }
             }
-            GeometryReader { geo in
-                let w = max(1, geo.size.width)
-                let mid = w * 0.5
-                let pos = w * frac
-                let barStart = min(mid, pos)
-                let barWidth = max(2, abs(pos - mid))
-
-                ZStack(alignment: .leading) {
+            GeometryReader { proxy in
+                let width = max(0, proxy.size.width - 2)
+                let mid = 1 + width / 2
+                let baseline = scale.fraction(0) * width
+                let end = scale.fraction(value) * width
+                ZStack {
                     Capsule()
-                        .fill(.primary.opacity(0.08))
+                        .fill(.primary.opacity(0.10))
+                        .frame(width: width, height: 6)
                     Capsule()
-                        .fill(tint.opacity(0.85))
-                        .frame(width: barWidth)
-                        .offset(x: barStart)
-                    // Zero tick
-                    Rectangle()
-                        .fill(.secondary.opacity(0.45))
-                        .frame(width: 1, height: 8)
-                        .offset(x: mid - 0.5)
-                    // Optional model threshold tick
-                    if let threshFrac {
+                        .fill(tint.gradient)
+                        .frame(width: abs(end - baseline), height: 6)
+                        .offset(x: (baseline + end - width) / 2)
+                    if scale == .signed {
                         Rectangle()
-                            .fill(Color.orange)
-                            .frame(width: 1.5, height: 10)
-                            .offset(x: w * threshFrac - 0.75)
+                            .fill(.primary.opacity(0.72))
+                            .frame(width: 1.5, height: 12)
+                    }
+                    if let threshold {
+                        let offset = (scale.fraction(threshold) - 0.5) * width
+                        if scale == .probability || abs(offset) > 2 {
+                            Rectangle()
+                                .fill(Color.orange)
+                                .frame(width: 2, height: 10)
+                                .offset(x: offset)
+                        }
                     }
                 }
+                .position(x: mid, y: 6)
             }
-            .frame(height: 6)
+            .frame(height: 12)
+            .accessibilityHidden(true)
+            if let threshold {
+                HStack(spacing: 5) {
+                    Capsule().fill(Color.orange).frame(width: 2, height: 9)
+                    Text("Порог \(scale.format(threshold))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
+        .accessibilityElement(children: .combine)
     }
 
     private func compactMetric(_ label: String, _ value: String) -> some View {
@@ -460,6 +563,8 @@ public struct ImageInspectorView: View {
             Text(value)
                 .font(.caption.weight(.semibold).monospacedDigit())
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
     }
 
     // MARK: - Artist Stats
@@ -583,11 +688,11 @@ public struct ImageInspectorView: View {
         } else {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text("Похожие соседи")
+                    Text("Похожие изображения")
                         .font(.subheadline.weight(.semibold))
                     Spacer(minLength: 0)
-                    if let explain = appState.explainResult, !explain.neighbors.isEmpty {
-                        Text("\(explain.neighbors.count)")
+                    if let explain = appState.explainResult {
+                        Text("\(visibleNeighbors(explain.neighbors).count)")
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
@@ -646,7 +751,7 @@ public struct ImageInspectorView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
-                        Text("Нет похожих соседей в этой категории.")
+                        Text("В этой категории нет похожих изображений.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -743,7 +848,8 @@ public struct ImageInspectorView: View {
     private func neighborTooltip(_ n: ExplainNeighborDTO, percent: Int, decision: String) -> String {
         var parts = ["Сходство \(percent)%", decision]
         if let score = n.import_score {
-            parts.append(String(format: "Модель %+.2f", score))
+            let scale = ScoreScale(importMode: appState.config?.active_import?.mode)
+            parts.append("Import \(scale.format(score))")
         }
         if let x = n.x, let y = n.y {
             parts.append(String(format: "X %+.1f · Y %+.1f", x, y))
@@ -763,7 +869,7 @@ private struct InspectorTagFlow: Layout {
         var y: CGFloat = 0
         var rowHeight: CGFloat = 0
         for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
+            let size = subview.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
             if x > 0 && x + size.width > maxWidth {
                 x = 0
                 y += rowHeight + spacing
@@ -780,7 +886,7 @@ private struct InspectorTagFlow: Layout {
         var y = bounds.minY
         var rowHeight: CGFloat = 0
         for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
+            let size = subview.sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
             if x > bounds.minX && x + size.width > bounds.maxX {
                 x = bounds.minX
                 y += rowHeight + spacing

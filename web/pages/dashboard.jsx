@@ -67,6 +67,23 @@ export default function DashboardPage() {
           </div>
           <div data-dash-services=""></div>
         </Panel>
+
+        <Panel className="dashboard-card dashboard-card--wide">
+          <div className="dashboard-card-head" style={{flexWrap: 'wrap'}}>
+            <Text as="h2" variant="subheader-2">Сервер, SLA и бэкапы</Text>
+            <div className="actions">
+              <Action type="button" data-dash-sla-refresh="">Обновить SLA</Action>
+              <Action type="button" view="outlined-danger" data-dash-sla-reset="">Сбросить SLA</Action>
+            </div>
+          </div>
+          <div className="dashboard-muted" role="status" data-dash-sla-message="" hidden></div>
+          <div className="dashboard-coverage-wrap" data-dash-health="">
+            <span className="dashboard-muted">Проверяем состояние сервера…</span>
+          </div>
+          <div className="dashboard-coverage-wrap" data-dash-sla="">
+            <span className="dashboard-muted">Загружаем статистику SLA…</span>
+          </div>
+        </Panel>
       </div>
     </main>
   );

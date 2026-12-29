@@ -189,8 +189,8 @@ function fisherWeight(leftElo: number, rightElo: number) {
 function empiricalQuantile(sorted: readonly number[], value: number): number {
   const n = sorted.length;
   if (n <= 1 || sorted[0] === sorted[n - 1]) return 0.5;
-  if (value <= sorted[0]) return 0;
-  if (value >= sorted[n - 1]) return 1;
+  if (value < sorted[0]) return 0;
+  if (value > sorted[n - 1]) return 1;
   let lo = 0, hi = n;
   while (lo < hi) {
     const mid = (lo + hi) >>> 1;
@@ -822,19 +822,26 @@ function coldBatch(ctx: BatchContext) {
   for (const group of activePhashGroups(pool, played)) {
     for (const i of group) linked.add(pool[i].md5);
   }
-  const elos = played.map(i => pool[i].elo).sort((a, b) => a - b);
-  function nearestGap(elo: number) {
-    let lo = 0, hi = elos.length;
+  played.sort((a, b) => poolElo[a] - poolElo[b]);
+  function nearestGap(a: number) {
+    const elo = poolElo[a];
+    let lo = 0, hi = played.length;
     while (lo < hi) {
       const mid = (lo + hi) >>> 1;
-      if (elos[mid] < elo) lo = mid + 1;
+      if (poolElo[played[mid]] < elo) lo = mid + 1;
       else hi = mid;
     }
-    return Math.min((elos[lo] ?? Infinity) - elo, elo - (elos[lo - 1] ?? -Infinity));
+    const prev = played[lo - 1];
+    if (played[lo] === a) lo++;
+    const next = played[lo];
+    return Math.min(
+      prev === undefined ? Infinity : elo - poolElo[prev],
+      next === undefined ? Infinity : poolElo[next] - elo,
+    );
   }
   const candidates = indices.filter(i => pool[i].matches <= 1).map(a => ({
     a, score: opts.coldScoresByMd5?.get(pool[a].md5), linked: linked.has(pool[a].md5),
-    gap: nearestGap(poolElo[a]),
+    gap: nearestGap(a),
   })).sort((x, y) => pool[x.a].matches - pool[y.a].matches ||
     (y.score ?? -1) - (x.score ?? -1) || Number(x.linked) - Number(y.linked) || y.gap - x.gap);
   const batch: Matchup[] = [];
@@ -857,7 +864,7 @@ function disputeBatch({ pool, indices, opts, count, eligible }: BatchContext, ma
   for (const match of matches) {
     if (match.undone) continue;
     const left = index.get(match.left_md5), right = index.get(match.right_md5);
-    if (left === undefined || right === undefined || !eligible(left, right)) continue;
+    if (left === undefined || right === undefined || left === right) continue;
     const a = match.outcome === "right" ? right : left, b = a === left ? right : left;
     const draw = match.outcome === "draw";
     if (!draw) {
@@ -874,6 +881,8 @@ function disputeBatch({ pool, indices, opts, count, eligible }: BatchContext, ma
     if ((ranked.get(key)?.score ?? -1) < score) ranked.set(key, { a, b, reason, score });
   }
   for (const { a, b, draw } of edges) {
+    // Recent wins still close cycles, even when their own rematch is blocked.
+    if (!eligible(a, b)) continue;
     const residual = Math.abs((draw ? 0.5 : 1) - eloExpected(pool[a].elo, pool[b].elo));
     if (draw) add(a, b, "draw", residual + 0.35);
     else {
@@ -1669,7 +1678,7 @@ async function tagTrainImport(
   item: ArenaItem,
   sfwEnabled: boolean,
   signal: AbortSignal,
-): Promise<"tagged" | "skipped"> {
+): Promise<"tagged" | "present" | "skipped"> {
   const source = deps.getMonbooru();
   if (!source.config.token) return "skipped";
   const meta = await source.open(`images/${item.image_id}`, item.gallery, {}, { signal });
@@ -1677,11 +1686,11 @@ async function tagTrainImport(
   if (
     row.is_missing || !row.md5 || checksum(row.md5) !== item.md5 ||
     (sfwEnabled && !isGeneralRating(row)) ||
-    hasMetaTag(row, "train_import") || hasMetaTag(row, "import") ||
-    hasMetaTag(row, "no_import") || hasMetaTag(row, "validation")
+    hasMetaTag(row, "import") || hasMetaTag(row, "no_import") || hasMetaTag(row, "validation")
   ) {
     return "skipped";
   }
+  if (hasMetaTag(row, "train_import")) return "present";
   const res = await source.open(`images/${item.image_id}/tags`, item.gallery, {}, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -2241,7 +2250,9 @@ export function registerArena(router: Router, deps: ArenaDeps): () => Promise<vo
       if (!item || item.label !== null) continue;
       try {
         const outcome = await tagTrainImport(deps, item, sfw(), request.signal);
+        if (outcome === "skipped") continue;
         taggedTrainImport.add(md5);
+        if (taggedTrainImport.size > 20_000) taggedTrainImport.delete(taggedTrainImport.values().next().value!);
         if (outcome === "tagged") trainImportTagged.push(md5);
       } catch {
         trainImportWarning = "Голос сохранён, но не удалось добавить meta:train_import в Monbooru.";

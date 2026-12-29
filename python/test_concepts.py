@@ -19,7 +19,7 @@ if __package__:
 
 import concepts
 from import_model import RATINGS, import_features
-from import_regressor import ImportRegressorEnsemble
+from import_regressor import ImportRegressorEnsemble, TwoHeadRegressorEnsemble
 from model import SeparateMLPHead, score_head
 from train import split_groups
 
@@ -181,6 +181,35 @@ class ConceptTests(unittest.TestCase):
         for exemplar in report["axes"][0]["positive_exemplars"]:
             self.assertAlmostEqual(exemplar["score"], float(expected.detach()[int(exemplar["md5"], 16), 0]), places=5)
         self.assertTrue(all(p.grad is None for p in head.parameters()))
+
+    def test_two_head_import_uses_trunk_activations_and_full_rank_derivative(self):
+        head = TwoHeadRegressorEnsemble(DIM, (8,), member_count=2, dropout=0., meta_widths=())
+        z = features(5).requires_grad_()
+        codes = torch.arange(len(z))
+        xy = torch.full((len(z), 2), .5)
+        with torch.no_grad():
+            for member in head.members:
+                member.import_residual.weight.zero_()
+                member.meta_head[-1].weight.zero_()
+                member.meta_head[-1].weight[0, 2] = 2.  # Only the Rank logit feeds Meta.
+
+        training = head(import_features(z, xy), codes)
+        training.sum().backward()
+        self.assertEqual(z.grad.count_nonzero(), 0)
+        self.assertTrue(all(m.rank_head.weight.grad is None for m in head.members))
+
+        head.eval()
+        inputs = import_features(z, xy)
+        full = head(inputs, codes, detach_rank=False)
+        grad, = torch.autograd.grad(full.sum(), z)
+        self.assertGreater(grad.abs().max().item(), 0.)
+        torch.testing.assert_close(full, training, rtol=0, atol=0)
+        expected = torch.cat([m.encode(inputs, codes)[0] for m in head.members], dim=1)
+        with torch.inference_mode():
+            scores, gradients, hidden = concepts._responses(head, z, "import", xy, codes, None, "cpu")
+        torch.testing.assert_close(scores, full.flatten())
+        torch.testing.assert_close(gradients, grad)
+        torch.testing.assert_close(hidden, expected)
 
     def test_subsample_alignment_and_supplied_scores(self):
         z = signal(190)
@@ -553,9 +582,40 @@ class HeatmapTests(unittest.TestCase):
             self.assertAlmostEqual(result["dino_share"] + result["siglip_share"], 1.0, places=6)
             json.dumps(result, allow_nan=False)
 
-    def test_two_head_rank_heatmap_differs_from_import_and_rejects_single_head(self):
-        from import_regressor import TwoHeadRegressorEnsemble
+    def test_subpixel_import_and_rank_share_one_unshifted_rating(self):
+        encoder = FakeFusion()
+        pixels = torch.arange(384.).expand(2, 3, 384, 384)
+        encoder.prepare = lambda image: pixels
+        base = torch.zeros(1, DIM)
+        base[0, 2] = 1.
+        head = TwoHeadRegressorEnsemble(DIM, (8,), meta_widths=(4,)).eval()
+        head.image_rating = nn.Linear(DIM, 4, bias=False)
+        with torch.no_grad():
+            head.image_rating.weight.zero_()
+            head.image_rating.weight[:, :4] = torch.eye(4)
+        classified, used = [], []
+        head.image_rating.register_forward_hook(lambda _, args, out: classified.append(args[0]))
+        head.members[0].rating.register_forward_hook(lambda _, args, out: used.extend(args[0].tolist()))
+        for axis, rating in (("import", None), ("rank", None), ("import", "general"), ("rank", "unknown")):
+            with self.subTest(axis=axis, rating=rating), torch.inference_mode():
+                classified.clear()
+                used.clear()
+                with patch.object(encoder, "encode", create=True, return_value=base) as encode:
+                    result = concepts.compute_patch_heatmap(
+                        encoder, head, image_bytes((32, 32)), head_kind=axis, rating=rating, subpixel=2,
+                    )
+                self.assertTrue(result["available"])
+                if rating is None:
+                    encode.assert_called_once()
+                    torch.testing.assert_close(encode.call_args.args[0], pixels.unsqueeze(0))
+                    self.assertEqual(len(classified), 1)
+                    torch.testing.assert_close(classified[0], base)
+                else:
+                    encode.assert_not_called()
+                    self.assertFalse(classified)
+                self.assertEqual(used, [2 if rating is None else RATINGS.index(rating)] * 4)
 
+    def test_two_head_rank_heatmap_differs_from_import_and_rejects_single_head(self):
         encoder = FakeFusion()
         data = image_bytes((32, 32))
         xy_head = nn.Linear(DIM, 2, bias=False)

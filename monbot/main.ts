@@ -5,6 +5,8 @@ import {
   InlineKeyboard,
   InputFile,
 } from "grammy";
+import { formatHealth, formatSla, startAlertPoller } from "./alerts.ts";
+import { ArenaSessions, MonLearnerClient } from "./arena.ts";
 import { idleAfter, type Outcome, Visit } from "./activity.ts";
 import { day, expiryBreakdown, expiryLabel, expiryTime } from "./expiry.ts";
 import {
@@ -21,8 +23,10 @@ import {
   type Image,
   matchesRating,
   Monbooru,
+  PendingDeletes,
   RankedFeed,
   type RankedImage,
+  rankLabel,
   recommendationStatus,
   RevisionChanged,
   savedRecommendationStatus,
@@ -176,7 +180,9 @@ function caption(
   if (lines.length) lines.push("");
   const { x, y } = scoreAxes(image, score);
   lines.push(
-    `<b>X</b> <code>${x}</code> · <b>Y</b> <code>${y}</code>`,
+    `<b>X</b> <code>${x}</code> · <b>Y</b> <code>${y}</code>${
+      rankLabel(score)
+    }`,
   );
   const status = recommendationStatus(score);
   if (status === "unavailable") {
@@ -284,33 +290,60 @@ const scorer = scorerUrl
   ? new Scorer(scorerUrl, env("SCORER_TOKEN"))
   : undefined;
 const monlearnerUrl = Deno.env.get("MONLEARNER_URL")?.trim();
-const sfw = monlearnerUrl
-  ? new GlobalSfw(monlearnerUrl, monlearnerToken())
+const token = monlearnerUrl ? monlearnerToken() : undefined;
+const learner = monlearnerUrl && token
+  ? new MonLearnerClient(monlearnerUrl, token)
   : undefined;
+const sfw = monlearnerUrl ? new GlobalSfw(monlearnerUrl, token) : undefined;
+const pollSeconds = learner ? interval("ALERT_POLL_SECONDS", 120) : 0;
+const cooldownMinutes = learner ? interval("ALERT_COOLDOWN_MINUTES", 30) : 0;
 const bot = new Bot(env("BOT_TOKEN"));
 const sessions = new Map<number, Session>();
 const handlingUpdate = new Set<number>();
 let sfwEnabled = false;
 let sfwRefresh: Promise<boolean> | undefined;
+const pendingDeletes = new PendingDeletes((chatId, messageId) =>
+  bot.api.deleteMessage(chatId, messageId)
+);
+const arena = learner && sfw
+  ? new ArenaSessions(
+    learner,
+    bot.api,
+    (forceRefresh) => sfw.enabled(forceRefresh),
+    (bytes) => new InputFile(bytes, "arena.jpg"),
+  )
+  : undefined;
+
+function interval(name: string, fallback: number) {
+  const raw = Deno.env.get(name)?.trim();
+  if (!raw) return fallback;
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 0 || value > 2_147_483) {
+    throw new Error(`${name} должен быть целым числом от 0 до 2147483`);
+  }
+  return value;
+}
 
 function monlearnerToken() {
   const token = Deno.env.get("MONLEARNER_TOKEN")?.trim();
   if (token) return token;
-  const path = Deno.env.get("MONLEARNER_TOKEN_FILE")?.trim();
-  if (path) return Deno.readTextFileSync(path).trim();
+  throw new Error("При заданном MONLEARNER_URL укажите MONLEARNER_TOKEN");
 }
 
 class SfwSelectionChanged extends Error {}
 
-function refreshSfw(): Promise<boolean> | undefined {
+function refreshSfw(forceRefresh = false): Promise<boolean> | undefined {
   if (!sfw) return;
-  return sfwRefresh ??= applySfw(sfw).finally(() => {
+  if (forceRefresh && sfwRefresh) {
+    return sfwRefresh.then(() => refreshSfw(true)!);
+  }
+  return sfwRefresh ??= applySfw(sfw, forceRefresh).finally(() => {
     sfwRefresh = undefined;
   });
 }
 
-async function applySfw(state: GlobalSfw) {
-  const enabled = await state.enabled().catch(() => {
+async function applySfw(state: GlobalSfw, forceRefresh: boolean) {
+  const enabled = await state.enabled(forceRefresh).catch(() => {
     console.warn("Не удалось проверить режим SFW MonLearner");
     return undefined;
   });
@@ -319,6 +352,7 @@ async function applySfw(state: GlobalSfw) {
   sfwEnabled = effective;
   const previous = [...sessions];
   sessions.clear();
+  await arena?.invalidateSfw(effective);
 
   const text = effective
     ? "Режим SFW включён. /next откроет карточки general."
@@ -339,9 +373,10 @@ async function applySfw(state: GlobalSfw) {
         await bot.api.editMessageText(userId, display.id, text, options);
       }
     } catch {
-      await bot.api.deleteMessage(userId, display.id).catch(() => {});
+      pendingDeletes.add(userId, display.id);
     }
   }));
+  await pendingDeletes.retry();
   return enabled !== undefined;
 }
 
@@ -825,10 +860,18 @@ async function renderCard(
   keyboard?: InlineKeyboard,
   photo?: InputFile,
 ): Promise<number> {
-  if (keyboard && sfw) {
-    await refreshSfw();
-    if (sessions.get(ctx.from!.id) !== current) throw new SfwSelectionChanged();
-  }
+  const checkSelection = async () => {
+    if (!keyboard || !sfw) return;
+    const unsafe = current.rating !== "general";
+    const checked = await refreshSfw(unsafe);
+    if (
+      sessions.get(ctx.from!.id) !== current ||
+      (unsafe && (!checked || sfwEnabled))
+    ) {
+      throw new SfwSelectionChanged();
+    }
+  };
+  await checkSelection();
   const display = current.display;
   const options = { parse_mode: "HTML" as const, reply_markup: keyboard };
   const chatId = ctx.chat!.id;
@@ -867,7 +910,10 @@ async function renderCard(
             error.description,
           ))
       ) throw error;
+      pendingDeletes.add(chatId, display.id);
       current.display = undefined;
+      await pendingDeletes.retry();
+      await checkSelection();
     }
   }
   const message = photo
@@ -1002,7 +1048,7 @@ async function showGroup(
       index + 1
     } из ${size}${
       score?.import_score == null ? "" : ` · ${formatImportScore(score)}`
-    }`,
+    }${rankLabel(score)}`,
   );
   let messageId: number | undefined;
   for (const resize of [false, true]) {
@@ -1203,6 +1249,32 @@ async function show(ctx: Context, current: Session) {
     media_available: hasPhoto,
   });
   recordView(ctx.from!.id);
+}
+
+if (learner && arena) {
+  const commands = bot.errorBoundary(async ({ ctx, error }) => {
+    const status = error instanceof HttpError ? error.status : undefined;
+    console.warn("Ошибка запроса MonLearner", status ?? "");
+    const text = status === 409
+      ? "Состояние Арены изменилось. Обновите пару через /arena."
+      : "Не удалось выполнить запрос. Повторите команду.";
+    await ctx.reply(text).catch(() => {});
+  });
+  commands.command("arena", (ctx) => arena.start(ctx));
+  commands.callbackQuery(
+    /^arena:([a-z_]+):([a-f0-9-]+)$/,
+    (ctx) => arena.handle(ctx, ctx.match[1], ctx.match[2]),
+  );
+  commands.command("health", async (ctx) => {
+    const [health, sla] = await Promise.all([
+      learner.deepHealth(),
+      learner.slaStatus().catch(() => undefined),
+    ]);
+    await ctx.reply(formatHealth(health, sla).slice(0, 4096));
+  });
+  commands.command("sla", async (ctx) => {
+    await ctx.reply(formatSla(await learner.slaStatus()).slice(0, 4096));
+  });
 }
 
 bot.command("start", async (ctx) => {
@@ -1512,51 +1584,98 @@ bot.catch(async ({ ctx, error }) => {
   ).catch(() => {});
 });
 
-await bot.start({
-  allowed_updates: ["message", "callback_query"],
-  onStart: async () => {
-    try {
-      await bot.api.setMyCommands([
-        {
-          command: "start",
-          description: "Начать просмотр с текущими фильтрами",
-        },
-        { command: "rating", description: "Выбрать рейтинг изображений" },
-        { command: "expiry", description: "Посмотреть сроки очистки и доли" },
-        {
-          command: "expiring",
-          description: "Переключить очередь ближайших к удалению",
-        },
-        {
-          command: "reminders",
-          description: "Включить или выключить напоминания",
-        },
-        {
-          command: "recommendation",
-          description: "Выбрать рекомендацию на импорт",
-        },
-        { command: "next", description: "Продолжить просмотр после сбоя" },
-        {
-          command: "done",
-          description: "Завершить заход и показать статистику",
-        },
-      ], { scope: { type: "all_private_chats" } });
-    } catch (error) {
-      console.warn(
-        "Не удалось обновить меню команд Telegram",
-        error instanceof GrammyError ? error.error_code : "",
-      );
-    }
-    setInterval(() => {
-      finishIdleVisits();
-      void sendExpiryReminders();
-      void sendInboxReminders();
-    }, 60_000);
-    if (sfw) {
-      setInterval(() => {
-        if (sessions.size && !handlingUpdate.size) void refreshSfw();
-      }, 5_000);
-    }
-    console.log("Monbot запущен");
-  },
-});
+let stopAlerts: (() => void) | undefined;
+const timers: ReturnType<typeof setInterval>[] = [];
+function shutdown() {
+  stopAlerts?.();
+  void bot.stop().catch(() =>
+    console.warn("Не удалось завершить опрос Telegram")
+  );
+}
+Deno.addSignalListener("SIGINT", shutdown);
+Deno.addSignalListener("SIGTERM", shutdown);
+try {
+  await bot.start({
+    allowed_updates: ["message", "callback_query"],
+    onStart: async () => {
+      try {
+        await bot.api.setMyCommands([
+          {
+            command: "start",
+            description: "Начать просмотр с текущими фильтрами",
+          },
+          ...(learner
+            ? [
+              { command: "arena", description: "Сравнивать пары изображений" },
+              {
+                command: "health",
+                description: "Сервисы, память и резервная копия",
+              },
+              { command: "sla", description: "Задержки и нарушения SLA" },
+            ]
+            : []),
+          { command: "rating", description: "Выбрать рейтинг изображений" },
+          { command: "expiry", description: "Посмотреть сроки очистки и доли" },
+          {
+            command: "expiring",
+            description: "Переключить очередь ближайших к удалению",
+          },
+          {
+            command: "reminders",
+            description: "Включить или выключить напоминания",
+          },
+          {
+            command: "recommendation",
+            description: "Выбрать рекомендацию на импорт",
+          },
+          { command: "next", description: "Продолжить просмотр после сбоя" },
+          {
+            command: "done",
+            description: "Завершить заход и показать статистику",
+          },
+        ], { scope: { type: "all_private_chats" } });
+      } catch (error) {
+        console.warn(
+          "Не удалось обновить меню команд Telegram",
+          error instanceof GrammyError ? error.error_code : "",
+        );
+      }
+      if (learner) {
+        stopAlerts = startAlertPoller({
+          client: learner,
+          intervalSeconds: pollSeconds,
+          cooldownSeconds: cooldownMinutes * 60,
+          userIds: allowedUsers.map(Number),
+          send: (userId, text, signal) =>
+            bot.api.sendMessage(
+              userId,
+              text.slice(0, 4096),
+              { link_preview_options: { is_disabled: true } },
+              // grammY types this as the Node abort-controller shim.
+              signal as unknown as Parameters<typeof bot.api.sendMessage>[3],
+            ),
+        });
+      }
+      timers.push(setInterval(() => {
+        finishIdleVisits();
+        void sendExpiryReminders();
+        void sendInboxReminders();
+      }, 60_000));
+      if (sfw) {
+        timers.push(setInterval(() => {
+          if (pendingDeletes.size) void pendingDeletes.retry();
+          if (arena?.hasPendingDeletes) void arena.retryDeletes();
+          if ((sessions.size || arena?.size) && !handlingUpdate.size) {
+            void refreshSfw();
+          }
+        }, 5_000));
+      }
+      console.log("Monbot запущен");
+    },
+  });
+} finally {
+  stopAlerts?.();
+  for (const timer of timers) clearInterval(timer);
+  Deno.removeSignalListener("SIGINT", shutdown);
+  Deno.removeSignalListener("SIGTERM", shutdown);
+}

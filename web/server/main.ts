@@ -10,7 +10,8 @@ import { HttpError, json, readJson, Router } from "./http.ts";
 import { base64, Inference } from "./inference.ts";
 import { registerMaps } from "./maps.ts";
 import { registerModels } from "./model-routes.ts";
-import { Monbooru } from "./monbooru.ts";
+import { Monbooru, monbooruEndpoint } from "./monbooru.ts";
+import { registerObservability, SlaTracker } from "./observability.ts";
 import { env, type Options, options, ROOT, STATIC } from "./options.ts";
 import { Predictions } from "./predict.ts";
 import { Recommendations } from "./recommendations.ts";
@@ -297,7 +298,22 @@ export function createApp(settings: Options) {
     arenaStore,
   );
   recommendations.startOperations();
-  const router = new Router();
+  const tracker = new SlaTracker();
+  const router = new Router(tracker);
+  registerObservability(router, tracker, () => {
+    const current = source();
+    const base = current.token || current.url !== DEFAULT_SOURCE.url ? current.url : settings.url ?? config.url;
+    return {
+      worker,
+      arenaDir: settings.arenaDir,
+      defaultStateDir: join(ROOT, ".monlearner"),
+      monbooruBase: base && monbooruEndpoint(base, settings.forward),
+      monbooruToken: current.token,
+      scorerUrl: settings.scorerUrl,
+      scorerTokenFile: settings.scorerTokenFile,
+      monembeddb: resolveMonEmbedDB(settings, current.url, envMonEmbedDB),
+    };
+  });
   registerSfw(router, sfw);
   annotation.register(router);
   recommendations.register(router);
@@ -417,10 +433,9 @@ export function createApp(settings: Options) {
   });
   return {
     async fetch(request: Request) {
-      let response: Response;
       const url = new URL(request.url);
       const protectedPath = url.pathname.startsWith("/api/") || url.pathname === "/ratings.csv";
-      try {
+      const before = () => {
         const host = request.headers.get("host") ?? url.host;
         if (!isAllowedHost(host, Boolean(settings.lan), publicHosts)) {
           throw new HttpError(400, "Недопустимый адрес сервера.");
@@ -446,20 +461,18 @@ export function createApp(settings: Options) {
         ) {
           throw new HttpError(403, "Запрос с другого сайта отклонён.");
         }
-        response = await router.respond(request);
-      } catch (error) {
-        if (request.signal.aborted) {
-          response = new Response(null, { status: 499 });
-        } else if (error instanceof HttpError) {
-          response = json(
-            { error: error.message, code: error.code },
-            error.status,
-          );
-        } else {
+      };
+      const response = await router.respond(request, {
+        before,
+        onError(error) {
+          if (request.signal.aborted) return new Response(null, { status: 499 });
+          if (error instanceof HttpError) {
+            return json({ error: error.message, code: error.code }, error.status);
+          }
           console.error(error);
-          response = json({ error: "Не удалось выполнить запрос." }, 500);
-        }
-      }
+          return json({ error: "Не удалось выполнить запрос." }, 500);
+        },
+      });
       const headers = response.headers;
       headers.set("X-Content-Type-Options", "nosniff");
       headers.set("X-Frame-Options", "DENY");

@@ -1,7 +1,7 @@
 use crate::{
     ImageTooLarge,
     embedding_store::{CACHE_TIMEOUT, Cached, ImageDigest, Store, Vectors, WriteItem},
-    http::HeadSnapshot,
+    http::{ComputeWatchdog, HeadSnapshot},
     image_input, load_image, parse_digest, vision,
 };
 use anyhow::{Context, Result, ensure};
@@ -263,9 +263,13 @@ impl Scorer<'_> {
         pending: &mut VecDeque<PendingBatch>,
         receiver: &Receiver<PendingBatch>,
     ) {
-        // At most one foreground cache batch per encoder step. HTTP workers
-        // each have at most one outstanding batch, so pending stays bounded.
-        pending.extend(receiver.try_iter());
+        // Timed-out HTTP workers can submit more work while old batches remain.
+        // Bound the local backlog as well as the channel.
+        pending.extend(
+            receiver
+                .try_iter()
+                .take(self.jobs.saturating_sub(pending.len())),
+        );
         if let Some(i) = pending
             .iter()
             .position(|b| !b.idle && b.work.iter().all(|w| !w.needs_input()))
@@ -276,9 +280,15 @@ impl Scorer<'_> {
         }
     }
 
-    pub fn run(&self, receiver: Receiver<PendingBatch>, active: &AtomicUsize) {
+    pub fn run(
+        &self,
+        receiver: Receiver<PendingBatch>,
+        active: &AtomicUsize,
+        watchdog: &ComputeWatchdog,
+    ) {
         let mut pending = VecDeque::new();
         while let Some(batch) = pending.pop_front().or_else(|| receiver.recv().ok()) {
+            let _batch = watchdog.start_batch();
             if batch.idle {
                 if active.load(Ordering::Acquire) > 1 {
                     batch.busy();

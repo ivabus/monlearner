@@ -105,11 +105,12 @@ private struct Prediction: Decodable, Sendable {
     }
 
     func heatmapRevision(for head: HeatmapHead) -> String? {
-        switch head {
+        let revision: String? = switch head {
         case .x, .y: model_revision
         case .recommendation: recommendation?.revision
         case .rank: recommendation?.rank != nil ? recommendation?.revision : nil
         }
+        return revision?.isEmpty == false ? revision : nil
     }
 
     func inspected(sfwVerified: Bool) -> InspectedImage {
@@ -189,11 +190,34 @@ private struct Upload: Sendable {
     }
 
     @MainActor
-    static func pasted() throws -> Self {
-        guard let image = HIGClipboard.readImageData() else {
-            throw APIError(status: 400, message: "В буфере обмена нет изображения.")
+    static func pasted() async throws -> Self {
+        #if os(macOS)
+        if let image = HIGClipboard.readImageData() {
+            return try Self(name: image.name, data: image.data)
         }
-        return try Self(name: image.name, data: image.data)
+        #elseif os(iOS)
+        let board = UIPasteboard.general
+        // Prefer the provider's original file bytes. Re-encoding changes the MD5 used by SFW.
+        if let provider = board.itemProviders.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.image.identifier) }) {
+            let registered = provider.registeredTypeIdentifiers.compactMap { UTType($0) }
+                .filter { $0.conforms(to: .image) && $0 != .image }
+            // Some providers also advertise a converted PNG or TIFF alongside the source.
+            let formats: [UTType] = [.jpeg, .webP, .heic, .png]
+            let preferred = formats.filter { registered.contains($0) }
+            let others = registered.filter { !formats.contains($0) }
+            for type in preferred + others + [.image] {
+                if let data = try? await representation(type, from: provider) {
+                    return try Self(name: "clipboard.\(type.preferredFilenameExtension ?? "image")", data: data)
+                }
+                try Task.checkCancellation()
+            }
+        }
+        if let image = board.image,
+           let data = await Task.detached(priority: .userInitiated, operation: { image.pngData() }).value {
+            return try Self(name: "clipboard.png", data: data)
+        }
+        #endif
+        throw APIError(status: 400, message: "В буфере обмена нет изображения.")
     }
 
     #if os(iOS)
@@ -378,6 +402,12 @@ private struct InferenceWorkspace: View {
     }
 
     private var compactBody: some View {
+        ScrollViewReader { reader in
+            compactBody(reader)
+        }
+    }
+
+    private func compactBody(_ reader: ScrollViewProxy) -> some View {
         ScrollView {
             VStack(spacing: 10) {
                 HStack(spacing: 8) {
@@ -409,14 +439,14 @@ private struct InferenceWorkspace: View {
                     predictionProgress
                 }
 
-                detailsCompact
+                detailsCompact(reader)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
         }
     }
 
-    private var detailsCompact: some View {
+    private func detailsCompact(_ reader: ScrollViewProxy) -> some View {
         VStack(spacing: 10) {
             Picker("Раздел", selection: tabSelection) {
                 ForEach(InferenceTab.allCases, id: \.self) { Text($0.rawValue).tag($0) }
@@ -434,7 +464,7 @@ private struct InferenceWorkspace: View {
                                   message: "После расчёта здесь появятся оценки X и Y и рекомендация к импорту.")
                 }
             case .layers:
-                NetworkPanel(prediction: result?.prediction)
+                NetworkPanel(prediction: result?.prediction) { reader.scrollTo("inference.inspector", anchor: .top) }
             case .compare:
                 ComparisonPanel(forbidden: forbidden)
             }
@@ -456,7 +486,7 @@ private struct InferenceWorkspace: View {
     private var inputActions: some View {
         HStack {
             Button("Вставить", systemImage: "doc.on.clipboard") {
-                predict { try Upload.pasted() }
+                predict { try await Upload.pasted() }
             }
             .keyboardShortcut(focusedField == nil ? KeyboardShortcut("v", modifiers: .command) : nil)
             .help("Вставить изображение из буфера обмена (⌘V)")
@@ -556,19 +586,21 @@ private struct InferenceWorkspace: View {
                 }
                 .labelsHidden()
             }
-            ScrollView {
-                switch tab {
-                case .result:
-                    if let result {
-                        PredictionSummary(prediction: result.prediction)
-                    } else {
-                        HIGEmptyState("Нет прогноза", symbol: "chart.xyaxis.line",
-                                      message: "После расчёта здесь появятся оценки X и Y и рекомендация к импорту.")
+            ScrollViewReader { reader in
+                ScrollView {
+                    switch tab {
+                    case .result:
+                        if let result {
+                            PredictionSummary(prediction: result.prediction)
+                        } else {
+                            HIGEmptyState("Нет прогноза", symbol: "chart.xyaxis.line",
+                                          message: "После расчёта здесь появятся оценки X и Y и рекомендация к импорту.")
+                        }
+                    case .layers:
+                        NetworkPanel(prediction: result?.prediction) { reader.scrollTo("inference.inspector") }
+                    case .compare:
+                        ComparisonPanel(forbidden: forbidden)
                     }
-                case .layers:
-                    NetworkPanel(prediction: result?.prediction)
-                case .compare:
-                    ComparisonPanel(forbidden: forbidden)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -667,6 +699,10 @@ private enum AttributionLayer: String, CaseIterable, Sendable {
     case siglip = "SigLIP 2"
 }
 
+private enum HeatmapStyle: String, Sendable {
+    case vivid, spotlight
+}
+
 private struct PatchRequest: Encodable, Sendable {
     let head, expected_revision: String
     let data: Data?
@@ -748,25 +784,39 @@ private struct PatchMap: Decodable, Sendable {
         let t: Double
     }
 
-    private func cubicSamples(_ start: Double, _ end: Double, _ count: Int) -> [CubicTap] {
+    private func cubicTap(_ unit: Double, _ start: Double, _ end: Double, _ count: Int) -> CubicTap {
         let first = Int(floor(start * Double(count)))
         let last = max(first, Int(ceil(end * Double(count))) - 1)
+        func clampIdx(_ idx: Int) -> Int { min(last, max(first, idx)) }
+        let pos = (start + unit * (end - start)) * Double(count) - 0.5
+        let base = Int(floor(pos))
+        return CubicTap(i0: clampIdx(base - 1), i1: clampIdx(base),
+                        i2: clampIdx(base + 1), i3: clampIdx(base + 2), t: pos - Double(base))
+    }
+
+    private func cubicSamples(_ start: Double, _ end: Double, _ count: Int) -> [CubicTap] {
         let span = max(1.0, (end - start) * Double(count))
         let mult = count >= 192 ? 4.0 : count >= 96 ? 6.0 : 12.0
         let length = max(64, Int(min(1024, (span * mult).rounded())))
-        func clampIdx(_ idx: Int) -> Int { min(last, max(first, idx)) }
         return (0..<length).map { index in
-            let unit = (Double(index) + 0.5) / Double(length)
-            let pos = (start + unit * (end - start)) * Double(count) - 0.5
-            let base = Int(floor(pos))
-            return CubicTap(
-                i0: clampIdx(base - 1),
-                i1: clampIdx(base),
-                i2: clampIdx(base + 1),
-                i3: clampIdx(base + 2),
-                t: pos - Double(base)
-            )
+            cubicTap((Double(index) + 0.5) / Double(length), start, end, count)
         }
+    }
+
+    private func sample(_ values: [Double], x: CubicTap, y: CubicTap) -> Double {
+        func row(_ index: Int) -> Double {
+            let offset = index * grid_cols
+            return Self.bSpline(values[offset + x.i0], values[offset + x.i1],
+                                values[offset + x.i2], values[offset + x.i3], x.t)
+        }
+        return max(-1, min(1, Self.bSpline(row(y.i0), row(y.i1), row(y.i2), row(y.i3), y.t)))
+    }
+
+    func value(_ layer: AttributionLayer, at unitPoint: CGPoint) -> Double? {
+        guard let values = values(layer) else { return nil }
+        let x = cubicTap(unitPoint.x, content_box[0], content_box[2], grid_cols)
+        let y = cubicTap(unitPoint.y, content_box[1], content_box[3], grid_rows)
+        return sample(values, x: x, y: y)
     }
 
     private static func extractLuminance(from guide: CGImage, width: Int, height: Int) throws -> [Float]? {
@@ -799,11 +849,49 @@ private struct PatchMap: Decodable, Sendable {
         return t * t * (3 - 2 * t)
     }
 
+    struct Peak: Sendable {
+        let center: CGPoint
+        let positive: Bool
+    }
+
+    private func peaks(in values: [Double]) throws -> [Peak] {
+        // Suppress neighbours in patch space, before undoing the encoder's letterbox.
+        var selected: [Bool: [Int]] = [:]
+        var result: [Peak] = []
+        let candidates = values.indices.filter { abs(values[$0]) >= 0.45 }
+            .sorted { abs(values[$0]) > abs(values[$1]) }
+        for index in candidates {
+            try Task.checkCancellation()
+            let positive = values[index] > 0
+            let neighbours = selected[positive, default: []]
+            guard neighbours.count < 3 else { continue }
+            let col = index % grid_cols, row = index / grid_cols
+            let left = max(content_box[0], Double(col) / Double(grid_cols))
+            let right = min(content_box[2], Double(col + 1) / Double(grid_cols))
+            let top = max(content_box[1], Double(row) / Double(grid_rows))
+            let bottom = min(content_box[3], Double(row + 1) / Double(grid_rows))
+            guard left < right, top < bottom, neighbours.allSatisfy({ other in
+                let dx = col - other % grid_cols, dy = row - other / grid_cols
+                return dx * dx + dy * dy >= 36
+            }) else { continue }
+            let x = ((left + right) / 2 - content_box[0]) / (content_box[2] - content_box[0])
+            let y = ((top + bottom) / 2 - content_box[1]) / (content_box[3] - content_box[1])
+            selected[positive, default: []].append(index)
+            result.append(Peak(center: CGPoint(x: x, y: y), positive: positive))
+            if result.count == 6 { break }
+        }
+        return result
+    }
+
+    struct Raster: Sendable {
+        let image: CGImage
+        let peaks: [Peak]
+    }
+
+    @concurrent
     func raster(
-        layer: AttributionLayer,
-        guideImage: CGImage?,
-        preserveLineArt: Bool
-    ) async throws -> CGImage? {
+        layer: AttributionLayer, guideImage: CGImage?, preserveLineArt: Bool, style: HeatmapStyle
+    ) async throws -> Raster? {
         let values = values(layer) ?? combined
         let xs = cubicSamples(content_box[0], content_box[2], grid_cols)
         let ys = cubicSamples(content_box[1], content_box[3], grid_rows)
@@ -814,29 +902,16 @@ private struct PatchMap: Decodable, Sendable {
         // Stage 1: Monotonic C² Cubic B-Spline upsampling (silky smooth, zero diamond/ringing artifacts).
         for (yi, y) in ys.enumerated() {
             try Task.checkCancellation()
-            let r0 = y.i0 * grid_cols, r1 = y.i1 * grid_cols, r2 = y.i2 * grid_cols, r3 = y.i3 * grid_cols
             let rowOffset = yi * width
             for (xi, x) in xs.enumerated() {
-                let c0 = Self.bSpline(values[r0 + x.i0], values[r0 + x.i1], values[r0 + x.i2], values[r0 + x.i3], x.t)
-                let c1 = Self.bSpline(values[r1 + x.i0], values[r1 + x.i1], values[r1 + x.i2], values[r1 + x.i3], x.t)
-                let c2 = Self.bSpline(values[r2 + x.i0], values[r2 + x.i1], values[r2 + x.i2], values[r2 + x.i3], x.t)
-                let c3 = Self.bSpline(values[r3 + x.i0], values[r3 + x.i1], values[r3 + x.i2], values[r3 + x.i3], x.t)
-                let v = Self.bSpline(c0, c1, c2, c3, y.t)
-                let sample = Float(max(-1.0, min(1.0, v)))
-                field[rowOffset + xi] = sample
-                maxAbs = max(maxAbs, abs(sample))
+                let value = Float(sample(values, x: x, y: y))
+                field[rowOffset + xi] = value
+                maxAbs = max(maxAbs, abs(value))
             }
         }
 
-        // Normalize smoothly back after B-spline smoothing so peaks stay expressive without clipping.
-        if maxAbs > 0.05 && maxAbs < 0.98 {
-            let inv = min(1.35, 1.0 / maxAbs)
-            for i in field.indices {
-                if i.isMultiple(of: 4096) { try Task.checkCancellation() }
-                field[i] = max(-1.0, min(1.0, field[i] * inv))
-            }
-        }
-
+        // Restore contrast lost to smoothing without promoting sub-threshold noise.
+        let gain: Float = maxAbs > 0.08 ? min(1.35, 1 / maxAbs) : 1
         try Task.checkCancellation()
 
         // Stage 2: Extract artwork luminance so dark ink / eyes / hair line-art never gets muddied over.
@@ -846,80 +921,87 @@ private struct PatchMap: Decodable, Sendable {
 
         try Task.checkCancellation()
 
-        // Stage 3: Clean perceptual emerald/crimson watercolor wash (zero neon lime, zero dotted rings).
+        // Premultiply the luminous cores and the optional neutral veil separately.
         var pixels = [UInt8](repeating: 0, count: width * height * 4)
-        func toByte(_ v: Float) -> UInt8 { UInt8(clamping: Int((max(0, min(1, v)) * 255.0).rounded())) }
-        for i in 0..<(width * height) {
+        func toByte(_ v: Float) -> UInt8 { UInt8(clamping: Int((max(0, min(1, v)) * 255).rounded())) }
+        for i in field.indices {
             if i.isMultiple(of: 4096) { try Task.checkCancellation() }
-            let v = field[i]
-            let mag = abs(v)
-            let soft = Self.smoothstep(0.06, 0.96, mag)
-            if soft <= 0.002 { continue }
-            let strength = pow(soft, 1.28)
-            let peak = Self.smoothstep(0.42, 0.96, mag)
-
-            var r: Float, g: Float, b: Float
-            if v >= 0 {
-                // Deep sea-teal -> rich emerald -> fresh luminous jade (never radioactive yellow-lime)
-                r = 0.04 + 0.14 * peak
-                g = 0.68 + 0.20 * peak
-                b = 0.56 - 0.10 * peak
-            } else {
-                // Deep ruby -> rich crimson -> soft vivid coral-rose
-                r = 0.86 + 0.12 * peak
-                g = 0.16 + 0.14 * peak
-                b = 0.30 + 0.04 * peak
-            }
-
-            // Preserve crisp dark line-art & facial details right through the colored glaze.
-            var outAlpha = strength * 0.68
+            let v = field[i], mag = abs(v)
+            let veil: Float = style == .spotlight ? 0.48 * (1 - Self.smoothstep(0, 0.18, mag)) : 0
+            if mag <= 0.08 && veil == 0 { continue }
+            let lifted = 0.08 + (mag - 0.08) * gain
+            let strength = pow(Self.smoothstep(0.08, 0.94, lifted), 0.82)
+            let peak = Self.smoothstep(0.34, 0.86, lifted)
+            let core = Self.smoothstep(0.72, 0.99, lifted)
+            let r: Float = v >= 0 ? 0.01 + 0.36 * core : 0.91 + 0.09 * peak
+            let g: Float = v >= 0 ? 0.76 + 0.24 * peak : 0.03 + 0.12 * peak + 0.22 * core
+            let b: Float = v >= 0 ? 0.43 + 0.37 * peak : 0.22 + 0.27 * peak - 0.09 * core
+            var alpha = strength * 0.86
             if let lum {
-                let l = lum[i]
-                // Dark strokes (l < 0.38) stay crisp and dark instead of getting fogged over with bright paint
-                let lineKeep = Self.smoothstep(0.06, 0.44, l)
-                outAlpha *= (0.28 + 0.72 * lineKeep)
-                let inkShade: Float = 0.45 + 0.55 * lineKeep
-                r *= inkShade
-                g *= inkShade
-                b *= inkShade
+                alpha *= 0.55 + 0.45 * Self.smoothstep(0.02, 0.25, lum[i])
             }
-
             let p = i * 4
-            // Premultiplied RGBA
-            pixels[p] = toByte(r * outAlpha)
-            pixels[p + 1] = toByte(g * outAlpha)
-            pixels[p + 2] = toByte(b * outAlpha)
-            pixels[p + 3] = toByte(outAlpha)
+            pixels[p] = toByte(r * alpha)
+            pixels[p + 1] = toByte(g * alpha)
+            pixels[p + 2] = toByte(b * alpha)
+            pixels[p + 3] = toByte(alpha + veil * (1 - alpha))
         }
         try Task.checkCancellation()
         guard let provider = CGDataProvider(data: Data(pixels) as CFData),
               let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
-        return CGImage(
+        guard let image = CGImage(
             width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
             bytesPerRow: width * 4, space: space,
             bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
             provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
-        )
+        ) else { return nil }
+        return Raster(image: image, peaks: try peaks(in: values))
     }
 }
 
 private struct PatchOverlay: View {
-    @ViewState private var raster: CGImage?
+    @ViewState private var raster: PatchMap.Raster?
     let map: PatchMap
     let layer: AttributionLayer
     let guideImage: CGImage
     let preserveLineArt: Bool
+    let style: HeatmapStyle
+    let showPeaks: Bool
+    @Binding var hoveredPoint: CGPoint?
 
     var body: some View {
-        Canvas { context, size in
-            if let raster {
-                context.draw(Image(decorative: raster, scale: 1), in: CGRect(origin: .zero, size: size))
+        GeometryReader { proxy in
+            Canvas { context, size in
+                guard let raster else { return }
+                context.draw(Image(decorative: raster.image, scale: 1), in: CGRect(origin: .zero, size: size))
+                guard showPeaks else { return }
+                for peak in raster.peaks {
+                    let center = CGPoint(x: peak.center.x * size.width, y: peak.center.y * size.height)
+                    let ring = Path(ellipseIn: CGRect(x: center.x - 9, y: center.y - 9, width: 18, height: 18))
+                    let tint: Color = peak.positive ? .green : .red
+                    context.fill(ring, with: .color(.black.opacity(0.58)))
+                    context.stroke(ring, with: .color(.black.opacity(0.25)), lineWidth: 3)
+                    context.stroke(ring, with: .color(tint), lineWidth: 1.5)
+                    let sign = Text(peak.positive ? "+" : "−").font(.system(size: 14, weight: .bold)).foregroundStyle(.white)
+                    context.draw(sign, at: center)
+                }
             }
+            #if os(macOS)
+            .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                let size = proxy.size
+                guard case .active(let point) = phase, size.width > 0, size.height > 0,
+                      CGRect(origin: .zero, size: size).contains(point) else { hoveredPoint = nil; return }
+                hoveredPoint = CGPoint(x: point.x / size.width, y: point.y / size.height)
+            }
+            .onDisappear { hoveredPoint = nil }
+            #else
+            .allowsHitTesting(false)
+            #endif
         }
-        .allowsHitTesting(false)
         .accessibilityHidden(true)
-        .task(id: "\(map.head)|\(map.grid_rows)|\(layer.rawValue)|\(preserveLineArt)") {
-            let image = try? await map.raster(layer: layer, guideImage: guideImage, preserveLineArt: preserveLineArt)
+        .task(id: style) {
+            let image = try? await map.raster(layer: layer, guideImage: guideImage, preserveLineArt: preserveLineArt, style: style)
             if !Task.isCancelled { raster = image }
         }
     }
@@ -936,16 +1018,27 @@ private struct PreviewStage: View {
     let editing: Bool
     let forbidden: (String) -> Void
     @ViewState private var visible = UserDefaults.standard.bool(forKey: "monlearner.inference.heatmapVisible")
-    @ViewState private var head: HeatmapHead = HeatmapHead(rawValue: UserDefaults.standard.string(forKey: "monlearner.inference.head") ?? "") ?? .x
+    @AppStorage("monlearner.inference.head") private var preferredHead = HeatmapHead.x
     @ViewState private var preferredLayer: AttributionLayer = AttributionLayer(rawValue: UserDefaults.standard.string(forKey: "monlearner.inference.layer") ?? "") ?? .combined
     @ViewState private var opacity: Double = {
         let saved = UserDefaults.standard.object(forKey: "monlearner.inference.opacity") as? Double
         return saved ?? 0.72
     }()
     @ViewState private var edgeGuided: Bool = UserDefaults.standard.object(forKey: "monlearner.inference.edgeGuided") as? Bool ?? true
+    @AppStorage("monlearner.inference.heatmapStyle") private var style = HeatmapStyle.vivid
+    @AppStorage("monlearner.inference.showPeaks") private var showPeaks = true
+    @ViewState private var hoveredPoint: CGPoint?
     @ViewState private var maps: [HeatmapHead: PatchMap] = [:]
     @ViewState private var problem: String?
     @ViewState private var retry = 0
+
+    private var head: HeatmapHead {
+        result.prediction.heatmapRevision(for: preferredHead) == nil ? .x : preferredHead
+    }
+
+    private var headSelection: Binding<HeatmapHead> {
+        Binding(get: { head }, set: { preferredHead = $0 })
+    }
 
     private var map: PatchMap? { maps[head] }
     private var layer: AttributionLayer {
@@ -974,7 +1067,8 @@ private struct PreviewStage: View {
                 .scaledToFit()
                 .overlay {
                     if visible, let map {
-                        PatchOverlay(map: map, layer: layer, guideImage: result.image, preserveLineArt: edgeGuided)
+                        PatchOverlay(map: map, layer: layer, guideImage: result.image, preserveLineArt: edgeGuided,
+                                     style: style, showPeaks: showPeaks, hoveredPoint: $hoveredPoint)
                             .id("\(head.rawValue)|\(layer.rawValue)|\(edgeGuided)")
                             .opacity(opacity)
                     }
@@ -991,7 +1085,6 @@ private struct PreviewStage: View {
         }
         .padding(8)
         .onChange(of: visible) { UserDefaults.standard.set(visible, forKey: "monlearner.inference.heatmapVisible") }
-        .onChange(of: head) { UserDefaults.standard.set(head.rawValue, forKey: "monlearner.inference.head") }
         .onChange(of: opacity) { UserDefaults.standard.set(opacity, forKey: "monlearner.inference.opacity") }
         .onChange(of: edgeGuided) { UserDefaults.standard.set(edgeGuided, forKey: "monlearner.inference.edgeGuided") }
         .task(id: "\(visible && !loading)-\(head)-\(retry)") {
@@ -1002,7 +1095,7 @@ private struct PreviewStage: View {
     private var compactControls: some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
-                Picker("Прогноз", selection: $head) {
+                Picker("Прогноз", selection: headSelection) {
                     ForEach(HeatmapHead.allCases, id: \.self) { target in
                         Text(target.title).tag(target).disabled(result.prediction.heatmapRevision(for: target) == nil)
                     }
@@ -1022,7 +1115,7 @@ private struct PreviewStage: View {
             }
             HStack(spacing: 8) {
                 visibility.labelStyle(.iconOnly)
-                refinementToggles.labelStyle(.iconOnly)
+                lineArt.labelStyle(.iconOnly)
                 Slider(value: $opacity, in: 0...1) { Text("Непрозрачность") }
                     .labelsHidden()
                     .disabled(!visible || map == nil)
@@ -1030,6 +1123,10 @@ private struct PreviewStage: View {
                     .font(.caption.monospacedDigit())
                     .frame(width: 38, alignment: .trailing)
                     .foregroundStyle(.secondary)
+            }
+            HStack {
+                palette
+                peaks
             }
         }
         .controlSize(.small)
@@ -1059,17 +1156,19 @@ private struct PreviewStage: View {
             }
             VStack(spacing: 5) {
                 HStack(spacing: 6) { selectors }
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     visibility
-                    refinementToggles
+                    lineArt
+                    peaks
                     strength
                 }
                 .labelStyle(.iconOnly)
+                palette.fixedSize()
             }
         }
         .controlSize(.small)
         .padding(.horizontal, 12).padding(.vertical, 7)
-        .floatingGlassChrome(in: Capsule())
+        .floatingGlassChrome(in: RoundedRectangle(cornerRadius: 19))
         .background {
             if !editing {
                 Button("Переключить хитмап", action: cycleHeatmap)
@@ -1082,7 +1181,31 @@ private struct PreviewStage: View {
         }
     }
 
-    private var refinementToggles: some View {
+    private var palette: some View {
+        Picker("Палитра", selection: $style) {
+            Text("Яркая").tag(HeatmapStyle.vivid)
+            Text("Фокус").tag(HeatmapStyle.spotlight)
+        }
+        .labelsHidden()
+        .pickerStyle(.segmented)
+        .disabled(!visible || map == nil)
+        .help("В режиме «Фокус» участки со слабым влиянием затемняются")
+    }
+
+    private var peaks: some View {
+        Toggle(isOn: $showPeaks) { Label("Пики", systemImage: "scope") }
+            .toggleStyle(.button)
+            .disabled(!visible || map == nil)
+            .help("Отметить самые сильные положительные и отрицательные точки")
+    }
+
+    @ViewBuilder private var refinementToggles: some View {
+        lineArt
+        peaks
+        palette.fixedSize()
+    }
+
+    private var lineArt: some View {
         Toggle(isOn: $edgeGuided) {
             Label("Лайн-арт", systemImage: "pencil.and.outline")
         }
@@ -1106,10 +1229,10 @@ private struct PreviewStage: View {
         let available = HeatmapHead.allCases.filter { result.prediction.heatmapRevision(for: $0) != nil }
         guard !available.isEmpty else { visible = false; return }
         if !visible {
-            head = available[0]
+            preferredHead = available[0]
             visible = true
         } else if let idx = available.firstIndex(of: head), idx + 1 < available.count {
-            head = available[idx + 1]
+            preferredHead = available[idx + 1]
         } else {
             visible = false
         }
@@ -1117,7 +1240,7 @@ private struct PreviewStage: View {
 
     private var selectors: some View {
         Group {
-            Picker("Прогноз", selection: $head) {
+            Picker("Прогноз", selection: headSelection) {
                 ForEach(HeatmapHead.allCases, id: \.self) { target in
                     Text(target.title).tag(target).disabled(result.prediction.heatmapRevision(for: target) == nil)
                 }
@@ -1146,18 +1269,17 @@ private struct PreviewStage: View {
 
     @ViewBuilder private var feedback: some View {
         if let map {
-            ViewThatFits(in: .horizontal) {
-                HStack {
-                    shares(map)
-                    Divider().frame(height: 12)
-                    legend
-                }
-                VStack(spacing: 3) {
-                    shares(map)
-                    legend
-                }
+            if let hoveredPoint, let value = map.value(layer, at: hoveredPoint) {
+                let point = "Точка: " + signed(value)
+                let dino = map.value(.dino, at: hoveredPoint).map { "DINOv3 " + signed($0) }
+                let siglip = map.value(.siglip, at: hoveredPoint).map { "SigLIP 2 " + signed($0) }
+                let parts = [dino, siglip].compactMap { $0 }.joined(separator: " · ")
+                Text(parts.isEmpty ? point : "\(point) (\(parts))")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(value < 0 ? Color.red : Color.green)
+            } else {
+                summary(map)
             }
-            .font(.caption.monospacedDigit())
         } else if let problem {
             HStack {
                 Text(problem).foregroundStyle(.secondary).font(.caption)
@@ -1166,6 +1288,21 @@ private struct PreviewStage: View {
         } else {
             ProgressView("Расчёт карты влияния…").controlSize(.small)
         }
+    }
+
+    private func summary(_ map: PatchMap) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack {
+                shares(map)
+                Divider().frame(height: 12)
+                legend
+            }
+            VStack(spacing: 3) {
+                shares(map)
+                legend
+            }
+        }
+        .font(.caption.monospacedDigit())
     }
 
     private func shares(_ map: PatchMap) -> some View {
@@ -1184,7 +1321,7 @@ private struct PreviewStage: View {
     private func load() async {
         problem = nil
         let target = head
-        guard let revision = result.prediction.heatmapRevision(for: target), !revision.isEmpty else {
+        guard let revision = result.prediction.heatmapRevision(for: target) else {
             problem = "Нет прогноза для этой модели."
             return
         }
@@ -1417,6 +1554,14 @@ private struct Tensor: Decodable, Sendable {
     let shape, grid: [Int]
     let range, values: [Double]
     let limit: Double
+    struct Input: Decodable, Sendable {
+        let values: [Double]
+    }
+    let input: Input?
+
+    var rms: Double {
+        sqrt(values.reduce(0) { $0 + $1 * $1 } / Double(max(1, values.count)))
+    }
 
     var title: String {
         if let operation { return "\(name) · \(operation)" }
@@ -1424,10 +1569,38 @@ private struct Tensor: Decodable, Sendable {
     }
 }
 
+private struct ModelGraphNode: Decodable, Identifiable, Sendable {
+    struct Layer: Decodable, Sendable {
+        let label, detail: String
+        let name: String?
+        let width: Int?
+        let sources: [String]
+
+        static func operation(_ label: String, _ detail: String = "") -> Self {
+            Self(label: label, detail: detail, name: nil, width: nil, sources: [])
+        }
+    }
+
+    let id, label, detail, tone: String
+    let inputs: [String]
+    let layers: [Layer]
+
+    init(_ id: String, _ label: String, detail: String = "", tone: String = "layer",
+         inputs: [String] = [], layers: [Layer] = []) {
+        self.id = id
+        self.label = label
+        self.detail = detail
+        self.tone = tone
+        self.inputs = inputs
+        self.layers = layers
+    }
+}
+
 private struct ModelWeights: Decodable, Sendable {
     struct Snapshot: Decodable, Sendable {
         let revision: String
         let layers: [String: [Tensor]]
+        let graphs: [String: [ModelGraphNode]]?
     }
     let xy, recommender: Snapshot?
     private enum CodingKeys: String, CodingKey {
@@ -1435,10 +1608,190 @@ private struct ModelWeights: Decodable, Sendable {
     }
 }
 
+/// A trace can contain repeated forward passes. Match tensors by module path, never by position.
+private struct ModelFlow: Sendable {
+    let head: PredictionHead
+    let prediction: Prediction?
+    let activations, weights: [String: Tensor]
+    let nodes: [ModelGraphNode]
+    let members: [String]
+    let dinoShare: Double?
+
+    init(head: PredictionHead, prediction: Prediction?, snapshot: ModelWeights.Snapshot?) {
+        self.head = head
+        self.prediction = prediction
+        let trace = prediction?.activations[head.rawValue] ?? []
+        let parameters = snapshot?.layers[head.rawValue] ?? []
+        activations = Dictionary(trace.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
+        weights = Dictionary(parameters.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
+
+        var seen = Set<String>()
+        let tensors = (trace + parameters).filter { seen.insert($0.name).inserted }
+        let graph = snapshot?.graphs?[head.rawValue] ?? []
+        let reported = Set(graph.flatMap { $0.layers.compactMap(\.name) })
+        if graph.isEmpty || !seen.isSubset(of: reported) {
+            nodes = Self.inferredNodes(tensors, head: head, prediction: prediction)
+        } else {
+            var pipeline = graph.filter { $0.id != "image" }
+            if head == .recommendation, prediction?.recommendation?.rank != nil,
+               !pipeline.contains(where: { $0.id == "rankOutput" }) {
+                let rank = pipeline.filter { node in node.layers.contains { $0.name?.hasSuffix(".rank_head") == true } }
+                let inputs = rank.isEmpty ? pipeline.first(where: { $0.id == "output" })?.inputs : rank.map(\.id)
+                pipeline.append(.init("rankOutput", "Rank", tone: "io", inputs: inputs ?? []))
+            }
+            nodes = pipeline
+        }
+        members = nodes.map(\.id).filter { $0.hasPrefix("members.") && $0.split(separator: ".").count == 2 }
+
+        // Only the first 1792 values belong to fusion-v03. Import appends X/Y and rating.
+        let vector = trace.first(where: { $0.name == "context" && $0.values.count == 1794 })?.values
+            ?? trace.lazy.compactMap { $0.input?.values }.first(where: { $0.count >= 1792 })
+        if let vector, nodes.contains(where: { $0.id == "dino" && $0.detail.contains("768") }),
+           nodes.contains(where: { $0.id == "siglip" && $0.detail.contains("1024") }) {
+            let dino = vector.prefix(768).reduce(0) { $0 + abs($1) }
+            let siglip = vector[768..<1792].reduce(0) { $0 + abs($1) }
+            dinoShare = dino + siglip > 0 ? dino / (dino + siglip) : nil
+        } else {
+            dinoShare = nil
+        }
+    }
+
+    private static func inferredNodes(_ tensors: [Tensor], head: PredictionHead, prediction: Prediction?) -> [ModelGraphNode] {
+        guard !tensors.isEmpty else { return [] }
+        var result: [ModelGraphNode] = []
+        let fusion = tensors.contains { tensor in
+            let count = tensor.input?.values.count ?? tensor.shape.last ?? 0
+            return count >= 1792
+        }
+        if fusion {
+            result.append(.init("dino", "DINOv3 ViT-B/16", detail: "768d", tone: "encoder"))
+            result.append(.init("siglip", "SigLIP 2 Large", detail: "1024d", tone: "encoder"))
+            result.append(.init("features", "LayerNorm + Concat", detail: "1792", tone: "merge", inputs: ["dino", "siglip"]))
+        } else {
+            result.append(.init("features", prediction?.encoder_name ?? "Эмбеддинг", tone: "encoder"))
+        }
+
+        func layer(_ tensor: Tensor) -> ModelGraphNode.Layer {
+            let label = tensor.operation ?? (tensor.name.hasSuffix(".rating") ? "Embedding" : "Linear")
+            let width = tensor.operation == nil ? tensor.shape.first : tensor.values.count
+            let input = tensor.operation == nil ? tensor.shape.last : tensor.input?.values.count
+            let detail: String
+            if label == "Linear", let input, let width {
+                detail = "\(input) → \(width)"
+            } else {
+                detail = ""
+            }
+            return .init(label: label, detail: detail, name: tensor.name, width: width, sources: [])
+        }
+
+        let grouped = Dictionary(grouping: tensors) { tensor -> String in
+            let parts = tensor.name.split(separator: ".")
+            return parts.count > 2 && parts[0] == "members" ? parts.prefix(2).joined(separator: ".") : ""
+        }
+        let ids = grouped.keys.filter { !$0.isEmpty }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        let sharedTensors = grouped["", default: []]
+        let context = sharedTensors.filter { $0.name == "context" }
+        let classifier = sharedTensors.filter { $0.name.hasPrefix("image_rating.") }
+        let hasRating = !classifier.isEmpty || tensors.contains { $0.name.hasSuffix(".rating") || $0.name.hasSuffix(".rank_head") }
+        var source = "features"
+        if head == .recommendation, !context.isEmpty || !ids.isEmpty {
+            result.append(.init("score.x", "Модель X", tone: "encoder", inputs: ["features"]))
+            result.append(.init("score.y", "Модель Y", tone: "encoder", inputs: ["features"]))
+            result.append(.init("context", "Признаки импорта", tone: "merge",
+                                inputs: ["features", "score.x", "score.y"], layers: context.map(layer)))
+            source = "context"
+        }
+        if hasRating {
+            if classifier.isEmpty {
+                result.append(.init("rating", "Rating", detail: "Неизвестный класс", tone: "io"))
+            } else {
+                result.append(.init("rating", "Классификатор rating", inputs: ["features"],
+                                    layers: classifier.map(layer) + [.operation("Argmax")]))
+            }
+        }
+        let shared = sharedTensors.filter {
+            $0.name != "output" && $0.name != "context" && !$0.name.hasPrefix("image_rating.")
+        }
+        for start in stride(from: 0, to: shared.count, by: 3) {
+            let id = "stage.\(start)"
+            let layers = shared.dropFirst(start).prefix(3).map(layer)
+            let inputs = start == 0 && hasRating && ids.isEmpty ? [source, "rating"] : [source]
+            result.append(.init(id, "Блок \(start / 3 + 1)", inputs: inputs, layers: layers))
+            source = id
+        }
+
+        var imports: [String] = [], ranks: [String] = []
+        for (index, id) in ids.enumerated() {
+            let member = grouped[id, default: []]
+            let split = member.contains { $0.name.hasSuffix(".rank_head") }
+            let trunk: [ModelGraphNode.Layer]
+            if split {
+                let embedding = member.filter { $0.name.hasSuffix(".rating") }.map(layer)
+                let hidden = member.filter { $0.name.contains(".trunk.") }.map(layer)
+                trunk = embedding + [.operation("Concat + one-hot")] + hidden
+            } else {
+                trunk = member.map(layer)
+            }
+            result.append(.init(id, split ? "Trunk \(index + 1)" : "Участник \(index + 1)",
+                                inputs: hasRating ? [source, "rating"] : [source], layers: trunk))
+            if split {
+                let rank = member.filter { $0.name.hasSuffix(".rank_head") }
+                let meta = member.filter { $0.name.contains(".meta_head.") }
+                let residual = member.filter { $0.name.hasSuffix(".import_residual") }
+                result.append(.init(id + ".rank", "Логит Rank", inputs: [id], layers: rank.map(layer)))
+                result.append(.init(id + ".residual", "Остаток импорта", inputs: [id], layers: residual.map(layer)))
+                result.append(.init(id + ".meta", "MetaMLP", inputs: ["score.x", "score.y", id + ".rank", "rating"],
+                                    layers: [.operation("Concat", "X/Y + логит Rank + one-hot rating")] + meta.map(layer)))
+                result.append(.init(id + ".sum", "Импорт", tone: "merge", inputs: [id + ".meta", id + ".residual"],
+                                    layers: [.operation("Сумма логитов"), .operation("Sigmoid", "0…1")]))
+                result.append(.init(id + ".rankScore", "Rank", inputs: [id + ".rank"],
+                                    layers: [.operation("Sigmoid", "0…1")]))
+                imports.append(id + ".sum")
+                ranks.append(id + ".rankScore")
+            } else {
+                imports.append(id)
+            }
+        }
+        if !imports.isEmpty {
+            result.append(.init("aggregate", "Ансамбль", detail: "\(imports.count)", tone: "merge", inputs: imports))
+            source = "aggregate"
+        }
+        var output = tensors.filter { $0.name == "output" }.map(layer)
+        if !ranks.isEmpty {
+            let scale = ModelGraphNode.Layer.operation("Шкала оценки", "−10…+10")
+            output.append(scale)
+            result.append(.init("rankAggregate", "Ансамбль Rank", detail: "\(ranks.count)", tone: "merge", inputs: ranks))
+            result.append(.init("rankOutput", "Rank", tone: "io", inputs: ["rankAggregate"], layers: [scale]))
+        } else if head == .recommendation && prediction?.recommendation?.rank != nil {
+            result.append(.init("rankOutput", "Rank", tone: "io", inputs: [source]))
+        }
+        result.append(.init("output", head.title, tone: "io", inputs: [source], layers: output))
+        return result
+    }
+
+    func stages(member: String?) -> [[ModelGraphNode]] {
+        var depths: [String: Int] = [:]
+        var stages: [[ModelGraphNode]] = []
+        for node in nodes {
+            if let member, node.id.hasPrefix("members."), node.id != member, !node.id.hasPrefix(member + ".") { continue }
+            var depth = (node.inputs.compactMap { depths[$0] }.max() ?? -1) + 1
+            // Place both trunk inputs side by side, keeping X/Y readable on narrow screens.
+            if node.id == "rating", let contextDepth = depths["context"] {
+                depth = max(depth, contextDepth)
+            }
+            if stages.count == depth { stages.append([]) }
+            stages[depth].append(node)
+            depths[node.id] = depth
+        }
+        return stages
+    }
+}
+
 private struct NetworkPanel: View {
     @Environment(AppState.self) private var appState
     let prediction: Prediction?
-    @ViewState private var head = PredictionHead(rawValue: UserDefaults.standard.string(forKey: "monlearner.inference.networkHead") ?? "") ?? .x
+    let revealInspector: () -> Void
+    @AppStorage("monlearner.inference.networkHead") private var head = PredictionHead.x
     @ViewState private var weights: ModelWeights?
     @ViewState private var problem: String?
     @ViewState private var retry = 0
@@ -1448,7 +1801,11 @@ private struct NetworkPanel: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let stale = snapshot.map { snapshot in
+            prediction?.revision(for: head).map { $0 != snapshot.revision } ?? false
+        } ?? false
+        let flow = ModelFlow(head: head, prediction: prediction, snapshot: stale ? nil : snapshot)
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Picker("Прогноз", selection: $head) {
                     ForEach(PredictionHead.allCases, id: \.self) { Text($0.title).tag($0) }
@@ -1458,36 +1815,31 @@ private struct NetworkPanel: View {
                     .labelStyle(.iconOnly)
                     .help("Обновить веса")
             }
-            if let layers = prediction?.activations[head.rawValue], !layers.isEmpty {
-                TensorPanel(title: "Активации", layers: layers, activation: true)
-                    .id(head)
-            } else {
-                Text(prediction == nil ? "Рассчитайте прогноз, чтобы увидеть активации." : "Нет активаций для этой модели.")
-                    .foregroundStyle(.secondary)
-            }
-            Divider()
             if let problem {
                 Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary)
             } else if weights == nil {
                 ProgressView("Загрузка весов…").controlSize(.small)
-            } else if let snapshot, let layers = snapshot.layers[head.rawValue], !layers.isEmpty {
-                if let revision = prediction?.revision(for: head), revision != snapshot.revision {
-                    Label("Модель обновлена. Пересчитайте прогноз, чтобы сопоставить активации и веса.",
-                          systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
-                } else {
-                    TensorPanel(title: "Веса", layers: layers, activation: false)
-                        .id(head)
-                    Text("Версия \(snapshot.revision)").font(.caption.monospaced())
-                        .foregroundStyle(.secondary).textSelection(.enabled)
-                }
-            } else {
+            } else if stale {
+                Label("Модель обновлена. Пересчитайте прогноз, чтобы сопоставить активации и веса.",
+                      systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+            } else if flow.weights.isEmpty {
                 Text("Нет весов для этой модели.").foregroundStyle(.secondary)
+            }
+            if flow.activations.isEmpty {
+                Text(prediction == nil ? "Рассчитайте прогноз, чтобы увидеть активации." : "Нет активаций для этой модели.")
+                    .foregroundStyle(.secondary)
+            }
+            if !flow.nodes.isEmpty {
+                ModelArchitectureCanvas(flow: flow, revealInspector: revealInspector)
+                    .id(head)
+            }
+            if let snapshot, !stale {
+                Text("Версия \(snapshot.revision)").font(.caption.monospaced())
+                    .foregroundStyle(.secondary).textSelection(.enabled)
             }
         }
         .padding(.horizontal, 4)
-        .onChange(of: head) { UserDefaults.standard.set(head.rawValue, forKey: "monlearner.inference.networkHead") }
         .task(id: retry) {
-            weights = nil
             problem = nil
             do {
                 let response: ModelWeights = try await appState.client.get("/api/inference/weights")
@@ -1499,58 +1851,363 @@ private struct NetworkPanel: View {
     }
 }
 
+private struct NodeBounds: PreferenceKey {
+    static var defaultValue: [String: Anchor<CGRect>] { [:] }
+
+    static func reduce(value: inout [String: Anchor<CGRect>], nextValue: () -> [String: Anchor<CGRect>]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
+    }
+}
+
+private struct ModelArchitectureCanvas: View {
+    let flow: ModelFlow
+    let revealInspector: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    #endif
+    @ViewState private var selected: String?
+    @ViewState private var member: String?
+
+    private var compact: Bool {
+        #if os(iOS)
+        sizeClass == .compact || UIDevice.current.userInterfaceIdiom == .phone
+        #else
+        false
+        #endif
+    }
+
+    var body: some View {
+        let current = member.flatMap { flow.members.contains($0) ? $0 : nil } ?? flow.members.first
+        let stages = flow.stages(member: current)
+        let layers = stages.flatMap { $0 }.flatMap(\.layers)
+        let names = layers.compactMap(\.name)
+        let choice = selected.flatMap { names.contains($0) ? $0 : nil }
+            ?? names.first(where: { flow.weights[$0] != nil && flow.activations[$0] != nil })
+            ?? names.first(where: { flow.weights[$0] != nil || flow.activations[$0] != nil })
+        HStack {
+            Label("Архитектура", systemImage: "point.3.connected.trianglepath.dotted").font(.headline)
+            Spacer()
+            if flow.members.count > 1, let current {
+                Picker("Участник", selection: Binding(get: { current }, set: { member = $0 })) {
+                    ForEach(Array(flow.members.enumerated()), id: \.element) { index, id in
+                        Text("Участник \(index + 1) из \(flow.members.count)").tag(id)
+                    }
+                }
+                .pickerStyle(.menu).labelsHidden().controlSize(.small)
+            }
+        }
+        if compact {
+            diagram(stages, choice: choice)
+        } else {
+            ScrollView(.horizontal) {
+                diagram(stages, choice: choice)
+            }
+            .scrollIndicatorsFlash(onAppear: true)
+        }
+        if let choice {
+            HStack(alignment: .firstTextBaseline) {
+                Text(layers.first(where: { $0.name == choice })?.label ?? "Слой").font(.headline)
+                Spacer()
+                Text(choice).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+            .id("inference.inspector")
+            VStack(alignment: .leading, spacing: 10) {
+                if let activation = flow.activations[choice] {
+                    TensorPanel(title: "Активации", tensor: activation, activation: true)
+                }
+                if let weight = flow.weights[choice] {
+                    TensorPanel(title: "Веса", tensor: weight, activation: false)
+                } else if flow.activations[choice] == nil {
+                    Text("Для этого слоя нет значений.").foregroundStyle(.secondary)
+                }
+            }
+            .id(choice)
+            .transition(.opacity)
+        }
+    }
+
+    private func diagram(_ stages: [[ModelGraphNode]], choice: String?) -> some View {
+        let pipeline = compact ? AnyLayout(VStackLayout(spacing: 24)) : AnyLayout(HStackLayout(spacing: 32))
+        let parallel = compact ? AnyLayout(HStackLayout(spacing: 8)) : AnyLayout(VStackLayout(spacing: 12))
+        return pipeline {
+            ForEach(stages.indices, id: \.self) { index in
+                parallel {
+                    ForEach(stages[index]) { node in
+                        card(node, choice: choice)
+                            .frame(width: compact ? nil : 174)
+                            .anchorPreference(key: NodeBounds.self, value: .bounds) { [node.id: $0] }
+                    }
+                }
+            }
+        }
+        .backgroundPreferenceValue(NodeBounds.self) { bounds in
+            GeometryReader { proxy in
+                let frames = bounds.mapValues { proxy[$0] }
+                links(frames)
+            }
+        }
+        .padding(.horizontal, 3)
+        .padding(.vertical, 10)
+    }
+
+    private func links(_ frames: [String: CGRect]) -> some View {
+        let vertical = compact
+        return Canvas { context, _ in
+            for node in flow.nodes {
+                guard let target = frames[node.id] else { continue }
+                let incoming = node.layers.lazy.compactMap { $0.name }.compactMap { flow.activations[$0] }.first
+                for input in node.inputs {
+                    guard let source = frames[input] else { continue }
+                    let sourceNode = flow.nodes.first { $0.id == input }
+                    let outgoing = sourceNode?.layers.reversed().compactMap { $0.name }.compactMap { flow.activations[$0] }.first
+                    let rms = (outgoing ?? incoming)?.rms ?? 0
+                    let encoder = input == "dino" || input == "siglip"
+                    let share = flow.dinoShare.map { input == "dino" ? $0 : 1 - $0 }
+                    let energy = encoder ? share ?? 0 : rms / (1 + rms)
+                    let tint: Color = input == "dino" ? .teal : input == "siglip" ? .purple : .accentColor
+                    let from = vertical ? CGPoint(x: source.midX, y: source.maxY) : CGPoint(x: source.maxX, y: source.midY)
+                    let to = vertical ? CGPoint(x: target.midX, y: target.minY) : CGPoint(x: target.minX, y: target.midY)
+                    let mid = CGPoint(x: (from.x + to.x) / 2, y: (from.y + to.y) / 2)
+                    var curve = Path()
+                    curve.move(to: from)
+                    curve.addCurve(to: to, control1: vertical ? CGPoint(x: from.x, y: mid.y) : CGPoint(x: mid.x, y: from.y),
+                                   control2: vertical ? CGPoint(x: to.x, y: mid.y) : CGPoint(x: mid.x, y: to.y))
+                    context.stroke(curve, with: .color(tint.opacity(0.06 + 0.12 * energy)), lineWidth: 5 + 5 * energy)
+                    context.stroke(curve, with: .color(tint.opacity(0.40 + 0.55 * energy)), lineWidth: 1.2 + 3 * energy)
+                    context.fill(Path(ellipseIn: CGRect(x: to.x - 3, y: to.y - 3, width: 6, height: 6)), with: .color(tint))
+                }
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    @ViewBuilder private func card(_ node: ModelGraphNode, choice: String?) -> some View {
+        let encoder = node.id == "dino" || node.id == "siglip"
+        let tint: Color = node.id == "siglip" ? .purple : encoder ? .teal : node.tone == "merge" ? .indigo : .accentColor
+        let output = node.id == "output" || node.id == "rankOutput"
+        VStack(alignment: .leading, spacing: 6) {
+            if output {
+                outputPill(rank: node.id == "rankOutput")
+            } else {
+                Text(node.label).font(.subheadline.weight(.semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+                if !node.detail.isEmpty {
+                    Text(node.detail).font(.caption).foregroundStyle(.secondary)
+                }
+                if encoder, let dino = flow.dinoShare {
+                    let share = node.id == "dino" ? dino : 1 - dino
+                    GeometryReader { proxy in
+                        Capsule().fill(tint.opacity(0.15))
+                            .overlay(alignment: .leading) {
+                                Capsule().fill(tint.gradient).frame(width: proxy.size.width * share)
+                            }
+                    }
+                    .frame(height: 5)
+                    .accessibilityHidden(true)
+                    Text("Вход · \(percent(share))").font(.caption.monospacedDigit()).foregroundStyle(tint)
+                        .help("Доля суммы модулей входных признаков")
+                }
+            }
+            ForEach(node.layers.indices, id: \.self) { i in
+                let layer = node.layers[i]
+                if let name = layer.name {
+                    Button {
+                        withAnimation(reduceMotion ? nil : HIGMotion.snappy) {
+                            selected = name
+                            revealInspector()
+                        }
+                    } label: {
+                        layerRow(layer, name: name, chosen: choice == name)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(choice == name ? .isSelected : [])
+                    .help(name)
+                } else {
+                    Text([layer.label, layer.detail].filter { !$0.isEmpty }.joined(separator: " · "))
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(tint.opacity(encoder ? 0.08 : 0.035), in: RoundedRectangle(cornerRadius: 16))
+        .floatingGlassChrome(in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private func layerRow(_ layer: ModelGraphNode.Layer, name: String, chosen: Bool) -> some View {
+        let activation = flow.activations[name]
+        let detail = layer.detail.isEmpty ? layer.width.map(String.init) ?? "" : layer.detail
+        return VStack(alignment: .leading, spacing: 4) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 4) {
+                    Text(layer.label).fontWeight(.medium)
+                    Spacer(minLength: 0)
+                    Text(detail).foregroundStyle(.secondary)
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(layer.label).fontWeight(.medium)
+                    Text(detail).foregroundStyle(.secondary)
+                }
+            }
+            if let activation {
+                ActivationStrip(tensor: activation).frame(height: 17)
+            }
+        }
+        .font(.caption.monospacedDigit())
+        .padding(.horizontal, 7)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .background(chosen ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 9))
+        .overlay {
+            if chosen { RoundedRectangle(cornerRadius: 9).strokeBorder(Color.accentColor, lineWidth: 1.5) }
+        }
+        .contentShape(Rectangle())
+    }
+
+    private func outputPill(rank: Bool) -> some View {
+        let recommendation = flow.prediction?.recommendation
+        let value: Double? = switch flow.head {
+        case .x: flow.prediction?.x
+        case .y: flow.prediction?.y
+        case .recommendation: rank ? recommendation?.rank : recommendation?.score
+        }
+        let score = value.map { flow.head == .recommendation && !rank ? recommendation?.format($0) ?? signed($0) : signed($0) }
+        let color: Color
+        if flow.head == .recommendation && !rank {
+            color = HIGScoreColor.forCategory(recommendation?.category)
+        } else if let value, value != 0 {
+            color = value > 0 ? .green : .red
+        } else {
+            color = .secondary
+        }
+        return Text("\(rank ? "Rank" : flow.head.title)  \(score ?? "—")")
+            .font(.headline.monospacedDigit())
+            .foregroundStyle(color)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 7)
+            .background(color.opacity(0.13), in: Capsule())
+    }
+}
+
+private struct ActivationStrip: View {
+    let tensor: Tensor
+
+    var body: some View {
+        Canvas { context, size in
+            let count = min(36, tensor.values.count)
+            guard count > 0 else { return }
+            let step = size.width / CGFloat(count)
+            let mid = size.height / 2
+            let limit = tensor.limit > 0 ? tensor.limit : 1
+            for i in 0..<count {
+                let start = i * tensor.values.count / count
+                let end = (i + 1) * tensor.values.count / count
+                let values = tensor.values[start..<end]
+                let high = min(1, max(0, values.max() ?? 0) / limit) * mid
+                let low = min(1, max(0, -(values.min() ?? 0)) / limit) * mid
+                let x = CGFloat(i) * step
+                context.fill(Path(CGRect(x: x, y: mid - high, width: step * 0.8, height: high)), with: .color(.green))
+                context.fill(Path(CGRect(x: x, y: mid, width: step * 0.8, height: low)), with: .color(.red))
+            }
+        }
+        .accessibilityLabel("RMS \(decimal(tensor.rms))")
+    }
+}
+
 private struct TensorPanel: View {
     let title: String
-    let layers: [Tensor]
+    let tensor: Tensor
     let activation: Bool
-    @ViewState private var selected = 0
+    private let topIndices: [Int]
     @ViewState private var hover: Int?
+
+    init(title: String, tensor: Tensor, activation: Bool) {
+        self.title = title
+        self.tensor = tensor
+        self.activation = activation
+        // Hover updates the readout without sorting the vector again.
+        topIndices = activation ? Array(tensor.values.indices.sorted {
+            abs(tensor.values[$0]) > abs(tensor.values[$1])
+        }.prefix(5)) : []
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(title).font(.headline)
                 Spacer()
-                Picker("Слой", selection: $selected) {
-                    ForEach(layers.indices, id: \.self) { index in
-                        Text(layers[index].title).tag(index)
-                    }
-                }
-                .labelsHidden()
-                .onChange(of: selected) { hover = nil }
+                Text(tensor.shape.map(String.init).joined(separator: " × "))
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
-            if layers.indices.contains(selected) {
-                let tensor = layers[selected]
-                if tensor.grid.count == 2, !tensor.values.isEmpty,
-                   tensor.grid[0] > 0, tensor.grid[1] > 0,
-                   tensor.values.count / tensor.grid[0] == tensor.grid[1],
-                   tensor.values.count % tensor.grid[0] == 0 {
-                    let columns = activation ? min(64, tensor.values.count) : tensor.grid[1]
-                    let rows = (tensor.values.count - 1) / columns + 1
-                    heatGrid(tensor, rows: rows, columns: columns)
-                    HStack {
-                        if let hover, tensor.values.indices.contains(hover) {
-                            Text("№ \(hover + 1) · \(decimal(tensor.values[hover]))")
-                        } else {
-                            Text(tensor.shape.map(String.init).joined(separator: " × "))
-                            if !activation, tensor.shape != tensor.grid {
-                                Text("· сетка \(rows) × \(columns)")
-                            }
-                        }
-                        Spacer()
-                        if let low = tensor.range.first, let high = tensor.range.last {
-                            Text("Мин. \(decimal(low))").foregroundStyle(.red)
-                            Text("Макс. \(decimal(high))").foregroundStyle(.green)
-                        }
+            if tensor.grid.count == 2, !tensor.values.isEmpty,
+               tensor.grid[0] > 0, tensor.grid[1] > 0,
+               tensor.values.count / tensor.grid[0] == tensor.grid[1],
+               tensor.values.count % tensor.grid[0] == 0 {
+                let columns = activation ? min(64, tensor.values.count) : tensor.grid[1]
+                let rows = (tensor.values.count - 1) / columns + 1
+                heatGrid(tensor, rows: rows, columns: columns)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                HStack {
+                    if let hover, tensor.values.indices.contains(hover) {
+                        let position = activation ? "№ \(hover + 1)" : weightPosition(hover, rows: rows, columns: columns)
+                        Text("\(position)  \(signed(tensor.values[hover], digits: 4))")
+                    } else if !activation, tensor.shape != tensor.grid {
+                        Text("Сетка \(rows) × \(columns)")
+                    } else {
+                        Text("RMS \(decimal(tensor.rms))")
                     }
-                    .font(.caption.monospacedDigit())
-                } else {
-                    Text("Нет данных слоя.").foregroundStyle(.secondary)
+                    Spacer(minLength: 2)
+                    if let low = tensor.range.first, let high = tensor.range.last {
+                        Text(decimal(low)).foregroundStyle(.red)
+                        Text("…")
+                        Text(decimal(high)).foregroundStyle(.green)
+                    }
                 }
+                .font(.caption.monospacedDigit())
+                if activation { strongest }
+            } else {
+                Text("Нет данных слоя.").foregroundStyle(.secondary)
             }
         }
         .padding(12)
         .higContentCard()
+    }
+
+    private func weightPosition(_ index: Int, rows: Int, columns: Int) -> String {
+        // Adaptive pooling uses overlapping bins. Keep the inspector's one-based numbering.
+        func coordinate(_ i: Int, original: Int, grid: Int) -> String {
+            guard original > grid else { return String(i + 1) }
+            let start = i * original / grid
+            let end = max(start, ((i + 1) * original - 1) / grid)
+            return "\(start + 1)…\(end + 1)"
+        }
+        guard tensor.shape.count == 2 else { return "Ячейка № \(index + 1)" }
+        let row = coordinate(index / columns, original: tensor.shape[0], grid: rows)
+        let column = coordinate(index % columns, original: tensor.shape[1], grid: columns)
+        return "[\(row), \(column)]"
+    }
+
+    private var strongest: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 98), spacing: 5)], alignment: .leading, spacing: 5) {
+            ForEach(topIndices, id: \.self) { index in
+                let value = tensor.values[index]
+                let tint: Color = value < 0 ? .red : .green
+                Button {
+                    hover = hover == index ? nil : index
+                } label: {
+                    Text("№\(index + 1)  \(signed(value))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(tint)
+                        .padding(.vertical, 5)
+                        .frame(maxWidth: .infinity)
+                        .background(tint.opacity(hover == index ? 0.22 : 0.09), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .accessibilityLabel("Самые сильные активации")
     }
 
     private func heatGrid(_ tensor: Tensor, rows: Int, columns: Int) -> some View {
@@ -1562,8 +2219,9 @@ private struct TensorPanel: View {
                 for (index, value) in tensor.values.enumerated() {
                     let rect = CGRect(x: CGFloat(index % columns) * width, y: CGFloat(index / columns) * height,
                                       width: width, height: height)
-                    let color = value < 0 ? Color.red : Color.green
-                    context.fill(Path(rect), with: .color(color.opacity(min(1, abs(value) / limit))),
+                    let level = asinh(4 * min(1, abs(value) / limit)) / asinh(4.0)
+                    let color = value < 0 ? Color(red: 1, green: 0.18, blue: 0.34) : Color(red: 0, green: 0.78, blue: 0.52)
+                    context.fill(Path(rect), with: .color(color.opacity(level)),
                                  style: FillStyle(antialiased: false))
                 }
             }

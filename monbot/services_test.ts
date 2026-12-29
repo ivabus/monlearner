@@ -1,4 +1,18 @@
 import assert from "node:assert/strict";
+import type { Api, Context, InlineKeyboard } from "grammy";
+import {
+  AlertTracker,
+  type DeepHealth,
+  formatHealth,
+  formatSla,
+  type SlaStatus,
+  startAlertPoller,
+} from "./alerts.ts";
+import {
+  ArenaSessions,
+  composePairCollage,
+  MonLearnerClient,
+} from "./arena.ts";
 import { day, expiryTime } from "./expiry.ts";
 import {
   applyGroupDecisions,
@@ -9,9 +23,12 @@ import {
   groupDecision,
   type Image,
   Monbooru,
+  PendingDeletes,
   RankedFeed,
+  rankLabel,
   recommendationStatus,
   RevisionChanged,
+  runFfmpeg,
   Scorer,
   ScoreRevision,
 } from "./services.ts";
@@ -37,7 +54,12 @@ Deno.test("score lookup sends MD5 and SHA-256, preserving positions of misses", 
     return Promise.resolve(Response.json({
       revision: "rev-1",
       results: [
-        { sha256: image.sha256, import_score: 0.7, import_std: 0.125 },
+        {
+          sha256: image.sha256,
+          import_score: 0.7,
+          import_std: 0.125,
+          rank: 6.1,
+        },
         {
           sha256: miss.sha256,
           cache_miss: true,
@@ -51,6 +73,10 @@ Deno.test("score lookup sends MD5 and SHA-256, preserving positions of misses", 
     miss,
   ]);
   assert.equal(result[1]?.import_std, 0.125);
+  assert.equal(rankLabel(result[1]), " · Rank +6,1");
+  assert.equal(rankLabel({ rank: 0 }), " · Rank 0");
+  assert.equal(rankLabel({ rank: NaN }), "");
+  assert.equal(rankLabel(), "");
   assert.equal(formatImportScore(result[1]!), "0,7 ±0,13");
   assert.equal(formatImportScore({ import_score: -2, import_std: 0 }), "-2 ±0");
   assert.equal(formatImportScore({ import_score: -2 }), "-2");
@@ -128,6 +154,52 @@ Deno.test("global SFW caches briefly and retries failed refreshes", async () => 
   value = true;
   assert.equal(await sfw.enabled(), true);
   assert.equal(calls, 3);
+});
+
+Deno.test("forced SFW refresh bypasses cached false and supersedes pending checks", async () => {
+  const delayed = Promise.withResolvers<Response>();
+  let calls = 0;
+  const sfw = new GlobalSfw("https://learner.test", "test", () => {
+    calls++;
+    if (calls === 2) return delayed.promise;
+    if (calls === 4) {
+      return Promise.resolve(new Response(null, { status: 503 }));
+    }
+    return Promise.resolve(Response.json({ sfw: calls !== 1 }));
+  }, () => 0);
+  assert.equal(await sfw.enabled(), false);
+  const old = sfw.enabled(true);
+  assert.equal(await sfw.enabled(true), true);
+  delayed.resolve(Response.json({ sfw: false }));
+  assert.equal(await old, true);
+  assert.equal(await sfw.enabled(), true);
+  await assert.rejects(sfw.enabled(true), /503/);
+  assert.equal(await sfw.enabled(), true);
+  assert.equal(calls, 5);
+});
+
+Deno.test("cleanup retries failed Telegram deletes and forgets absent messages", async () => {
+  const calls: number[][] = [];
+  const deletes = new PendingDeletes((chat, message) => {
+    calls.push([chat, message]);
+    if (message === 1) {
+      return Promise.reject(
+        new Error("Bad Request: message to delete not found"),
+      );
+    }
+    if (chat === 2 && calls.length === 3) {
+      return Promise.reject(new Error("timeout"));
+    }
+    return Promise.resolve(true);
+  });
+  deletes.add(1, 1);
+  deletes.add(1, 2);
+  deletes.add(2, 2);
+  await deletes.retry();
+  assert.equal(deletes.size, 1);
+  await deletes.retry();
+  assert.equal(deletes.size, 0);
+  assert.deepEqual(calls, [[1, 1], [1, 2], [2, 2], [2, 2]]);
 });
 
 function fixture(id: number): Image {
@@ -870,3 +942,769 @@ for (const continuation of ["nonempty", "empty changed", "empty stable"]) {
     assert.equal(await feed.next(), undefined);
   });
 }
+
+const health: DeepHealth = {
+  status: "ok",
+  generated_at: "2026-01-01T00:00:00Z",
+  uptime_seconds: 100,
+  services: Object.fromEntries(
+    ["monlearner", "python_worker", "monbooru", "scorer", "monembeddb"]
+      .map((name) => [name, { ok: true, latency_ms: 4, detail: "ok" }]),
+  ),
+  memory: {
+    rss_mb: 145,
+    heap_used_mb: 42,
+    system_free_mb: 1820,
+    system_total_mb: 8192,
+    pressure: "normal",
+  },
+  sla: {
+    status: "ok",
+    breaches: 0,
+    errors_5xx: 0,
+    worst_class: "interactive",
+    worst_p95_ms: 74,
+  },
+  backup: {
+    ok: true,
+    last_backup_at: "2025-12-31T19:00:00Z",
+    age_hours: 5,
+    stale: false,
+    verify_ok: true,
+    error: null,
+  },
+  alerts: [],
+};
+const sla: SlaStatus = {
+  generated_at: health.generated_at,
+  uptime_seconds: 100,
+  total_requests: 420,
+  error_5xx_count: 0,
+  breach_count: 1,
+  classes: {
+    interactive: {
+      target_p95_ms: 150,
+      alert_ms: 500,
+      count: 100,
+      p50_ms: 30,
+      p95_ms: 74,
+      p99_ms: 105,
+      breaches: 1,
+      errors_5xx: 0,
+      status: "warn",
+    },
+  },
+  routes: [{ route: "GET /fast", p95_ms: 10 }, {
+    route: "GET /slow",
+    p95_ms: 500,
+    breaches: 1,
+  }],
+  slow_requests: [{
+    route: "GET /slow",
+    method: "GET",
+    path: "/slow",
+    duration_ms: 600,
+  }],
+};
+
+const arenaState = {
+  sfw: false,
+  today_matches: 1,
+  daily_goal: 100,
+  active_matches: 2,
+  items_count: 4,
+};
+function arenaPair(a: number, b: number, mode = "top") {
+  const item = (id: number) => ({
+    md5: String(id).repeat(32),
+    image_id: String(id),
+    rating: "general",
+    gallery: "default",
+    elo: 1600,
+    matches: 2,
+    preview_url: `/api/arena/image?image_id=${id}&kind=thumb`,
+    original_url: `/api/arena/image?image_id=${id}&kind=original`,
+  });
+  const left = item(a), right = item(b);
+  return { left, right, mode, pair_id: `${left.md5}:${right.md5}` };
+}
+
+Deno.test("MonLearner uses authenticated Arena routes and typed health and SLA responses", async () => {
+  const pair = arenaPair(1, 2);
+  const vote = {
+    match_id: "test-vote",
+    left_md5: pair.left.md5,
+    right_md5: pair.right.md5,
+    mode: "top",
+    outcome: "left",
+  } as const;
+  const change = {
+    md5: pair.left.md5,
+    delta_elo: 14,
+    elo_after: 1614,
+    matches: 3,
+  };
+  const responses: Record<string, unknown> = {
+    "/api/arena/pairs?mode=top&count=2": { pairs: [pair] },
+    "/api/arena/vote": { match: vote, left: change, state: arenaState },
+    "/api/arena/undo": { undone_match_id: vote.match_id, state: arenaState },
+    "/api/arena/state": arenaState,
+    "/api/health/deep": health,
+    "/api/observability/sla": sla,
+  };
+  const client = new MonLearnerClient(
+    "https://learner.test/",
+    "test",
+    (input, init) => {
+      const url = new URL(String(input));
+      assert.equal(url.origin, "https://learner.test");
+      const headers = new Headers(init?.headers);
+      assert.equal(headers.get("authorization"), "Bearer test");
+      assert.equal(init?.redirect, "error");
+      assert.ok(init?.signal);
+      const path = url.pathname + url.search;
+      if (path.endsWith("/vote") || path.endsWith("/undo")) {
+        assert.equal(init?.method, "POST");
+        assert.equal(headers.get("content-type"), "application/json");
+        assert.deepEqual(
+          JSON.parse(String(init?.body)),
+          path.endsWith("/vote") ? vote : { expected_match_id: vote.match_id },
+        );
+      } else assert.equal(init?.method, "GET");
+      if (path === pair.left.preview_url) {
+        return Promise.resolve(
+          new Response(new Uint8Array([1, 2, 3])),
+        );
+      }
+      return Promise.resolve(
+        path in responses
+          ? Response.json(responses[path])
+          : new Response(null, { status: 403 }),
+      );
+    },
+  );
+  assert.deepEqual((await client.arenaPair("top", 2)).pairs, [pair]);
+  assert.deepEqual(await client.arenaStatus(), arenaState);
+  assert.equal((await client.arenaVote(vote)).left.delta_elo, 14);
+  assert.equal(
+    (await client.arenaUndo(vote.match_id)).undone_match_id,
+    vote.match_id,
+  );
+  assert.deepEqual(
+    await client.fetchImage(pair.left.preview_url),
+    new Uint8Array([1, 2, 3]),
+  );
+  await assert.rejects(client.fetchImage("https://other.test/x"), /адрес/);
+  await assert.rejects(client.fetchImage(pair.right.preview_url), /HTTP 403/);
+  assert.deepEqual(await client.deepHealth(), health);
+  assert.deepEqual(await client.slaStatus(), sla);
+});
+
+Deno.test("Arena reuses the message, rejects stale votes, guards undo and keeps challenger blind", async () => {
+  const first = arenaPair(1, 2), second = arenaPair(3, 4);
+  const votes: Record<string, unknown>[] = [];
+  const undos: unknown[] = [];
+  const client = new MonLearnerClient(
+    "https://learner.test",
+    "test",
+    (input, init) => {
+      const url = new URL(String(input));
+      const reply = (data: unknown) => Promise.resolve(Response.json(data));
+      if (url.pathname.endsWith("/state")) return reply(arenaState);
+      if (url.pathname.endsWith("/pairs")) {
+        const pairs = url.searchParams.get("mode") === "challenger"
+          ? [arenaPair(1, 3, "challenger")]
+          : [first, second];
+        return reply({ pairs });
+      }
+      if (url.pathname.endsWith("/image")) {
+        return Promise.resolve(
+          new Response("photo"),
+        );
+      }
+      const body = JSON.parse(String(init?.body));
+      const changes = {
+        left: {
+          md5: first.left.md5,
+          delta_elo: 14,
+          elo_after: 1614,
+          matches: 3,
+        },
+        right: {
+          md5: first.right.md5,
+          delta_elo: -14,
+          elo_after: 1586,
+          matches: 3,
+        },
+        state: arenaState,
+      };
+      if (url.pathname.endsWith("/vote")) {
+        votes.push(body);
+        return reply({ ...changes, match: body });
+      }
+      undos.push(body);
+      return reply({ ...changes, undone_match_id: body.expected_match_id });
+    },
+  );
+  let key = "", caption = "", sent = 0, edits = 0;
+  let failEdit = false;
+  const readKeyboard = (keyboard: InlineKeyboard) => {
+    const button = keyboard.inline_keyboard[0][0];
+    assert.ok("callback_data" in button);
+    key = button.callback_data.split(":")[2];
+  };
+  const ctx = {
+    chat: { id: 42 },
+    callbackQuery: { message: { message_id: 7 } },
+    answerCallbackQuery: () => Promise.resolve(),
+    editMessageCaption(
+      options: { caption: string; reply_markup: InlineKeyboard },
+    ) {
+      caption = options.caption;
+      readKeyboard(options.reply_markup);
+      return Promise.resolve(true);
+    },
+    replyWithPhoto(
+      _file: unknown,
+      options: { caption: string; reply_markup: InlineKeyboard },
+    ) {
+      sent++;
+      caption = options.caption;
+      readKeyboard(options.reply_markup);
+      return Promise.resolve({ message_id: 7 });
+    },
+  } as unknown as Context;
+  const api = {
+    editMessageMedia(
+      chat: number,
+      message: number,
+      media: { caption: string },
+      options: { reply_markup: InlineKeyboard },
+    ) {
+      assert.equal(chat, 42);
+      assert.equal(message, 7);
+      if (failEdit) throw new Error("Telegram timeout");
+      edits++;
+      caption = media.caption;
+      readKeyboard(options.reply_markup);
+      return Promise.resolve(true);
+    },
+  } as unknown as Api;
+  const arena = new ArenaSessions(
+    client,
+    api,
+    () => Promise.resolve(false),
+    () => "test-photo",
+    () => Promise.resolve(new Uint8Array([1])),
+  );
+  await arena.start(ctx);
+  const original = key;
+  await arena.handle(ctx, "left", key);
+  assert.match(caption, /#3 · Elo/);
+  assert.match(caption, /✓ #1 \+14 Elo/);
+  await arena.handle(ctx, "right", original);
+  assert.equal(votes.length, 1);
+  assert.equal(votes[0].match_id, original);
+  assert.equal(votes[0].mode, "top");
+  await arena.handle(ctx, "undo", key);
+  assert.deepEqual(undos, [{ expected_match_id: original }]);
+  assert.match(caption, /#1 · Elo/);
+  await arena.handle(ctx, "challenger", key);
+  assert.doesNotMatch(caption, /Elo/);
+  assert.equal(sent, 1);
+  assert.equal(edits, 3);
+  assert.equal(votes.length, 1);
+  failEdit = true;
+  const previous = key;
+  await arena.handle(ctx, "right", previous);
+  assert.match(caption, /✓ #3/);
+  assert.doesNotMatch(caption, /Elo/);
+  assert.match(caption, /Обновить/);
+  assert.notEqual(key, previous);
+  await arena.handle(ctx, "right", previous);
+  failEdit = false;
+  await arena.handle(ctx, "skip", key);
+  assert.equal(votes.length, 2);
+  assert.equal(edits, 4);
+});
+
+function arenaScenario(
+  pairs: (query: URLSearchParams) => ReturnType<typeof arenaPair>[],
+  sfw: GlobalSfw,
+  failDeleteOnce?: number,
+) {
+  const calls = {
+    captions: [] as string[],
+    replies: [] as string[],
+    queries: [] as URLSearchParams[],
+    deletes: [] as number[],
+    markup: 0,
+    zoom: 0,
+    undo: 0,
+    key: "",
+  };
+  const client = new MonLearnerClient(
+    "https://learner.test",
+    "test",
+    (input, init) => {
+      const { pathname, searchParams } = new URL(String(input));
+      if (pathname.endsWith("/pairs")) {
+        calls.queries.push(searchParams);
+        return Promise.resolve(Response.json({ pairs: pairs(searchParams) }));
+      }
+      if (pathname.endsWith("/state")) {
+        return Promise.resolve(
+          Response.json(arenaState),
+        );
+      }
+      if (pathname.endsWith("/image")) {
+        const bad = searchParams.get("image_id") === "9";
+        return Promise.resolve(
+          new Response("image", { status: bad ? 404 : 200 }),
+        );
+      }
+      if (pathname.endsWith("/undo")) calls.undo++;
+      const vote = JSON.parse(String(init?.body));
+      return Promise.resolve(Response.json({
+        state: arenaState,
+        match: { ...vote, undone: true },
+        left: { md5: vote.left_md5 },
+        right: { md5: vote.right_md5 },
+      }));
+    },
+  );
+  client.zoomPhoto = () => Promise.resolve(new Uint8Array([1]));
+  const record = (caption: string, keyboard: InlineKeyboard) => {
+    calls.captions.push(caption);
+    const button = keyboard.inline_keyboard[0][0];
+    assert.ok("callback_data" in button);
+    calls.key = button.callback_data.split(":")[2];
+  };
+  const ctx = {
+    chat: { id: 42 },
+    callbackQuery: { message: { message_id: 7 } },
+    answerCallbackQuery: () => Promise.resolve(),
+    reply(text: string) {
+      calls.replies.push(text);
+      return Promise.resolve();
+    },
+    replyWithPhoto(
+      _file: unknown,
+      options: { caption: string; reply_markup: InlineKeyboard },
+    ) {
+      record(options.caption, options.reply_markup);
+      return Promise.resolve({ message_id: 7 });
+    },
+    editMessageReplyMarkup() {
+      calls.markup++;
+      return Promise.reject(new Error("Bad Request: message is not modified"));
+    },
+    replyWithMediaGroup() {
+      calls.zoom++;
+      return Promise.resolve([{ message_id: 8 }, { message_id: 9 }]);
+    },
+  } as unknown as Context;
+  const api = {
+    editMessageMedia(
+      _chat: number,
+      _message: number,
+      media: { caption: string },
+      options: { reply_markup: InlineKeyboard },
+    ) {
+      record(media.caption, options.reply_markup);
+      return Promise.resolve(true);
+    },
+    deleteMessage(_chat: number, id: number) {
+      calls.deletes.push(id);
+      if (id === failDeleteOnce) {
+        failDeleteOnce = undefined;
+        return Promise.reject(new Error("Telegram timeout"));
+      }
+      return Promise.resolve(true);
+    },
+  } as unknown as Api;
+  const arena = new ArenaSessions(
+    client,
+    api,
+    (force) => sfw.enabled(force),
+    () => "photo",
+    () => Promise.resolve(new Uint8Array([1])),
+  );
+  return {
+    calls,
+    reset: () => arena.reset(),
+    start: () => arena.start(ctx),
+    handle: (action: string) => arena.handle(ctx, action, calls.key),
+  };
+}
+
+Deno.test("Arena reset keeps failed zoom deletes after the session is gone", async () => {
+  const sfw = new GlobalSfw(
+    "https://learner.test",
+    "test",
+    () => Promise.resolve(Response.json({ sfw: false })),
+  );
+  const { start, handle, reset, calls } = arenaScenario(
+    () => [arenaPair(1, 2)],
+    sfw,
+    8,
+  );
+  await start();
+  await handle("zoom");
+  assert.equal(calls.zoom, 1);
+  await reset();
+  assert.deepEqual(calls.deletes.toSorted(), [7, 8, 9]);
+  await reset();
+  await reset();
+  assert.deepEqual(calls.deletes.slice(3), [8]);
+});
+
+Deno.test("Arena skips failed previews, excludes the voted pair on fallback and never confirms an undone match", async () => {
+  const first = arenaPair(9, 2),
+    second = arenaPair(3, 4),
+    third = arenaPair(5, 6);
+  let request = 0;
+  const sfw = new GlobalSfw(
+    "https://learner.test",
+    "test",
+    () => Promise.resolve(Response.json({ sfw: false })),
+  );
+  const { start, handle, calls } = arenaScenario(() => {
+    request++;
+    return request === 1 ? [first, second] : request === 2 ? [] : [third];
+  }, sfw);
+  await start();
+  assert.match(calls.captions[0], /#3 · Elo/);
+  await handle("mode");
+  await handle("back");
+  assert.equal(calls.markup, 2);
+  await handle("left");
+  assert.equal(calls.queries[2].get("exclude"), second.pair_id);
+  assert.deepEqual(calls.queries[2].getAll("exclude_md5"), [first.left.md5]);
+  assert.match(calls.captions[1], /#5 · Elo/);
+  assert.match(
+    [...calls.captions, ...calls.replies].join(" "),
+    /уже отмен[её]н/i,
+  );
+  assert.doesNotMatch(calls.captions[1], /✓/);
+  await handle("undo");
+  assert.equal(calls.undo, 0);
+});
+
+for (const action of ["skip", "zoom"]) {
+  Deno.test(`Arena forces SFW before ${action} and replaces unsafe media even within cache TTL`, async () => {
+    const first = arenaPair(1, 2),
+      next = arenaPair(3, 4),
+      safe = arenaPair(5, 6);
+    first.left.rating = "explicit";
+    next.right.rating = "sensitive";
+    let enabled = false;
+    const sfw = new GlobalSfw(
+      "https://learner.test",
+      "test",
+      () => Promise.resolve(Response.json({ sfw: enabled })),
+      () => 0,
+    );
+    const { calls, start, handle } = arenaScenario(
+      (query) => query.get("rating") === "general" ? [safe] : [first, next],
+      sfw,
+    );
+    await start();
+    enabled = true;
+    assert.equal(await sfw.enabled(), false);
+    await handle(action);
+    assert.equal(calls.zoom, 0);
+    assert.ok(calls.deletes.includes(7));
+    assert.equal(calls.captions.length, 2);
+    assert.match(calls.captions[1], /#5 · Elo/);
+    assert.doesNotMatch(calls.captions[1], /#3|#4/);
+  });
+}
+
+Deno.test("Arena fails closed when the SFW check for a prepared collage fails", async () => {
+  const unsafe = arenaPair(1, 2);
+  unsafe.left.rating = "unknown";
+  let fail = false;
+  const sfw = new GlobalSfw(
+    "https://learner.test",
+    "test",
+    () =>
+      Promise.resolve(
+        fail
+          ? new Response(null, { status: 503 })
+          : Response.json({ sfw: false }),
+      ),
+    () => 0,
+  );
+  assert.equal(await sfw.enabled(), false);
+  fail = true;
+  const { calls, start } = arenaScenario(() => [unsafe], sfw);
+  await start();
+  assert.deepEqual(calls.captions, []);
+});
+
+Deno.test("Health and SLA show all services, storage, class thresholds and ordered slow routes", () => {
+  const summary = formatHealth(health, sla);
+  for (const service in health.services) assert.ok(summary.includes(service));
+  assert.match(summary, /RSS 145 МБ/);
+  assert.match(summary, /interactive · p95 74 мс/);
+  assert.match(summary, /Резервная копия · в норме · проверена · возраст 5 ч/);
+  const unknown = formatHealth({
+    ...health,
+    backup: { ...health.backup, verify_ok: null },
+  });
+  assert.match(unknown, /без проверки/);
+  assert.match(unknown, /interactive · p95 74 мс/);
+  const report = formatSla(sla);
+  assert.match(report, /p50 30 мс · p95 74 мс · p99 105 мс/);
+  assert.match(report, /Цель p95 150 мс/);
+  assert.ok(report.indexOf("/slow") < report.indexOf("/fast"));
+  assert.match(report, /GET \/slow · 600 мс/);
+  assert.doesNotMatch(report, /GET GET/);
+});
+
+Deno.test("Health tolerates unavailable memory pressure, unprobed SSH and new status labels", () => {
+  const summary = formatHealth({
+    ...health,
+    memory: {
+      ...health.memory,
+      pressure: "unknown",
+      system_free_mb: null,
+      system_total_mb: null,
+    },
+    services: {
+      monembeddb: { ok: true, detail: "ssh (not probed)", latency_ms: 0 },
+    },
+  });
+  assert.match(summary, /нагрузка на память — нет данных/);
+  assert.match(summary, /⚪ monembeddb · Не проверен/);
+  assert.doesNotMatch(summary, /✅ monembeddb|0 мс/);
+  const future = structuredClone(health);
+  Object.assign(future, { status: "future" });
+  Object.assign(future.memory, { pressure: null });
+  Object.assign(future.sla, { status: "idle" });
+  assert.match(
+    formatHealth(future),
+    /MonLearner · future[^]*нагрузка на память — неизвестно[^]*SLA · idle/,
+  );
+  const report = structuredClone(sla);
+  Object.assign(report.classes.interactive, { status: "idle" });
+  assert.match(formatSla(report), /interactive · idle/);
+});
+
+function deliveredAlerts(cooldownMs?: number) {
+  const tracker = new AlertTracker(cooldownMs);
+  return (snapshot: Pick<DeepHealth, "alerts"> | null, now: number) =>
+    tracker.update(snapshot, now).map((delivery) => {
+      delivery.delivered(now);
+      return delivery.message;
+    });
+}
+
+Deno.test("AlertTracker deduplicates per key until cooldown and reports recovery once", () => {
+  const update = deliveredAlerts(1000);
+  const backup = {
+    key: "backup",
+    severity: "warn",
+    title: "Резервная копия",
+    detail: "Старше 36 ч",
+  } as const;
+  const ram = {
+    key: "memory",
+    severity: "critical",
+    title: "Память",
+    detail: "100 МБ",
+  } as const;
+  const alerts = [backup, ram];
+  const warning = "⚠️ Резервная копия\nСтарше 36 ч";
+  assert.deepEqual(update({ alerts: [backup, backup] }, 0), [warning]);
+  assert.deepEqual(update({ alerts }, 250), ["🚨 Память\n100 МБ"]);
+  assert.deepEqual(update({ alerts }, 999), []);
+  assert.deepEqual(update({ alerts }, 1000), [warning]);
+  assert.deepEqual(update({ alerts: [ram] }, 1100), [
+    "✅ Восстановлено: Резервная копия",
+  ]);
+  assert.deepEqual(update({ alerts }, 1200), [warning]);
+  assert.equal(update(health, 1220).length, 2);
+  assert.deepEqual(update(health, 1230), []);
+});
+
+Deno.test("AlertTracker needs two consecutive failures and does not clear active alerts during an outage", () => {
+  const update = deliveredAlerts();
+  const active = {
+    alerts: [{ key: "sla", severity: "warn", title: "SLA", detail: "" }],
+  } as const;
+  const snapshot = { alerts: [...active.alerts] };
+  assert.deepEqual(update(snapshot, 0), ["⚠️ SLA"]);
+  assert.deepEqual(update(null, 1), []);
+  assert.deepEqual(update(snapshot, 2), []);
+  assert.deepEqual(update(null, 3), []);
+  assert.match(update(null, 4)[0], /🚨 MonLearner недоступен/);
+  assert.deepEqual(update(null, 5), []);
+  assert.deepEqual(update(snapshot, 6), [
+    "✅ Восстановлено: Доступ к MonLearner",
+  ]);
+  assert.deepEqual(update(health, 7), ["✅ Восстановлено: SLA"]);
+});
+
+Deno.test("Alert poller retries per recipient, escalates immediately and retries failed recoveries", async () => {
+  const finished = Promise.withResolvers<void>();
+  let poll = 0;
+  const calls: [number, number, string][] = [];
+  const stop = startAlertPoller({
+    client: {
+      deepHealth() {
+        poll++;
+        if (poll === 8) finished.resolve();
+        const severity = poll <= 2 ? "warn" : "critical";
+        return Promise.resolve({
+          ...health,
+          alerts: poll <= 4
+            ? [{ key: "memory", title: "Память", detail: "", severity }]
+            : [],
+        } as DeepHealth);
+      },
+    },
+    userIds: [1, 2, 2],
+    intervalSeconds: 0.001,
+    cooldownSeconds: 1800,
+    send(userId, message) {
+      calls.push([poll, userId, message]);
+      return userId === 1 && [1, 3, 5].includes(poll)
+        ? Promise.reject(new Error("temporary failure"))
+        : Promise.resolve();
+    },
+  });
+  try {
+    await finished.promise;
+  } finally {
+    stop();
+  }
+  assert.deepEqual(calls, [
+    [1, 1, "⚠️ Память"],
+    [1, 2, "⚠️ Память"],
+    [2, 1, "⚠️ Память"],
+    [3, 1, "🚨 Память"],
+    [3, 2, "🚨 Память"],
+    [4, 1, "🚨 Память"],
+    [5, 1, "✅ Восстановлено: Память"],
+    [5, 2, "✅ Восстановлено: Память"],
+    [6, 1, "✅ Восстановлено: Память"],
+  ]);
+});
+
+Deno.test("Alert poller honors zero interval and aborts in-flight requests on stop", async () => {
+  let polls = 0, deliveries = 0;
+  const pending = Promise.withResolvers<DeepHealth>();
+  let signalUsed: AbortSignal | undefined;
+  const options = {
+    client: {
+      deepHealth(signal?: AbortSignal) {
+        polls++;
+        signalUsed = signal;
+        return pending.promise;
+      },
+    },
+    userIds: [1],
+    send: () => Promise.resolve(++deliveries),
+  };
+  startAlertPoller({ ...options, intervalSeconds: 0 })();
+  assert.equal(polls, 0);
+  const stop = startAlertPoller(options);
+  assert.equal(polls, 1);
+  stop();
+  assert.equal(signalUsed?.aborted, true);
+  pending.resolve({
+    ...health,
+    alerts: [{ key: "sla", severity: "warn", title: "SLA", detail: "" }],
+  });
+  await Promise.resolve();
+  assert.equal(deliveries, 0);
+});
+
+function ffmpegAvailable() {
+  if (
+    Deno.permissions.querySync({ name: "run", command: "ffmpeg" }).state !==
+      "granted"
+  ) return false;
+  try {
+    return new Deno.Command("ffmpeg", {
+      args: ["-version"],
+      stdout: "null",
+      stderr: "null",
+    }).outputSync().success;
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return false;
+    throw error;
+  }
+}
+
+Deno.test({
+  name: "ffmpeg timeout cancels a stalled input stream and reaps the process",
+  ignore: !ffmpegAvailable(),
+  async fn() {
+    let cancelled = false;
+    const input = new ReadableStream<Uint8Array>({
+      cancel() {
+        cancelled = true;
+        return new Promise<void>(() => {});
+      },
+    });
+    const output = await runFfmpeg(
+      input,
+      ["-f", "image2pipe", "-i", "pipe:0", "-f", "null", "-"],
+      "ffmpeg",
+      100,
+    );
+    assert.equal(output.length, 0);
+    assert.ok(cancelled);
+    assert.equal(input.locked, false);
+  },
+});
+
+Deno.test({
+  name:
+    "composePairCollage creates a landscape JPEG with red on the left and blue on the right",
+  ignore: !ffmpegAvailable(),
+  async fn() {
+    const png = (color: string, size: string) =>
+      runFfmpeg(new Blob().stream(), [
+        "-f",
+        "lavfi",
+        "-i",
+        `color=${color}:s=${size}`,
+        "-frames:v",
+        "1",
+        "-c:v",
+        "png",
+        "-f",
+        "image2pipe",
+        "pipe:1",
+      ], "ffmpeg");
+    const photo = await composePairCollage(
+      await png("red", "80x160"),
+      await png("blue", "128x90"),
+      "ffmpeg",
+    );
+    assert.deepEqual([...photo.slice(0, 2)], [0xff, 0xd8]);
+    assert.deepEqual([...photo.slice(-2)], [0xff, 0xd9]);
+    const rgb = await runFfmpeg(new Blob([photo]).stream(), [
+      "-f",
+      "image2pipe",
+      "-i",
+      "pipe:0",
+      "-frames:v",
+      "1",
+      "-pix_fmt",
+      "rgb24",
+      "-f",
+      "rawvideo",
+      "pipe:1",
+    ], "ffmpeg");
+    const width = 1606, height = 800;
+    assert.equal(rgb.length, width * height * 3);
+    const pixel = (x: number) => (width * (height / 2) + x) * 3;
+    assert.ok(rgb[pixel(400)] > 240 && rgb[pixel(400) + 2] < 15);
+    assert.ok(rgb[pixel(1206)] < 15 && rgb[pixel(1206) + 2] > 240);
+  },
+});

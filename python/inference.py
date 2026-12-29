@@ -56,6 +56,7 @@ from train import (
 EMBEDDING_CACHE_LIMIT = 30_000
 MAX_PREDICTION_CACHE = 25_000
 MAX_CONCEPT_AXES = 64
+MAX_CONCEPT_SAMPLES = 6144
 MAX_BLIND_SPOT_SAMPLES = 8192
 CONCEPT_SEARCH_BATCH = 1024
 MD5 = re.compile(r"[a-f0-9]{32}")
@@ -795,20 +796,30 @@ class Inference:
         scores.sort(key=lambda item: (-item[0], item[1]))
         return [{"md5": key, "similarity": score} for score, key in scores[:top_k]]
 
-    def _concept_vectors(self, model, candidates, known):
+    def _concept_vectors(self, model, ordered_keys, max_samples):
+        """Read in sample order, continuing past cache misses only until the sample is full."""
         signature = model.score["encoder"]
-        vectors = self._local_vectors(candidates, signature=signature)
-        if self.monembeddb.ready and signature == monembeddb.compatible_signature():
-            # The batch endpoint cannot enumerate the gallery. Use checkpoint and gallery keys on unrestricted calls.
-            missing = (known if candidates is None else candidates) - vectors.keys()
-            rows = [SimpleNamespace(md5=key) for key in sorted(missing) if MD5.fullmatch(key)]
-            if rows:
-                for key, (vector, sha) in self.monembeddb.fetch(rows, signature, with_sha=True).items():
+        remaining = iter(ordered_keys)
+        vectors = {}
+        while len(vectors) < max_samples:
+            batch = list(islice(remaining, min(max_samples, monembeddb.BATCH_SIZE)))
+            if not batch:
+                break
+            requested = set(batch)
+            found = self._local_vectors(requested, signature=signature)
+            if self.monembeddb.ready and signature == monembeddb.compatible_signature():
+                missing = requested - found.keys()
+                rows = [SimpleNamespace(md5=key) for key in sorted(missing)]
+                remote = self.monembeddb.fetch(rows, signature, with_sha=True) if rows else {}
+                for key, (vector, sha) in remote.items():
                     if key in missing:
                         self.embeddings.put(signature, key, vector, sha)
-                        vectors[key] = vector
-        if len(vectors) < 2:
-            raise ValueError("Для анализа нужны эмбеддинги как минимум двух изображений.")
+                        found[key] = vector
+            for key in batch:
+                if key in found:
+                    vectors[key] = found[key]
+                    if len(vectors) == max_samples:
+                        break
         return vectors
 
     def _cache_concept_axes(self, model, axis, axes, steering):
@@ -826,11 +837,13 @@ class Inference:
         while len(self.concept_axes) > MAX_CONCEPT_AXES:
             self.concept_axes.popitem(last=False)
 
-    def _concept_blind_spots(self, model, axis, vectors, phashes, artists, ratings, ratings_path=None):
+    def _concept_blind_spots(self, model, axis, vectors, phashes, artists, ratings, ratings_path=None,
+                             *, candidates=None, max_samples=MAX_BLIND_SPOT_SAMPLES):
         import concepts
 
         predictions = model.saved.get("oof_predictions") or {}
-        if len(predictions.keys() & vectors.keys()) < 2:
+        eligible = predictions.keys() & (vectors.keys() if candidates is None else candidates)
+        if len(eligible) < 2:
             return []
         targets = {}
         if model.kind == "import":
@@ -838,7 +851,7 @@ class Inference:
             field = "target_score" if is_regression_checkpoint(model.saved) else "label"
             for row in _validation_report(model, self.paths["import"]):
                 key = row["md5"]
-                if key in vectors and key in predictions and row.get(field):
+                if key in eligible and row.get(field):
                     targets[key] = float(row[field])
         else:
             def project(x, y):
@@ -846,7 +859,7 @@ class Inference:
                     return x - y
                 return x if axis == "x" else y
 
-            predictions = {key: project(*value) for key, value in predictions.items() if key in vectors}
+            predictions = {key: project(*predictions[key]) for key in eligible}
             root = self.paths["xy"].parent
             directories = (root.parent / "monscorer", self.paths["import"].parent, root / ".monlearner", root)
             paths = [Path(ratings_path)] if ratings_path else []
@@ -854,8 +867,8 @@ class Inference:
             for path in paths:
                 if path.is_file():
                     rows = read_ratings(path)
-                    targets = {row.md5: project(row.x, row.y) for row in rows}
-                    phashes = {**phashes, **{row.md5: row.phash for row in rows if row.phash}}
+                    targets = {row.md5: project(row.x, row.y) for row in rows if row.md5 in eligible}
+                    phashes = {**phashes, **{row.md5: row.phash for row in rows if row.phash and row.md5 in eligible}}
                     break
             for key in predictions.keys() & ratings.keys():
                 value = ratings[key]
@@ -863,11 +876,19 @@ class Inference:
                     targets[key] = project(value["x"], value["y"])
                 elif isinstance(value, (tuple, list)) and len(value) == 2:
                     targets[key] = project(*value)
-        keys = sorted(vectors.keys() & predictions.keys() & targets.keys())
+        keys = sorted(eligible & targets.keys())
         if len(keys) < 2:
             return []
-        if len(keys) > MAX_BLIND_SPOT_SAMPLES:
-            keys = random.Random(concepts.SEED).sample(keys, MAX_BLIND_SPOT_SAMPLES)
+        # A small OOF set can be absent from the gallery sample. Select aligned
+        # rows independently before reading any additional embeddings.
+        if len(keys) > max_samples:
+            keys = random.Random(concepts.SEED).sample(keys, max_samples)
+        missing = [key for key in keys if key not in vectors]
+        if missing:
+            vectors = {**vectors, **self._concept_vectors(model, missing, len(missing))}
+            keys = [key for key in keys if key in vectors]
+            if len(keys) < 2:
+                return []
         return concepts.discover_blind_spots(
             torch.stack([vectors[key] for key in keys]), keys, [targets[key] for key in keys],
             [predictions[key] for key in keys], phashes=phashes, artists_by_md5=artists,
@@ -906,6 +927,10 @@ class Inference:
             if model.backbone != "fusion-v03":
                 raise ValueError("Для анализа концепций нужна модель fusion-v03.")
             candidates = _md5s(request.get("candidate_md5s"))
+            limit = request.get("max_samples", max(MAX_CONCEPT_SAMPLES, MAX_BLIND_SPOT_SAMPLES))
+            if type(limit) is not int or limit < 2:
+                raise ValueError("Для анализа нужны как минимум два изображения.")
+            max_samples = min(limit, MAX_CONCEPT_SAMPLES)
             n_axes = max(1, min(20, int(request.get("n_axes", 12))))
             tags = request.get("tags_by_md5") or {}
             artists = request.get("artists_by_md5") or {}
@@ -915,8 +940,21 @@ class Inference:
             samples = "training_samples" if kind == "import" else "xy_training_samples"
             phashes = dict(model.saved.get(samples) or [])
             phashes.update(model.saved.get("validation_samples") or [])
-            known = set(phashes) | set(model.saved.get("oof_predictions") or {}) | set(tags) | set(artists) | set(ratings)
-            vectors = self._concept_vectors(model, candidates, known)
+            if candidates is None:
+                # Enumerate local keys without materializing their vectors. The
+                # batch endpoint itself cannot enumerate the remote gallery.
+                fusion_sources, sources, _ = self._local_sources(model.score["encoder"])
+                candidates = self._local_keys(fusion_sources, sources)
+                if self.monembeddb.ready and model.score["encoder"] == monembeddb.compatible_signature():
+                    candidates.update(_md5s(request.get("gallery_md5s")) or ())
+                    for metadata in (phashes, model.saved.get("oof_predictions") or {}, tags, artists, ratings):
+                        candidates.update(key for key in metadata if MD5.fullmatch(key))
+            # Content hashes give a stable order shared with maps.ts regardless
+            # of gallery scan order. Keep explicit ratings within the allowlist.
+            ordered = sorted(candidates, key=lambda key: (key not in ratings, key)) if ratings else sorted(candidates)
+            vectors = self._concept_vectors(model, ordered, max_samples)
+            if len(vectors) < 2:
+                raise ValueError("Для анализа нужны эмбеддинги как минимум двух изображений.")
             keys = sorted(vectors)
             # Cached fusion features only need the prediction modules, even if tower weights are offline.
             if model.head is None:
@@ -932,13 +970,15 @@ class Inference:
                 if ratings:
                     options["ratings"] = self._concept_ratings(head, vectors, keys, ratings)
             report, steering = concepts.discover_concepts(
-                head, vectors, keys, axis=axis, n_axes=n_axes,
+                head, vectors, keys, axis=axis, n_axes=n_axes, max_samples=max_samples,
                 artists_by_md5=artists, tags_by_md5=tags, phashes=phashes, device=self.device, revision=model.id,
                 **options,
             )
             try:
                 report["blind_spots"] = self._concept_blind_spots(
                     model, axis, vectors, phashes, artists, ratings, request.get("ratings_path"),
+                    candidates=candidates if len(vectors) == max_samples else None,
+                    max_samples=min(limit, MAX_BLIND_SPOT_SAMPLES),
                 )
             except (MemoryError, OSError, RuntimeError, ValueError, csv.Error) as error:
                 # Optional OOF analysis must not discard the axes already computed.

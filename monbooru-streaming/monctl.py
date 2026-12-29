@@ -20,6 +20,7 @@ import sys
 import tarfile
 from tempfile import TemporaryDirectory, TemporaryFile
 
+import backup
 import deploy_model as release
 import export_gallery
 
@@ -535,6 +536,8 @@ def remote_repo_args(parser, *, add_local=True):
 
 
 def should_delegate_remote(args):
+    if args.mode == 'backup' and getattr(args, 'host', None):
+        return True
     if (
         not DEFAULT_REMOTE_DELEGATE
         or os.environ.get('MONLEARNER_LOCAL_MONCTL') == '1'
@@ -550,7 +553,7 @@ def should_delegate_remote(args):
             getattr(args, field, None) is not None
             for field in ('checkpoint', 'import_checkpoint', 'scorer_binary')
         )
-    if mode == 'doctor':
+    if mode in {'doctor', 'backup'}:
         return True
     if mode == 'shadow-eval':
         return bool(getattr(args, 'remote', False) or not args.candidate.exists())
@@ -573,9 +576,13 @@ def strip_option(argv, name, *, takes_value=True):
     return cleaned
 
 
-def run_on_server(argv, remote_root=None):
+def run_on_server(argv, remote_root=None, *, host=None):
     root = remote_root or release.REMOTE_ROOT
     forwarded = strip_option(list(argv), '--remote-root', takes_value=True)
+    ssh = release.ssh_args()
+    if host:
+        ssh = [*ssh[:-1], host]
+        forwarded = strip_option(forwarded, '--host')
     if forwarded and forwarded[0] == 'shadow-eval':
         forwarded = strip_option(forwarded, '--remote', takes_value=False)
     script = (
@@ -588,8 +595,8 @@ def run_on_server(argv, remote_root=None):
         'raise SystemExit(subprocess.call([py, "monbooru-streaming/monctl.py", *sys.argv[2:]], env=env))'
     )
     completed = subprocess.run(
-        [*release.ssh_args(), shlex.join(('python3', '-c', script, root, *forwarded))],
-        timeout=600,
+        [*ssh, shlex.join(('python3', '-c', script, root, *forwarded))],
+        timeout=None if argv[0] == 'backup' else 600,
     )
     return completed.returncode
 
@@ -598,6 +605,10 @@ def main(argv=None):
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(description='MonLearner · управление общим Metal-скорером')
     modes = parser.add_subparsers(dest='mode', required=True)
+    backups = modes.add_parser('backup', help='создать или проверить резервную копию', allow_abbrev=False)
+    backup.add_arguments(backups)
+    remote_repo_args(backups)
+    backups.add_argument('--host', help=f'SSH-хост (по умолчанию {release.HOST})')
     export = modes.add_parser('export', help='выгрузить default.csv, import.csv, ratings.csv, Арену и dataset.sqlite3')
     export.add_argument('--output-dir', type=Path, default=Path('export'), help='каталог результата (export)')
     export.add_argument('--data', type=Path, help='читать локальные базы default/ и streaming/ вместо SSH')
@@ -635,14 +646,19 @@ def main(argv=None):
     modes.add_parser('restart', help='перезапустить скорер, Monbooru и monstream без смены релиза')
     modes.add_parser('rollback', help='восстановить предыдущий релиз и проверить сервисы')
     args = parser.parse_args(raw_argv)
+    if args.mode == 'backup' and args.host is not None:
+        if args.local or not re.fullmatch(r'[\w@][\w.@:-]*', args.host):
+            parser.error('Укажите корректный --host без --local')
     if should_delegate_remote(args):
         try:
+            if getattr(args, 'host', None):
+                return run_on_server(raw_argv, args.remote_root, host=args.host)
             return run_on_server(raw_argv, getattr(args, 'remote_root', None))
         except (OSError, subprocess.SubprocessError) as error:
             detail = error.stderr if isinstance(error, subprocess.CalledProcessError) else None
             detail = (detail.strip().splitlines()[-1] if detail and detail.strip() else str(error))
             if getattr(args, 'json', False):
-                print(json.dumps({'host': release.HOST, 'error': detail}, ensure_ascii=False))
+                print(json.dumps({'host': getattr(args, 'host', None) or release.HOST, 'error': detail}, ensure_ascii=False))
             else:
                 print(f'Ошибка: {detail}', file=sys.stderr)
             return 1
@@ -657,12 +673,14 @@ def main(argv=None):
         args.baseline = release.DEFAULT_IMPORT_CHECKPOINT
     as_json = getattr(args, 'json', False)
     console = Console(plain=as_json)
-    if not as_json:
+    if not as_json and args.mode != 'backup':
         console.title({'export': 'Экспорт CSV', 'check': 'Сверка', 'status': 'Состояние', 'deploy': 'Выкладка',
                        'doctor': 'Диагностика', 'shadow-eval': 'Сравнение моделей', 'deploy-head': 'Выкладка головы',
                        'deploy-binary': 'Выкладка скорера', 'deploy-encoders': 'Выкладка энкодеров',
                        'restart': 'Перезапуск', 'rollback': 'Откат'}.get(args.mode, args.mode))
     try:
+        if args.mode == 'backup':
+            return backup.execute(args)
         if args.mode == 'export':
             export_csv(args)
             return 0

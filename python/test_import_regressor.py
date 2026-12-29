@@ -38,6 +38,7 @@ from import_regressor import (
     _calibration_split,
     _fit_regressor_ensemble_batched,
     _regressor_predictions,
+    _two_head_validation_metric,
     arena_sample_weights,
     choose_regression_threshold,
     fit_regressor_ensemble,
@@ -1511,6 +1512,37 @@ class ArenaTrainingTest(unittest.TestCase):
         self.assertAlmostEqual(m_pw1, m_pw1_scaled, places=12)
         self.assertGreater(m_pw3, m_pw1)
 
+    def test_two_head_validation_with_only_cross_subset_draws(self):
+        cross = (torch.tensor([0, 1]), torch.tensor([1, 0]), torch.tensor([.5, .5]))
+
+        def metric(gap):
+            return _two_head_validation_metric(
+                torch.zeros(2), torch.tensor([1., -1.]) + gap, None, None, 1.,
+                cross_pairs=cross, rank_anchors=torch.tensor([-1., 1.]),
+            )
+
+        self.assertAlmostEqual(metric(0.), math.log(2.), places=6)
+        self.assertGreater(metric(2.), metric(0.))
+        self.assertAlmostEqual(metric(-2.), metric(2.), places=6)
+
+    def test_unknown_rating_fallback_ignores_only_inactive_rows(self):
+        data = (torch.arange(16.).reshape(4, 4), torch.tensor([0, 1, RATINGS.index("unknown"), 2]), torch.zeros(4))
+        labels = torch.tensor([0, 1, -1, -1])
+        pair = (torch.tensor([2]), torch.tensor([0]), torch.tensor([1.]))
+        for fit, options in (
+            (fit_two_head_member, {}),
+            (fit_regressor_member, {"objective": "direct"}),
+            (_fit_regressor_ensemble_batched, {"objective": "direct", "member_count": 2}),
+        ):
+            for pairs in (None, pair):
+                with self.subTest(fit=fit.__name__, played=pairs is not None):
+                    result, _ = fit(
+                        data, 2, (4,), 1, 42, "cpu", 1e-3, None,
+                        binary_labels=labels, pair_indices=pairs, **options,
+                    )
+                    for member in result if isinstance(result, list) else [result]:
+                        self.assertEqual(bool(member.rating.weight[-1].any()), pairs is not None)
+
     def test_direct_training_skips_unlabelled_unplayed_rows_from_batches(self):
         from import_regressor import _active_batch_indices, _training_batches, fit_two_head_member
 
@@ -1544,7 +1576,7 @@ class ArenaTrainingTest(unittest.TestCase):
             dropout=0.0, meta_dropout=0.0, input_dropout=0.0,
         )
         x_ext = torch.cat((x_base, torch.randn(8, 10)))
-        r_ext = torch.cat((r_base, torch.randint(0, 4, (8,))))
+        r_ext = torch.cat((r_base, torch.full((8,), RATINGS.index("unknown"))))
         t_ext = torch.cat((t_base, torch.zeros(8)))
         y_ext = torch.cat((y_base, torch.full((8,), -1, dtype=torch.long)))
         m2, _ = fit_two_head_member(

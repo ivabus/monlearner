@@ -32,6 +32,7 @@ export interface Score {
   y?: number;
   sha256?: string;
   revision?: string;
+  rank?: number;
   import_score?: number;
   import_std?: number;
   recommendation?: RankedRecommendation;
@@ -96,6 +97,12 @@ export function formatImportScore(score: Score) {
     ? ` ±${formatScore(std)}`
     : "";
   return formatScore(score.import_score) + spread;
+}
+
+export function rankLabel(score?: Score) {
+  return Number.isFinite(score?.rank)
+    ? ` · Rank ${formatScore(score?.rank, true)}`
+    : "";
 }
 
 function formatScore(value?: number, signed = false) {
@@ -203,6 +210,46 @@ export function endpoint(base: string, path: string): string {
   return `${base.replace(/\/+$/, "")}/${path}`;
 }
 
+export function telegramError(error: unknown, pattern: RegExp) {
+  if (!error || typeof error !== "object") return false;
+  if ("description" in error && typeof error.description === "string") {
+    return pattern.test(error.description);
+  }
+  return error instanceof Error && pattern.test(error.message);
+}
+
+export class PendingDeletes {
+  private messages = new Map<string, { chatId: number; messageId: number }>();
+  private inFlight = new Set<string>();
+
+  constructor(
+    private remove: (chatId: number, messageId: number) => Promise<unknown>,
+  ) {}
+
+  get size() {
+    return this.messages.size;
+  }
+
+  add(chatId: number, messageId: number) {
+    this.messages.set(`${chatId}:${messageId}`, { chatId, messageId });
+  }
+
+  async retry() {
+    await Promise.all([...this.messages].map(async ([key, message]) => {
+      if (this.inFlight.has(key)) return;
+      this.inFlight.add(key);
+      try {
+        await this.remove(message.chatId, message.messageId);
+      } catch (error) {
+        if (!telegramError(error, /message to delete not found/i)) return;
+      } finally {
+        this.inFlight.delete(key);
+      }
+      this.messages.delete(key);
+    }));
+  }
+}
+
 export class GlobalSfw {
   private cached?: { enabled: boolean; until: number };
   private pending?: Promise<boolean>;
@@ -214,16 +261,27 @@ export class GlobalSfw {
     private now = Date.now,
   ) {}
 
-  enabled(): Promise<boolean> {
-    if (this.cached && this.cached.until > this.now()) {
-      return Promise.resolve(this.cached.enabled);
+  enabled(forceRefresh = false): Promise<boolean> {
+    if (!forceRefresh) {
+      if (this.pending) return this.pending;
+      if (this.cached && this.cached.until > this.now()) {
+        return Promise.resolve(this.cached.enabled);
+      }
     }
-    return this.pending ??= this.refresh().finally(() => {
-      this.pending = undefined;
+    this.cached = undefined;
+    const request: Promise<boolean> = this.refresh().then((enabled) => {
+      // An older request must never overwrite a later forced check.
+      if (this.pending !== request) return this.pending ?? this.enabled();
+      this.cached = { enabled, until: this.now() + 5_000 };
+      return enabled;
+    }).finally(() => {
+      if (this.pending === request) this.pending = undefined;
     });
+    this.pending = request;
+    return request;
   }
 
-  private async refresh() {
+  private async refresh(): Promise<boolean> {
     const response = await this.fetcher(endpoint(this.url, "api/sfw"), {
       headers: this.token ? { Authorization: `Bearer ${this.token}` } : {},
       redirect: "error",
@@ -238,8 +296,7 @@ export class GlobalSfw {
     if (typeof state?.sfw !== "boolean") {
       throw new Error("Неверный ответ MonLearner SFW");
     }
-    this.cached = { enabled: state.sfw, until: this.now() + 5_000 };
-    return this.cached.enabled;
+    return state.sfw;
   }
 }
 
@@ -254,6 +311,86 @@ function tagNames(tags: Tag[]) {
   return new Set(
     tags.map(({ category, name }) => category ? `${category}:${name}` : name),
   );
+}
+
+export async function runFfmpeg(
+  input: ReadableStream<Uint8Array>,
+  args: string[],
+  path = Deno.env.get("FFMPEG_PATH") ?? "ffmpeg",
+  timeoutMs = 25_000,
+) {
+  let process: Deno.ChildProcess;
+  try {
+    process = new Deno.Command(path, {
+      args: ["-hide_banner", "-loglevel", "error", ...args],
+      stdin: "piped",
+      stdout: "piped",
+      stderr: "null",
+    }).spawn();
+  } catch (error) {
+    void input.cancel().catch(() => {});
+    throw error;
+  }
+  const pipe = new AbortController();
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+  const terminate = (signal: Deno.Signal) => {
+    try {
+      process.kill(signal);
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    }
+  };
+  const timer = setTimeout(() => {
+    terminate("SIGTERM");
+    pipe.abort();
+    killTimer = setTimeout(() => terminate("SIGKILL"), 2_000);
+  }, timeoutMs);
+  // Release both locks even if the upstream source never settles cancel().
+  const writing = input.pipeTo(process.stdin, {
+    signal: pipe.signal,
+    preventCancel: true,
+  }).catch(() => {
+    void input.cancel().catch(() => {});
+  });
+  const exited = process.status.then(() => {
+    clearTimeout(timer);
+    clearTimeout(killTimer);
+    pipe.abort();
+  });
+  try {
+    const output = await process.output();
+    return output.success && killTimer === undefined
+      ? output.stdout
+      : new Uint8Array();
+  } finally {
+    await exited;
+    await writing;
+  }
+}
+
+export async function resizePhoto(
+  input: ReadableStream<Uint8Array>,
+): Promise<Blob | undefined> {
+  const stdout = await runFfmpeg(input, [
+    "-f",
+    "image2pipe",
+    "-i",
+    "pipe:0",
+    "-frames:v",
+    "1",
+    "-vf",
+    "scale='min(iw,2400)':'min(ih,2400)':force_original_aspect_ratio=decrease:flags=lanczos,pad='max(iw,ceil(ih/19))':'max(ih,ceil(iw/19))':(ow-iw)/2:(oh-ih)/2",
+    "-c:v",
+    "mjpeg",
+    "-q:v",
+    "3",
+    "-f",
+    "image2pipe",
+    "pipe:1",
+  ]);
+  if (stdout.length > 0 && stdout.length <= 10_000_000) {
+    return new Blob([stdout], { type: "image/jpeg" });
+  }
 }
 
 export class Monbooru {
@@ -484,52 +621,9 @@ export class Monbooru {
     if (!resize && size > 0 && size <= 10_000_000) {
       const photo = await response.blob();
       if (photo.size <= 10_000_000) return photo;
-      return this.resizePhoto(photo.stream());
+      return resizePhoto(photo.stream());
     }
-    if (response.body) return this.resizePhoto(response.body);
-  }
-
-  private async resizePhoto(
-    input: ReadableStream<Uint8Array>,
-  ): Promise<Blob | undefined> {
-    let ffmpeg: Deno.ChildProcess;
-    try {
-      ffmpeg = new Deno.Command(Deno.env.get("FFMPEG_PATH") ?? "ffmpeg", {
-        args: [
-          "-hide_banner",
-          "-loglevel",
-          "error",
-          "-f",
-          "image2pipe",
-          "-i",
-          "pipe:0",
-          "-frames:v",
-          "1",
-          "-vf",
-          "scale='min(iw,2400)':'min(ih,2400)':force_original_aspect_ratio=decrease:flags=lanczos,pad='max(iw,ceil(ih/19))':'max(ih,ceil(iw/19))':(ow-iw)/2:(oh-ih)/2",
-          "-c:v",
-          "mjpeg",
-          "-q:v",
-          "3",
-          "-f",
-          "image2pipe",
-          "pipe:1",
-        ],
-        stdin: "piped",
-        stdout: "piped",
-        stderr: "null",
-        signal: AbortSignal.timeout(25_000),
-      }).spawn();
-    } catch (error) {
-      await input.cancel();
-      throw error;
-    }
-    const output = ffmpeg.output();
-    await input.pipeTo(ffmpeg.stdin).catch(() => {});
-    const { success, stdout } = await output;
-    if (success && stdout.length > 0 && stdout.length <= 10_000_000) {
-      return new Blob([stdout], { type: "image/jpeg" });
-    }
+    if (response.body) return resizePhoto(response.body);
   }
 
   async thumbnail(id: number) {

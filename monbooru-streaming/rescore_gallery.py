@@ -76,8 +76,13 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+class RescoreStopped(Exception):
+    """Unwind a cancelled HTTP request without recording a scoring error."""
+
+
 class Scorer:
-    def __init__(self, args, config, base):
+    def __init__(self, args, config, base, progress):
+        self.progress = progress
         url = args.scorer_url or config.get("endpoint") or DEFAULT_SCORER_URL
         parsed = urlsplit(url)
         if (parsed.scheme != "http" or not parsed.hostname or not parsed.port or parsed.username is not None
@@ -127,6 +132,7 @@ class Scorer:
         body = None if payload is None else json.dumps(payload).encode()
         req = Request(self.url + route, data=body, headers=self.headers)
         for attempt in range(5):
+            self.progress.check_stopped()
             try:
                 with self.http.open(req, timeout=self.timeout) as response:
                     if response.status != 200:
@@ -137,12 +143,14 @@ class Scorer:
                     return data
             except HTTPError as exc:
                 exc.close()
+                self.progress.check_stopped()
                 if exc.code not in (429, 502, 503, 504) or attempt == 4:
                     raise ValueError(f"{route} returned HTTP {exc.code}") from exc
             except (OSError, HTTPException):  # Includes TimeoutError and URLError.
+                self.progress.check_stopped()
                 if attempt == 4:
                     raise
-            time.sleep(.25 * 2 ** attempt * random.uniform(.75, 1.25))
+            self.progress.wait_retry(.25 * 2 ** attempt * random.uniform(.75, 1.25))
 
     def score(self, items):
         reply = self.request("/score-batch", items)
@@ -171,11 +179,26 @@ class Progress:
     recovered: int = 0
     errors: int = 0
     changed: int = 0
-    stopped: bool = False
+    stop_signal: int = 0
     last: float = 0
 
+    @property
+    def stopped(self):
+        return bool(self.stop_signal)
+
     def stop(self, signum, frame):
-        self.stopped = True
+        self.stop_signal = signum
+
+    def check_stopped(self):
+        if self.stopped:
+            raise RescoreStopped
+
+    def wait_retry(self, delay):
+        # Keep the signal handler lock-free. Python resumes sleep after a signal.
+        deadline = time.monotonic() + delay
+        while (remaining := deadline - time.monotonic()) > 0:
+            self.check_stopped()
+            time.sleep(min(.05, remaining))
 
     def start(self, phase, total):
         self.phase, self.total, self.done = phase, total, 0
@@ -423,7 +446,7 @@ def run(args, progress):
         with args.monbooru_toml.open("rb") as stream:
             config = tomllib.load(stream)
     paths = list(gallery_paths(args, config, base))
-    scorer = Scorer(args, config.get("recommendation", {}), base)
+    scorer = Scorer(args, config.get("recommendation", {}), base, progress)
     print(f"Scorer {scorer.head} · {scorer.mode} · Monbooru revision {scorer.revision}"
           f" · cache batch {scorer.batch_size} · file batch {scorer.file_batch}", flush=True)
     with ExitStack() as stack:
@@ -435,26 +458,26 @@ def run(args, progress):
             galleries.append(gallery)
             print(f"{path} · {gallery.count:,} pending · {gallery.stale:,} stale"
                   f" · score_mode column {'yes' if gallery.with_mode else 'no'}")
-        total = sum(g.count for g in galleries)
-        if args.limit is not None:
-            total = min(total, args.limit)
+        pending = sum(g.count for g in galleries)
+        total = pending if args.limit is None else min(pending, args.limit)
         print(f"{'Dry run' if args.dry_run else 'Plan'} · scope {args.scope} · {total:,} images"
               f" · prune stale {args.prune_stale} · fallback files {args.fallback_files}", flush=True)
         if args.dry_run:
             return
-        if args.prune_stale:
-            for gallery in galleries:
-                if not progress.stopped:
-                    print(f"{gallery.path} · pruned {gallery.prune(scorer.revision):,}", flush=True)
         progress.start("Cache", total)
         for gallery in galleries:
             gallery.cache_pass(scorer, progress)
         progress.show(final=True)
+        cache_complete = progress.done == pending
         if args.fallback_files and progress.misses and not progress.stopped:
             progress.start("Files", progress.misses)
             for gallery in galleries:
                 gallery.file_pass(scorer, progress)
             progress.show(final=True)
+        if args.prune_stale and cache_complete and progress.done == progress.total and not progress.errors:
+            for gallery in galleries:
+                progress.check_stopped()
+                print(f"{gallery.path} · pruned {gallery.prune(scorer.revision):,}", flush=True)
 
 
 def main(argv=None):
@@ -466,19 +489,19 @@ def main(argv=None):
             stack.callback(signal.signal, sig, previous)
         try:
             run(args, progress)
+        except RescoreStopped:
+            pass
         except (OSError, HTTPException, sqlite3.Error, ValueError) as exc:
             print(f"\nRescore failed: {exc}", file=sys.stderr)
             progress.errors += 1
         if not args.dry_run:
-            status = "Stopped" if progress.stopped else "Finished"
-            if progress.errors:
-                status = "Failed"
+            status = "Stopped" if progress.stopped else "Failed" if progress.errors else "Finished"
             print(f"{status} · saved {progress.saved:,}"
                   f" · misses {progress.misses:,} · recovered {progress.recovered:,}"
                   f" · changed {progress.changed:,} · errors {progress.errors:,}", flush=True)
             if progress.stopped or progress.errors or progress.misses > progress.recovered:
                 print("Rerun without --force to resume. Use --fallback-files for uncached originals.")
-    return int(progress.errors > 0)
+    return 128 + progress.stop_signal if progress.stopped else int(progress.errors > 0)
 
 
 if __name__ == "__main__":

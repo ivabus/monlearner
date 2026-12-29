@@ -143,15 +143,17 @@ class TwoHeadRegressorMember(nn.Module):
         features = torch.cat((inputs, codes, self.rating(ratings)), dim=1)
         return self.trunk(features), codes
 
-    def forward_logits(self, inputs, ratings):
+    def forward_logits(self, inputs, ratings, *, detach_rank: bool = True):
         h, codes = self.encode(inputs, ratings)
         rank_logit = self.rank_head(h)
-        meta_in = torch.cat((inputs[:, -2:], rank_logit.detach(), codes), dim=1)
+        # Isolate Rank from import BCE during training. Attribution needs the full derivative.
+        meta_rank = rank_logit.detach() if detach_rank else rank_logit
+        meta_in = torch.cat((inputs[:, -2:], meta_rank, codes), dim=1)
         import_logit = self.meta_head(meta_in) + self.import_residual(h)
         return import_logit, rank_logit
 
-    def forward(self, inputs, ratings):
-        import_logit, _ = self.forward_logits(inputs, ratings)
+    def forward(self, inputs, ratings, *, detach_rank: bool = True):
+        import_logit, _ = self.forward_logits(inputs, ratings, detach_rank=detach_rank)
         return import_logit.sigmoid()
 
 
@@ -168,17 +170,17 @@ class TwoHeadRegressorEnsemble(RatingImportHead):
             for _ in range(member_count)
         )
 
-    def member_both_scores(self, inputs, ratings=None):
+    def member_both_scores(self, inputs, ratings=None, *, detach_rank: bool = True):
         ratings = self.rating_codes(inputs, ratings)
         imp_list, rank_list = [], []
         for member in self.members:
-            imp_logit, rank_logit = member.forward_logits(inputs, ratings)
+            imp_logit, rank_logit = member.forward_logits(inputs, ratings, detach_rank=detach_rank)
             imp_list.append(imp_logit.sigmoid())
             rank_list.append(rank_logit.sigmoid())
         return torch.stack(imp_list), torch.stack(rank_list)
 
-    def member_scores(self, inputs, ratings=None):
-        imp_scores, _ = self.member_both_scores(inputs, ratings)
+    def member_scores(self, inputs, ratings=None, *, detach_rank: bool = True):
+        imp_scores, _ = self.member_both_scores(inputs, ratings, detach_rank=detach_rank)
         return imp_scores
 
     def member_std(self, inputs, ratings=None):
@@ -188,11 +190,11 @@ class TwoHeadRegressorEnsemble(RatingImportHead):
         _, rank_scores = self.member_both_scores(inputs, ratings)
         return denormalize(rank_scores).std(dim=0, unbiased=False)
 
-    def normalized_scores(self, inputs, ratings=None):
-        return self.member_scores(inputs, ratings).mean(dim=0)
+    def normalized_scores(self, inputs, ratings=None, *, detach_rank: bool = True):
+        return self.member_scores(inputs, ratings, detach_rank=detach_rank).mean(dim=0)
 
-    def forward(self, inputs, ratings=None):
-        return denormalize(self.normalized_scores(inputs, ratings))
+    def forward(self, inputs, ratings=None, *, detach_rank: bool = True):
+        return denormalize(self.normalized_scores(inputs, ratings, detach_rank=detach_rank))
 
     def rank_scores(self, inputs, ratings=None):
         _, rank_members = self.member_both_scores(inputs, ratings)
@@ -690,6 +692,12 @@ def _active_batch_indices(n: int, labels, pair_indices, *, direct: bool) -> torc
     return torch.nonzero(mask, as_tuple=False).flatten()
 
 
+def _seen_unknown_rating(ratings, active_indices):
+    if active_indices is not None:
+        ratings = ratings[active_indices.to(ratings.device)]
+    return bool((ratings == len(RATINGS) - 1).any())
+
+
 def _training_batches(n, batch_size, pair_total, generator, device, active_indices=None):
     if active_indices is not None:
         total = len(active_indices)
@@ -1083,7 +1091,7 @@ def fit_regressor_member(
     if direct and labels is not None and baked_bias is not None and math.isfinite(baked_bias):
         with torch.no_grad():
             member.head[-2].bias.sub_(baked_bias)
-    if not (ratings == len(RATINGS) - 1).any():
+    if not _seen_unknown_rating(ratings, active_indices):
         with torch.no_grad():
             member.rating.weight[-1].zero_()
     return member.eval(), best_epoch if adaptive else planned_epochs
@@ -1364,7 +1372,7 @@ def _fit_regressor_ensemble_batched(
                     best_states[m] = snapshot_member(m)
                     best_biases[m] = float(bias_p.detach()[m, 0].item()) if direct else None
 
-    unknown_missing = not (ratings == len(RATINGS) - 1).any()
+    unknown_missing = not _seen_unknown_rating(ratings, active_indices)
     with torch.no_grad():
         for m, member in enumerate(members):
             state = best_states[m] if best_states[m] is not None else snapshot_member(m)
@@ -1571,6 +1579,12 @@ def _two_head_validation_metric(
         val_loss = val_loss + pairwise_weight * F.binary_cross_entropy_with_logits(
             rank_val[vl] - rank_val[vr], vo,
         )
+    if cross_pairs is not None and rank_anchors is not None:
+        # Draws have no ordering accuracy, but their BT loss favors equal logits.
+        cv, ca, co = cross_pairs
+        val_loss = val_loss + pairwise_weight * F.binary_cross_entropy_with_logits(
+            rank_val[cv] - rank_anchors[ca], co,
+        )
     return float(val_loss.item())
 
 
@@ -1701,7 +1715,7 @@ def fit_two_head_member(
         member.load_state_dict(best_state)
     elif swa_sum is not None and swa_count > 0:
         member.load_state_dict({key: value / swa_count for key, value in swa_sum.items()})
-    if not (ratings == len(RATINGS) - 1).any():
+    if not _seen_unknown_rating(ratings, active_indices):
         with torch.no_grad():
             member.rating.weight[-1].zero_()
     return member.eval(), best_epoch if adaptive else planned_epochs

@@ -7,7 +7,7 @@ from import_model import (
     CalibratedVisualImportMoE, EmbeddingRatingImportHead, KernelRidgeImportHead, RatingImportHead,
     StackedVisualImportMoE, VisualImportMoE, build_image_rating, build_import_regressor,
 )
-from import_regressor import ImportRegressorEnsemble
+from import_regressor import ImportRegressorEnsemble, TwoHeadRegressorEnsemble
 from model import BACKBONES, FUSION_PRESETS, LEGACY_BLOCKS, SeparateMLPHead, build_score_head
 
 
@@ -50,6 +50,18 @@ def regressor_layers(head, prefix="", *, member_scores=False):
     return module_layers(head, prefix, skip_sigmoid=not member_scores)
 
 
+def rating_layers(member, prefix, context, rating):
+    width = member.rating.embedding_dim
+    return [
+        graph_layer("Эмбеддинг rating", str(width), f"{prefix}rating", width, (rating,)),
+        graph_layer("Concat + one-hot", sources=(context, rating)),
+    ]
+
+
+def linear_layer(name, module):
+    return graph_layer("Linear", f"{module.in_features} → {module.out_features}", name, module.out_features)
+
+
 class ModelGraph:
     def __init__(self, backbone, size, blocks):
         self.nodes = []
@@ -88,6 +100,38 @@ class ModelGraph:
         ])
         return self.nodes
 
+    def regression_output(self, members, *, rank=False):
+        source = self.add("rankAggregate" if rank else "aggregate", "Ансамбль Rank" if rank else "Ансамбль регрессора",
+                          *members, tone="merge", layers=[graph_layer("Среднее выходов", str(len(members)))])
+        self.add("rankOutput" if rank else "output", "Rank" if rank else "Оценка импорта", source, tone="io",
+                 layers=[graph_layer("Шкала оценки", "−10…+10", None if rank else "output", 1)])
+
+    def two_head_regressor(self, head, context, scores, rating):
+        imports, ranks = [], []
+        for index, member in enumerate(head.members):
+            prefix = f"members.{index}."
+            trunk = self.add(prefix.rstrip("."), f"Участник {index + 1}", context, rating, layers=[
+                *rating_layers(member, prefix, context, rating),
+                *module_layers(member.trunk, f"{prefix}trunk."),
+            ])
+            rank = self.add(f"{prefix}rank", "Логит Rank", trunk,
+                            layers=[linear_layer(f"{prefix}rank_head", member.rank_head)])
+            residual = self.add(f"{prefix}residual", "Остаток импорта", trunk,
+                                layers=[linear_layer(f"{prefix}import_residual", member.import_residual)])
+            # MetaMLP consumes the raw rank logit, before the per-member sigmoid.
+            meta = self.add(f"{prefix}meta", "MetaMLP", *scores, rank, rating, layers=[
+                graph_layer("Concat", "X/Y + логит Rank + one-hot rating", width=3 + member.rating.num_embeddings),
+                *module_layers(member.meta_head, f"{prefix}meta_head."),
+            ])
+            imports.append(self.add(f"{prefix}sum", "Импорт", meta, residual, tone="merge", layers=[
+                graph_layer("Сумма логитов", width=1), graph_layer("Sigmoid", "0…1", width=1),
+            ]))
+            ranks.append(self.add(f"{prefix}rankScore", "Rank", rank,
+                                  layers=[graph_layer("Sigmoid", "0…1", width=1)]))
+        self.regression_output(ranks, rank=True)
+        self.regression_output(imports)
+        return self.nodes
+
     def import_model(self, head, saved):
         features, context = self.features, self.features
         if not isinstance(head, EmbeddingRatingImportHead):
@@ -108,6 +152,9 @@ class ModelGraph:
             else:
                 rating = self.add("rating", "Rating", tone="io", detail="Неизвестный класс")
 
+        if isinstance(head, TwoHeadRegressorEnsemble):
+            return self.two_head_regressor(head, context, scores, rating)
+
         output_layers = []
         if isinstance(head, EmbeddingRatingImportHead):
             source = self.add("classifier", "Классификатор импорта", features, rating,
@@ -127,15 +174,11 @@ class ModelGraph:
                 prefix = f"members.{index}."
                 members.append(self.add(
                     prefix.rstrip("."), f"{'Эксперт' if mixture else 'Участник'} {index + 1}", context, rating,
-                    layers=[graph_layer("Эмбеддинг rating", "4", f"{prefix}rating", 4, (rating,)),
-                            graph_layer("Concat + one-hot", sources=(context, rating)),
+                    layers=[*rating_layers(member, prefix, context, rating),
                             *regressor_layers(member.head, f"{prefix}head.", member_scores=regression)],
                 ))
             if regression:
-                source = self.add("aggregate", "Ансамбль регрессора", *members, tone="merge",
-                                  layers=[graph_layer("Среднее выходов", str(len(members)))])
-                self.add("output", "Оценка импорта", source, tone="io",
-                         layers=[graph_layer("Шкала оценки", "−10…+10", "output", 1)])
+                self.regression_output(members)
                 return self.nodes
             if mixture:
                 route = self.add("route", "Маршрутизация", features, tone="merge", layers=[

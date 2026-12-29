@@ -283,6 +283,7 @@ public final class ServerManager: @unchecked Sendable {
                 "run", "--no-prompt",
                 "--allow-env=MONBOORU_TOKEN,INIT_CWD,MONEMBEDDB_URL,MONLEARNER_SCORER_URL,MONLEARNER_SCORER_TOKEN_FILE",
                 "--allow-read", "--allow-write", "--allow-net", "--allow-run",
+                "--allow-sys=systemMemoryInfo",
                 "server/main.ts", "--port", String(port),
             ]
             var env = ProcessInfo.processInfo.environment

@@ -24,64 +24,133 @@ public enum AppSection: String, CaseIterable, Identifiable, Sendable {
 
     public var id: String { rawValue }
 
+    public var workspace: AppWorkspace {
+        switch self {
+        case .dashboard: .dashboard
+        case .arena: .arena
+        case .importReview: .inbox
+        case .viewer, .map, .axisView: .collection
+        case .similar, .importOutliers, .outliers, .annotation: .audit
+        case .inference, .training: .models
+        }
+    }
+
     public var title: String {
         switch self {
-        case .dashboard: return "Обзор"
-        case .arena: return "Арена"
-        case .importReview: return "Лента рекомендаций"
-        case .viewer: return "Просмотр"
-        case .annotation: return "Разметка"
-        case .map: return "Карта оценок"
-        case .axisView: return "Вид оси"
-        case .similar: return "Похожие"
-        case .outliers: return "Выбросы модели"
-        case .importOutliers: return "Выбросы рекомендаций"
-        case .inference: return "Инференс"
-        case .training: return "Модели и обучение"
+        case .dashboard, .arena, .importReview: workspace.title
+        case .viewer: "Просмотр"
+        case .map: "Карта"
+        case .axisView: "Оси"
+        case .similar: "Похожие"
+        case .importOutliers: "Выбросы Import"
+        case .outliers: "Выбросы X/Y"
+        case .annotation: "Разметка X/Y"
+        case .inference: "Инференс"
+        case .training: "Обучение"
+        }
+    }
+
+    public var subTabTitle: String {
+        switch self {
+        case .importOutliers: "Import"
+        case .outliers: "X/Y"
+        case .annotation: "Разметка"
+        default: title
         }
     }
 
     public var symbol: String {
         switch self {
-        case .dashboard: return "chart.bar.xaxis.ascending"
-        case .arena: return "trophy"
-        case .importReview: return "checklist"
-        case .viewer: return "photo.stack"
-        case .annotation: return "photo.on.rectangle"
-        case .map: return "chart.xyaxis.line"
-        case .axisView: return "slider.horizontal.3"
-        case .similar: return "square.on.square"
-        case .outliers: return "exclamationmark.triangle"
-        case .importOutliers: return "exclamationmark.bubble"
-        case .inference: return "scope"
-        case .training: return "cpu"
+        case .dashboard, .arena, .importReview: workspace.symbol
+        case .viewer: "photo.stack"
+        case .map: "cube"
+        case .axisView: "slider.horizontal.3"
+        case .similar: "square.on.square"
+        case .importOutliers: "exclamationmark.bubble"
+        case .outliers: "exclamationmark.triangle"
+        case .annotation: "photo.on.rectangle"
+        case .inference: "scope"
+        case .training: "slider.horizontal.2.square"
         }
     }
+}
 
-    public var shortcutDigit: KeyEquivalent? {
+public enum AppWorkspace: String, CaseIterable, Identifiable, Sendable {
+    case dashboard, arena, inbox, collection, audit, models
+
+    public var id: String { rawValue }
+
+    public var title: String {
         switch self {
-        case .dashboard: return nil
-        case .arena: return "1"
-        case .importReview: return "2"
-        case .viewer: return nil
-        case .annotation: return "3"
-        case .map: return "4"
-        case .axisView: return "5"
-        case .similar: return "6"
-        case .outliers: return "7"
-        case .importOutliers: return "8"
-        case .inference: return "9"
-        case .training: return "0"
+        case .dashboard: "Обзор"
+        case .arena: "Арена"
+        case .inbox: "Лента"
+        case .collection: "Коллекция"
+        case .audit: "Аудит"
+        case .models: "Модели"
         }
     }
 
-    public static let primarySections: [AppSection] = [
-        .dashboard, .arena, .importReview, .viewer, .annotation, .map, .axisView,
-    ]
+    public var symbol: String {
+        switch self {
+        case .dashboard: "chart.bar.xaxis.ascending"
+        case .arena: "trophy"
+        case .inbox: "checklist"
+        case .collection: "square.grid.2x2"
+        case .audit: "checkmark.shield"
+        case .models: "cpu"
+        }
+    }
 
-    public static let analysisSections: [AppSection] = [
-        .similar, .outliers, .importOutliers, .inference, .training,
-    ]
+    public var shortcutDigit: KeyEquivalent {
+        switch self {
+        case .dashboard: "1"
+        case .arena: "2"
+        case .inbox: "3"
+        case .collection: "4"
+        case .audit: "5"
+        case .models: "6"
+        }
+    }
+
+    public enum Group: Sendable { case primary, explore }
+
+    public var group: Group {
+        switch self {
+        case .dashboard, .arena, .inbox: .primary
+        case .collection, .audit, .models: .explore
+        }
+    }
+
+    public static let primaryWorkspaces = allCases.filter { $0.group == .primary }
+    public static let exploreWorkspaces = allCases.filter { $0.group == .explore }
+
+    public var sections: [AppSection] {
+        switch self {
+        case .dashboard: [.dashboard]
+        case .arena: [.arena]
+        case .inbox: [.importReview]
+        case .collection: [.viewer, .map, .axisView]
+        case .audit: [.similar, .importOutliers, .outliers, .annotation]
+        case .models: [.inference, .training]
+        }
+    }
+
+    public var defaultSection: AppSection { sections[0] }
+
+    private var lastSectionKey: String { "monlearner.workspace.\(rawValue).lastSection" }
+
+    fileprivate func remember(_ section: AppSection) {
+        guard sections.count > 1 else { return }
+        UserDefaults.standard.set(section.rawValue, forKey: lastSectionKey)
+    }
+
+    var rememberedSection: AppSection {
+        guard sections.count > 1,
+              let raw = UserDefaults.standard.string(forKey: lastSectionKey),
+              let section = AppSection(rawValue: raw), section.workspace == self else { return defaultSection }
+        return section
+    }
 }
 
 public enum ArenaSubTab: String, CaseIterable, Identifiable, Sendable {
@@ -127,10 +196,26 @@ public struct ToastMessage: Identifiable, Sendable, Equatable {
 @MainActor
 @Observable
 public final class AppState {
+    // The compact More list has no image-bearing section of its own.
+    var showingMoreRoot = false {
+        didSet { if showingMoreRoot && !oldValue { clearInspector() } }
+    }
+
+    public var selectedWorkspace: AppWorkspace {
+        get { selectedSection.workspace }
+        set { selectWorkspace(newValue) }
+    }
+
+    public func selectWorkspace(_ workspace: AppWorkspace) {
+        selectedSection = workspace.rememberedSection
+    }
+
     public var selectedSection: AppSection = .arena {
         didSet {
+            showingMoreRoot = false
             guard selectedSection != oldValue else { return }
             clearInspector()
+            selectedSection.workspace.remember(selectedSection)
             UserDefaults.standard.set(selectedSection.rawValue, forKey: "monlearner.selectedSection")
         }
     }
@@ -219,6 +304,7 @@ public final class AppState {
         if let rawSection = UserDefaults.standard.string(forKey: "monlearner.selectedSection"),
            let restored = AppSection(rawValue: rawSection) {
             self.selectedSection = restored
+            restored.workspace.remember(restored)
         }
         if let rawTab = UserDefaults.standard.string(forKey: "monlearner.arenaTab"),
            let restoredTab = ArenaSubTab(rawValue: rawTab) {
@@ -438,7 +524,7 @@ public final class AppState {
     }
 
     public func inspect(_ image: InspectedImage, openPanel: Bool = true) {
-        guard !isTogglingSfw else { return }
+        guard !showingMoreRoot, !isTogglingSfw else { return }
         if sfw, image.rating != "general" && !image.sfwVerified {
             return
         }
@@ -460,7 +546,7 @@ public final class AppState {
     }
 
     public func inspectNeighbor(_ image: InspectedImage) {
-        guard !isTogglingSfw else { return }
+        guard !showingMoreRoot, !isTogglingSfw else { return }
         if sfw, image.rating != "general" && !image.sfwVerified {
             return
         }
@@ -513,14 +599,12 @@ public final class AppState {
         case "arena-chains":
             selectedSection = .arena
             arenaTab = .chains
-        case "import-review":
-            selectedSection = .importReview
-        case "training":
-            selectedSection = .training
-        case "annotation":
-            selectedSection = .annotation
         default:
-            break
+            if let action, let section = AppSection(rawValue: action) {
+                selectedSection = section
+            } else if let action, let workspace = AppWorkspace(rawValue: action) {
+                selectWorkspace(workspace)
+            }
         }
     }
 

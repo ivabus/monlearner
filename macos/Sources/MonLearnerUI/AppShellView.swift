@@ -16,7 +16,6 @@ public struct AppShellView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @ViewState private var showingSettings = false
-    @ViewState private var showingMoreRoot = false
     #endif
 
     public init() {}
@@ -34,6 +33,9 @@ public struct AppShellView: View {
             #endif
         }
         #if os(iOS)
+        .onChange(of: horizontalSizeClass) {
+            if horizontalSizeClass != .compact { appState.showingMoreRoot = false }
+        }
         .sheet(isPresented: $showingSettings) {
             NavigationStack {
                 SettingsView()
@@ -66,7 +68,7 @@ public struct AppShellView: View {
             detailContent
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(HIGColor.windowBackground)
-                .navigationTitle(appState.selectedSection.title)
+                .navigationTitle(appState.selectedWorkspace.title)
                 .overlay(alignment: .top) { toastOverlay }
                 .inspector(isPresented: inspectorPresented) {
                     ImageInspectorView()
@@ -74,13 +76,15 @@ public struct AppShellView: View {
                 }
                 .toolbar {
                     ToolbarItemGroup(placement: .automatic) {
-                        if appState.selectedSection == .arena {
+                        if appState.selectedWorkspace == .arena {
                             Picker("Раздел Арены", selection: $state.arenaTab) {
                                 ForEach(ArenaSubTab.allCases) { tab in
                                     Label(tab.title, systemImage: tab.symbol).tag(tab)
                                 }
                             }
                             .pickerStyle(.segmented)
+                        } else if appState.selectedWorkspace.sections.count > 1 {
+                            sectionPicker(appState.selectedWorkspace)
                         }
                     }
                     ToolbarItemGroup(placement: .primaryAction) {
@@ -104,6 +108,32 @@ public struct AppShellView: View {
                 }
         }
         .navigationSplitViewStyle(.balanced)
+    }
+
+    // A cached iOS tab must never bind its picker to a different workspace's section.
+    private func section(in workspace: AppWorkspace) -> AppSection {
+        appState.selectedWorkspace == workspace ? appState.selectedSection : workspace.rememberedSection
+    }
+
+    private func sectionPicker(_ workspace: AppWorkspace) -> some View {
+        let selection = Binding<AppSection>(
+            get: { section(in: workspace) },
+            set: { section in
+                guard !appState.showingMoreRoot, appState.selectedWorkspace == workspace,
+                      section.workspace == workspace else { return }
+                appState.selectedSection = section
+            }
+        )
+        return Picker(workspace.title, selection: selection) {
+            ForEach(workspace.sections) { section in
+                Text(section.subTabTitle)
+                    .accessibilityLabel(section.title)
+                    .help(section.title)
+                    .tag(section)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
     }
 
     private var toastOverlay: some View {
@@ -142,42 +172,37 @@ public struct AppShellView: View {
     }
 
     private enum CompactTab: Hashable {
-        case main(AppSection)
+        case main(AppWorkspace)
         case more
     }
 
-    private static let moreSections: [AppSection] = [
-        .map, .annotation, .axisView, .similar, .outliers, .importOutliers, .inference, .training,
-    ]
+    private static let moreWorkspaces: [AppWorkspace] = [.audit, .models]
 
-    // Keep programmatic navigation and size-class changes in sync with the sidebar selection.
+    // Keep the path stable while switching sub-tabs or following a section deep link.
     private var compactSelection: Binding<CompactTab> {
         Binding {
-            if showingMoreRoot || Self.moreSections.contains(appState.selectedSection) { return .more }
-            return .main(appState.selectedSection)
+            let workspace = appState.selectedWorkspace
+            if appState.showingMoreRoot || Self.moreWorkspaces.contains(workspace) { return .more }
+            return .main(workspace)
         } set: { tab in
             switch tab {
-            case .main(let section):
-                showingMoreRoot = false
-                appState.selectedSection = section
+            case .main(let workspace):
+                appState.selectWorkspace(workspace)
             case .more:
-                showingMoreRoot = true
-                appState.clearInspector()
+                appState.showingMoreRoot = true
             }
         }
     }
 
-    private var morePath: Binding<[AppSection]> {
+    private var morePath: Binding<[AppWorkspace]> {
         Binding {
-            let section = appState.selectedSection
-            return !showingMoreRoot && Self.moreSections.contains(section) ? [section] : []
+            let workspace = appState.selectedWorkspace
+            return !appState.showingMoreRoot && Self.moreWorkspaces.contains(workspace) ? [workspace] : []
         } set: { path in
-            if let section = path.last {
-                showingMoreRoot = false
-                appState.selectedSection = section
-            } else if Self.moreSections.contains(appState.selectedSection) {
-                showingMoreRoot = true
-                appState.clearInspector()
+            if let workspace = path.last {
+                appState.selectWorkspace(workspace)
+            } else if Self.moreWorkspaces.contains(appState.selectedWorkspace) {
+                appState.showingMoreRoot = true
             }
         }
     }
@@ -194,7 +219,6 @@ public struct AppShellView: View {
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
                 }
-                .onDisappear { showingMoreRoot = false }
         } else {
             detailContent
                 .overlay(alignment: .top) { toastOverlay }
@@ -205,13 +229,16 @@ public struct AppShellView: View {
         @Bindable var state = appState
         let hideBarInLandscape = verticalSizeClass == .compact
         return TabView(selection: compactSelection) {
+            Tab("Обзор", systemImage: "chart.bar.xaxis.ascending", value: CompactTab.main(.dashboard)) {
+                compactScreen(.dashboard, hideBarInLandscape: false)
+            }
             Tab("Арена", systemImage: "trophy", value: CompactTab.main(.arena)) {
                 NavigationStack {
                     sectionView(.arena)
                         .navigationBarTitleDisplayMode(.inline)
                         .toolbar(hideBarInLandscape ? .hidden : .visible, for: .tabBar)
-                        .toolbar(hideBarInLandscape && state.arenaTab == .battle ? .hidden : .visible, for: .navigationBar)
                         .toolbar {
+                            if hideBarInLandscape { workspaceSwitcher }
                             ToolbarItem(placement: .principal) {
                                 Picker("Раздел Арены", selection: $state.arenaTab) {
                                     ForEach(ArenaSubTab.allCases) { tab in
@@ -223,14 +250,11 @@ public struct AppShellView: View {
                         }
                 }
             }
-            Tab("Лента", systemImage: "checklist", value: CompactTab.main(.importReview)) {
-                compactScreen(.importReview, title: "Лента", hideBarInLandscape: hideBarInLandscape)
+            Tab("Лента", systemImage: "checklist", value: CompactTab.main(.inbox)) {
+                compactScreen(.inbox, hideBarInLandscape: hideBarInLandscape)
             }
-            Tab("Просмотр", systemImage: "photo.stack", value: CompactTab.main(.viewer)) {
-                compactScreen(.viewer, title: "Просмотр", hideBarInLandscape: hideBarInLandscape)
-            }
-            Tab("Обзор", systemImage: "chart.bar.xaxis.ascending", value: CompactTab.main(.dashboard)) {
-                compactScreen(.dashboard, title: "Обзор", hideBarInLandscape: false)
+            Tab("Коллекция", systemImage: "square.grid.2x2", value: CompactTab.main(.collection)) {
+                compactScreen(.collection, hideBarInLandscape: hideBarInLandscape)
             }
             Tab("Ещё", systemImage: "ellipsis.circle", value: CompactTab.more) {
                 moreNavigation
@@ -238,22 +262,51 @@ public struct AppShellView: View {
         }
     }
 
-    private func compactScreen(_ section: AppSection, title: String, hideBarInLandscape: Bool) -> some View {
+    private func compactScreen(_ workspace: AppWorkspace, hideBarInLandscape: Bool) -> some View {
         NavigationStack {
-            sectionView(section)
-                .navigationTitle(title)
-                .navigationBarTitleDisplayMode(.inline)
+            compactDetail(workspace)
                 .toolbar(hideBarInLandscape ? .hidden : .visible, for: .tabBar)
-                .toolbar { ToolbarItem(placement: .primaryAction) { sfwButton } }
+                .toolbar {
+                    if hideBarInLandscape { workspaceSwitcher }
+                    ToolbarItem(placement: .primaryAction) { sfwButton }
+                }
         }
+    }
+
+    private var workspaceSwitcher: some ToolbarContent {
+        ToolbarItem(placement: .topBarLeading) {
+            Menu("Перейти в раздел", systemImage: "square.grid.2x2") {
+                ForEach(AppWorkspace.allCases) { workspace in
+                    Button(workspace.title, systemImage: workspace.symbol) {
+                        appState.selectWorkspace(workspace)
+                    }
+                }
+                Divider()
+                settingsButton
+            }
+        }
+    }
+
+    private func compactDetail(_ workspace: AppWorkspace) -> some View {
+        VStack(spacing: 0) {
+            if workspace.sections.count > 1 {
+                sectionPicker(workspace)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+            }
+            sectionView(section(in: workspace))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .navigationTitle(workspace.title)
+        .navigationBarTitleDisplayMode(.inline)
     }
 
     private var moreNavigation: some View {
         NavigationStack(path: morePath) {
             List {
-                ForEach(Self.moreSections) { section in
-                    NavigationLink(value: section) {
-                        Label(section == .training ? "Модели" : section.title, systemImage: section.symbol)
+                ForEach(Self.moreWorkspaces) { workspace in
+                    NavigationLink(value: workspace) {
+                        Label(workspace.title, systemImage: workspace.symbol)
                     }
                 }
                 Section {
@@ -262,10 +315,8 @@ public struct AppShellView: View {
             }
             .navigationTitle("Ещё")
             .toolbar { ToolbarItem(placement: .primaryAction) { sfwButton } }
-            .navigationDestination(for: AppSection.self) { section in
-                sectionView(section)
-                    .navigationTitle(section.title)
-                    .navigationBarTitleDisplayMode(.inline)
+            .navigationDestination(for: AppWorkspace.self) { workspace in
+                compactDetail(workspace)
             }
         }
     }
@@ -286,27 +337,20 @@ public struct AppShellView: View {
     }
 
     private var sidebar: some View {
-        #if os(macOS)
-        @Bindable var state = appState
-        let selection = $state.selectedSection
-        #elseif os(iOS)
-        let selection = Binding<AppSection?>(
-            get: { appState.selectedSection },
-            set: { if let section = $0 { appState.selectedSection = section } }
+        let selection = Binding<AppWorkspace?>(
+            get: { appState.selectedWorkspace },
+            set: { if let workspace = $0 { appState.selectWorkspace(workspace) } }
         )
-        #endif
 
         return List(selection: selection) {
-            Section("Основное") {
-                ForEach(AppSection.primarySections) { section in
-                    Label(section.title, systemImage: section.symbol)
-                        .tag(section)
+            Section("Работа") {
+                ForEach(AppWorkspace.primaryWorkspaces) { workspace in
+                    Label(workspace.title, systemImage: workspace.symbol).tag(workspace)
                 }
             }
-            Section("Анализ и модели") {
-                ForEach(AppSection.analysisSections) { section in
-                    Label(section.title, systemImage: section.symbol)
-                        .tag(section)
+            Section("Исследование") {
+                ForEach(AppWorkspace.exploreWorkspaces) { workspace in
+                    Label(workspace.title, systemImage: workspace.symbol).tag(workspace)
                 }
             }
         }

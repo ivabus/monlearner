@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { SlaTracker } from "./observability.ts";
 
 export const MAX_BYTES = 64 * 1024 * 1024;
 export const IMAGE_QUERY = "mime:jpeg,png,webp,avif,jxl,gif";
@@ -222,6 +223,8 @@ export function ndjson(
 export class Router {
   private routes: { method: string; pattern: URLPattern; handler: Handler }[] = [];
 
+  constructor(private readonly tracker?: SlaTracker) {}
+
   add(method: string, pathname: string, handler: Handler) {
     this.routes.push({
       method,
@@ -237,8 +240,44 @@ export class Router {
     this.add("POST", pathname, handler);
   }
 
-  async respond(request: Request): Promise<Response> {
+  async respond(
+    request: Request,
+    hooks?: { before(): void; onError(error: unknown): Response },
+  ): Promise<Response> {
     const url = new URL(request.url);
+    if (!this.tracker && !hooks) return this.dispatch(request, url);
+    const finish = this.tracker?.start(request.method, url.pathname);
+    let handlerStarted: number | undefined;
+    let response: Response;
+    try {
+      hooks?.before();
+      handlerStarted = performance.now();
+      response = await this.dispatch(request, url);
+    } catch (error) {
+      if (!hooks) {
+        const status = request.signal.aborted ? 499 : error instanceof HttpError ? error.status : 500;
+        finish?.(status, handlerStarted);
+        throw error;
+      }
+      response = hooks.onError(error);
+    }
+
+    // Stop at response headers. Reading or cloning the body would buffer streaming responses.
+    const metrics = finish?.(response.status, handlerStarted, response.headers.get("Server-Timing"));
+    if (metrics) {
+      try {
+        response.headers.set("X-Request-Id", metrics.id);
+      } catch {
+        // Fetch and Response.redirect() return immutable headers.
+        response = new Response(response.body, response);
+        response.headers.set("X-Request-Id", metrics.id);
+      }
+      response.headers.append("Server-Timing", metrics.timing);
+    }
+    return response;
+  }
+
+  private async dispatch(request: Request, url: URL): Promise<Response> {
     for (const { method, pattern, handler } of this.routes) {
       if (
         method !== request.method &&

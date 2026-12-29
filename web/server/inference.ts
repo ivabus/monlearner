@@ -182,12 +182,14 @@ interface QueuedCall {
 }
 
 export class Inference {
-  private process?: Deno.ChildProcess;
+  // undefined before the first lazy start, null after a worker exits.
+  private process?: Deno.ChildProcess | null;
   private writer?: WritableStreamDefaultWriter<Uint8Array>;
   private reader?: ReadableStreamDefaultReader<string>;
   private buffered = "";
   private foreground: QueuedCall[] = [];
   private background: QueuedCall[] = [];
+  private consecutiveInteractive = 0;
   private running = false;
   private closed = false;
   private timings = new Map<string, { wait: number; work: number }[]>();
@@ -225,16 +227,25 @@ export class Inference {
     const [program, args] = exists(venvPython)
       ? [venvPython, ["-u", "python/inference.py", ...this.args]]
       : ["uv", ["run", "--locked", "--project", this.cwd, "python", "-u", "python/inference.py", ...this.args]];
-    this.process = new Deno.Command(program, {
+    const child = new Deno.Command(program, {
       args,
       cwd: this.cwd,
       stdin: "piped",
       stdout: "piped",
       stderr: "inherit",
     }).spawn();
-    this.writer = this.process.stdin.getWriter();
-    this.reader = this.process.stdout.pipeThrough(new TextDecoderStream())
+    this.process = child;
+    const onExit = () => {
+      if (this.process === child) this.clearProcess();
+    };
+    void child.status.then(onExit, onExit);
+    this.writer = child.stdin.getWriter();
+    this.reader = child.stdout.pipeThrough(new TextDecoderStream())
       .getReader();
+  }
+
+  hasExited() {
+    return this.process === null;
   }
 
   close() {
@@ -256,9 +267,15 @@ export class Inference {
       }, 3_000);
       void child.status.finally(() => clearTimeout(timer)).catch(() => {});
     }
+    this.clearProcess();
+  }
+
+  private clearProcess() {
     void this.writer?.abort().catch(() => {});
     void this.reader?.cancel().catch(() => {});
-    this.process = undefined;
+    this.process = null;
+    this.writer = undefined;
+    this.reader = undefined;
     this.metadata = undefined;
     this.activatedAt = { xy: "", import: "" };
     this.pendingInfo = undefined;
@@ -267,7 +284,10 @@ export class Inference {
 
   private pump() {
     if (this.running || this.closed) return;
-    const queued = this.foreground.shift() ?? this.background.shift();
+    const interactive = this.foreground.length > 0 &&
+      (this.background.length === 0 || this.consecutiveInteractive < 8);
+    const queued = (interactive ? this.foreground : this.background).shift();
+    this.consecutiveInteractive = interactive ? this.consecutiveInteractive + 1 : 0;
     if (!queued) return;
     this.running = true;
     void queued.run().finally(() => {
@@ -354,6 +374,7 @@ export class Inference {
   }
 
   private remember(info: ModelSet, reloaded: ModelKind[] = []) {
+    if (this.hasExited()) throw new HttpError(503, "Локальный инференс недоступен.");
     const now = new Date().toISOString();
     for (const kind of ["xy", "import"] as const) {
       const model = info[kind];

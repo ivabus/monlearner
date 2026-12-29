@@ -6,8 +6,12 @@ import SwiftUI
 public struct DashboardView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.scenePhase) private var scenePhase
 
     @ViewState private var data: DashboardDTO?
+    @ViewState private var health: ServerHealth?
+    @ViewState private var healthError: String?
+    @ViewState private var healthRevision = 0
     @ViewState private var dataScope: String?
     @ViewState private var generation = 0
     @ViewState private var loading = false
@@ -19,6 +23,13 @@ public struct DashboardView: View {
         "\(appState.sfwNonce)|\(ObjectIdentifier(appState.client))"
     }
 
+    private var healthRequest: String? {
+        guard case .connected = appState.serverStatus, scenePhase == .active,
+              appState.selectedSection == .dashboard, dataScope == scope,
+              !appState.showingMoreRoot, !appState.isTogglingSfw else { return nil }
+        return "\(scope)|\(generation)|\(healthRevision)"
+    }
+
     private var isCompact: Bool {
         #if os(iOS)
         horizontalSizeClass == .compact
@@ -28,63 +39,97 @@ public struct DashboardView: View {
     }
 
     public var body: some View {
-        Group {
-            if !appState.isTogglingSfw, dataScope == scope, let data {
-                content(data)
-            } else if !appState.isTogglingSfw, dataScope == scope, let errorText {
-                HIGEmptyState(
-                    "Не удалось загрузить обзор",
-                    symbol: "chart.bar.xaxis.ascending",
-                    message: errorText,
-                    actionTitle: "Повторить",
-                    action: { Task { await refresh() } }
-                )
-            } else {
-                ProgressView("Собираю состояние системы…")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-        }
-        .background(HIGColor.windowBackground)
-        .task(id: appState.isTogglingSfw ? nil : scope) {
-            await refresh()
-        }
-    }
-
-    private func content(_ dash: DashboardDTO) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                header(dash)
-                alertsSection(dash.alerts)
-                kpiGrid(dash)
-
-                if isCompact {
-                    VStack(spacing: 14) {
-                        arenaCard(dash.arena)
-                        activityCard(dash.activity_14d)
-                        breakdownCard(dash.arena)
-                        modelsCard(dash.models, axes: dash.axes)
-                        annotationsCard(dash.annotations, axes: dash.axes)
-                        servicesCard(dash.services, review: dash.review)
+                if !appState.isTogglingSfw, dataScope == scope {
+                    if let data { header(data) }
+                    if let errorText {
+                        DashboardWarning(
+                            message: errorText,
+                            retry: { Task { await refresh() } },
+                            dismiss: data == nil ? nil : { self.errorText = nil }
+                        )
+                    } else if data == nil {
+                        progress
                     }
+                    if let data {
+                        alertsSection(data.alerts)
+                        kpiGrid(data)
+                    }
+                    if let healthError {
+                        DashboardWarning(message: healthError, retry: { healthRevision += 1 })
+                    }
+                    if let health {
+                        ServerHealthCard(health: health, request: healthRequest) {
+                            healthRevision += 1
+                        }
+                        .id(scope)
+                    }
+                    if let data { details(data) }
                 } else {
-                    arenaCard(dash.arena)
-                    Grid(horizontalSpacing: 14, verticalSpacing: 14) {
-                        GridRow {
-                            activityCard(dash.activity_14d)
-                            breakdownCard(dash.arena)
-                        }
-                        GridRow {
-                            modelsCard(dash.models, axes: dash.axes)
-                            annotationsCard(dash.annotations, axes: dash.axes)
-                        }
-                    }
-                    servicesCard(dash.services, review: dash.review)
+                    progress
                 }
             }
             .padding(isCompact ? 12 : 18)
         }
-        .refreshable {
+        .refreshable { await refresh() }
+        .background(HIGColor.windowBackground)
+        .task(id: appState.isTogglingSfw ? nil : scope) {
             await refresh()
+        }
+        .task(id: healthRequest) { [request = healthRequest] in
+            guard let request, !Task.isCancelled else { return }
+            do {
+                let result: ServerHealth = try await appState.client.get("/api/health/deep")
+                guard !Task.isCancelled, request == healthRequest else { return }
+                health = result
+                healthError = nil
+            } catch {
+                guard !Task.isCancelled, request == healthRequest,
+                      !appState.handleDashboardAuthorization(error) else { return }
+                if (error as? APIError)?.status == 404 {
+                    health = nil
+                    healthError = nil
+                    return
+                }
+                healthError = dashboardFailure("Не удалось обновить состояние сервера", error)
+            }
+            // The same revision refreshes expanded SLA details even if deep health fails.
+            do { try await Task.sleep(for: .seconds(60)) } catch { return }
+            guard !Task.isCancelled, request == healthRequest else { return }
+            healthRevision += 1
+        }
+    }
+
+    private var progress: some View {
+        ProgressView("Собираю состояние системы…")
+            .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder
+    private func details(_ dash: DashboardDTO) -> some View {
+        if isCompact {
+            VStack(spacing: 14) {
+                arenaCard(dash.arena)
+                activityCard(dash.activity_14d)
+                breakdownCard(dash.arena)
+                modelsCard(dash.models, axes: dash.axes)
+                annotationsCard(dash.annotations, axes: dash.axes)
+                servicesCard(dash.services, review: dash.review)
+            }
+        } else {
+            arenaCard(dash.arena)
+            Grid(horizontalSpacing: 14, verticalSpacing: 14) {
+                GridRow {
+                    activityCard(dash.activity_14d)
+                    breakdownCard(dash.arena)
+                }
+                GridRow {
+                    modelsCard(dash.models, axes: dash.axes)
+                    annotationsCard(dash.annotations, axes: dash.axes)
+                }
+            }
+            servicesCard(dash.services, review: dash.review)
         }
     }
 
@@ -698,6 +743,12 @@ public struct DashboardView: View {
         generation += 1
         let token = generation
         let scope = self.scope
+        if dataScope != scope {
+            data = nil
+            health = nil
+            healthError = nil
+            dataScope = scope
+        }
         loading = true
         errorText = nil
         defer { if token == generation { loading = false } }
@@ -705,12 +756,10 @@ public struct DashboardView: View {
             let result: DashboardDTO = try await appState.client.get("/api/dashboard")
             guard !Task.isCancelled, token == generation, scope == self.scope, !appState.isTogglingSfw else { return }
             data = result
-            dataScope = scope
         } catch {
-            guard !Task.isCancelled, token == generation, scope == self.scope, !appState.isTogglingSfw else { return }
-            if dataScope != scope { data = nil }
-            dataScope = scope
-            errorText = error.localizedDescription
+            guard !Task.isCancelled, token == generation, scope == self.scope, !appState.isTogglingSfw,
+                  !appState.handleDashboardAuthorization(error) else { return }
+            errorText = dashboardFailure(data == nil ? "Не удалось загрузить обзор" : "Не удалось обновить обзор", error)
         }
     }
 
@@ -729,12 +778,390 @@ public struct DashboardView: View {
         return String(format: "%+.2f", value)
     }
 
-    private static func formatTimestamp(_ iso: String) -> String {
+    fileprivate static func formatTimestamp(_ iso: String) -> String {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         if let date = f.date(from: iso) ?? ISO8601DateFormatter().date(from: iso) {
             return date.formatted(date: .omitted, time: .shortened)
         }
         return iso
+    }
+}
+
+private extension AppState {
+    func handleDashboardAuthorization(_ error: Error) -> Bool {
+        guard let status = (error as? APIError)?.status, status == 401 || status == 403 else { return false }
+        if case .connected = serverStatus { serverStatus = .authorizationFailed(status) }
+        return true
+    }
+}
+
+private func dashboardFailure(_ message: String, _ error: Error) -> String {
+    // APIError may include raw HTML or a JSON preview. Keep it out of the banner.
+    guard let status = (error as? APIError)?.status, status > 0 else {
+        return "\(message). Проверьте соединение."
+    }
+    return status == 200 ? "\(message). Некорректный ответ сервера." : "\(message) (HTTP \(status))."
+}
+
+private struct DashboardWarning: View {
+    let message: String
+    let retry: () -> Void
+    var dismiss: (() -> Void)?
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+            Text(message)
+                .font(.callout)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button("Повторить", action: retry)
+                .buttonStyle(.bordered)
+            if let dismiss {
+                Button("Скрыть предупреждение", systemImage: "xmark", action: dismiss)
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+            }
+        }
+        .controlSize(.small)
+        .padding(10)
+        .background(.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+// MARK: - Server health
+
+private struct ServerHealth: Decodable, Sendable {
+    let generated_at: String
+    let status: String
+    let uptime_seconds: Int
+    let services: [String: Service]
+    let memory: Memory
+    let backup: Backup
+    let sla: SLA
+    let alerts: [Alert]
+
+    struct Service: Decodable, Sendable {
+        let ok: Bool
+        let latency_ms: Double
+        let detail: String
+    }
+
+    struct Memory: Decodable, Sendable {
+        let system_free_mb: Double?
+        let pressure: String
+    }
+
+    struct Backup: Decodable, Sendable {
+        let ok: Bool
+        let age_hours: Double?
+        let stale: Bool
+        let verify_ok: Bool?
+    }
+
+    struct SLA: Decodable, Sendable {
+        let status: String
+        let breaches: Int
+        let errors_5xx: Int
+        let worst_class: String?
+        let worst_p95_ms: Double
+    }
+
+    struct Alert: Decodable, Sendable {
+        let key: String
+        let severity: String
+        let title: String
+        let detail: String
+    }
+}
+
+private struct SLASnapshot: Decodable, Sendable {
+    let classes: [String: Metrics]
+    let slow_requests: [SlowRequest]
+
+    struct Metrics: Decodable, Sendable {
+        let count: Int
+        let p95_ms: Double
+        let target_p95_ms: Double
+        let breaches: Int
+        let errors_5xx: Int
+        let status: String
+    }
+
+    struct SlowRequest: Decodable, Sendable, Identifiable {
+        let id: String
+        let timestamp: String
+        let route: String
+        let status: Int
+        let duration_ms: Double
+    }
+}
+
+private struct ServerHealthCard: View {
+    @Environment(AppState.self) private var appState
+    @ViewState private var expanded = false
+    @ViewState private var snapshot: SLASnapshot?
+    @ViewState private var detailsUnavailable = false
+    @ViewState private var detailsError: String?
+    @ViewState private var confirmingReset = false
+    @ViewState private var resetting = false
+
+    let health: ServerHealth
+    let request: String?
+    let refresh: () -> Void
+
+    private static let serviceNames = [
+        ("monlearner", "MonLearner"), ("python_worker", "Python"), ("monbooru", "Monbooru"),
+        ("scorer", "Scorer"), ("monembeddb", "EmbedDB"),
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Состояние сервера и SLA")
+                .font(.headline)
+            ForEach(health.alerts, id: \.key) { alert in
+                let color = tint(alert.severity)
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(color)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(alert.title).font(.subheadline.weight(.semibold))
+                        Text(alert.detail).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
+                .background(color.opacity(0.09), in: RoundedRectangle(cornerRadius: 9))
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { statusPills }
+                VStack(alignment: .leading, spacing: 6) { statusPills }
+            }
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 102), alignment: .leading)], spacing: 8) {
+                ForEach(Self.serviceNames, id: \.0) { key, name in
+                    if let service = health.services[key] {
+                        serviceLabel(name, service)
+                    }
+                }
+            }
+            Divider()
+            if detailsUnavailable {
+                summaryLabel
+            } else {
+                DisclosureGroup(isExpanded: $expanded) {
+                    if expanded { slaDetails }
+                } label: {
+                    summaryLabel
+                }
+                .disabled(resetting)
+                .task(id: expanded ? request : nil) {
+                    if expanded { await loadSLA() }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .higContentCard(cornerRadius: 12)
+    }
+
+    private var summaryLabel: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) { slaSummary }
+            VStack(alignment: .leading, spacing: 4) { slaSummary }
+        }
+    }
+
+    private func loadSLA() async {
+        guard request != nil, !Task.isCancelled else { return }
+        let client = appState.client
+        do {
+            let result: SLASnapshot = try await client.get("/api/observability/sla")
+            guard !Task.isCancelled, client === appState.client else { return }
+            snapshot = result
+            detailsError = nil
+        } catch {
+            guard !Task.isCancelled, client === appState.client,
+                  !appState.handleDashboardAuthorization(error) else { return }
+            if (error as? APIError)?.status == 404 {
+                snapshot = nil
+                detailsUnavailable = true
+                return
+            }
+            detailsError = dashboardFailure("Не удалось обновить SLA", error)
+        }
+    }
+
+    private func resetSLA() async {
+        guard !resetting, request != nil, case .connected = appState.serverStatus else { return }
+        let client = appState.client
+        resetting = true
+        defer { resetting = false }
+        do {
+            let _: [String: String] = try await client.post("/api/observability/sla/reset")
+            guard client === appState.client else { return }
+            refresh()
+        } catch {
+            guard client === appState.client, !appState.handleDashboardAuthorization(error) else { return }
+            appState.showToast(dashboardFailure("Не удалось сбросить SLA", error), isError: true)
+        }
+    }
+
+    @ViewBuilder
+    private var statusPills: some View {
+        let status = switch health.status {
+        case "ok": "Норма"
+        case "critical": "Сбой"
+        default: "Внимание"
+        }
+        HStack(spacing: 6) {
+            MetricPill(status, tint: tint(health.status))
+            Label(uptime, systemImage: "clock")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .accessibilityLabel("Время работы \(uptime)")
+        }
+        let memory = health.memory
+        if memory.pressure != "unknown", let free = memory.system_free_mb {
+            MetricPill("Свободно \(String(format: "%.1f", free / 1024)) ГБ", tint: tint(memory.pressure))
+        } else {
+            MetricPill("ОЗУ: нет доступа", tint: .secondary)
+        }
+        let backup = health.backup
+        let age = backup.age_hours.map { $0 < 1 ? "Бэкап < 1 ч назад" : "Бэкап \($0.rounded(.down).formatted()) ч назад" }
+        let backupTint: Color = if backup.verify_ok == false || (!backup.ok && backup.age_hours != nil) {
+            .red
+        } else if backup.stale {
+            .orange
+        } else {
+            age == nil ? .secondary : .green
+        }
+        MetricPill(age ?? "Нет бэкапа", tint: backupTint)
+    }
+
+    private var uptime: String {
+        let minutes = health.uptime_seconds / 60
+        if minutes >= 1440 { return "\(minutes / 1440) д \(minutes / 60 % 24) ч" }
+        if minutes >= 60 { return "\(minutes / 60) ч \(minutes % 60) мин" }
+        return minutes > 0 ? "\(minutes) мин" : "\(health.uptime_seconds) с"
+    }
+
+    private func serviceLabel(_ name: String, _ service: ServerHealth.Service) -> some View {
+        let skipped = service.detail == "not configured"
+        let latency = milliseconds(service.latency_ms)
+        let subtitle = skipped ? "Не настроен" : service.ok ? latency : "Сбой · \(latency)"
+        return HStack(alignment: .firstTextBaseline, spacing: 5) {
+            Image(systemName: "circle.fill")
+                .font(.system(size: 7))
+                .foregroundStyle(skipped ? Color.secondary : service.ok ? .green : .red)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name).font(.caption.weight(.medium))
+                Text(subtitle).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .help(skipped ? subtitle : "\(service.detail) · \(latency)")
+    }
+
+    @ViewBuilder
+    private var slaSummary: some View {
+        let sla = health.sla
+        let latency = sla.worst_class.map { "\($0) · p95 \(milliseconds(sla.worst_p95_ms))" }
+        Text("SLA · \(latency ?? "нет запросов")")
+            .font(.caption.weight(.semibold).monospacedDigit())
+            .foregroundStyle(sla.status == "ok" ? Color.primary : tint(sla.status))
+        Text("Превышений \(sla.breaches) · 5xx \(sla.errors_5xx)")
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.secondary)
+    }
+
+    @ViewBuilder
+    private var slaDetails: some View {
+        if let detailsError {
+            DashboardWarning(message: detailsError, retry: refresh)
+        }
+        if let snapshot {
+            VStack(alignment: .leading, spacing: 10) {
+                ViewThatFits(in: .horizontal) {
+                    classTable(snapshot)
+                    ScrollView(.horizontal) { classTable(snapshot) }
+                }
+                if snapshot.slow_requests.isEmpty {
+                    Text("Медленных запросов нет").foregroundStyle(.secondary)
+                } else {
+                    Text("Последние медленные запросы").fontWeight(.semibold)
+                    ForEach(snapshot.slow_requests.prefix(5)) { request in
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(DashboardView.formatTimestamp(request.timestamp))
+                                .foregroundStyle(.secondary)
+                            Text(request.route)
+                                .lineLimit(2)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 0)
+                            Text("\(request.status) · \(milliseconds(request.duration_ms))")
+                                .fixedSize()
+                                .foregroundStyle(request.status >= 500 ? Color.red : .secondary)
+                        }
+                    }
+                }
+            }
+            .font(.caption.monospacedDigit())
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 8)
+        } else if detailsError == nil {
+            ProgressView().controlSize(.small)
+        }
+        Button("Сбросить SLA", role: .destructive) { confirmingReset = true }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(request == nil || resetting)
+            .confirmationDialog("Сбросить статистику SLA?", isPresented: $confirmingReset, titleVisibility: .visible) {
+                Button("Сбросить SLA", role: .destructive) { Task { await resetSLA() } }
+                Button("Отмена", role: .cancel) {}
+            } message: {
+                Text("Сервер обнулит счётчики и очистит список медленных запросов для всех пользователей.")
+            }
+    }
+
+    private func classTable(_ snapshot: SLASnapshot) -> some View {
+        Grid(alignment: .trailing, horizontalSpacing: 10, verticalSpacing: 6) {
+            GridRow {
+                Text("Класс").gridColumnAlignment(.leading)
+                Text("p95, мс")
+                Text("Цель, мс")
+                Text("Сверх SLA").accessibilityLabel("Превышения SLA")
+                Text("5xx")
+            }
+            .foregroundStyle(.secondary)
+            ForEach(snapshot.classes.keys.sorted(), id: \.self) { name in
+                if let metrics = snapshot.classes[name] {
+                    GridRow {
+                        Text(name)
+                        Text(metrics.count > 0 ? durationNumber(metrics.p95_ms) : "—")
+                            .foregroundStyle(metrics.count > 0 ? tint(metrics.status) : Color.secondary)
+                        Text(durationNumber(metrics.target_p95_ms))
+                        Text(metrics.breaches.formatted())
+                        Text(metrics.errors_5xx.formatted())
+                    }
+                }
+            }
+        }
+        .fixedSize()
+    }
+
+    private func durationNumber(_ value: Double) -> String {
+        value.formatted(.number.precision(.fractionLength(0...1)))
+    }
+
+    private func milliseconds(_ value: Double) -> String {
+        "\(durationNumber(value)) мс"
+    }
+
+    private func tint(_ status: String) -> Color {
+        switch status {
+        case "normal", "ok": .green
+        case "critical": .red
+        default: .orange
+        }
     }
 }

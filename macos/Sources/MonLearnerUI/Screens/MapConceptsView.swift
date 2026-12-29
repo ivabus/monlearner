@@ -17,14 +17,14 @@ import SwiftUI
 private struct MapRating: Decodable, Sendable {
     let image_id, md5: String
     let x, y: Double
-    let gallery, name, phash, timestamp: String?
+    let gallery, name, phash, timestamp, rating: String?
     let label: Int?
 
-    var image: MapImage { MapImage(imageID: image_id, md5: md5, gallery: gallery) }
+    var image: MapImage { MapImage(imageID: image_id, md5: md5, gallery: gallery, rating: rating) }
 }
 
 private struct MapData: Decodable, Sendable {
-    let ratings: [MapRating]
+    var ratings: [MapRating]
     let axes, model_axes: Axes?
     let total, gallery_count: Int?
     let warning: String?
@@ -107,8 +107,8 @@ private enum DiscoveryAxis: String, Codable, CaseIterable, Sendable {
     func title(_ axes: Axes) -> String {
         switch self {
         case .recommendation: "Импорт"
-        case .x: "X · \(axes.x)"
-        case .y: "Y · \(axes.y)"
+        case .x: axes.styleAxisTitle
+        case .y: axes.qualityAxisTitle
         case .difference: "X − Y · \(axes.x) − \(axes.y)"
         }
     }
@@ -128,11 +128,11 @@ private struct AxisRequest: Encodable, Sendable {
 
 private struct ConceptImage: Decodable, Sendable {
     let md5: String
-    let image_id, gallery, preview_url, page, artist: String?
+    let image_id, gallery, preview_url, page, artist, rating: String?
     let projection, score, similarity: Double?
 
     var image: MapImage {
-        MapImage(imageID: image_id, md5: md5, gallery: gallery, preview: preview_url, page: page)
+        MapImage(imageID: image_id, md5: md5, gallery: gallery, rating: rating, preview: preview_url, page: page)
     }
 }
 
@@ -185,10 +185,11 @@ private struct ConceptAxisSearchResult: Decodable, Sendable {
     let results: [ConceptImage]
 }
 
-private struct MapImage {
+private struct MapImage: Hashable, Sendable {
     let imageID: String?
     let md5: String
     let gallery: String?
+    var rating: String?
     var preview: String?
     var page: String?
 
@@ -203,13 +204,57 @@ private struct MapImage {
         return "/api/map/\(kind)/\(imageID)/\(md5)"
     }
 
+    // Map and concept responses can omit rating. Check only the selected point
+    // or a strip of exemplars, matching the gallery, image ID and digest.
+    private struct RatingLookup: Decodable, Sendable {
+        struct Row: Decodable, Sendable {
+            let id, md5, gallery: String
+            let rating: String?
+        }
+        let results: [Row]
+    }
+
+    static func verifyGeneral(_ images: [MapImage], client: APIClient) async -> Set<MapImage> {
+        let missing = images.filter { $0.rating == nil && $0.imageID != nil && $0.thumbnail != nil }
+        var verified = Set<MapImage>()
+        for (gallery, group) in Dictionary(grouping: missing, by: { $0.gallery ?? "" }) {
+            for name in gallery.isEmpty ? ["default", "streaming"] : [gallery] {
+                let pending = group.filter { !verified.contains($0) }
+                for start in stride(from: 0, to: pending.count, by: 40) {
+                    guard !Task.isCancelled else { return [] }
+                    let batch = pending.dropFirst(start).prefix(40)
+                    let query = batch.map { "md5:\($0.md5)" }.joined(separator: " OR ")
+                    guard let reply: RatingLookup = try? await client.get("/api/viewer/search", query: [
+                        URLQueryItem(name: "gallery", value: name),
+                        URLQueryItem(name: "q", value: query),
+                        URLQueryItem(name: "max_rating", value: "general"),
+                        URLQueryItem(name: "limit", value: String(batch.count)),
+                    ]) else { continue }
+                    for image in batch where reply.results.contains(where: {
+                        $0.rating == "general" && $0.gallery == name && $0.id == image.imageID && $0.md5 == image.md5
+                    }) {
+                        verified.insert(image)
+                    }
+                }
+            }
+        }
+        return verified
+    }
+
+    func resolved(using verified: Set<MapImage>) -> MapImage {
+        guard rating == nil, verified.contains(self) else { return self }
+        var image = self
+        image.rating = "general"
+        return image
+    }
+
     @MainActor
     func inspection(in app: AppState, prediction: Double? = nil, label: Int? = nil) -> InspectedImage? {
-        guard let thumbnail else { return nil }
+        guard !app.isTogglingSfw, !app.sfw || rating == "general", let thumbnail else { return nil }
         return InspectedImage(
-            md5: md5, imageID: imageID ?? title, gallery: gallery ?? "default",
+            md5: md5, imageID: imageID ?? title, gallery: gallery ?? "",
             previewURL: thumbnail, originalURL: path("image"), pageURL: page,
-            modelScore: prediction, label: label, sfwVerified: app.sfw
+            rating: rating, modelScore: prediction, label: label, sfwVerified: rating == "general"
         )
     }
 
@@ -231,6 +276,14 @@ private func percent(_ value: Double) -> String {
 
 private enum MapMode: String, CaseIterable {
     case flat, space, concepts
+
+    var shortTitle: String {
+        switch self {
+        case .flat: "2D"
+        case .space: "3D"
+        case .concepts: "Концепты"
+        }
+    }
 
     var title: String {
         switch self {
@@ -316,7 +369,10 @@ public struct MapConceptsView: View {
         } else {
             MapSession(
                 mode: $mode, dataset: $dataset, axis: $axis,
-                refresh: { refreshID = UUID() }
+                refresh: {
+                    if appState.selectedSection == .map { appState.clearInspector() }
+                    refreshID = UUID()
+                }
             )
             .id("\(appState.sfwNonce)|\(appState.serverURLString)|\(dataset.rawValue)|\(refreshID)")
             .onChange(of: mode) { UserDefaults.standard.set(mode.rawValue, forKey: "monlearner.map.mode") }
@@ -345,6 +401,7 @@ private struct MapSession: View {
         rawValue: UserDefaults.standard.string(forKey: "monlearner.map.heightAxis") ?? ""
     ) ?? .importScore
     @ViewState private var selected: Int?
+    @ViewState private var verifiedSelection = Set<MapImage>()
     @ViewState private var cameraReset = 0
     @ViewState private var showTerrain: Bool = UserDefaults.standard.object(forKey: "monlearner.map.showTerrain") as? Bool ?? true
     @ViewState private var showShadows: Bool = UserDefaults.standard.object(forKey: "monlearner.map.showShadows") as? Bool ?? true
@@ -425,9 +482,21 @@ private struct MapSession: View {
                 }
                 VStack(spacing: 8) {
                     HStack {
-                        modePicker.pickerStyle(.menu)
+                        Menu {
+                            modePicker.pickerStyle(.inline)
+                        } label: {
+                            Text(mode.shortTitle)
+                        }
+                        .accessibilityLabel("Режим карты, \(mode.title)")
                         Spacer(minLength: 0)
-                        if mode != .concepts { colorPicker }
+                        if mode != .concepts {
+                            Menu {
+                                colorOptions.pickerStyle(.inline)
+                            } label: {
+                                Label("Цвет точек", systemImage: "paintpalette").labelStyle(.iconOnly)
+                            }
+                            .accessibilityValue(color.title)
+                        }
                         refreshButton
                     }
                     searchBar
@@ -453,14 +522,18 @@ private struct MapSession: View {
         .labelsHidden()
     }
 
-    private var colorPicker: some View {
+    private var colorOptions: some View {
         Picker("Цвет", selection: $color) {
             ForEach(MapColor.allCases, id: \.self) { item in
                 if item != .semantic || semantic != nil || color == .semantic { Text(item.title).tag(item) }
             }
         }
-        .labelsHidden().frame(idealWidth: 174, maxWidth: 174)
-        .help("Цвет точек")
+        .labelsHidden()
+    }
+
+    private var colorPicker: some View {
+        colorOptions.fixedSize()
+            .help("Цвет точек")
     }
 
     private var refreshButton: some View {
@@ -474,7 +547,7 @@ private struct MapSession: View {
 
     private var searchBar: some View {
         HStack(spacing: 6) {
-            TextField("Семантический поиск", text: $query)
+            TextField("Поиск по смыслу", text: $query)
                 .textFieldStyle(.roundedBorder)
                 .onSubmit(submit)
                 .onChange(of: query) { invalidateSearch() }
@@ -551,8 +624,9 @@ private struct MapSession: View {
         let client = app.client
         defer { if !Task.isCancelled { loading = false } }
         do {
-            let response: MapData = try await client.get(source.path)
+            var response: MapData = try await client.get(source.path)
             guard !Task.isCancelled, !app.isTogglingSfw, nonce == app.sfwNonce else { return }
+            if app.sfw { response.ratings.removeAll { $0.rating != nil && $0.rating != "general" } }
             data = response
             predictions = response.recommendations
             revision += 1
@@ -658,7 +732,14 @@ private struct MapSession: View {
                 }
                 VStack(alignment: .leading, spacing: 6) {
                     datasetControls
-                    if let plot { legend(plot) }
+                    if let plot {
+                        ViewThatFits(in: .horizontal) {
+                            legend(plot).fixedSize()
+                            ScrollView(.horizontal) { legend(plot).fixedSize() }
+                                .scrollIndicators(.hidden)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -687,10 +768,16 @@ private struct MapSession: View {
             if predictions?.available == true {
                 HStack(spacing: 8) {
                     if mode == .space {
-                        Capsule()
-                            .fill(elevationGradient(plot.thresholdZ))
-                            .frame(width: 108, height: 9)
-                            .accessibilityLabel("Цвет по высоте \(plot.heightAxis.title) от −10 до +10")
+                        HStack(spacing: 5) {
+                            Text("−10")
+                            Capsule()
+                                .fill(elevationGradient(plot.thresholdZ))
+                                .frame(width: 82, height: 8)
+                            Text("+10")
+                        }
+                        .monospacedDigit()
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("Цвет по высоте \(plot.heightAxis.title) от −10 до +10")
                     } else if plot.heightAxis == .rank {
                         key("Ниже", .red)
                         key("Средний", .orange)
@@ -700,10 +787,13 @@ private struct MapSession: View {
                         if predictions?.uncertainty != nil { key("Неясно", .orange) }
                         key("Импорт", .green)
                     }
-                    if plot.heightAxis == .rank {
+                    if mode == .space {
+                        Text(plot.heightAxis.axisLabel).fontWeight(.medium)
+                    }
+                    if plot.heightAxis == .importScore, let threshold = predictions?.threshold {
+                        Text("Порог \(metric(threshold))").foregroundStyle(.secondary)
+                    } else if mode == .flat && plot.heightAxis == .rank {
                         Text("Rank −10…+10").foregroundStyle(.secondary)
-                    } else {
-                        Text("Порог \(metric(predictions?.threshold))").foregroundStyle(.secondary)
                     }
                 }
             } else {
@@ -765,55 +855,115 @@ private struct MapSession: View {
                     plot: plot, axes: axes, selected: selected, reset: cameraReset,
                     showTerrain: showTerrain, showShadows: showShadows
                 ) { select($0) }
-                    .overlay(alignment: .bottomTrailing) {
-                        HStack(spacing: 8) {
-                            if hasRank {
-                                Picker("Ось высоты", selection: $heightAxis) {
-                                    ForEach(MapHeightAxis.allCases, id: \.self) { axis in
-                                        Text(axis.title).tag(axis)
-                                    }
-                                }
-                                .pickerStyle(.segmented)
-                                .labelsHidden()
-                                .fixedSize()
-                                .help("Ось высоты Z: Import или Rank")
-                                Divider().frame(height: 15)
-                            }
-                            Toggle(isOn: $showTerrain) {
-                                Label("Рельеф", systemImage: "mountain.2")
-                            }
-                            .toggleStyle(.button)
-                            .help(effectiveHeightAxis == .rank
-                                ? "Плавная 3D-поверхность среднего ранга"
-                                : "Плавная 3D-поверхность среднего импорта")
-                            Toggle(isOn: $showShadows) {
-                                Label("Тени", systemImage: "shadow")
-                            }
-                            .toggleStyle(.button)
-                            .help("Мягкие проекционные тени на плоскости X/Y")
-                            Divider().frame(height: 15)
-                            Button { cameraReset += 1 } label: {
-                                Label("Сброс", systemImage: "viewfinder")
-                            }
-                            .help("Сбросить камеру")
-                        }
-                        .buttonStyle(.borderless)
-                        .controlSize(.small)
-                        .padding(.horizontal, 12).padding(.vertical, 7)
-                        .floatingGlassChrome(in: Capsule())
-                        .padding(14)
-                    }
+                .accessibilityLabel("3D-карта. \(axes.styleAxisTitle), \(axes.qualityAxisTitle), \(plot.heightAxis.axisLabel)")
             }
         }
         .background(HIGColor.controlBackground)
         .clipped()
-        .overlay(alignment: .topLeading) {
-            if let selected, plot.points.indices.contains(selected) {
-                preview(plot.points[selected]).padding(12)
-                    .transition(reduceMotion ? .identity : .opacity.combined(with: .scale(scale: 0.97, anchor: .topLeading)))
+        .overlay {
+            GeometryReader { proxy in
+                let compact = proxy.size.height < 360 || proxy.size.width < 520
+                let short = proxy.size.height < 250
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        if let selected, plot.points.indices.contains(selected) {
+                            preview(plot.points[selected], height: plot.heightAxis, compact: compact)
+                                .transition(reduceMotion ? .identity : .opacity)
+                        }
+                        Spacer(minLength: 0)
+                        if short && mode == .space { sceneOptionsMenu }
+                    }
+                    Spacer(minLength: 0)
+                    if !short && mode == .space {
+                        // Near-square windows leave little room below the front edge of the grid.
+                        if proxy.size.width < 620 && proxy.size.height < proxy.size.width + 90 {
+                            sceneOptionsMenu
+                                .frame(maxWidth: .infinity, alignment: .trailing)
+                        } else {
+                            sceneControls.frame(maxWidth: .infinity, alignment: .trailing)
+                        }
+                    }
+                }
+                .padding(compact ? 8 : 12)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var heightPicker: some View {
+        Picker("Высота Z", selection: $heightAxis) {
+            ForEach(MapHeightAxis.allCases, id: \.self) { axis in
+                Text(axis.title).tag(axis)
+            }
+        }
+    }
+
+    private func sceneLabel(_ title: String, symbol: String, inMenu: Bool) -> some View {
+        Label(title, systemImage: symbol)
+            #if os(iOS)
+            .frame(minWidth: inMenu ? nil : 44, minHeight: inMenu ? nil : 44)
+            #else
+            .frame(minWidth: inMenu ? nil : 28, minHeight: inMenu ? nil : 26)
+            #endif
+            .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
+    private func sceneOptions(inMenu: Bool) -> some View {
+        Toggle(isOn: $showTerrain) {
+            sceneLabel("Рельеф", symbol: "mountain.2", inMenu: inMenu)
+        }
+        .help(effectiveHeightAxis == .rank ? "Поверхность среднего ранга" : "Поверхность среднего импорта")
+        Toggle(isOn: $showShadows) {
+            sceneLabel("Тени", symbol: "shadow", inMenu: inMenu)
+        }
+        .help("Тени на плоскости X/Y")
+        Button { cameraReset += 1 } label: {
+            sceneLabel("Сбросить камеру", symbol: "viewfinder", inMenu: inMenu)
+        }
+        .help("Сбросить камеру")
+    }
+
+    private var sceneOptionsMenu: some View {
+        Menu {
+            if hasRank {
+                heightPicker.pickerStyle(.inline)
+                Divider()
+            }
+            sceneOptions(inMenu: true)
+        } label: {
+            Label("Настройки 3D-карты", systemImage: "slider.horizontal.3")
+                .labelStyle(.iconOnly)
+        }
+        .menuStyle(.button)
+        .menuIndicator(.hidden)
+        .higGlassButton()
+        .accessibilityValue(effectiveHeightAxis.axisLabel)
+        .help("Настройки 3D-карты")
+    }
+
+    private var sceneControls: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 3) {
+                if hasRank {
+                    heightPicker.pickerStyle(.segmented).labelsHidden().fixedSize()
+                    Divider().frame(height: 18)
+                }
+                Group { sceneOptions(inMenu: false) }
+                    .toggleStyle(.button)
+                    .buttonStyle(.borderless)
+                    .labelStyle(.iconOnly)
+                    #if os(iOS)
+                    .controlSize(.regular)
+                    #else
+                    .controlSize(.small)
+                    #endif
+            }
+            .fixedSize()
+            .padding(.horizontal, 8).padding(.vertical, 4)
+            .floatingGlassChrome()
+            sceneOptionsMenu
+        }
     }
 
     private func select(_ index: Int?) {
@@ -828,8 +978,12 @@ private struct MapSession: View {
             return
         }
         let point = plot.points[selected]
-        if let image = point.rating.image.inspection(in: app, prediction: point.prediction?.score, label: point.rating.label),
-           openPanel || app.inspectedImage != image {
+        let source = point.rating.image.resolved(using: verifiedSelection)
+        guard let image = source.inspection(in: app, prediction: point.prediction?.score, label: point.rating.label) else {
+            clearInspector()
+            return
+        }
+        if openPanel || app.inspectedImage != image {
             app.inspect(image, openPanel: openPanel)
         }
     }
@@ -839,44 +993,78 @@ private struct MapSession: View {
         app.clearInspector()
     }
 
-    private func preview(_ point: MapPlot.Point) -> some View {
+    private func preview(_ point: MapPlot.Point, height: MapHeightAxis, compact: Bool) -> some View {
         let row = point.rating
-        return HStack(spacing: 10) {
-            Button {
-                row.image.inspect(in: app, prediction: point.prediction?.score, label: row.label)
-            } label: {
-                RemoteImageView(path: row.image.thumbnail ?? "", maxPixelSize: 200)
-                    .id(row.md5)
-                    .frame(width: 84, height: 84)
-                    .clipShape(RoundedRectangle(cornerRadius: 9))
-            }
-            .buttonStyle(.plain).help("Открыть в инспекторе")
-            VStack(alignment: .leading, spacing: 4) {
-                Text(row.name ?? row.image.title).font(.headline).lineLimit(1)
-                Text("X \(metric(row.x))   Y \(metric(row.y))   \(effectiveHeightAxis.title) \(metric(point.z))")
-                if let p = point.prediction {
-                    Text("Import \(metric(p.score))" + (p.std.map { " ± \(metric($0))" } ?? ""))
-                        .foregroundStyle(HIGScoreColor.forCategory(p.category))
-                    if let rank = p.rank {
-                        Text("Rank \(metric(rank))" + (p.rank_std.map { " ± \(metric($0))" } ?? ""))
-                            .foregroundStyle(.secondary)
-                    }
-                } else {
-                    Text("Без прогноза").foregroundStyle(.secondary)
+        let image = row.image.resolved(using: verifiedSelection)
+        let side: CGFloat = compact ? 44 : 80
+        let z = height == .rank ? point.prediction?.rank : point.prediction?.score
+        return HStack(spacing: 8) {
+            if let path = image.thumbnail, !app.sfw || image.rating == "general" {
+                Button {
+                    image.inspect(in: app, prediction: point.prediction?.score, label: row.label)
+                } label: {
+                    RemoteImageView(path: path, maxPixelSize: 200)
+                        .id(row.md5)
+                        .frame(width: side, height: side)
+                        .clipShape(RoundedRectangle(cornerRadius: 9))
                 }
-                if let similarity = point.similarity { Text("Сходство \(metric(similarity))") }
-                if let label = row.label { Text(label == 1 ? "import" : "no_import") }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Открыть \(image.title) в инспекторе")
+                .help("Открыть в инспекторе")
+            } else {
+                Image(systemName: "eye.slash")
+                    .frame(width: side, height: side)
+                    .accessibilityLabel("Превью недоступно")
+                    .task(id: row.image) {
+                        guard app.sfw, image.rating == nil else { return }
+                        let nonce = app.sfwNonce
+                        let verified = await MapImage.verifyGeneral([row.image], client: app.client)
+                        guard !Task.isCancelled, nonce == app.sfwNonce, !app.isTogglingSfw,
+                              let plot, let selected, plot.points.indices.contains(selected),
+                              plot.points[selected].rating.image == row.image else { return }
+                        verifiedSelection = verified
+                        syncMapInspector(openPanel: true)
+                    }
             }
-            .font(.caption.monospacedDigit()).frame(maxWidth: 200, alignment: .leading)
-            Button {
-                withAnimation(reduceMotion ? nil : HIGMotion.snappy) { selected = nil }
-                clearInspector()
-            } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(compact ? row.image.title : row.name ?? row.image.title)
+                    .font(.subheadline.weight(.semibold)).lineLimit(1)
+                if compact {
+                    Text("X \(metric(row.x))   Y \(metric(row.y))").lineLimit(1)
+                    Text("\(height.title) \(metric(z))").lineLimit(1)
+                    if let similarity = point.similarity { Text("Сходство \(metric(similarity))").lineLimit(1) }
+                } else {
+                    Text("X \(metric(row.x))   Y \(metric(row.y))")
+                    if let p = point.prediction {
+                        Text("Import \(metric(p.score))" + (p.std.map { " ± \(metric($0))" } ?? ""))
+                            .foregroundStyle(HIGScoreColor.forCategory(p.category))
+                        if let rank = p.rank {
+                            Text("Rank \(metric(rank))" + (p.rank_std.map { " ± \(metric($0))" } ?? ""))
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Text("Без прогноза").foregroundStyle(.secondary)
+                    }
+                    if let similarity = point.similarity { Text("Сходство \(metric(similarity))") }
+                    if let label = row.label { Text(label == 1 ? "Принято" : "Отклонено") }
+                }
+            }
+            .font(.caption.monospacedDigit())
+            .frame(maxWidth: compact ? 140 : 200, alignment: .leading)
+            Button { select(nil) } label: {
+                Label("Закрыть карточку", systemImage: "xmark.circle.fill")
+                    .labelStyle(.iconOnly)
+                    .foregroundStyle(.secondary)
+                    #if os(iOS)
+                    .frame(width: 44, height: 44)
+                    #endif
+                    .contentShape(Rectangle())
+            }
             .buttonStyle(.plain).help("Закрыть карточку")
         }
-        .padding(10)
+        .padding(compact ? 6 : 10)
         .higContentCard(cornerRadius: 14)
-        .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
+        .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
     }
 
     private var conceptPanel: some View {
@@ -1003,12 +1191,12 @@ private struct MapPlot: Sendable {
             norm = 0.5 * Float(max(0.0, min(1.0, (z + 10.0) / span)))
         }
         return gradientStop([
-            (0.00, SIMD3(0.76, 0.14, 0.28)), // deep ruby
-            (0.30, SIMD3(0.94, 0.31, 0.30)), // crimson coral
-            (0.49, SIMD3(0.98, 0.66, 0.20)), // warm amber threshold
-            (0.68, SIMD3(0.14, 0.78, 0.48)), // vivid emerald
-            (0.88, SIMD3(0.14, 0.86, 0.78)), // luminous mint-teal
-            (1.00, SIMD3(0.52, 0.96, 1.00)), // radiant cyan peak
+            (0.00, SIMD3(0.86, 0.16, 0.40)),
+            (0.32, SIMD3(1.00, 0.36, 0.22)),
+            (0.50, SIMD3(1.00, 0.72, 0.12)),
+            (0.63, SIMD3(0.12, 0.78, 0.42)),
+            (0.83, SIMD3(0.04, 0.82, 0.78)),
+            (1.00, SIMD3(0.14, 0.76, 1.00)),
         ], at: norm)
     }
 
@@ -1356,8 +1544,28 @@ private final class OrbitSCNView: SCNView {
     var onZoom: ((CGFloat) -> Void)?
     var onPick: ((CGPoint) -> Void)?
     var onBackingChange: (() -> Void)?
+    var onViewportChange: (() -> Void)?
+    private var viewportSize: CGSize = .zero
+
+    private func updateViewport() {
+        guard bounds.size != viewportSize else { return }
+        viewportSize = bounds.size
+        onViewportChange?()
+    }
+
+    #if os(iOS)
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        updateViewport()
+    }
+    #endif
     #if os(macOS)
     var reduceMotion = false
+
+    override func layout() {
+        super.layout()
+        updateViewport()
+    }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -1577,7 +1785,8 @@ private enum TasteMetalProgram {
         float2 uv = pc * 2.0 - 1.0;
         uv.y = -uv.y;
         float r2 = dot(uv, uv);
-        if (r2 > 0.96) { discard_fragment(); }
+        float edge = clamp(fwidth(r2), 0.04, 0.42);
+        if (r2 >= 1.0) { discard_fragment(); }
 
         float nz = sqrt(max(0.0, 1.0 - min(1.0, r2)));
         float3 n = float3(uv.x, uv.y, nz);
@@ -1590,9 +1799,9 @@ private enum TasteMetalProgram {
         float ndl = dot(n, L);
         float wrapDiffuse = clamp((ndl + 0.44) / 1.44, 0.0, 1.0);
         float hemi = mix(0.60, 1.10, n.y * 0.5 + 0.5);
-        float diffuse = mix(0.28, 1.06, wrapDiffuse) * hemi;
+        float diffuse = mix(0.48, 1.08, wrapDiffuse) * hemi;
 
-        float spec = pow(max(dot(n, H), 0.0), 26.0) * (isDark > 0.5 ? 0.55 : 0.46);
+        float spec = pow(max(dot(n, H), 0.0), 32.0) * (isDark > 0.5 ? 0.32 : 0.24);
         float rim = pow(1.0 - nz, 2.4) * (isDark > 0.5 ? 0.30 : 0.14);
         float elevGlow = smoothstep(0.66, 1.0, in.heightNorm) * (isDark > 0.5 ? 0.18 : 0.06);
 
@@ -1602,7 +1811,9 @@ private enum TasteMetalProgram {
         float fog = smoothstep(24.0, 86.0, in.viewDist) * tasteParams.fogColor.a;
         shaded = mix(shaded, tasteParams.fogColor.rgb, fog);
 
-        float edgeAA = 1.0 - smoothstep(0.76, 0.96, r2);
+        // Keep a fine contour between adjacent points without a fixed-width blur at high zoom.
+        float edgeAA = 1.0 - smoothstep(1.0 - edge, 1.0, r2);
+        shaded *= 1.0 - 0.42 * smoothstep(0.52, 0.94, r2);
         float alpha = in.color.a * edgeAA * (1.0 - fog * 0.25);
         return float4(shaded, alpha);
     }
@@ -1921,18 +2132,6 @@ private enum TasteBuffers: Sendable {
                 let sFar = log1p(softShadow[i] * 6 / maxFar) / log1p(6)
                 let shadow = min(1.0, sNear * 0.62 + sFar * 0.50)
 
-                // Subtle etched architectural floor grid lines at multiples of 2.5 in [-10, 10]
-                let wx = ux * halfSpan
-                let wy = -uy * halfSpan
-                var gridBoost: Float = 0
-                if abs(wx) <= 10.02 && abs(wy) <= 10.02 {
-                    let gx = abs(wx - (wx / 2.5).rounded() * 2.5)
-                    let gy = abs(wy - (wy / 2.5).rounded() * 2.5)
-                    let onAxis = min(abs(wx), abs(wy)) < 0.09
-                    let onMinor = min(gx, gy) < 0.055
-                    gridBoost = onAxis ? 0.24 : (onMinor ? 0.10 : 0)
-                }
-
                 let w = bW[i]
                 let cR: Float = w > 1e-4 ? bR[i] / w : 0.4
                 let cG: Float = w > 1e-4 ? bG[i] / w : 0.5
@@ -1941,22 +2140,22 @@ private enum TasteBuffers: Sendable {
                 var r: Float, g: Float, b: Float, a: Float
                 if isDark {
                     // Obsidian studio plinth with soft colored radiosity bounce & deep occlusion core
-                    let base: Float = 0.13 + gridBoost * 0.42
+                    let base: Float = 0.13
                     let glow = sFar * 0.34
                     let ao = 1.0 - sNear * 0.55
                     r = (base + cR * glow) * ao
                     g = (base + 0.01 + cG * glow) * ao
                     b = (base + 0.03 + cB * glow) * ao
-                    a = (0.28 + shadow * 0.44 + gridBoost * 0.32) * plinthMask
+                    a = (0.28 + shadow * 0.44) * plinthMask
                 } else {
                     // Crisp alabaster glass plinth with cool slate studio cast shadow + delicate tint
-                    let base: Float = 0.92 - gridBoost * 0.26
+                    let base: Float = 0.92
                     let darkAmt = shadow * 0.42
                     let tintAmt = sFar * 0.14
                     r = base * (1 - darkAmt) + cR * tintAmt - darkAmt * 0.03
                     g = base * (1 - darkAmt) + cG * tintAmt - darkAmt * 0.01
                     b = base * (1 - darkAmt) + cB * tintAmt + darkAmt * 0.04
-                    a = (0.24 + shadow * 0.48 + gridBoost * 0.28) * plinthMask
+                    a = (0.24 + shadow * 0.48) * plinthMask
                 }
                 // Subtle outer border hairline on the plinth
                 if edgeDist > 0.965 {
@@ -2050,6 +2249,9 @@ private struct TasteScene {
         view.onPick = { [weak coordinator] point in
             coordinator?.pick(at: point)
         }
+        view.onViewportChange = { [weak coordinator] in
+            coordinator?.fitViewport()
+        }
         view.onBackingChange = { [weak coordinator] in
             coordinator?.refreshPointStyle()
         }
@@ -2085,6 +2287,7 @@ private struct TasteScene {
             let pos = plot.points[selected].position
             coordinator.marker.position = pos
             coordinator.marker.isHidden = false
+            coordinator.updateAnnotationScale()
             coordinator.updateDropLine(to: pos, environment: context.environment)
             coordinator.dropLine.isHidden = false
         } else {
@@ -2104,6 +2307,7 @@ private struct TasteScene {
         let frame = SCNNode()
         let marker = SCNNode()
         let dropLine = SCNNode()
+        private var captions: [(node: SCNNode, size: CGSize)] = []
         private let keyLightNode = SCNNode()
         private let fillLightNode = SCNNode()
         private let ambientLightNode = SCNNode()
@@ -2126,7 +2330,8 @@ private struct TasteScene {
         // Turntable orbit state: yaw around vertical Z-height axis, pitch clamped so horizon stays level.
         private var yaw: CGFloat = 0.62
         private var pitch: CGFloat = 0.44
-        private var distance: CGFloat = 41.0
+        private static let homeDistance: CGFloat = 51
+        private var distance: CGFloat = Coordinator.homeDistance
         private var target = SCNVector3(0, -0.4, 0)
 
         func setupLights(in scene: SCNScene) {
@@ -2167,7 +2372,7 @@ private struct TasteScene {
         func resetCamera(animated: Bool) {
             yaw = 0.62
             pitch = 0.44
-            distance = 41.0
+            distance = Self.homeDistance
             target = SCNVector3(0, -0.4, 0)
             applyCamera(animated: animated && !reduceMotion)
         }
@@ -2207,7 +2412,38 @@ private struct TasteScene {
             SCNTransaction.animationDuration = animated ? 0.25 : 0.0
             cameraNode.position = pos
             cameraNode.look(at: target, up: SCNVector3(0, 1, 0), localFront: SCNVector3(0, 0, -1))
+            updateAnnotationScale()
             SCNTransaction.commit()
+        }
+
+        func fitViewport() {
+            guard let size = view?.bounds.size, min(size.width, size.height) > 0 else { return }
+            // Use the short side for the field of view, including in portrait and Split View.
+            cameraNode.camera?.projectionDirection = size.width < size.height ? .horizontal : .vertical
+            updateAnnotationScale()
+        }
+
+        func updateAnnotationScale() {
+            guard let size = view?.bounds.size, let camera = cameraNode.camera else { return }
+            let span = min(size.width, size.height)
+            guard span > 0 else { return }
+            let frustum = 2 * tan(camera.fieldOfView * .pi / 360) / span
+            func scale(_ node: SCNNode) -> CGPoint {
+                let local = cameraNode.convertPosition(node.position, from: nil)
+                let unitsPerPoint = max(0.001, -CGFloat(local.z) * frustum)
+                node.scale = SCNVector3(unitsPerPoint, unitsPerPoint, unitsPerPoint)
+                return CGPoint(x: CGFloat(local.x) / unitsPerPoint, y: CGFloat(local.y) / unitsPerPoint)
+            }
+            // Axis titles have priority over tick values when orbiting or zooming out.
+            var occupied: [CGRect] = []
+            for (node, size) in captions {
+                let center = scale(node)
+                let rect = CGRect(x: center.x - size.width / 2, y: center.y - size.height / 2,
+                                  width: size.width, height: size.height)
+                node.isHidden = occupied.contains { $0.intersects(rect) }
+                if !node.isHidden { occupied.append(rect) }
+            }
+            if !marker.isHidden { _ = scale(marker) }
         }
 
         private var builds: [TasteBuffers.Layer: Task<Void, Never>] = [:]
@@ -2269,7 +2505,7 @@ private struct TasteScene {
         }
 
         private static func pointStyle(scale: Float) -> SIMD4<Float> {
-            SIMD4(7.2, 2.8, 13.5, scale)
+            SIMD4(8.1, 3.6, 13.5, scale)
         }
 
         func refreshPointStyle() {
@@ -2284,7 +2520,7 @@ private struct TasteScene {
                 ? TasteBuffers.srgbToLinear(SIMD3(0.11, 0.12, 0.15))
                 : TasteBuffers.srgbToLinear(SIMD3(0.95, 0.96, 0.98))
             var params = TasteShaderParams(
-                fogColor: SIMD4(fogRGB.x, fogRGB.y, fogRGB.z, isDark ? 0.42 : 0.34),
+                fogColor: SIMD4(fogRGB.x, fogRGB.y, fogRGB.z, isDark ? 0.30 : 0.20),
                 lightDir: SIMD4(-0.42, 0.56, 0.71, isDark ? 1.0 : 0.0),
                 pointStyle: Self.pointStyle(scale: backingScale)
             )
@@ -2334,6 +2570,7 @@ private struct TasteScene {
 
         func drawFrame(_ axes: Axes, thresholdZ: Double, heightAxis: MapHeightAxis, environment: EnvironmentValues) {
             frame.childNodes.forEach { $0.removeFromParentNode() }
+            captions.removeAll(keepingCapacity: true)
             func lines(_ vertices: [SCNVector3], _ color: Color, order: Int = 1) {
                 let element = SCNGeometryElement(indices: Array(0..<UInt16(vertices.count)), primitiveType: .line)
                 let geometry = SCNGeometry(sources: [SCNGeometrySource(vertices: vertices)], elements: [element])
@@ -2348,7 +2585,25 @@ private struct TasteScene {
             }
 
             let yFloor = Self.floorY
-            // Sleek open architectural stage: back vertical Z-pillars only (no front cage blocking the cloud!)
+            // Keep the grid independent of the optional shadow texture.
+            var minor: [SCNVector3] = []
+            var major: [SCNVector3] = []
+            var ticks: [SCNVector3] = []
+            for step in -4...4 {
+                let t = CGFloat(step) * 2.5
+                let length: CGFloat = step.isMultiple(of: 2) ? 0.52 : 0.26
+                ticks += [SCNVector3(-10, t, -10), SCNVector3(-10 - length, t, -10)]
+                guard abs(step) < 4 else { continue }
+                let stripe = [
+                    SCNVector3(t, yFloor, -10), SCNVector3(t, yFloor, 10),
+                    SCNVector3(-10, yFloor, t), SCNVector3(10, yFloor, t)
+                ]
+                if step.isMultiple(of: 2) { major += stripe } else { minor += stripe }
+            }
+            lines(minor, .primary.opacity(0.13))
+            lines(major, .primary.opacity(0.26))
+            lines(ticks, .primary.opacity(0.65))
+
             let pillars: [SCNVector3] = [
                 SCNVector3(-10, yFloor, -10), SCNVector3(-10, 10, -10),
                 SCNVector3(10, yFloor, -10), SCNVector3(10, 10, -10),
@@ -2371,40 +2626,61 @@ private struct TasteScene {
             ]
             lines(horizon, (heightAxis == .rank ? Color.purple : Color.orange).opacity(0.32))
 
-            // Crisp axis rods anchored along the stage edges
-            let labels: [(String, SCNVector3, SCNVector3, Color)] = [
-                ("X · \(axes.x)", SCNVector3(-10, yFloor, 10), SCNVector3(11.3, yFloor, 10), .blue),
-                ("Y · \(axes.y)", SCNVector3(-10, yFloor, 10), SCNVector3(-10, yFloor, -11.3), .green),
-                (heightAxis.axisLabel, SCNVector3(-10, yFloor, -10), SCNVector3(-10, 11.4, -10), .purple)
-            ]
-            for (title, start, end, tint) in labels {
-                lines([start, end], tint.opacity(0.68))
+            func caption(_ title: String, at position: SCNVector3, tint: Color, size: CGFloat = 13) {
                 let text = SCNText(string: title, extrusionDepth: 0)
-                text.font = PlatformFont.systemFont(ofSize: 12, weight: .semibold)
-                text.flatness = 0.2
-                text.firstMaterial?.lightingModel = .constant
-                text.firstMaterial?.diffuse.contents = tint.resolve(in: environment).cgColor
+                text.font = PlatformFont.systemFont(ofSize: size, weight: .semibold)
+                text.flatness = 0.15
+                let material = SCNMaterial()
+                material.lightingModel = .constant
+                material.diffuse.contents = tint.resolve(in: environment).cgColor
+                material.writesToDepthBuffer = false
+                text.materials = [material]
                 let node = SCNNode(geometry: text)
                 let box = node.boundingBox
                 let centerX = (CGFloat(box.min.x) + CGFloat(box.max.x)) / 2
-                node.pivot = SCNMatrix4MakeTranslation(.init(centerX), .init(box.min.y), 0)
-                node.scale = SCNVector3(0.068, 0.068, 0.068)
-                node.position = end
+                let centerY = (CGFloat(box.min.y) + CGFloat(box.max.y)) / 2
+                node.pivot = SCNMatrix4MakeTranslation(.init(centerX), .init(centerY), 0)
+                node.position = position
                 node.constraints = [SCNBillboardConstraint()]
                 node.renderingOrder = 6
                 frame.addChildNode(node)
+                let bounds = CGSize(width: CGFloat(box.max.x - box.min.x) + 6,
+                                    height: CGFloat(box.max.y - box.min.y) + 4)
+                captions.append((node, bounds))
             }
 
-            let ring = SCNTorus(ringRadius: 0.56, pipeRadius: 0.065)
-            ring.firstMaterial?.lightingModel = .constant
-            ring.firstMaterial?.diffuse.contents = Color.accentColor.resolve(in: environment).cgColor
-            ring.firstMaterial?.readsFromDepthBuffer = false
-            let halo = SCNNode(geometry: ring)
-            halo.eulerAngles.x = .pi / 2
-            halo.renderingOrder = 10
+            let origin = SCNVector3(-10, yFloor, 10)
+            let zTint: Color = heightAxis == .rank ? .purple : .orange
+            lines([origin, SCNVector3(10, yFloor, 10)], .blue.opacity(0.9))
+            lines([origin, SCNVector3(-10, yFloor, -10)], .teal.opacity(0.9))
+            lines([SCNVector3(-10, yFloor, -10), SCNVector3(-10, 10, -10)], zTint.opacity(0.9))
+            caption(axes.styleAxisTitle, at: SCNVector3(-1, yFloor, 11.6), tint: .primary)
+            caption(axes.qualityAxisTitle, at: SCNVector3(-11.6, yFloor, 0), tint: .primary)
+            caption(heightAxis.axisLabel, at: SCNVector3(-10, 12.6, -10), tint: .primary)
+            for tick in [-10, 0, 10] {
+                caption(tick > 0 ? "+10" : "\(tick)", at: SCNVector3(-12, tick, -10),
+                        tint: .secondary, size: 10)
+            }
+
+            // A contrasting keyline keeps the focus ring visible against the cloud in either theme.
             marker.childNodes.forEach { $0.removeFromParentNode() }
-            marker.addChildNode(halo)
             marker.constraints = [SCNBillboardConstraint()]
+            func focusRing(_ thickness: CGFloat, _ color: Color, order: Int) {
+                let ring = SCNTorus(ringRadius: 10, pipeRadius: thickness)
+                let material = SCNMaterial()
+                material.lightingModel = .constant
+                material.diffuse.contents = color.resolve(in: environment).cgColor
+                material.readsFromDepthBuffer = false
+                material.writesToDepthBuffer = false
+                ring.materials = [material]
+                let halo = SCNNode(geometry: ring)
+                halo.eulerAngles.x = .pi / 2
+                halo.renderingOrder = order
+                marker.addChildNode(halo)
+            }
+            focusRing(2.2, HIGColor.controlBackground, order: 10)
+            focusRing(1.2, .accentColor, order: 11)
+            updateAnnotationScale()
         }
 
         func updateDropLine(to pos: SCNVector3, environment: EnvironmentValues) {
@@ -2724,7 +3000,10 @@ private struct AxisDirection: View {
 
     private func clearResults() {
         if app.selectedSection == .map, let inspected = app.inspectedImage,
-           results?.contains(where: { $0.image.inspection(in: app)?.identity == inspected.identity }) == true {
+           results?.contains(where: {
+               $0.md5 == inspected.md5 && ($0.gallery ?? "") == inspected.gallery &&
+                   ($0.image_id ?? $0.image.title) == inspected.imageID
+           }) == true {
             app.clearInspector()
         }
         results = nil
@@ -2734,15 +3013,29 @@ private struct AxisDirection: View {
 private struct ConceptStrip: View {
     @Environment(AppState.self) private var app
     let items: [ConceptImage]
+    @ViewState private var verified = Set<MapImage>()
 
     var body: some View {
+        let visible = app.sfw ? items.filter { $0.image.resolved(using: verified).rating == "general" } : items
+        content(visible)
+            .task(id: items.map(\.image)) {
+                guard app.sfw else { return }
+                let nonce = app.sfwNonce
+                let checked = await MapImage.verifyGeneral(items.map(\.image), client: app.client)
+                guard !Task.isCancelled, nonce == app.sfwNonce, !app.isTogglingSfw else { return }
+                verified = checked
+            }
+    }
+
+    @ViewBuilder
+    private func content(_ items: [ConceptImage]) -> some View {
         if items.isEmpty {
             Text("Нет примеров").font(.caption).foregroundStyle(.secondary)
         } else {
             ScrollView(.horizontal) {
                 LazyHStack(spacing: 7) {
                     ForEach(items, id: \.md5) { item in
-                        let image = item.image
+                        let image = item.image.resolved(using: verified)
                         Button { image.inspect(in: app) } label: {
                             VStack(spacing: 4) {
                                 Group {

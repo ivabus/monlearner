@@ -7,7 +7,10 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
-    sync::{Arc, RwLock, RwLockWriteGuard},
+    sync::{
+        Arc, RwLock, RwLockWriteGuard,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 pub const DINO: &str = "dinov3_b16_384_v1";
@@ -15,6 +18,8 @@ pub const SIGLIP: &str = "siglip2_large_384_v1";
 pub const DINO_DIM: usize = 768;
 pub const SIGLIP_DIM: usize = 1024;
 const FUSION_DIM: usize = DINO_DIM + SIGLIP_DIM;
+const DIRECT_CANDIDATE_LIMIT: usize = 8192;
+const DEFAULT_INDEX_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 pub const READ_LIMIT: usize = 1024;
 pub const WRITE_LIMIT: usize = 512;
 
@@ -237,13 +242,71 @@ fn cosine(left: &[f32], right: &[f32]) -> f32 {
 #[derive(Default)]
 struct SimilarityIndex {
     generation: usize,
+    last_used: AtomicU64,
     keys: Vec<Key>,
     positions: HashMap<Key, usize>,
     sha256: HashMap<Key, String>,
     data: Vec<f32>,
 }
 
+struct IndexCache {
+    models: HashMap<SearchModel, SimilarityIndex>,
+    clock: AtomicU64,
+    budget: usize,
+}
+
+impl Default for IndexCache {
+    fn default() -> Self {
+        let budget = std::env::var("MONEMBEDDB_INDEX_BUDGET_MB")
+            .ok()
+            .and_then(|mb| mb.trim().parse::<usize>().ok())
+            .and_then(|mb| mb.checked_mul(1024 * 1024))
+            .filter(|&bytes| bytes > 0)
+            .unwrap_or(DEFAULT_INDEX_BUDGET_BYTES);
+        Self {
+            models: HashMap::new(),
+            clock: AtomicU64::new(0),
+            budget,
+        }
+    }
+}
+
+impl IndexCache {
+    // Searches share the read lock, so a late reader must not roll back a newer hit.
+    fn touch(&self, index: &SimilarityIndex) {
+        let tick = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+        index.last_used.fetch_max(tick, Ordering::Relaxed);
+    }
+
+    // When reserving space for a new index, even the last old one can go.
+    fn trim(&mut self, incoming_bytes: usize) {
+        let keep = usize::from(incoming_bytes == 0);
+        let available = self.budget.saturating_sub(incoming_bytes);
+        let mut used: usize = self
+            .models
+            .values()
+            .map(SimilarityIndex::approx_bytes)
+            .sum();
+        while self.models.len() > keep && used > available {
+            let (&oldest, _) = self
+                .models
+                .iter()
+                .min_by_key(|(_, index)| index.last_used.load(Ordering::Relaxed))
+                .unwrap();
+            used -= self.models.remove(&oldest).unwrap().approx_bytes();
+        }
+    }
+}
+
 impl SimilarityIndex {
+    fn approx_bytes(&self) -> usize {
+        self.data.capacity() * size_of::<f32>()
+            + self.keys.capacity() * size_of::<Key>()
+            + self.positions.capacity() * size_of::<(Key, usize)>()
+            + self.sha256.capacity() * size_of::<(Key, String)>()
+            + self.sha256.len() * 64
+    }
+
     fn visit_rows(&self, search: &Search, mut visit: impl FnMut(usize)) {
         let n = self.keys.len();
         let resolve = |key: &Key| self.positions.get(key).copied();
@@ -290,7 +353,6 @@ impl SimilarityIndex {
     }
 
     fn search(&self, search: &Search) -> Option<SearchResults> {
-        const BLOCK: usize = 1024;
         let dim = search.model.dim();
         let row = |i: usize| &self.data[i * dim..(i + 1) * dim];
         let (query, source) = match &search.query {
@@ -300,33 +362,14 @@ impl SimilarityIndex {
             }
             SearchQuery::Vector(values) => (values.as_slice(), None),
         };
-        let order =
-            |a: &(f32, Key), b: &(f32, Key)| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1));
-        let truncate = |scores: &mut Vec<_>| {
-            if scores.len() > search.top_k {
-                scores.select_nth_unstable_by(search.top_k, order);
-                scores.truncate(search.top_k);
-            }
-        };
-        let mut scores = Vec::with_capacity(BLOCK + search.top_k);
-        let mut block_len = 0;
+        let mut scores = TopK::new(search);
         self.visit_rows(search, |i| {
             if source != Some(i) {
-                let score = cosine(query, row(i));
-                if score >= search.min_similarity {
-                    scores.push((score, self.keys[i]));
-                }
-            }
-            block_len += 1;
-            if block_len == BLOCK {
-                truncate(&mut scores);
-                block_len = 0;
+                scores.add(self.keys[i], cosine(query, row(i)));
             }
         });
-        truncate(&mut scores);
-        scores.sort_unstable_by(order);
         let results = scores
-            .into_iter()
+            .finish()
             .map(|(similarity, key)| Neighbor {
                 md5: hex::encode(key),
                 sha256: self.sha256.get(&key).cloned(),
@@ -338,6 +381,49 @@ impl SimilarityIndex {
             indexed: self.keys.len(),
             results,
         })
+    }
+}
+
+struct TopK<'a> {
+    search: &'a Search,
+    scores: Vec<(f32, Key)>,
+}
+
+impl<'a> TopK<'a> {
+    const BLOCK: usize = 1024;
+
+    fn new(search: &'a Search) -> Self {
+        Self {
+            search,
+            scores: Vec::with_capacity(Self::BLOCK + search.top_k),
+        }
+    }
+
+    fn order(a: &(f32, Key), b: &(f32, Key)) -> std::cmp::Ordering {
+        b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+    }
+
+    fn truncate(&mut self) {
+        if self.scores.len() > self.search.top_k {
+            self.scores
+                .select_nth_unstable_by(self.search.top_k, Self::order);
+            self.scores.truncate(self.search.top_k);
+        }
+    }
+
+    fn add(&mut self, key: Key, similarity: f32) {
+        if similarity >= self.search.min_similarity {
+            self.scores.push((similarity, key));
+            if self.scores.len() == Self::BLOCK + self.search.top_k {
+                self.truncate();
+            }
+        }
+    }
+
+    fn finish(mut self) -> impl Iterator<Item = (f32, Key)> {
+        self.truncate();
+        self.scores.sort_unstable_by(Self::order);
+        self.scores.into_iter()
     }
 }
 
@@ -371,6 +457,34 @@ const DINO_PRESENT: u8 = 1;
 const SIGLIP_PRESENT: u8 = 2;
 const BOTH: u8 = DINO_PRESENT | SIGLIP_PRESENT;
 const FIRST_PUBLICATION: &[u8] = b"first_publication_pending";
+const INDEX_COUNTS: &[u8] = b"index_counts_v1";
+
+// "indexed" counts all nonzero rows for the model, even on a filtered search.
+// Bootstrap existing stores during verification and publish subsequent counts
+// with the model masks so other processes see the same snapshot.
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+struct IndexCounts {
+    generation: usize,
+    dino: usize,
+    siglip: usize,
+    fusion: usize,
+}
+
+impl IndexCounts {
+    fn get(self, model: SearchModel) -> usize {
+        match model {
+            SearchModel::Dino => self.dino,
+            SearchModel::Siglip => self.siglip,
+            SearchModel::Fusion => self.fusion,
+        }
+    }
+
+    fn add(&mut self, previous: u8, models: u8, dino: bool, siglip: bool) {
+        self.dino += usize::from(previous & DINO_PRESENT == 0 && dino);
+        self.siglip += usize::from(previous & SIGLIP_PRESENT == 0 && siglip);
+        self.fusion += usize::from(previous != BOTH && models == BOTH && (dino || siglip));
+    }
+}
 
 #[derive(Clone)]
 struct VectorStore {
@@ -450,6 +564,10 @@ impl VectorStore {
         Ok(bytes)
     }
 
+    fn nonzero(&self, txn: &RoTxn, key: Key) -> Result<bool> {
+        Ok(floats(self.bytes(txn, key)?).any(|x| x != 0.0))
+    }
+
     fn decode_into(&self, txn: &RoTxn, key: Key, out: &mut Vec<f32>) -> Result<()> {
         let bytes = self.bytes(txn, key)?;
         out.reserve(self.dim);
@@ -475,7 +593,8 @@ pub struct Store {
     siglip: VectorStore,
     metadata: Database<'static, Bytes, SerdeJson<Metadata>>,
     published: Database<'static, Bytes, heed::types::U8>,
-    indexes: Arc<RwLock<HashMap<SearchModel, SimilarityIndex>>>,
+    initial_counts: IndexCounts,
+    indexes: Arc<RwLock<IndexCache>>,
 }
 
 impl Store {
@@ -551,23 +670,40 @@ impl Store {
                 Ok::<_, anyhow::Error>(CommitOrAbort::<_, ()>::Commit((catalog, metadata, published)))
             })?
             .unwrap_commit();
-        let store = Self {
+        let mut store = Self {
             meta_env,
             catalog,
             dino,
             siglip,
             metadata,
             published,
+            initial_counts: IndexCounts::default(),
             indexes: Arc::default(),
         };
-        store.verify_published()?;
+        store.initial_counts = store.verify_published()?;
         Ok(store)
     }
 
-    fn verify_published(&self) -> Result<()> {
+    fn index_counts(&self, txn: &RoTxn) -> Result<IndexCounts> {
+        if txn.id() > self.initial_counts.generation
+            && let Some(bytes) = self.catalog.get(txn, INDEX_COUNTS)?
+        {
+            let counts: IndexCounts = serde_json::from_slice(bytes)?;
+            if counts.generation > self.initial_counts.generation {
+                return Ok(counts);
+            }
+        }
+        Ok(self.initial_counts)
+    }
+
+    fn verify_published(&self) -> Result<IndexCounts> {
         let txn = self.meta_env.read_txn()?;
         let dino = self.dino.env.read_txn()?;
         let siglip = self.siglip.env.read_txn()?;
+        let mut counts = IndexCounts {
+            generation: txn.id(),
+            ..Default::default()
+        };
         // Check only published bytes. Interrupted writes can leave unpublished rows.
         for row in self.published.iter(&txn)? {
             let (key, models) = row?;
@@ -576,18 +712,19 @@ impl Store {
                 models != 0 && models & !BOTH == 0,
                 "invalid published model mask"
             );
-            if models & DINO_PRESENT != 0 {
-                self.dino
-                    .bytes(&dino, key)
+            let has_dino = models & DINO_PRESENT != 0
+                && self
+                    .dino
+                    .nonzero(&dino, key)
                     .with_context(|| format!("{DINO} for {}", hex::encode(key)))?;
-            }
-            if models & SIGLIP_PRESENT != 0 {
-                self.siglip
-                    .bytes(&siglip, key)
+            let has_siglip = models & SIGLIP_PRESENT != 0
+                && self
+                    .siglip
+                    .nonzero(&siglip, key)
                     .with_context(|| format!("{SIGLIP} for {}", hex::encode(key)))?;
-            }
+            counts.add(0, models, has_dino, has_siglip);
         }
-        Ok(())
+        Ok(counts)
     }
 
     pub fn fusion_binary(&self, keys: &[Key]) -> Result<Vec<u8>> {
@@ -614,13 +751,10 @@ impl Store {
         Ok(bytes)
     }
 
-    fn index_rows(
+    fn normalized_reader(
         &self,
         model: SearchModel,
-        index: &mut SimilarityIndex,
-        changed: Option<&HashMap<Key, u8>>,
-    ) -> Result<()> {
-        let txn = self.meta_env.read_txn()?;
+    ) -> Result<impl Fn(Key, &mut Vec<f32>) -> Result<bool>> {
         let required = model.required();
         let dino = (required & DINO_PRESENT != 0)
             .then(|| self.dino.env.read_txn())
@@ -628,30 +762,51 @@ impl Store {
         let siglip = (required & SIGLIP_PRESENT != 0)
             .then(|| self.siglip.env.read_txn())
             .transpose()?;
+        Ok(move |key, data: &mut Vec<f32>| {
+            let start = data.len();
+            if let Some(txn) = &dino {
+                self.dino.decode_into(txn, key, data)?;
+            }
+            if let Some(txn) = &siglip {
+                self.siglip.decode_into(txn, key, data)?;
+            }
+            // Fusion normalizes the entire concatenation, including the original model scales.
+            if normalize(&mut data[start..]) {
+                return Ok(true);
+            }
+            data.truncate(start);
+            Ok(false)
+        })
+    }
+
+    fn index_rows(
+        &self,
+        txn: &RoTxn,
+        model: SearchModel,
+        index: &mut SimilarityIndex,
+        changed: Option<&HashMap<Key, u8>>,
+    ) -> Result<()> {
+        let required = model.required();
+        let read = self.normalized_reader(model)?;
         let mut add = |key: Key, models: u8| -> Result<()> {
             if models & required != required {
                 return Ok(());
             }
-            if let Some(meta) = self.metadata.get(&txn, &key)? {
+            if let Some(meta) = self.metadata.get(txn, &key)? {
                 index.sha256.insert(key, meta.sha256);
             }
             // Published vectors are immutable. Later writes can still attach metadata.
             if index.positions.contains_key(&key) {
                 return Ok(());
             }
-            let start = index.data.len();
-            if let Some(txn) = &dino {
-                self.dino.decode_into(txn, key, &mut index.data)?;
+            // Avoid doubling a large FP32 allocation on the next incremental write.
+            if index.data.capacity() - index.data.len() < model.dim() {
+                let extra = index.keys.len().clamp(1, WRITE_LIMIT);
+                index.data.reserve_exact(extra * model.dim());
             }
-            if let Some(txn) = &siglip {
-                self.siglip.decode_into(txn, key, &mut index.data)?;
-            }
-            // Fusion normalizes the entire concatenation, including the original model scales.
-            if normalize(&mut index.data[start..]) {
+            if read(key, &mut index.data)? {
                 index.positions.insert(key, index.keys.len());
                 index.keys.push(key);
-            } else {
-                index.data.truncate(start);
             }
             Ok(())
         };
@@ -660,7 +815,7 @@ impl Store {
                 add(key, models)?;
             }
         } else {
-            for row in self.published.iter(&txn)? {
+            for row in self.published.iter(txn)? {
                 let (key, models) = row?;
                 add(
                     key.try_into().context("invalid published MD5 length")?,
@@ -672,28 +827,100 @@ impl Store {
         Ok(())
     }
 
+    fn search_candidates(
+        &self,
+        search: &Search,
+        candidates: &[Key],
+    ) -> Result<Option<SearchResults>> {
+        let txn = self.meta_env.read_txn()?;
+        let required = search.model.required();
+        let read = self.normalized_reader(search.model)?;
+        let load = |key: Key, values: &mut Vec<f32>| -> Result<bool> {
+            let models = self.published.get(&txn, &key)?.unwrap_or_default();
+            if models & required != required {
+                return Ok(false);
+            }
+            read(key, values)
+        };
+        let mut keys: HashSet<_> = candidates.iter().copied().collect();
+        for key in &search.exclude {
+            keys.remove(key);
+        }
+        let mut source = Vec::new();
+        let query = match &search.query {
+            SearchQuery::Md5(key) => {
+                if !load(*key, &mut source)? {
+                    return Ok(None);
+                }
+                keys.remove(key);
+                &source
+            }
+            SearchQuery::Vector(values) => values,
+        };
+        let mut scores = TopK::new(search);
+        let mut row = Vec::with_capacity(search.model.dim());
+        for key in keys {
+            row.clear();
+            if load(key, &mut row)? {
+                scores.add(key, cosine(query, &row));
+            }
+        }
+        let mut results = Vec::new();
+        for (similarity, key) in scores.finish() {
+            results.push(Neighbor {
+                md5: hex::encode(key),
+                sha256: self.metadata.get(&txn, &key)?.map(|meta| meta.sha256),
+                similarity,
+            });
+        }
+        Ok(Some(SearchResults {
+            model: search.model,
+            indexed: self.index_counts(&txn)?.get(search.model),
+            results,
+        }))
+    }
+
     pub fn search(&self, search: &Search) -> Result<Option<SearchResults>> {
-        let mut guard = self
+        let guard = self
             .indexes
             .read()
             .map_err(|_| anyhow::anyhow!("index lock poisoned"))?;
-        let current =
-            |index: &SimilarityIndex| index.generation == self.meta_env.info().last_txn_id;
-        if !guard.get(&search.model).is_some_and(current) {
-            drop(guard);
-            let mut writer = self
-                .indexes
-                .write()
-                .map_err(|_| anyhow::anyhow!("index lock poisoned"))?;
-            if !writer.get(&search.model).is_some_and(current) {
-                writer.remove(&search.model);
-                let mut index = SimilarityIndex::default();
-                self.index_rows(search.model, &mut index, None)?;
-                writer.insert(search.model, index);
-            }
-            guard = RwLockWriteGuard::downgrade(writer);
+        if let Some(index) = guard.models.get(&search.model)
+            && index.generation == self.meta_env.info().last_txn_id
+        {
+            guard.touch(index);
+            return Ok(index.search(search));
         }
-        Ok(guard[&search.model].search(search))
+        drop(guard);
+        if let Some(keys) = &search.candidates
+            && keys.len() <= DIRECT_CANDIDATE_LIMIT
+        {
+            return self.search_candidates(search, keys);
+        }
+        let mut writer = self
+            .indexes
+            .write()
+            .map_err(|_| anyhow::anyhow!("index lock poisoned"))?;
+        let txn = self.meta_env.read_txn()?;
+        writer
+            .models
+            .retain(|_, index| index.generation == txn.id());
+        if !writer.models.contains_key(&search.model) {
+            // Leave room for one temporary row when the final vector has zero norm.
+            let capacity = (self.index_counts(&txn)?.get(search.model) + 1) * search.model.dim();
+            writer.trim(capacity * size_of::<f32>());
+            let mut index = SimilarityIndex {
+                data: Vec::with_capacity(capacity),
+                ..Default::default()
+            };
+            self.index_rows(&txn, search.model, &mut index, None)?;
+            writer.models.insert(search.model, index);
+        }
+        drop(txn);
+        writer.touch(&writer.models[&search.model]);
+        writer.trim(0);
+        let guard = RwLockWriteGuard::downgrade(writer);
+        Ok(guard.models[&search.model].search(search))
     }
 
     pub fn get_many(&self, keys: &[Key], model: Model) -> Result<Vec<Entry>> {
@@ -803,7 +1030,7 @@ impl Store {
         }
         let mut dino = None;
         let mut siglip = None;
-        let mut inserted = HashSet::new();
+        let mut inserted = HashMap::new();
         let mut changed = HashMap::new();
         for row in rows {
             let key = row.key;
@@ -846,7 +1073,7 @@ impl Store {
             }
             if models != published {
                 self.published.put(&mut txn, &key, &models)?;
-                inserted.insert(key);
+                inserted.entry(key).or_insert(published);
             }
             if models != 0 && (models != published || new_sha) {
                 changed.insert(key, models);
@@ -864,6 +1091,21 @@ impl Store {
         if let Some(writer) = siglip {
             writer.commit()?;
         }
+        if !inserted.is_empty() {
+            let mut counts = self.index_counts(&txn)?;
+            let dino = self.dino.env.read_txn()?;
+            let siglip = self.siglip.env.read_txn()?;
+            for (&key, &previous) in &inserted {
+                let models = changed[&key];
+                let has_dino = models & DINO_PRESENT != 0 && self.dino.nonzero(&dino, key)?;
+                let has_siglip =
+                    models & SIGLIP_PRESENT != 0 && self.siglip.nonzero(&siglip, key)?;
+                counts.add(previous, models, has_dino, has_siglip);
+            }
+            counts.generation = txn.id();
+            self.catalog
+                .put(&mut txn, INDEX_COUNTS, &serde_json::to_vec(&counts)?)?;
+        }
         if changed.is_empty() {
             txn.commit()?;
         } else {
@@ -874,18 +1116,23 @@ impl Store {
                 .map_err(|_| anyhow::anyhow!("index lock poisoned"))?;
             let generation = txn.id();
             txn.commit()?;
-            indexes.retain(|&model, active| {
+            let snapshot = self.meta_env.read_txn();
+            indexes.models.retain(|&model, active| {
                 // A local delta cannot cover an external commit before or after our write.
-                if active.generation + 1 != generation {
+                let Ok(txn) = &snapshot else {
+                    return false;
+                };
+                if active.generation + 1 != generation || txn.id() != generation {
                     return false;
                 }
-                if let Err(error) = self.index_rows(model, active, Some(&changed)) {
+                if let Err(error) = self.index_rows(txn, model, active, Some(&changed)) {
                     // The write is durable. Rebuild on the next search instead of serving stale rows.
                     eprintln!("discarding similarity index after refresh failed: {error:#}");
                     return false;
                 }
-                active.generation == generation
+                true
             });
+            indexes.trim(0);
         }
         if published_first {
             self.dino.finish_first_publication()?;
@@ -915,8 +1162,161 @@ pub fn decode(bytes: &[u8]) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use SearchModel::{Dino, Fusion, Siglip};
+    use std::sync::{Mutex, MutexGuard};
     use std::thread;
-    use tempfile::tempdir;
+    use tempfile::TempDir;
+
+    // On macOS, LMDB uses SysV semaphores with a process-wide SEM_UNDO limit
+    // (normally 10). Each Store can hold three writer locks at once. Serialize
+    // independent stores there, keeping threads within each test concurrent.
+    fn test_dir() -> std::io::Result<(Option<MutexGuard<'static, ()>>, TempDir)> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let guard =
+            cfg!(target_os = "macos").then(|| LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+        Ok((guard, tempfile::tempdir()?))
+    }
+
+    fn pair(id: u8, dino: f32, siglip: f32) -> Write {
+        Write {
+            key: [id; 16],
+            metadata: Some(Metadata {
+                md5: hex::encode([id; 16]),
+                sha256: hex::encode([id; 32]),
+                file_size: None,
+            }),
+            vectors: Vectors {
+                dino: Some(vec![dino; DINO_DIM]),
+                siglip: Some(vec![siglip; SIGLIP_DIM]),
+            },
+        }
+    }
+
+    fn search(model: SearchModel, candidates: Option<Vec<Key>>) -> Search {
+        Search {
+            model,
+            query: SearchQuery::Md5([1; 16]),
+            top_k: 2,
+            min_similarity: -0.5,
+            candidates,
+            exclude: vec![[2; 16]],
+        }
+    }
+
+    #[test]
+    fn direct_candidates_match_warm_index_without_populating_cache() -> Result<()> {
+        let (_guard, dir) = test_dir()?;
+        let store = Store::open(dir.path(), 32 * 1024 * 1024)?;
+        let mut partial = pair(7, 1., 1.);
+        partial.vectors.siglip = None;
+        store.write(vec![
+            pair(1, 3., 4.),
+            pair(2, 3., 4.),
+            pair(3, -3., 4.),
+            pair(4, -3., 4.),
+            pair(5, 0., 0.),
+            pair(6, 3., 1.),
+            partial,
+            pair(8, 0., -1.),
+            pair(9, 3., 4.), // Outside the candidate set.
+        ])?;
+        for model in [Fusion, Dino, Siglip] {
+            let keys = [8, 7, 6, 5, 4, 3, 3, 2, 1, 99].map(|id| [id; 16]);
+            let md5 = search(model, Some(keys.to_vec()));
+            let vector = Search {
+                query: model.query_vector(vec![1.; model.dim()])?,
+                ..search(model, Some(keys.to_vec()))
+            };
+            let run =
+                |s: &Search| -> Result<_> { Ok(serde_json::to_value(store.search(s)?.unwrap())?) };
+            let cold = [run(&md5)?, run(&vector)?];
+            assert!(!store.indexes.read().unwrap().models.contains_key(&model));
+            run(&search(model, None))?;
+            assert!(store.indexes.read().unwrap().models.contains_key(&model));
+            assert_eq!(cold, [run(&md5)?, run(&vector)?]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_search_respects_limit_and_external_publication() -> Result<()> {
+        let (_guard, dir) = test_dir()?;
+        let store = Store::open(dir.path(), 32 * 1024 * 1024)?;
+        let mut partial = pair(2, 1., 0.);
+        partial.vectors.siglip = None;
+        store.write(vec![pair(1, 1., 1.), partial])?;
+        let keys = vec![[2; 16]; DIRECT_CANDIDATE_LIMIT];
+        let mut request = search(Fusion, Some(keys));
+        request.exclude.clear();
+        assert_eq!(store.search(&request)?.unwrap().indexed, 1);
+        assert!(store.indexes.read().unwrap().models.is_empty());
+        request.candidates.as_mut().unwrap().push([2; 16]);
+        store.search(&request)?;
+        let generation = store.indexes.read().unwrap().models[&Fusion].generation;
+        // Simulate a second writer that doesn't update our process-local cache.
+        let other = Store {
+            indexes: Arc::default(),
+            ..store.clone()
+        };
+        other.write(vec![pair(2, 0., 0.)])?;
+        request.candidates = Some(vec![[2; 16]]);
+        let result = store.search(&request)?.unwrap();
+        assert_eq!(result.indexed, 2);
+        assert_eq!(result.results[0].md5, hex::encode([2; 16]));
+        assert_eq!(
+            store.indexes.read().unwrap().models[&Fusion].generation,
+            generation
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn index_budget_evicts_lru_and_keeps_oversized_newest() -> Result<()> {
+        let (_guard, dir) = test_dir()?;
+        let store = Store::open(dir.path(), 32 * 1024 * 1024)?;
+        store.write(vec![pair(1, 1., 1.)])?;
+        // Two FP32 rows per model (including scratch space) fit in any pair, but not all three.
+        store.indexes.write().unwrap().budget = 24 * 1024;
+        for model in [Dino, Siglip] {
+            store.search(&search(model, None))?;
+        }
+        // A filtered hit makes Dino newer than Siglip.
+        store.search(&search(Dino, Some(vec![])))?;
+        store.search(&search(Fusion, None))?;
+        {
+            let mut cache = store.indexes.write().unwrap();
+            assert_eq!(cache.models.len(), 2);
+            assert!(cache.models.contains_key(&Dino) && cache.models.contains_key(&Fusion));
+            cache.budget = 1;
+        }
+        store.search(&search(Siglip, None))?;
+        let cache = store.indexes.read().unwrap();
+        assert_eq!(cache.models.len(), 1);
+        assert!(cache.models.contains_key(&Siglip));
+        Ok(())
+    }
+
+    #[test]
+    fn index_growth_on_write_evicts_older_index() -> Result<()> {
+        let (_guard, dir) = test_dir()?;
+        let store = Store::open(dir.path(), 32 * 1024 * 1024)?;
+        store.write(vec![pair(1, 1., 1.)])?;
+        store.search(&search(Dino, None))?;
+        store.search(&search(Fusion, None))?;
+        {
+            let mut cache = store.indexes.write().unwrap();
+            cache.budget = cache
+                .models
+                .values()
+                .map(SimilarityIndex::approx_bytes)
+                .sum();
+        }
+        store.write(vec![pair(2, 1., 1.), pair(3, 1., 1.)])?;
+        let cache = store.indexes.read().unwrap();
+        assert_eq!(cache.models.len(), 1);
+        assert_eq!(cache.models[&Fusion].keys.len(), 3);
+        Ok(())
+    }
 
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     #[test]
@@ -933,7 +1333,7 @@ mod tests {
 
     #[test]
     fn corrupt_first_publication_marker_cannot_authorize_recovery() {
-        let dir = tempdir().unwrap();
+        let (_guard, dir) = test_dir().unwrap();
         let size = 32 * 1024 * 1024;
         {
             let store = Store::open(dir.path(), size).unwrap();
@@ -962,7 +1362,7 @@ mod tests {
     fn identical_retry_can_finish_while_search_holds_index_lock() {
         use std::{sync::mpsc, time::Duration};
 
-        let dir = tempdir().unwrap();
+        let (_guard, dir) = test_dir().unwrap();
         let store = Store::open(dir.path(), 32 * 1024 * 1024).unwrap();
         let row = || Write {
             key: Md5::digest(b"test").into(),
@@ -985,7 +1385,7 @@ mod tests {
 
     #[test]
     fn without_tls_supports_more_than_126_reader_threads() {
-        let dir = tempdir().unwrap();
+        let (_guard, dir) = test_dir().unwrap();
         let store = Store::open(dir.path(), 32 * 1024 * 1024).unwrap();
         let key = [7u8; 16];
         let mut handles = Vec::new();

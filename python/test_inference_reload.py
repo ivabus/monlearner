@@ -274,6 +274,62 @@ class InferenceTest(unittest.TestCase):
                 self.assertTrue(all(len(batch) <= 2 for batch in batches))
                 self.assertCountEqual([key for batch in batches for key in batch], request.get("candidate_md5s", keys))
 
+    def test_discovery_subsamples_before_local_and_remote_embedding_reads(self):
+        self.activate("xy", self.score)
+        self.worker.monembeddb.configure(url="http://127.0.0.1:1")
+        keys = [f"{i:032x}" for i in range(20_000)]
+        vector = torch.ones(FUSION_DIM)
+        request = {"op": "discover_concepts", "head": "xy", "axis": "x", "max_samples": 50,
+                   "candidate_md5s": keys[::-1]}
+        with (patch.object(self.worker, "_local_vectors", wraps=self.worker._local_vectors) as local,
+              patch.object(self.worker.monembeddb, "fetch",
+                           side_effect=lambda rows, *a, **kw: {row.md5: (vector, "") for row in rows}) as fetch,
+              patch("concepts.discover_concepts", return_value=({"axes": []}, {})) as discover):
+            self.worker.execute(request)
+            local.assert_called_once_with(set(keys[:50]), signature=self.encoder.signature)
+            fetch.assert_called_once()
+            self.assertEqual([row.md5 for row in fetch.call_args.args[0]], keys[:50])
+            self.assertEqual(discover.call_args.args[2], keys[:50])
+            self.assertEqual(discover.call_args.kwargs["max_samples"], 50)
+            # Reordering the same gallery must reuse the warmed sample.
+            self.worker.execute(dict(request, candidate_md5s=keys))
+            fetch.assert_called_once()
+            self.assertEqual(discover.call_args.args[2], keys[:50])
+
+    def test_discovery_refills_missing_embeddings_from_unrestricted_gallery(self):
+        self.activate("xy", self.score)
+        self.worker.monembeddb.configure(url="http://127.0.0.1:1")
+        keys = [f"{i:032x}" for i in range(100)]
+        self.worker.embeddings.put(self.encoder.signature, keys[0], torch.ones(FUSION_DIM))
+        request = {"op": "discover_concepts", "head": "xy", "axis": "x", "max_samples": 3,
+                   "tags_by_md5": {keys[1]: [], keys[2]: []}, "gallery_md5s": keys[3:]}
+        with (patch.object(self.worker.monembeddb, "fetch", side_effect=[
+                {}, {key: (torch.ones(FUSION_DIM), "") for key in reversed(keys[3:6])},
+              ]) as fetch, patch("concepts.discover_concepts", return_value=({"axes": []}, {})) as discover):
+            self.worker.execute(request)
+            self.assertEqual([[row.md5 for row in call.args[0]] for call in fetch.call_args_list],
+                             [keys[1:3], keys[3:6]])
+            self.assertEqual(discover.call_args.args[2], [keys[0], keys[3], keys[4]])
+
+    def test_discovery_bounds_separate_oof_reads_within_allowlist(self):
+        keys = [f"{i:032x}" for i in range(100)]
+        self.activate("xy", dict(self.score, oof_predictions={key: (1., 2.) for key in keys[10:]}))
+        self.worker.monembeddb.configure(url="http://127.0.0.1:1")
+        ratings = self.root / "ratings.csv"
+        ratings.write_text("image_id,md5,x,y\n" + "".join(f"{i},{key},1,2\n" for i, key in enumerate(keys[20:], 1)))
+        request = {"op": "discover_concepts", "head": "xy", "axis": "x", "max_samples": 5,
+                   "candidate_md5s": keys[:80], "ratings_path": str(ratings)}
+        vector = torch.ones(FUSION_DIM)
+        with (patch.object(self.worker.monembeddb, "fetch",
+                           side_effect=lambda rows, *a, **kw: {row.md5: (vector, "") for row in rows}) as fetch,
+              patch("concepts.discover_concepts", return_value=({"axes": []}, {})),
+              patch("concepts.discover_blind_spots", return_value=[]) as blind):
+            self.worker.execute(request)
+            sampled = random.Random(concepts.SEED).sample(keys[20:80], 5)
+            self.assertEqual([[row.md5 for row in call.args[0]] for call in fetch.call_args_list],
+                             [keys[:5], sorted(sampled)])
+            self.assertEqual(blind.call_args.args[1], sampled)
+
     def test_discovery_samples_sorted_gallery_before_stacking(self):
         model = self.activate("xy", self.score)
         model.initialize(self.encoder)

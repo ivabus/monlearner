@@ -1,4 +1,4 @@
-import { request } from "./api.js";
+import { HttpError, request } from "./api.js";
 import type { DashboardAlert, DashboardResponse } from "./contracts.d.ts";
 import { errorMessage } from "./dom.js";
 import { checkpointDate, onSfwChange } from "./ui.js";
@@ -14,6 +14,69 @@ const breakdownEl = document.querySelector<HTMLElement>("[data-dash-breakdown]")
 const modelsEl = document.querySelector<HTMLElement>("[data-dash-models]");
 const annotationsEl = document.querySelector<HTMLElement>("[data-dash-annotations]");
 const servicesEl = document.querySelector<HTMLElement>("[data-dash-services]");
+const healthEl = document.querySelector<HTMLElement>("[data-dash-health]");
+const slaEl = document.querySelector<HTMLElement>("[data-dash-sla]");
+const slaMessageEl = document.querySelector<HTMLElement>("[data-dash-sla-message]");
+const slaRefreshBtn = document.querySelector<HTMLButtonElement>("[data-dash-sla-refresh]");
+const slaResetBtn = document.querySelector<HTMLButtonElement>("[data-dash-sla-reset]");
+
+const serviceNames = {
+  monlearner: "MonLearner",
+  python_worker: "Python Worker",
+  monbooru: "Monbooru",
+  scorer: "Scorer",
+  monembeddb: "MonEmbedDB",
+};
+const classNames = {
+  interactive: "Интерактивные",
+  media: "Медиа",
+  ml: "Машинное обучение",
+  heavy: "Тяжёлые",
+};
+type Severity = "ok" | "warn" | "critical";
+
+interface ServerHealth {
+  status: "ok" | "degraded" | "critical";
+  uptime_seconds: number;
+  services: Record<keyof typeof serviceNames, { ok: boolean; latency_ms: number; detail: string }>;
+  memory: { rss_mb: number; system_free_mb: number | null; pressure: "normal" | "warn" | "critical" | "unknown" };
+  backup: {
+    ok: boolean;
+    last_backup_at: string | null;
+    age_hours: number | null;
+    stale: boolean;
+    verify_ok: boolean | null;
+    error: string | null;
+  };
+  alerts: Array<{ severity: "warn" | "critical"; title: string; detail: string }>;
+}
+
+interface SlaSnapshot {
+  generated_at: string;
+  total_requests: number;
+  breach_count: number;
+  error_5xx_count: number;
+  classes: Record<keyof typeof classNames, {
+    target_p95_ms: number;
+    alert_ms: number;
+    count: number;
+    p50_ms: number;
+    p95_ms: number;
+    p99_ms: number;
+    breaches: number;
+    errors_5xx: number;
+    status: Severity;
+  }>;
+  routes: Array<{ route: string; count: number; p95_ms: number; breaches: number; errors_5xx: number }>;
+  slow_requests: Array<{
+    id: string;
+    timestamp: string;
+    route: string;
+    status: number;
+    duration_ms: number;
+    alert_ms: number;
+  }>;
+}
 
 const intFmt = new Intl.NumberFormat("ru-RU");
 const numFmt = (v: number | null | undefined, digits = 3) =>
@@ -349,9 +412,207 @@ function renderServices(data: DashboardResponse) {
   servicesEl.append(dl);
 }
 
+const statusColors = {
+  ok: "var(--import-recommended)",
+  warn: "var(--import-uncertain)",
+  critical: "var(--import-rejected)",
+};
+
+function statusPill(status: Severity) {
+  const labels = { ok: "Норма", warn: "Внимание", critical: "Критично" };
+  if (!Object.hasOwn(labels, status)) return el("span", "dashboard-chip", "Нет данных");
+  const pill = el("span", "dashboard-chip", labels[status]);
+  pill.style.color = statusColors[status];
+  return pill;
+}
+
+function uptime(seconds: number) {
+  const days = Math.floor(seconds / 86400);
+  const hours = Math.floor(seconds / 3600) % 24;
+  const minutes = Math.floor(seconds / 60) % 60;
+  if (seconds < 60) return `${Math.floor(seconds)} с`;
+  return `${days ? `${days} дн. ` : ""}${hours ? `${hours} ч ` : ""}${minutes} мин`;
+}
+
+function backupSummary(backup: ServerHealth["backup"]) {
+  if (backup.error === "not configured") return "Резервное копирование не настроено";
+  const parts = [backup.last_backup_at ? `Бэкап от ${checkpointDate(backup.last_backup_at)}` : "Нет данных о бэкапе"];
+  if (backup.age_hours !== null) parts.push(`${intFmt.format(backup.age_hours)} ч назад`);
+  if (backup.stale) parts.push("Нет свежей копии");
+  if (backup.verify_ok === true) parts.push("Проверка пройдена");
+  else if (backup.verify_ok === false) parts.push("Ошибка проверки");
+  if (backup.error) parts.push(backup.error);
+  else if (!backup.ok) parts.push("Ошибка резервного копирования");
+  return parts.join(" · ");
+}
+
+function renderHealth(data: ServerHealth) {
+  if (!healthEl) return;
+  const { memory, backup, services, alerts } = data;
+  const summary = el("div", "actions");
+  const { pressure, system_free_mb } = memory;
+  const ram = el("span", "dashboard-muted", `Память · RSS ${intFmt.format(memory.rss_mb)} МБ`);
+  if (pressure === "normal" || pressure === "warn" || pressure === "critical") {
+    const labels = { normal: "нормальная", warn: "повышенная", critical: "критическая" };
+    const free = system_free_mb == null ? "нет данных" : `${intFmt.format(system_free_mb)} МБ`;
+    ram.append(` · Свободно ${free} · Нагрузка ${labels[pressure]}`);
+    if (pressure !== "normal") ram.style.color = statusColors[pressure];
+  } else {
+    ram.append(" · ", el("span", "dashboard-chip", "ОЗУ: нет доступа"));
+  }
+  summary.append(
+    statusPill(data.status === "degraded" ? "warn" : data.status),
+    el("strong", undefined, `В работе ${uptime(data.uptime_seconds)}`),
+    ram,
+  );
+  const backupLine = el("div", "dashboard-muted", backupSummary(backup));
+  backupLine.style.overflowWrap = "anywhere";
+  if (backup.verify_ok === false) backupLine.style.color = statusColors.critical;
+  else if (backup.stale) backupLine.style.color = statusColors.warn;
+  if (backup.ok && backup.verify_ok === null) {
+    backupLine.append(el("span", "dashboard-muted", " · не проверялся"));
+  }
+
+  const chips = el("div", "dashboard-chips");
+  for (const key of Object.keys(serviceNames) as (keyof typeof serviceNames)[]) {
+    const { ok, latency_ms, detail } = services[key] ?? {};
+    const skipped = typeof ok !== "boolean" ? "нет данных"
+      : detail === "not configured" ? "не настроен"
+      : ok && /\bssh\b/i.test(detail) ? "SSH · не проверен"
+      : ok && /not probed/i.test(detail) ? "не проверен"
+      : null;
+    const state = skipped ?? (ok ? "доступен" : "недоступен");
+    const chip = el("span", "dashboard-chip dashboard-legend-item");
+    const dot = el("i", "dashboard-dot");
+    dot.style.backgroundColor = skipped ? "var(--muted)" : ok ? statusColors.ok : statusColors.critical;
+    const latency = !skipped && Number.isFinite(latency_ms) ? `${intFmt.format(latency_ms)} мс` : null;
+    chip.append(dot, `${serviceNames[key]} · ${latency ?? state}`);
+    chip.title = ok === false && detail ? detail : state;
+    chip.setAttribute("aria-label", `${serviceNames[key]}, ${state}${latency ? `, ${latency}` : ""}`);
+    chips.append(chip);
+  }
+  healthEl.replaceChildren(summary, backupLine, chips);
+  if (alerts.length) {
+    const banner = el("div", "dashboard-alerts");
+    banner.setAttribute("role", "status");
+    for (const alert of alerts) {
+      const row = el("div", "dashboard-alert");
+      if (Object.hasOwn(statusColors, alert.severity)) row.style.borderColor = statusColors[alert.severity];
+      row.style.overflowWrap = "anywhere";
+      const body = el("div", "dashboard-alert-body");
+      body.append(el("strong", undefined, alert.title || "Уведомление"), el("span", undefined, alert.detail || "—"));
+      row.append(body, statusPill(alert.severity));
+      banner.append(row);
+    }
+    healthEl.append(banner);
+  }
+}
+
+function monitoringTable(label: string, columns: string[], rows: Array<Array<string | number | HTMLElement>>) {
+  const wrap = el("div");
+  wrap.style.overflowX = "auto";
+  const table = el("table", "dashboard-table");
+  table.setAttribute("aria-label", label);
+  table.style.whiteSpace = "nowrap";
+  const header = table.createTHead().insertRow();
+  for (const column of columns) header.append(el("th", undefined, column));
+  const body = table.createTBody();
+  for (const values of rows) {
+    const row = body.insertRow();
+    for (const value of values) row.insertCell().append(typeof value === "number" ? intFmt.format(value) : value);
+  }
+  wrap.append(table);
+  return wrap;
+}
+
+function renderSla(data: SlaSnapshot) {
+  if (!slaEl) return;
+  const heading = el("div", "dashboard-card-head");
+  heading.style.flexWrap = "wrap";
+  heading.append(
+    el("h3", "dashboard-subhead", "Время ответа по классам SLA, мс"),
+    el("span", "dashboard-muted", [
+      checkpointDate(data.generated_at, true),
+      `Запросов ${intFmt.format(data.total_requests)}`,
+      `Превышений ${intFmt.format(data.breach_count)}`,
+      `Ошибок 5xx ${intFmt.format(data.error_5xx_count)}`,
+    ].join(" · ")),
+  );
+  const keys = Object.keys(classNames) as (keyof typeof classNames)[];
+  const budgets = monitoringTable("Время ответа по классам SLA, мс",
+    ["Класс", "Цель p95", "Порог тревоги", "Запросы", "p50", "p95", "p99", "Превышения", "5xx", "Статус"],
+    keys.map((key) => {
+      const c = data.classes[key];
+      return [classNames[key], c.target_p95_ms, c.alert_ms, c.count, c.p50_ms, c.p95_ms, c.p99_ms,
+        c.breaches, c.errors_5xx, statusPill(c.status)];
+    }),
+  );
+
+  const routes = [...data.routes].sort((a, b) => b.p95_ms - a.p95_ms).slice(0, 6);
+  const slow = [...data.slow_requests].sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp)).slice(0, 10);
+  const details = el("details");
+  details.open = slaEl.querySelector("details")?.open ?? false;
+  const summary = el("summary", "dashboard-subhead", `Последние медленные запросы (${slow.length})`);
+  summary.style.cursor = "pointer";
+  details.append(summary, monitoringTable("Последние медленные запросы",
+    ["Маршрут", "Время", "HTTP", "Длительность, мс", "Порог, мс", "ID запроса"],
+    slow.map((r) => [r.route, checkpointDate(r.timestamp, true), r.status, r.duration_ms, r.alert_ms, r.id]),
+  ));
+
+  slaEl.replaceChildren(heading, budgets,
+    el("h3", "dashboard-subhead", "Самые медленные маршруты по p95"),
+    routes.length ? monitoringTable("Самые медленные маршруты по p95",
+      ["Маршрут", "Запросы", "p95, мс", "Превышения", "5xx"],
+      routes.map((r) => [r.route, r.count, r.p95_ms, r.breaches, r.errors_5xx]),
+    ) : el("span", "dashboard-muted", "Данных о маршрутах пока нет"),
+    slow.length ? details : el("span", "dashboard-muted", "Медленных запросов нет"),
+  );
+}
+
+function monitoringError(error: unknown) {
+  if (error instanceof HttpError) return `HTTP ${error.status}`;
+  if (error instanceof DOMException && error.name === "TimeoutError") return "Истекло время ожидания.";
+  if (error instanceof SyntaxError) return "Некорректный ответ сервера.";
+  return "Повторите попытку позже.";
+}
+
+let monitoringBusy = false;
+async function loadMonitoring(reset = false) {
+  if (monitoringBusy) return;
+  monitoringBusy = true;
+  if (slaRefreshBtn) slaRefreshBtn.disabled = true;
+  if (slaResetBtn) slaResetBtn.disabled = true;
+  if (slaMessageEl) slaMessageEl.hidden = true;
+  try {
+    if (reset) {
+      await request("/api/observability/sla/reset", { method: "POST", signal: AbortSignal.timeout(10_000) });
+    }
+    const options: RequestInit = { cache: "no-store", signal: AbortSignal.timeout(10_000) };
+    const [health, sla] = await Promise.allSettled([
+      request("/api/health/deep", options).then((response) => response.json()).then(renderHealth),
+      request("/api/observability/sla", options).then((response) => response.json()).then(renderSla),
+    ]);
+    if (health.status === "rejected") {
+      healthEl?.replaceChildren(el("span", "dashboard-muted", `Состояние сервера недоступно. ${monitoringError(health.reason)}`));
+    }
+    if (sla.status === "rejected") {
+      slaEl?.replaceChildren(el("span", "dashboard-muted", `Статистика SLA недоступна. ${monitoringError(sla.reason)}`));
+    }
+  } catch (error) {
+    if (slaMessageEl) {
+      slaMessageEl.hidden = false;
+      slaMessageEl.textContent = `Сервер не подтвердил сброс SLA. ${monitoringError(error)}`;
+    }
+  } finally {
+    monitoringBusy = false;
+    if (slaRefreshBtn) slaRefreshBtn.disabled = false;
+    if (slaResetBtn) slaResetBtn.disabled = false;
+  }
+}
+
 let dashboardRequest: AbortController | undefined;
 let dashboardGeneration = 0;
-async function loadDashboard() {
+async function loadOverview() {
   const generation = ++dashboardGeneration;
   dashboardRequest?.abort();
   const controller = dashboardRequest = new AbortController();
@@ -381,6 +642,14 @@ async function loadDashboard() {
   }
 }
 
+async function loadDashboard() {
+  await Promise.allSettled([loadOverview(), loadMonitoring()]);
+}
+
+slaRefreshBtn?.addEventListener("click", () => void loadMonitoring());
+slaResetBtn?.addEventListener("click", () => {
+  if (globalThis.confirm("Сбросить счётчики SLA и очистить список медленных запросов?")) void loadMonitoring(true);
+});
 refreshBtn?.addEventListener("click", () => void loadDashboard());
 onSfwChange(() => void loadDashboard());
 void loadDashboard();

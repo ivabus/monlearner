@@ -270,6 +270,7 @@ function parseArenaSignals(contents: string): ArenaSignals {
   const hash = header.indexOf("md5"), validation = header.indexOf("meta_validation");
   const std = header.indexOf("import_std"), mode = header.indexOf("score_mode");
   const score = header.indexOf("import_score"), target = header.indexOf("target_score");
+  const rank = header.indexOf("rank"), rankStd = header.indexOf("rank_std");
   // Without a validation flag we cannot distinguish training examples from held-out rows.
   if (hash < 0 || validation < 0) return {};
   const uncertaintyByMd5 = new Map<string, number>(), disagreementByMd5 = new Map<string, number>();
@@ -287,9 +288,11 @@ function parseArenaSignals(contents: string): ArenaSignals {
     }
     if (excluded.has(md5)) continue;
     if (mode >= 0 && row[mode] !== "regression") continue;
-    const uncertainty = numeric(row[std]);
+    const rankValue = numeric(row[rank]);
+    const hasRank = Number.isFinite(rankValue);
+    const uncertainty = numeric(row[hasRank ? rankStd : std]);
     if (Number.isFinite(uncertainty) && uncertainty > 0) uncertaintyByMd5.set(md5, uncertainty);
-    const disagreement = Math.abs(numeric(row[score]) - numeric(row[target]));
+    const disagreement = Math.abs((hasRank ? rankValue : numeric(row[score])) - numeric(row[target]));
     if (Number.isFinite(disagreement) && disagreement > 0) disagreementByMd5.set(md5, disagreement);
   }
   return uncertaintyByMd5.size || disagreementByMd5.size ? { uncertaintyByMd5, disagreementByMd5 } : {};
@@ -329,7 +332,7 @@ async function readReport(path: string, sha256: string | null, model: ModelInfo 
       const unlabelledArena = row.label === "" && mode === "regression";
       if (!unlabelledArena && row.label !== "0" && row.label !== "1") continue;
       const final = score(row.train_import_score || (!fold ? row.import_score : ""));
-      const finalRank = score(row.train_rank || (!fold ? row.rank : ""));
+      const finalRank = score(row.train_rank || (!fold ? row.rank : "")) ?? final;
       // Cache final scores even for Arena items without a binary label to review.
       if (mode === "regression" && final !== null && Number.isFinite(final)) modelScores.set(id.md5, final);
       if (mode === "regression" && finalRank !== null && Number.isFinite(finalRank)) rankScores.set(id.md5, finalRank);
@@ -468,7 +471,7 @@ export class Recommendations {
     try {
       const report = await this.reportData(model, this.scope(model), sfw);
       if (this.isSfw() !== sfw) return new Map();
-      return report.rankScores.size ? report.rankScores : report.modelScores;
+      return report.rankScores;
     } catch {
       return new Map();
     }

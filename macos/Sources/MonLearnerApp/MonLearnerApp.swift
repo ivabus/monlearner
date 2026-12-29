@@ -52,13 +52,24 @@ struct MonLearnerApplication: App {
                 .disabled(appState.suppressInspector)
             }
             CommandMenu("Навигация") {
-                ForEach(AppSection.allCases) { section in
-                    Button(section.title) {
-                        appState.selectedSection = section
+                ForEach(AppWorkspace.allCases) { workspace in
+                    Button(workspace.title) {
+                        appState.selectWorkspace(workspace)
                     }
-                    .keyboardShortcut(section == .viewer
-                        ? KeyboardShortcut("v", modifiers: [.command, .shift])
-                        : section.shortcutDigit.map { KeyboardShortcut($0, modifiers: .command) })
+                    .keyboardShortcut(workspace.shortcutDigit, modifiers: .command)
+                }
+                Menu("Перейти к разделу") {
+                    ForEach(AppWorkspace.exploreWorkspaces) { workspace in
+                        Section(workspace.title) {
+                            ForEach(workspace.sections) { section in
+                                Button(section.title, systemImage: section.symbol) {
+                                    appState.selectedSection = section
+                                }
+                                .keyboardShortcut(section == .viewer
+                                    ? KeyboardShortcut("v", modifiers: [.command, .shift]) : nil)
+                            }
+                        }
+                    }
                 }
                 Divider()
                 Button(appState.sfw ? "Выключить режим SFW" : "Включить режим SFW") {

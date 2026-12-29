@@ -14,14 +14,66 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
+    time::{Duration, Instant},
 };
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 const MAX_REQUEST: u64 = 128 * 1024;
+const COMPUTE_TIMEOUT: Duration = Duration::from_secs(120);
+
+pub(crate) struct ComputeWatchdog {
+    origin: Instant,
+    in_flight_since_ms: AtomicU64,
+    worker_exited: AtomicBool,
+}
+
+impl ComputeWatchdog {
+    fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+            in_flight_since_ms: AtomicU64::new(0),
+            worker_exited: AtomicBool::new(false),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        // Reserve zero for idle, including during the first millisecond.
+        self.origin.elapsed().as_millis() as u64 + 1
+    }
+
+    pub(crate) fn start_batch(&self) -> impl Drop + '_ {
+        self.in_flight_since_ms
+            .store(self.now_ms(), Ordering::Release);
+        BatchGuard(self)
+    }
+
+    fn unhealthy(&self) -> bool {
+        let since = self.in_flight_since_ms.load(Ordering::Acquire);
+        self.worker_exited.load(Ordering::Acquire)
+            || (since != 0
+                && self.now_ms().saturating_sub(since) > COMPUTE_TIMEOUT.as_millis() as u64)
+    }
+}
+
+struct BatchGuard<'a>(&'a ComputeWatchdog);
+
+impl Drop for BatchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.in_flight_since_ms.store(0, Ordering::Release);
+    }
+}
+
+struct WorkerGuard<'a>(&'a ComputeWatchdog);
+
+impl Drop for WorkerGuard<'_> {
+    fn drop(&mut self) {
+        self.0.worker_exited.store(true, Ordering::Release);
+    }
+}
 
 pub struct HeadSnapshot {
     path: PathBuf,
@@ -124,24 +176,45 @@ impl Drop for ActiveRequest<'_> {
     }
 }
 
+type ScoreFailure = (u16, &'static str);
+
+fn collect_replies(
+    responses: Vec<mpsc::Receiver<Value>>,
+    timeout: Duration,
+) -> Result<Vec<Value>, ScoreFailure> {
+    // All items in one HTTP request share a single wait budget.
+    let deadline = Instant::now() + timeout;
+    responses
+        .into_iter()
+        .map(|reply| {
+            reply
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .map_err(|error| match error {
+                    mpsc::RecvTimeoutError::Timeout => (504, "compute worker timed out"),
+                    mpsc::RecvTimeoutError::Disconnected => (503, "scorer unavailable"),
+                })
+        })
+        .collect()
+}
+
 fn score(
     queue: &mpsc::SyncSender<PendingBatch>,
     head: &Arc<HeadSnapshot>,
     requests: Vec<Job>,
     idle: bool,
-) -> Result<Option<Vec<Value>>> {
+) -> Result<Option<Vec<Value>>, ScoreFailure> {
     let (work, responses): (Vec<_>, Vec<_>) = requests.into_iter().map(Work::new).unzip();
     queue
-        .send(PendingBatch {
+        .try_send(PendingBatch {
             head: Arc::clone(head),
             work,
             idle,
         })
-        .context("scorer unavailable")?;
-    let results = responses
-        .into_iter()
-        .map(|reply| reply.recv().context("scorer unavailable"))
-        .collect::<Result<Vec<_>>>()?;
+        .map_err(|error| match error {
+            mpsc::TrySendError::Full(_) => (503, "scorer busy"),
+            mpsc::TrySendError::Disconnected(_) => (503, "scorer unavailable"),
+        })?;
+    let results = collect_replies(responses, COMPUTE_TIMEOUT)?;
     Ok((!idle || results[0].get("busy").is_none()).then_some(results))
 }
 
@@ -177,10 +250,19 @@ fn dispatch<'a>(
     reloads: &mpsc::SyncSender<Request>,
     compute: &mpsc::SyncSender<(Request, ActiveRequest<'a>)>,
     active: &'a AtomicUsize,
+    watchdog: &ComputeWatchdog,
 ) {
     use mpsc::TrySendError::{Disconnected, Full};
     match (request.method(), request.url()) {
         (&Method::Get, "/health") => {
+            if watchdog.unhealthy() {
+                reply(
+                    request,
+                    503,
+                    &json!({"status":"degraded","error":"compute worker stalled"}),
+                );
+                return;
+            }
             let mut health = fixed_health.clone();
             health
                 .as_object_mut()
@@ -253,6 +335,7 @@ pub fn serve(
         "embedded_encoders": false, "embedding_store": store.is_some(),
     });
     let (queue, receiver) = mpsc::sync_channel::<PendingBatch>(jobs);
+    let watchdog = ComputeWatchdog::new();
     let active = AtomicUsize::new(0);
     let (compute, requests) = mpsc::sync_channel::<(Request, ActiveRequest<'_>)>(jobs);
     let requests = Mutex::new(requests);
@@ -300,7 +383,11 @@ pub fn serve(
             allowed_dirs,
         };
         let active = &active;
-        scope.spawn(move || scorer.run(receiver, active));
+        let watchdog = &watchdog;
+        scope.spawn(move || {
+            let _worker = WorkerGuard(watchdog);
+            scorer.run(receiver, active, watchdog);
+        });
         let workers: Vec<_> = (0..jobs)
             .map(|_| {
                 let queue = queue.clone();
@@ -343,11 +430,7 @@ pub fn serve(
                                         Ok(None) => {
                                             unreachable!("foreground requests are always admitted")
                                         }
-                                        Err(error) => reply(
-                                            request,
-                                            503,
-                                            &json!({"error":format!("{error:#}")}),
-                                        ),
+                                        Err((status, error)) => reply(request, status, &json!({"error":error})),
                                     }
                                 }
                             }
@@ -392,11 +475,7 @@ pub fn serve(
                                             Ok(None) => unreachable!(
                                                 "foreground requests are always admitted"
                                             ),
-                                            Err(error) => reply(
-                                                request,
-                                                503,
-                                                &json!({"error":format!("{error:#}")}),
-                                            ),
+                                            Err((status, error)) => reply(request, status, &json!({"error":error})),
                                         }
                                     }
                                     Err(error) => {
@@ -434,11 +513,7 @@ pub fn serve(
                                             Ok(None) => {
                                                 reply(request, 429, &json!({"error":"scorer busy"}))
                                             }
-                                            Err(error) => reply(
-                                                request,
-                                                503,
-                                                &json!({"error":format!("{error:#}")}),
-                                            ),
+                                            Err((status, error)) => reply(request, status, &json!({"error":error})),
                                         }
                                     }
                                     Ok(_) => reply(
@@ -473,6 +548,7 @@ pub fn serve(
                 &reload_queue,
                 &compute,
                 active,
+                watchdog,
             );
         }
         drop(compute);
@@ -491,17 +567,118 @@ mod tests {
     use super::*;
     use crate::head::tests::head_fixture;
 
-    #[test]
-    fn saturated_compute_queue_preserves_health_reload_and_idle_rejection() -> Result<()> {
-        use std::time::Duration;
+    fn test_live_head(fingerprint: &str) -> Result<LiveHead> {
         let mut arch = head::Architecture::embedded("0.6")?;
         arch.head_hidden = 4;
-        let fingerprint = "cd".repeat(32);
-        let data = head_fixture(&arch, &[("python_checkpoint_sha256", &fingerprint)]);
+        let data = head_fixture(&arch, &[("python_checkpoint_sha256", fingerprint)]);
         let scoring = vision::ScoringHead::load(&data, &arch, None, &Device::Cpu)?;
         let head = HeadSnapshot::new(Path::new("head.safetensors"), &data, scoring)?;
-        let live = Arc::new(RwLock::new(Arc::new(head)));
+        Ok(Arc::new(RwLock::new(Arc::new(head))))
+    }
+
+    #[test]
+    fn health_tracks_idle_active_stalled_and_exited_worker() -> Result<()> {
+        let live = test_live_head(&"cd".repeat(32))?;
         let active = AtomicUsize::new(0);
+        let (compute, _pending) = mpsc::sync_channel(1);
+        let (reloads, _loader) = mpsc::sync_channel(1);
+        let mut watchdog = ComputeWatchdog::new();
+        // Simulate an old batch without sleeping for the production timeout.
+        watchdog.origin -= COMPUTE_TIMEOUT + Duration::from_secs(1);
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let check = |expected: u16| -> Result<()> {
+            let url = format!("http://{}/health", server.server_addr());
+            let timeout = Duration::from_secs(3);
+            let client = thread::spawn(move || -> Result<_> {
+                match ureq::get(&url).timeout(timeout).call() {
+                    Ok(response) | Err(ureq::Error::Status(_, response)) => Ok(response),
+                    Err(error) => Err(error.into()),
+                }
+            });
+            dispatch(
+                server
+                    .recv_timeout(timeout)?
+                    .context("missing health request")?,
+                &json!({"status":"ok"}),
+                &live,
+                &reloads,
+                &compute,
+                &active,
+                &watchdog,
+            );
+            let response = client.join().unwrap()?;
+            assert_eq!(response.status(), expected);
+            let body: Value = response.into_json()?;
+            if expected == 200 {
+                assert_eq!(body["status"], "ok");
+            } else {
+                assert_eq!(
+                    body,
+                    json!({"status":"degraded","error":"compute worker stalled"})
+                );
+            }
+            Ok(())
+        };
+        let worker = WorkerGuard(&watchdog);
+        check(200)?;
+        let batch = watchdog.start_batch();
+        assert_ne!(watchdog.in_flight_since_ms.load(Ordering::Acquire), 0);
+        check(200)?;
+        watchdog.in_flight_since_ms.store(1, Ordering::Release);
+        check(503)?;
+        drop(batch);
+        check(200)?;
+        drop(worker);
+        check(503)
+    }
+
+    #[test]
+    fn panic_clears_batch_and_marks_worker_exited() {
+        let watchdog = ComputeWatchdog::new();
+        let result = std::panic::catch_unwind(|| {
+            let _worker = WorkerGuard(&watchdog);
+            let _batch = watchdog.start_batch();
+            panic!("simulated compute panic");
+        });
+        assert!(result.is_err());
+        assert_eq!(watchdog.in_flight_since_ms.load(Ordering::Acquire), 0);
+        assert!(watchdog.unhealthy());
+    }
+
+    #[test]
+    fn missing_reply_returns_504_and_disconnection_returns_503() {
+        let (ready, first) = mpsc::sync_channel(1);
+        ready.send(json!({"ok":true})).unwrap();
+        let (_stalled, second) = mpsc::sync_channel(1);
+        assert_eq!(
+            collect_replies(vec![first, second], Duration::from_millis(5)),
+            Err((504, "compute worker timed out"))
+        );
+        let (sender, reply) = mpsc::sync_channel(1);
+        drop(sender);
+        assert_eq!(
+            collect_replies(vec![reply], COMPUTE_TIMEOUT),
+            Err((503, "scorer unavailable"))
+        );
+    }
+
+    #[test]
+    fn full_batch_channel_rejects_work_without_waiting() -> Result<()> {
+        let head = current(&test_live_head(&"cd".repeat(32))?);
+        let (queue, _receiver) = mpsc::sync_channel(0);
+        assert_eq!(
+            score(&queue, &head, vec![Job::Embedding(vec![1])], false),
+            Err((503, "scorer busy"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn saturated_compute_queue_preserves_health_reload_and_idle_rejection() -> Result<()> {
+        let fingerprint = "cd".repeat(32);
+        let live = test_live_head(&fingerprint)?;
+        let active = AtomicUsize::new(0);
+        let watchdog = ComputeWatchdog::new();
         let (compute, pending) = mpsc::sync_channel(1);
         let (reloads, loader) = mpsc::sync_channel(1);
         let route = |request| {
@@ -512,6 +689,7 @@ mod tests {
                 &reloads,
                 &compute,
                 &active,
+                &watchdog,
             )
         };
         for path in ["/score", "/admin/reload-head"] {

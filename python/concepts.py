@@ -14,7 +14,7 @@ from torch.nn import functional as F
 
 from images import decode_image
 from import_model import RATINGS, import_features
-from import_regressor import spearman_rank_correlation
+from import_regressor import TwoHeadRegressorEnsemble, spearman_rank_correlation
 from model import FUSION_V03_BACKBONE, denormalize, fuse_features
 from train import TRAINING_PHASH_MAX_BITS, rating_groups, split_groups
 
@@ -121,6 +121,8 @@ def _target(model, z, axis, xy=None, ratings=None, xy_head=None):
             if not hasattr(model, "rank_scores"):
                 raise ValueError("Активная модель импорта не поддерживает ось Rank.")
             return (model.rank_scores(inputs) if ratings is None else model.rank_scores(inputs, ratings)).flatten()
+        if isinstance(model, TwoHeadRegressorEnsemble):
+            return model(inputs, ratings, detach_rank=False).flatten()
         return (model(inputs) if ratings is None else model(inputs, ratings)).flatten()
     outputs = denormalize(model(z))
     if axis == "x-y":
@@ -132,7 +134,7 @@ def _branches(model, axis):
     if axis == "import":
         if not hasattr(model, "members"):
             raise ValueError("Import concept discovery requires an ensemble.")
-        return [member.head for member in model.members]
+        return [member.trunk if hasattr(member, "trunk") else member.head for member in model.members]
     if hasattr(model, "x") and hasattr(model, "y"):
         return [model.x, model.y] if axis == "x-y" else [getattr(model, axis)]
     return [model]
@@ -524,7 +526,7 @@ def _shift_fusion_pixels(pixels, dy, dx):
 
 
 def compute_patch_heatmap(
-    encoder, head_model, image_bytes, *, head_kind="x", xy_head=None, device="cpu", subpixel=1,
+    encoder, head_model, image_bytes, *, head_kind="x", xy_head=None, rating=None, device="cpu", subpixel=1,
 ):
     """Differentiate the pooled head only. Positive values support the requested score."""
     if head_kind not in ("x", "y", "import", "rank"):
@@ -546,11 +548,24 @@ def compute_patch_heatmap(
 
     siglip = encoder.siglip
     pool = getattr(siglip, "attn_pool", None)
-    if pool is None:
+    if pool is None or head_model is None:
         return unavailable
 
-    with torch.no_grad():
+    with torch.inference_mode(False), torch.no_grad():
         base_pixels = encoder.prepare(image).unsqueeze(0).to(device)
+        attention = _frozen(pool, device) if isinstance(pool, nn.Module) else pool
+        model = _frozen(head_model, device)
+        xy = fixed_rating = None
+        if head_kind in ("import", "rank"):
+            xy = _frozen(xy_head, device) if xy_head is not None else None
+            if rating is not None:
+                code = RATINGS.index(rating) if isinstance(rating, str) else rating
+                if code not in range(len(RATINGS)):
+                    raise ValueError("Invalid heatmap rating.")
+                fixed_rating = torch.tensor([code], dtype=torch.long, device=device)
+            elif subpixel == 2 and getattr(model, "image_rating", None) is not None:
+                # All four samples are offset by ±4 px. Classify the original image once.
+                fixed_rating = model.image_rating(encoder.encode(base_pixels)).argmax(dim=1)
     patch_step = 16 // subpixel
     half_offset = (16 - patch_step) // 2
     shifts = [(sy, sx) for sy in range(subpixel) for sx in range(subpixel)]
@@ -558,9 +573,6 @@ def compute_patch_heatmap(
     d_grid = torch.zeros((grid_side, grid_side), dtype=torch.float32)
     s_grid = torch.zeros((grid_side, grid_side), dtype=torch.float32)
 
-    attention = None
-    model = None
-    xy = None
     batch_size = 4
 
     for start in range(0, len(shifts), batch_size):
@@ -584,15 +596,10 @@ def compute_patch_heatmap(
                 return unavailable
 
         with torch.inference_mode(False), torch.enable_grad():
-            if model is None:
-                if head_model is None:
-                    return unavailable
-                attention = _frozen(pool, device) if isinstance(pool, nn.Module) else pool
-                model = _frozen(head_model, device)
-                xy = _frozen(xy_head, device) if head_kind in ("import", "rank") and xy_head is not None else None
             dino, sig = (tokens.detach().float().clone().requires_grad_() for tokens in (dino_tokens, siglip_tokens))
             features = fuse_features(dino.mean(1), attention(sig))
-            score = _target(model, features, head_kind, xy_head=xy)
+            codes = fixed_rating.expand(batch_n) if fixed_rating is not None else None
+            score = _target(model, features, head_kind, ratings=codes, xy_head=xy)
             gd, gs = torch.autograd.grad(score.sum(), (dino, sig))
             d_maps, s_maps = (
                 (tokens.detach() * grad).sum(-1).reshape(batch_n, 24, 24).cpu()
