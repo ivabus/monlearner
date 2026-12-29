@@ -5,7 +5,7 @@ import { once } from "node:events";
 import { basename, dirname, join } from "node:path";
 import { digest, HttpError, json, MAX_BYTES, readBytes, readJson, type Router } from "./http.ts";
 import { base64, type Inference, type ModelInfo, parseScorerItem } from "./inference.ts";
-import { Monbooru } from "./monbooru.ts";
+import { type ImageRow, Monbooru } from "./monbooru.ts";
 import { ROOT } from "./options.ts";
 import { captureSfw, guardedNdjson } from "./predict.ts";
 import type { SfwState } from "./sfw.ts";
@@ -27,6 +27,12 @@ const nativeHosts = new Map([
   ["aibooru.online", "aibooru"],
 ]);
 type Gallery = "default" | "streaming";
+interface ImportTarget {
+  gallery: Gallery;
+  decision?: "accept" | "reject";
+  required: string[];
+  opposite?: string;
+}
 type Metadata = Record<string, unknown>;
 type Mode = NonNullable<ModelInfo["import_mode"]>;
 type Band = [number, number] | null;
@@ -60,6 +66,7 @@ export interface UrlFeedItem extends Entry, Policy {
   source_index: number;
   preview_url: string;
   already_in_gallery: Gallery | null;
+  already_decided: "import" | "no_import" | null;
   existing_image_id: number | null;
   import_score: number | null;
   import_std: number | null;
@@ -322,7 +329,8 @@ function tagsFor(m: Metadata) {
     const name = str(value).replace(/\s+/g, "_");
     if (
       !name || name.length > 200 || (category === "general" && known.has(name)) ||
-      (category === "meta" && /^(?:import|no_import|train|train_import|streaming|validation)$/i.test(name))
+      (category === "meta" &&
+        /^(?:import|no_import|manual_search|train|train_import|streaming|validation)$/i.test(name))
     ) return;
     known.add(name);
     const tag = category + ":" + name;
@@ -350,6 +358,22 @@ function postId(m: Metadata) {
   return typeof id === "number" ? String(id) : str(id);
 }
 
+function parentUrl(m: Metadata, post: string) {
+  const id = positive(m.parent_id);
+  if (id) {
+    const url = new URL(post);
+    if (/^\d+$/.test(url.searchParams.get("id") ?? "")) {
+      url.searchParams.set("id", String(id));
+      return url.href;
+    }
+    if (/\/(?:posts|post\/show)\/\d+\/?$/.test(url.pathname)) {
+      url.pathname = url.pathname.replace(/\d+(?=\/?$)/, String(id));
+      return url.href;
+    }
+  }
+  return link(m.parent_url) ?? link(m.parent) ?? link(record(m.parent).url);
+}
+
 function entry(m: Metadata, source: string, post: string, file: string, native: boolean): Entry | null {
   const file_url = link(file);
   if (!file_url && !native) return null;
@@ -364,15 +388,13 @@ function entry(m: Metadata, source: string, post: string, file: string, native: 
   const source_id = postId(m).slice(0, 64);
   const md5 = str(m.md5).toLowerCase();
   const declared_md5 = /^[a-f0-9]{32}$/.test(md5) ? md5 : null;
-  const parent = native && positive(m.parent_id);
+  const parent = parentUrl(m, post);
   return {
     id: native ? `${source}:${source_id}` : `${source}:${source_id}:${digest(file_url!)}`,
     source,
     source_id,
     post_url: post,
-    parent_url: parent
-      ? new URL(`/posts/${parent}`, post).href
-      : link(m.parent_url) ?? link(m.parent) ?? link(record(m.parent).url),
+    parent_url: parent === post ? null : parent,
     file_url,
     sample_url,
     can_import: file_url !== null,
@@ -505,8 +527,17 @@ async function danbooru(scan: Scan, network: Network, signal: AbortSignal): Prom
 }
 
 export function parseGalleryDump(dump: unknown, url: URL, sfw: boolean, limit = 500) {
+  if (typeof dump === "string") {
+    // gallery-dl emits numeric tweet IDs that exceed JavaScript's safe integer range.
+    dump = JSON.parse(
+      dump,
+      (key, value, context?: { source?: string }) =>
+        key === "tweet_id" && typeof value === "number" ? context?.source ?? value : value,
+    );
+  }
   if (!Array.isArray(dump)) throw new HttpError(502, "Некорректный ответ gallery-dl.");
   const items = new Map<string, Entry>();
+  const pages = new Map<string, Set<number>>();
   let directory: Metadata = {};
   let count = 0, failed = false;
   for (const row of dump) {
@@ -530,14 +561,35 @@ export function parseGalleryDump(dump: unknown, url: URL, sfw: boolean, limit = 
     if (!post && /^\d+$/.test(String(id))) {
       if (source === "pixiv") post = `https://www.pixiv.net/artworks/${id}`;
       if (source === "twitter") post = `https://x.com/i/status/${id}`;
-      if (source === "gelbooru") post = `${url.origin}/index.php?page=post&s=view&id=${id}`;
+      if (["gelbooru", "rule34", "safebooru"].includes(source)) {
+        post = `${url.origin}/index.php?page=post&s=view&id=${id}`;
+      }
       if (source === "yandere" || source === "konachan") post = `${url.origin}/post/show/${id}`;
     }
     const item = entry(m, source, post ?? url.href, str(row[1]) || str(m.file_url), false);
-    if (item?.file_url && (!sfw || item.rating === "general")) items.set(item.file_url, item);
+    if (!item?.file_url || items.has(item.file_url)) continue;
+    // A feed's fallback URL alone is not evidence that unrelated posts form a set.
+    const indexed = Number(m.count) > 1 && (m.num != null || m.page != null);
+    if (post || indexed) {
+      const base = item.post_url;
+      const used = pages.get(base) ?? new Set<number>();
+      // gallery-dl numbers Twitter photos from 1 and Pixiv pages from 0.
+      // Keep the index even when a scan starts partway through an artwork.
+      let page = indexed ? positive(m.num ?? m.page) ?? 0 : used.size;
+      if (indexed && source === "twitter" && m.num != null && page > 0) page--;
+      if (used.has(page)) page = used.size;
+      while (used.has(page)) page++;
+      used.add(page);
+      pages.set(base, used);
+      if (page > 0) {
+        item.post_url = `${base}#page=${page}`;
+        item.parent_url ??= base;
+      }
+    }
+    items.set(item.file_url, item);
   }
   if (failed && !count) throw new HttpError(502, "gallery-dl не удалось получить публикации.");
-  return { items: [...items.values()], count };
+  return { items: [...items.values()].filter((item) => !sfw || item.rating === "general"), count };
 }
 
 function launch(args: string[]) {
@@ -581,7 +633,7 @@ async function galleryDl(scan: Scan, network: Network, parent: AbortSignal): Pro
     signal.throwIfAborted();
     if (!status.success) throw new HttpError(502, "gallery-dl не удалось обработать ссылку.");
     const { items, count } = parseGalleryDump(
-      JSON.parse(new TextDecoder().decode(bytes)),
+      new TextDecoder().decode(bytes),
       scan.url,
       scan.sfw,
       end - offset,
@@ -737,9 +789,27 @@ function client(options: Options, galleries: Gallery[]) {
   return new Monbooru(base.config, galleries, base.forward, () => options.sfw.enabled());
 }
 
+interface Match {
+  gallery: Gallery;
+  row: ImageRow;
+}
+
+function priorDecision(matches: { gallery: Gallery; row: unknown }[]): UrlFeedItem["already_decided"] {
+  const rejects = matches.filter(({ row }) => hasTag(row, "meta:no_import"));
+  if (rejects.length) {
+    // A streaming reject is only complete after the inbox PATCH.
+    return rejects.some(({ gallery, row }) => gallery === "default" || record(row).is_inbox !== true)
+      ? "no_import"
+      : null;
+  }
+  return matches.some(({ gallery, row }) => hasTag(row, "meta:import") || gallery === "default")
+    ? "import"
+    : null;
+}
+
 async function existing(options: Options, items: Entry[], signal: AbortSignal) {
   const hashes = [...new Set(items.flatMap((item) => item.md5 ? [item.md5] : []))];
-  const found = new Map<string, { gallery: Gallery; id: number }>();
+  const found = new Map<string, Match[]>();
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(3_000)]);
   await Promise.all((["default", "streaming"] as const).map(async (gallery) => {
     const db = client(options, [gallery]);
@@ -747,7 +817,9 @@ async function existing(options: Options, items: Entry[], signal: AbortSignal) {
       for (let i = 0; i < hashes.length; i += 40) {
         for (const row of await db.matches(hashes.slice(i, i + 40), "md5", "", deadline)) {
           const key = row.md5!.toLowerCase();
-          if (gallery === "default" || !found.has(key)) found.set(key, { gallery, id: Number(row.id) });
+          const matches = found.get(key) ?? [];
+          matches.push({ gallery, row });
+          found.set(key, matches);
         }
       }
     } catch {
@@ -761,9 +833,10 @@ function buildItem(
   entry: Entry,
   source_index: number,
   policy: Policy,
-  duplicate?: { gallery: Gallery; id: number },
+  matches: Match[] = [],
 ): UrlFeedItem {
   const import_token = crypto.randomUUID();
+  const duplicate = matches.find(({ gallery }) => gallery === "default") ?? matches[0];
   return {
     ...entry,
     source_index,
@@ -771,7 +844,8 @@ function buildItem(
     import_token,
     preview_url: "/api/url-feed/preview?token=" + import_token,
     already_in_gallery: duplicate?.gallery ?? null,
-    existing_image_id: duplicate?.id ?? null,
+    already_decided: priorDecision(matches),
+    existing_image_id: duplicate ? Number(duplicate.row.id) : null,
     import_score: null,
     import_std: null,
     rank: null,
@@ -909,54 +983,184 @@ function allowed(item: Entry, options: Options) {
   if (options.sfw.enabled() && item.rating !== "general") throw new HttpError(403, "Скрыто режимом SFW.");
 }
 
-function confirmsTag(result: unknown, required: string) {
-  const envelope = record(result);
-  const image = record(envelope.image ?? result);
-  const tags = Array.isArray(result) ? result : image.tags;
-  const rejected = envelope.rejected_tags ?? image.rejected_tags;
-  if (Array.isArray(rejected) && rejected.includes(required)) return false;
+function importTarget(decision: unknown, gallery: unknown = "default"): ImportTarget {
+  if (decision === "accept") {
+    return {
+      decision,
+      gallery: "default",
+      required: ["meta:import", "meta:manual_search"],
+      opposite: "meta:no_import",
+    };
+  }
+  if (decision === "reject") {
+    return {
+      decision,
+      gallery: "streaming",
+      required: ["meta:no_import", "meta:manual_search"],
+      opposite: "meta:import",
+    };
+  }
+  if (decision !== undefined) throw new HttpError(400, "Некорректное решение.");
+  if (gallery !== "default" && gallery !== "streaming") throw new HttpError(400, "Некорректная галерея.");
+  return {
+    gallery,
+    required: [gallery === "default" ? "meta:import" : "meta:streaming", "meta:manual_search"],
+  };
+}
+
+function savedImage(result: unknown) {
+  return record(record(result).image ?? result);
+}
+
+function hasTag(result: unknown, required: string) {
+  const tags = Array.isArray(result) ? result : savedImage(result).tags;
   return Array.isArray(tags) &&
     tags.some((tag) => tag === required || `${record(tag).category}:${record(tag).name}` === required);
 }
 
+function confirmsTag(result: unknown, required: string) {
+  const rejected = record(result).rejected_tags ?? savedImage(result).rejected_tags;
+  return !(Array.isArray(rejected) && rejected.includes(required)) && hasTag(result, required);
+}
+
+function provenance(item: Entry) {
+  return {
+    source: item.source,
+    post_id: item.source_id,
+    url: item.post_url.slice(0, 2048),
+    parent_url: item.parent_url?.slice(0, 2048),
+    original: item.source_origin_url?.slice(0, 2048),
+    source_md5: item.declared_md5,
+    post_width: item.width,
+    post_height: item.height,
+    post_ext: item.file_ext,
+    post_size: item.file_size,
+  };
+}
+
+async function enrich(db: Monbooru, gallery: Gallery, id: number, item: Entry, signal: AbortSignal) {
+  if (!item.post_url && !item.parent_url) return;
+  try {
+    const response = await db.open(`images/${id}/enrich`, gallery, {}, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ...provenance(item),
+        // MergeSource skips source tag reconciliation for an empty list.
+        tags: [],
+        withheld_categories: ["artist", "character", "copyright", "general", "meta", "rating"],
+      }),
+      signal,
+    });
+    await response.body?.cancel();
+  } catch (error) {
+    signal.throwIfAborted();
+    // Older Monbooru versions may not support metadata-only updates.
+    if (!(error instanceof HttpError && [404, 405, 501].includes(error.status))) throw error;
+  }
+}
+
 async function upload(
   item: UrlFeedItem,
-  gallery: Gallery,
+  target: ImportTarget,
   options: Options,
   network: Network,
   signal: AbortSignal,
 ) {
+  const { gallery, required, opposite, decision } = target;
   const db = client(options, [gallery]);
-  const required = gallery === "default" ? "meta:import" : "meta:streaming";
-  async function confirm(result: unknown, status: "duplicate" | "imported", md5: string) {
-    const image = record(result).image ?? result;
-    const image_id = positive(record(image).id);
-    if (!image_id) throw new HttpError(502, "Monbooru не подтвердил ID изображения.");
-    allowed(item, options);
-    if (!confirmsTag(result, required)) {
+  async function closeInbox(id: number) {
+    // PATCH is idempotent. Retry once if the first response fails to confirm the flag.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      allowed(item, options);
       try {
-        const response = await db.open(`images/${image_id}/tags`, gallery, {}, {
-          method: "POST",
+        const response = await db.open(`images/${id}`, "streaming", {}, {
+          method: "PATCH",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ tags: [required], via: ORIGIN }),
+          body: JSON.stringify({ is_inbox: false }),
           signal,
         });
-        if (!confirmsTag(await response.json(), required)) throw new Error();
-      } catch {
+        const saved = savedImage(await response.json());
+        if (saved.is_inbox === false) return saved;
+      } catch (error) {
         signal.throwIfAborted();
-        throw new HttpError(502, `Monbooru не подтвердил добавление тега ${required}.`);
+        if (error instanceof HttpError && error.status < 500) throw error;
       }
+    }
+    throw new HttpError(502, "Monbooru не подтвердил удаление из входящих.");
+  }
+
+  async function changeTags(gallery: Gallery, id: number, method: "POST" | "DELETE", tags: string[]) {
+    allowed(item, options);
+    const response = await db.open(`images/${id}/tags`, gallery, {}, {
+      method,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tags, via: ORIGIN }),
+      signal,
+    });
+    return await response.json();
+  }
+
+  function verifyRequired(result: unknown, required: string[]) {
+    for (const tag of required) {
+      if (!confirmsTag(result, tag)) {
+        throw new HttpError(502, `Monbooru не подтвердил добавление тега ${tag}.`);
+      }
+    }
+  }
+
+  async function reconcile(result: unknown, gallery: Gallery, required: string[]) {
+    const image = savedImage(result);
+    const image_id = positive(image.id);
+    if (!image_id) throw new HttpError(502, "Monbooru не подтвердил ID изображения.");
+    allowed(item, options);
+    // A swipe settles the streaming inbox even when the target is default.
+    if (decision && gallery === "streaming" && image.is_inbox !== false) {
+      const saved = await closeInbox(image_id);
+      if (Array.isArray(saved.tags)) result = saved;
+    }
+    const missing = required.filter((tag) => !confirmsTag(result, tag));
+    if (missing.length) {
+      result = await changeTags(gallery, image_id, "POST", missing);
+      // Keep the old label if Monbooru refused its replacement.
+      verifyRequired(result, required);
+    }
+    if (opposite && hasTag(result, opposite)) {
+      result = await changeTags(gallery, image_id, "DELETE", [opposite]);
+      if (hasTag(result, opposite)) {
+        throw new HttpError(502, `Monbooru не подтвердил удаление тега ${opposite}.`);
+      }
+      verifyRequired(result, required);
+    }
+    return { image_id, result };
+  }
+
+  async function confirm(saved: unknown, status: "existing" | "duplicate" | "imported", md5: string) {
+    const { image_id, result } = await reconcile(saved, gallery, required);
+    if (decision) {
+      allowed(item, options);
+      const other = gallery === "default" ? "streaming" : "default";
+      // matches() takes a search expression as its third argument. Scope the client instead.
+      const copies = await client(options, [other]).matches([md5], "md5", "", signal);
+      for (const copy of copies) {
+        await reconcile(copy, other, decision === "accept" ? ["meta:import"] : required);
+      }
+    }
+    if (status === "existing") {
+      allowed(item, options);
+      await enrich(db, gallery, image_id, item, signal);
     }
     item.md5 = md5;
     item.already_in_gallery = gallery;
+    item.already_decided = decision === "reject" ? "no_import" : priorDecision([{ gallery, row: result }]);
     item.existing_image_id = image_id;
-    return { image_id, status, md5 };
+    return { image_id, status: status === "existing" ? "duplicate" : status, md5 };
   }
   allowed(item, options);
   if (item.md5) {
     const [existing] = await db.matches([item.md5], "md5", "", signal);
     allowed(item, options);
-    if (existing) return confirm(existing, "duplicate", item.md5);
+    if (existing) return confirm(existing, "existing", item.md5);
   }
   // Keep the slot until the multipart upload releases the original bytes.
   using _slot = await originals.acquire(signal);
@@ -973,30 +1177,21 @@ async function upload(
   if (!item.md5) {
     const [existing] = await db.matches([md5], "md5", "", signal);
     allowed(item, options);
-    if (existing) return confirm(existing, "duplicate", md5);
+    if (existing) return confirm(existing, "existing", md5);
   }
   const body = new FormData();
-  const tags = [...item.tags];
+  const tags = item.tags.filter((tag) => tag !== opposite);
   if (item.rating) tags.push("rating:" + item.rating);
   const fields = {
     gallery,
-    source: item.source,
-    post_id: item.source_id,
-    url: item.post_url.slice(0, 2048),
-    parent_url: item.parent_url?.slice(0, 2048),
-    original: item.source_origin_url?.slice(0, 2048),
+    ...provenance(item),
     via: ORIGIN,
     origin: ORIGIN,
     // Monbooru multipart calls the source claim "md5", unlike JSON enrichment.
     md5: item.declared_md5,
-    source_md5: item.declared_md5,
-    post_width: item.width,
-    post_height: item.height,
-    post_ext: item.file_ext,
-    post_size: item.file_size,
     tags: JSON.stringify(tags),
     withheld_categories: item.withheld_categories.length ? JSON.stringify(item.withheld_categories) : null,
-    client_tags: JSON.stringify([required]),
+    client_tags: JSON.stringify(required),
   };
   for (const [key, value] of Object.entries(fields)) if (value != null) body.set(key, String(value));
   body.set("file", new Blob([bytes], { type: mime }), md5 + "." + item.file_ext);
@@ -1042,8 +1237,10 @@ export function registerUrlFeed(router: Router, options: Options) {
     });
   });
   router.post("/api/url-feed/import", async ({ request }) => {
-    const { tokens: ids, gallery = "default" } = await readJson(request);
-    if (gallery !== "default" && gallery !== "streaming") throw new HttpError(400, "Некорректная галерея.");
+    const body = await readJson(request);
+    const ids = body.tokens;
+    const target = importTarget(body.decision, body.gallery);
+    const { gallery, decision } = target;
     if (
       !Array.isArray(ids) || !ids.length || ids.length > 50 ||
       ids.some((id) => typeof id !== "string" || !id || id.length > 128)
@@ -1052,7 +1249,7 @@ export function registerUrlFeed(router: Router, options: Options) {
     }
     using network = await (options.network ?? publicNetwork)();
     const results = new Array(ids.length);
-    const tasks = new Map<string, ReturnType<typeof upload>>();
+    const tasks = new Map<string, { token: string; task: ReturnType<typeof upload> }>();
     let next = 0;
     const run = async () => {
       while (next < ids.length) {
@@ -1064,18 +1261,28 @@ export function registerUrlFeed(router: Router, options: Options) {
           if (!item.can_import) throw new HttpError(409, NO_ORIGINAL);
           const key = item.declared_md5 ?? token;
           const previous = tasks.get(key);
-          const task = previous ?? upload(item, gallery, options, network, request.signal);
-          tasks.set(key, task);
+          const task = previous?.task ?? upload(item, target, options, network, request.signal);
+          if (!previous) tasks.set(key, { token, task });
           const result = await task;
           allowed(item, options);
           if (previous) {
+            // Different posts can share bytes while naming different parents.
+            if (previous.token !== token) {
+              await enrich(client(options, [gallery]), gallery, result.image_id, item, request.signal);
+            }
             item.already_in_gallery = gallery;
             item.existing_image_id = result.image_id;
           }
-          results[index] = { token, gallery, ...result, status: previous ? "duplicate" : result.status };
+          results[index] = {
+            token,
+            decision,
+            gallery,
+            ...result,
+            status: previous ? "duplicate" : result.status,
+          };
         } catch (error) {
           request.signal.throwIfAborted();
-          results[index] = { token, status: "error", error: message(error) };
+          results[index] = { token, status: "error", decision, error: message(error) };
         }
       }
     };

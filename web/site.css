@@ -1004,3 +1004,39 @@ dialog .primary { justify-self: end; }
 }
 .dashboard-model-box { padding-top: 4px; }
 .dashboard-model-box + .dashboard-model-box { border-top: 1px solid var(--border); margin-top: 10px; padding-top: 10px; }
+
+.url-feed-shell { grid-template-columns: minmax(0, 1fr); }
+.url-feed-toolbar { flex: 1 1 60rem; min-width: 0; }
+.url-feed-toolbar label { margin: 0; }
+.url-feed-field { flex: 1 1 18rem; min-width: 0; }
+.url-feed-shell .import-decisions [data-action-label] { display: block; white-space: normal; line-height: 1.3; }
+.url-feed-shell .review-tag-panel ul { max-height: 9rem; overflow: auto; }
+.url-feed-shell .decision-queue { overflow-wrap: anywhere; }
+.url-feed-stage { display: block; height: 100%; position: relative; overflow: hidden; user-select: none; }
+.url-feed-ready { cursor: grab; touch-action: pan-y pinch-zoom; }
+.url-feed-stage img { transform: translateX(var(--url-drag, 0)); transition: transform .26s cubic-bezier(.2, 1.35, .4, 1); }
+.url-feed-dragging img { transition: none; cursor: grabbing; }
+.url-feed-badge {
+  position: absolute; top: 10%; left: 50%; transform: translateX(-50%);
+  padding: 8px 12px; border: 2px solid; border-radius: 10px; background: var(--sunken);
+  font-weight: 600; white-space: nowrap; pointer-events: none;
+}
+.url-feed-strip { position: relative; display: flex; flex: 0 0 100%; min-width: 0; gap: 5px; padding: 5px; overflow-x: auto; }
+.url-feed-thumb {
+  position: relative; flex: 0 0 56px; height: 56px; padding: 2px;
+  border: 2px solid transparent; color: var(--import-unknown);
+}
+.url-feed-thumb[aria-current] { border-color: var(--accent); background: var(--g-color-base-selection); }
+.url-feed-thumb img { display: block; width: 100%; height: 100%; border-radius: 4px; object-fit: cover; }
+.url-feed-thumb::after {
+  content: ""; position: absolute; bottom: 3px; right: 3px; width: 9px; height: 9px;
+  border: 1px solid var(--sunken); border-radius: 50%; background: currentColor;
+}
+@media (max-width: 600px) {
+  .url-feed-toolbar { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .url-feed-field, .url-feed-toolbar label { grid-column: 1 / -1; }
+  .url-feed-thumb { flex-basis: 48px; height: 48px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .url-feed-stage img { transition: none; }
+}

@@ -1,116 +1,103 @@
 import {Link} from '@gravity-ui/icons';
-import {Action, Field, PageToolbar, Panel, SelectField} from '../components.jsx';
+import {Action, Field, PageToolbar, SelectField} from '../components.jsx';
+import {AnnotationControls, AnnotationImagePanel} from '../screens/AnnotationLayout.jsx';
 
 export const title = 'Импорт по URL · MonLearner';
 export const script = 'url-feed';
 
+const imageIds = {
+  stage: 'url-stage', placeholder: 'url-placeholder', prompt: 'url-prompt',
+  image: 'url-image', meta: 'url-meta', name: 'url-name', digest: 'url-md5', page: 'url-page',
+};
+
 export default function Page() {
   return (
-    <main className="shell url-feed">
-      <style>{`
-        .shell.url-feed { height: auto; grid-template: auto / minmax(0, 1fr); }
-        .url-feed form { flex: 1 1 32rem; min-width: 0; }
-        .url-feed .url-field { flex: 1 1 18rem; min-width: 0; }
-        .url-feed > .panel { display: grid; gap: 12px; padding: 12px; }
-        .url-feed .actions { gap: 8px 12px; }
-        .url-feed label, .url-feed .status { margin: 0; }
-        .url-feed .g-button { max-width: 100%; }
-        .url-feed .g-button__text { white-space: normal; }
-        .url-feed .query-progress { max-width: 24rem; }
-        #url-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr)); gap: 12px; }
-        .url-card { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 6px; padding: 8px; overflow-wrap: anywhere; }
-        .url-card:has(:checked) { border-color: var(--accent); background: var(--g-color-base-selection); }
-        .url-card label { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; cursor: pointer; color: var(--text); }
-        .url-card label:has(:disabled) { cursor: default; }
-        .url-card img { width: 100%; aspect-ratio: 1; object-fit: contain; background: var(--sunken); border-radius: 8px; }
-        .url-card input { width: 18px; height: 18px; min-height: 0; margin: 0; accent-color: var(--accent); }
-        .url-card strong { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-        .url-card footer { display: flex; justify-content: space-between; gap: 8px; color: var(--muted); }
-        .url-card [data-scores] { font-variant-numeric: tabular-nums; }
-        #url-sentinel { height: 1px; }
-        #url-more { justify-self: center; }
-      `}</style>
-      <PageToolbar title="Импорт по URL">
-        <form id="url-scan" className="actions toolbar-actions">
-          <div className="url-field">
-            <Field id="url-input" name="url" type="url" list="url-history" required autoComplete="off"
-                   icon={Link} aria-label="URL страницы" placeholder="Вставьте URL страницы" />
-            <datalist id="url-history"></datalist>
-          </div>
-          <div className="actions">
-            <label htmlFor="url-pages">Страниц</label>
-            <SelectField id="url-pages">
-              <option>1</option>
-              <option>3</option>
-              <option>5</option>
+    <main className="shell review-shell url-feed-shell">
+      <section className="screen-view" aria-labelledby="url-title">
+        <PageToolbar title="Импорт по URL" titleId="url-title">
+          <form id="url-scan" className="actions toolbar-actions url-feed-toolbar">
+            <div className="url-feed-field">
+              <Field id="url-input" name="url" type="url" list="url-history" required autoComplete="off"
+                     icon={Link} aria-label="URL страницы" placeholder="URL Danbooru, Pixiv, Gelbooru…" />
+              <datalist id="url-history"></datalist>
+            </div>
+            <SelectField id="url-preset" aria-label="Быстрые ссылки">
+              <option value="">Быстрые ссылки</option>
+              <option value="https://danbooru.donmai.us/posts">Danbooru · новые</option>
+              <option value="https://danbooru.donmai.us/posts?tags=order%3Arank">Danbooru · топ</option>
+              <option value="https://www.pixiv.net/ranking.php?mode=daily">Pixiv · топ дня</option>
+              <option value="https://gelbooru.com/index.php?page=post&amp;s=list">Gelbooru · новые</option>
             </SelectField>
-          </div>
-          <Action id="url-submit" type="submit" className="primary" size="l">Сканировать</Action>
-        </form>
-      </PageToolbar>
-      <Panel aria-label="Отбор и импорт" role="region">
-        <div className="actions">
-          <SelectField id="url-sort" aria-label="Сортировка">
-            <option value="rank">По Rank</option>
-            <option value="import_score">По Import</option>
-            <option value="site">Как на сайте</option>
-          </SelectField>
-          <SelectField id="url-filter" aria-label="Прогноз">
-            <option value="all">Все</option>
-            <option value="recommended">Рекомендованные</option>
-            <option value="uncertain">Реком. + сомнение</option>
-          </SelectField>
-          <label className="model-graph-activation">
-            <input id="url-hide-existing" type="checkbox" role="switch" defaultChecked />
-            <span aria-hidden="true"></span>
-            Скрыть уже в выбранной галерее
-          </label>
-          <span id="url-count" className="status"></span>
-        </div>
-        <div className="actions">
-          <div className="actions">
-            <label htmlFor="url-gallery">Галерея</label>
-            <SelectField id="url-gallery">
-              <option>default</option>
-              <option>streaming</option>
+            <Action id="url-submit" type="submit" className="primary" size="l">Сканировать</Action>
+            <SelectField id="url-sort" aria-label="Сортировка">
+              <option value="import_score">По Import</option>
+              <option value="rank">По Rank</option>
+              <option value="source_index">Как на сайте</option>
             </SelectField>
-          </div>
-          <Action type="button" id="url-select" disabled>Выбрать рекомендованные</Action>
-          <Action type="button" id="url-clear" view="flat-secondary" disabled>Снять выбор</Action>
-          <Action type="button" id="url-import" className="primary" disabled>Импортировать выбранные (0)</Action>
+            <SelectField id="url-filter" aria-label="Рекомендация">
+              <option value="all">Все</option>
+              <option value="recommended">Рекомендуемые</option>
+              <option value="uncertain">Сомнение</option>
+              <option value="rejected">Не рекомендовано</option>
+            </SelectField>
+            <label className="model-graph-activation">
+              <input id="url-hide-decided" type="checkbox" role="switch" defaultChecked />
+              <span aria-hidden="true"></span>
+              Скрыть разобранные
+            </label>
+          </form>
+        </PageToolbar>
+        <div className="workspace review-workspace">
+          <AnnotationImagePanel ids={imageIds} label="Предпросмотр публикации" prompt="Введите URL и нажмите «Сканировать»."
+            preview={
+              <span id="url-swipe" className="url-feed-stage">
+                <span id="url-badge" className="url-feed-badge" hidden></span>
+              </span>
+            }
+            progress={<span id="url-count" className="session-queue"></span>}
+          />
+          <AnnotationControls title="Решение об импорте" titleId="url-heading">
+            <table className="score-table review-summary" aria-live="polite">
+              <tbody>
+                <tr><th scope="row">Рекомендация</th><td id="url-prediction">—</td></tr>
+                <tr><th scope="row">Import</th><td id="url-score">—</td></tr>
+                <tr><th scope="row">Rank</th><td id="url-rank">—</td></tr>
+                <tr><th scope="row">Рейтинг</th><td id="url-rating">—</td></tr>
+                <tr><th scope="row">Разрешение</th><td id="url-resolution">—</td></tr>
+                <tr><th scope="row">Статус в Monbooru</th><td id="url-monbooru">—</td></tr>
+              </tbody>
+            </table>
+            <div className="rating-buttons import-decision-controls">
+              <p id="url-hint" className="plot-hint" role="status" hidden></p>
+              <div className="import-decisions">
+                <Action id="url-reject" type="button" view="outlined-danger" aria-keyshortcuts="ArrowLeft 2"
+                        title="streaming · meta:no_import + meta:manual_search" disabled>Отклонить → streaming</Action>
+                <Action id="url-accept" type="button" view="outlined-success" aria-keyshortcuts="ArrowRight 1"
+                        title="default · meta:import + meta:manual_search" disabled>Импортировать → default</Action>
+              </div>
+              <Action id="url-skip" type="button" aria-keyshortcuts="Space ArrowDown" disabled>Пропустить</Action>
+              <p className="plot-hint">← / 2 отклонить · → / 1 импортировать · ↓ / пробел пропустить</p>
+            </div>
+            <section id="url-tags" className="review-tag-panel" aria-labelledby="url-tag-heading" hidden>
+              <h3 id="url-tag-heading">Теги</h3>
+              <ul id="url-tag-list"></ul>
+            </section>
+            <div className="decision-queue">
+              <strong id="url-queue" role="status">Решения в очереди · 0</strong>
+              <p id="url-result" role="status"></p>
+              <div id="url-failures" aria-live="polite"></div>
+            </div>
+          </AnnotationControls>
         </div>
-        <div className="actions">
-          <div id="url-progress-wrap" className="query-progress" hidden>
-            <progress id="url-progress" aria-label="Ход сканирования"></progress>
-          </div>
-          <p id="url-status" className="status" role="status">Введите URL и нажмите «Сканировать».</p>
-          <div id="url-import-progress-wrap" className="query-progress" hidden>
-            <progress id="url-import-progress" aria-label="Ход импорта"></progress>
-          </div>
-          <p id="url-result" className="status" role="status"></p>
+      </section>
+      <footer className="session-footer">
+        <div className="url-feed-strip" id="url-strip" role="group" aria-label="Карточки ленты" hidden></div>
+        <p id="url-status" className="session-status" role="status"></p>
+        <div id="url-progress-wrap" className="query-progress" hidden>
+          <progress id="url-progress" aria-label="Ход сканирования"></progress>
         </div>
-      </Panel>
-      <section id="url-cards" aria-label="Найденные изображения"></section>
-      <div id="url-sentinel" aria-hidden="true"></div>
-      <Action id="url-more" type="button" size="l" hidden>Загрузить ещё</Action>
-      <template id="url-card">
-        <article className="url-card panel">
-          <label>
-            <img loading="lazy" decoding="async" alt="Превью недоступно" />
-            <span className="actions">
-              <input type="checkbox" />
-              <strong></strong>
-            </span>
-          </label>
-          <span data-recommendation=""></span>
-          <span data-scores=""></span>
-          <footer>
-            <span></span>
-            <a target="_blank" rel="noopener noreferrer">Открыть пост ↗</a>
-          </footer>
-          <p className="status"></p>
-        </article>
-      </template>
+        <Action id="url-more" type="button" hidden>Загрузить ещё</Action>
+      </footer>
     </main>
   );
 }

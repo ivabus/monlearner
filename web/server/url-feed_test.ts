@@ -155,6 +155,98 @@ Deno.test("gallery-dl inherits post metadata, filters media and keeps only expli
   assert.deepEqual(parseGalleryDump(dump, url, true).items, [items[0], items[5]]);
 });
 
+Deno.test("gallery-dl derives booru parent URLs and retains explicit parent links", () => {
+  for (
+    const [category, base, path] of [
+      ["gelbooru", "https://gelbooru.com", "/index.php?page=post&s=view&id="],
+      ["rule34", "https://rule34.xxx", "/index.php?page=post&s=view&id="],
+      ["yandere", "https://yande.re", "/post/show/"],
+      ["other", "https://example.com", "/posts/"],
+    ]
+  ) {
+    const url = new URL(base);
+    const post_url = category === "other" ? base + path + "42" : undefined;
+    const { items: [item] } = parseGalleryDump(
+      [
+        [3, post(1).file_url, { category, id: 42, post_url, parent_id: "17" }],
+      ],
+      url,
+      false,
+    );
+    assert.equal(item.post_url, base + path + "42");
+    assert.equal(item.parent_url, base + path + "17");
+  }
+  const parent = site + "/posts/23";
+  const { items: [item] } = parseGalleryDump(
+    [
+      [3, post(1).file_url, { parent_id: 17, parent: { url: parent } }],
+    ],
+    new URL("https://example.com/art/42"),
+    false,
+  );
+  assert.equal(item.parent_url, parent);
+});
+
+Deno.test("gallery-dl links Pixiv pages and Twitter photos to their own canonical first page", () => {
+  const pixiv = "https://www.pixiv.net/artworks/42";
+  const twitter = "https://x.com/i/status/31";
+  const external = site + "/posts/77";
+  const dump = [
+    [2, { category: "pixiv", id: 42, count: 3 }],
+    [3, post(1).file_url, { num: 0, parent_url: pixiv }],
+    [3, post(2).file_url, { num: 1 }],
+    [3, post(3).file_url, { num: 2, parent_url: external }],
+    [2, { category: "twitter", tweet_id: "31", count: 2 }],
+    [3, post(4).file_url, { num: 1 }],
+    [3, post(5).file_url, { num: 2 }],
+  ];
+  const url = new URL("https://example.com/feed");
+  const { items } = parseGalleryDump(dump, url, false);
+  assert.deepEqual(items.map((item) => [item.post_url, item.parent_url]), [
+    [pixiv, null],
+    [pixiv + "#page=1", pixiv],
+    [pixiv + "#page=2", external],
+    [twitter, null],
+    [twitter + "#page=1", twitter],
+  ]);
+  const { items: [later] } = parseGalleryDump(
+    [
+      [3, post(3).file_url, { post_url: pixiv, count: 3, page: 2 }],
+    ],
+    url,
+    false,
+  );
+  assert.equal(later.post_url, pixiv + "#page=2");
+  assert.equal(later.parent_url, pixiv);
+});
+
+Deno.test("gallery-dl keeps exact numeric tweet IDs when linking a continuation photo", () => {
+  const tweet = "1826497312345678912";
+  const dump = `[[3, "${post(1).file_url}", {"category":"twitter","tweet_id":${tweet},"count":3,"num":3}]]`;
+  const { items: [item] } = parseGalleryDump(dump, new URL("https://x.com/example"), false);
+  assert.equal(item.source_id, tweet);
+  assert.equal(item.post_url, `https://x.com/i/status/${tweet}#page=2`);
+  assert.equal(item.parent_url, `https://x.com/i/status/${tweet}`);
+});
+
+Deno.test("gallery-dl numbers distinct files sharing a post URL before applying SFW", () => {
+  const post_url = "https://example.com/art/42";
+  const { items } = parseGalleryDump(
+    [
+      [3, post(1).file_url, { post_url, rating: "s" }],
+      [3, post(2).file_url, { post_url, rating: "g" }],
+      [3, post(2).file_url, { post_url, rating: "g" }],
+      [3, post(3).file_url, { post_url, rating: "g" }],
+    ],
+    new URL("https://example.com/feed"),
+    true,
+  );
+  assert.deepEqual(items.map((item) => [item.post_url, item.parent_url]), [
+    [post_url + "#page=1", post_url],
+    [post_url + "#page=2", post_url],
+  ]);
+});
+
 Deno.test("gallery-dl only inherits a rating for two matching nonempty post IDs", () => {
   const url = new URL("https://example.com/gallery");
   const prefix = "a".repeat(64);
@@ -185,6 +277,7 @@ Deno.test("gallery-dl only inherits a rating for two matching nonempty post IDs"
 
 type Media = (url: URL, init: RequestInit) => Response | Promise<Response>;
 type ScoreRow = { md5?: string; file?: string; no_cache?: boolean };
+type TagChange = { path: string; gallery: string | null; tags: string[] };
 function fixture(posts: unknown[], python = false) {
   const calls = {
     requests: [] as URL[],
@@ -193,19 +286,28 @@ function fixture(posts: unknown[], python = false) {
     forms: [] as { form: FormData; gallery: string | null }[],
     searches: [] as URL[],
     paths: [] as string[],
-    tagPosts: [] as { path: string; gallery: string | null; tags: string[] }[],
+    tagPosts: [] as TagChange[],
+    tagDeletes: [] as TagChange[],
+    patches: [] as { path: string; gallery: string | null; body: unknown }[],
+    enrichments: [] as { path: string; gallery: string | null; body: Record<string, unknown> }[],
     disposed: 0,
   };
   const state = {
     sfw: false,
     rev: 0,
     duplicate: "streaming",
+    duplicateFields: {} as Record<string, unknown>,
+    otherFields: null as Record<string, unknown> | null,
+    enrichStatus: 200,
     slow: false,
     batchStatus: (_rows: ScoreRow[]) => 200,
     revision: "r",
     upload: (name: string) =>
-      Response.json({ image: { id: 12345, tags: [{ category: "meta", name }] } }, { status: 201 }),
-    tagResponse: (name: string) => Response.json([{ category: "meta", name }]),
+      Response.json({
+        image: { id: 12345, tags: [{ category: "meta", name }, { category: "meta", name: "manual_search" }] },
+      }, { status: 201 }),
+    tagResponse: (tags: string[], _method: string) => Response.json(tags),
+    patchResponse: () => Response.json({ is_inbox: false }),
     media: ((url: URL) => image(url.pathname.endsWith(".png") ? "original png" : "sample")) as Media,
     source:
       ((url: URL) =>
@@ -221,7 +323,9 @@ function fixture(posts: unknown[], python = false) {
       return Promise.resolve(
         Response.json({
           results: url.searchParams.get("gallery") === state.duplicate
-            ? [{ id: 901, md5, rating: "general" }]
+            ? [{ id: 901, md5, rating: "general", ...state.duplicateFields }]
+            : state.otherFields
+            ? [{ id: 902, md5, rating: "general", ...state.otherFields }]
             : [],
         }),
       );
@@ -235,11 +339,33 @@ function fixture(posts: unknown[], python = false) {
         state.upload(url.searchParams.get("gallery") === "default" ? "import" : "streaming"),
       );
     }
-    if (/^\/api\/v1\/images\/\d+\/tags$/.test(url.pathname)) {
+    if (/^\/api\/v1\/images\/\d+\/enrich$/.test(url.pathname)) {
       assert.equal(init?.method, "POST");
-      const { tags } = JSON.parse(String(init.body));
-      calls.tagPosts.push({ path: url.pathname, gallery: url.searchParams.get("gallery"), tags });
-      return Promise.resolve(state.tagResponse(tags[0].split(":")[1]));
+      assert.equal(new Headers(init.headers).get("Content-Type"), "application/json");
+      calls.enrichments.push({
+        path: url.pathname,
+        gallery: url.searchParams.get("gallery"),
+        body: JSON.parse(String(init.body)),
+      });
+      return Promise.resolve(Response.json({}, { status: state.enrichStatus }));
+    }
+    if (/^\/api\/v1\/images\/\d+\/tags$/.test(url.pathname)) {
+      assert.ok(init?.method === "POST" || init?.method === "DELETE");
+      const { tags, via } = JSON.parse(String(init.body));
+      assert.equal(via, "monlearner-url-feed");
+      const changes = init.method === "POST" ? calls.tagPosts : calls.tagDeletes;
+      changes.push({ path: url.pathname, gallery: url.searchParams.get("gallery"), tags });
+      return Promise.resolve(state.tagResponse(tags, init.method));
+    }
+    if (/^\/api\/v1\/images\/\d+$/.test(url.pathname)) {
+      assert.equal(init?.method, "PATCH");
+      assert.equal(new Headers(init.headers).get("Content-Type"), "application/json");
+      calls.patches.push({
+        path: url.pathname,
+        gallery: url.searchParams.get("gallery"),
+        body: JSON.parse(String(init.body)),
+      });
+      return Promise.resolve(state.patchResponse());
     }
     if (url.pathname === "/health") {
       return Promise.resolve(Response.json({
@@ -338,8 +464,8 @@ function fixture(posts: unknown[], python = false) {
     const items: UrlFeedItem[] = lines.filter((e) => e.type === "item").map((e) => e.item);
     return { lines, items };
   }
-  const push = async (tokens: string[], gallery?: string) =>
-    (await (await request("/api/url-feed/import", { tokens, gallery })).json()).results;
+  const push = async (tokens: string[], gallery?: string, decision?: unknown) =>
+    (await (await request("/api/url-feed/import", { tokens, gallery, decision })).json()).results;
   return {
     calls,
     state,
@@ -405,6 +531,53 @@ Deno.test("scan streams cache hits first, then sample batches without original h
     next_cursor: null,
     has_more: false,
   });
+});
+
+Deno.test("scan derives already_decided from the matched gallery and tags without extra lookups", async () => {
+  using app = fixture([post(1)]);
+  for (
+    const [gallery, tags, decided] of [
+      ["", undefined, null],
+      ["streaming", undefined, null],
+      ["streaming", ["meta:streaming"], null],
+      ["streaming", [{ category: "meta", name: "import" }], "import"],
+      ["streaming", ["meta:no_import", "meta:manual_search"], null],
+      ["default", undefined, "import"],
+      ["default", [{ category: "meta", name: "no_import" }, "meta:import"], "no_import"],
+    ] as const
+  ) {
+    app.state.duplicate = gallery;
+    app.state.duplicateFields = { tags, is_inbox: true };
+    const before = app.calls.searches.length;
+    const { items: [item] } = await app.events();
+    assert.equal(app.calls.searches.length - before, 2);
+    assert.equal(item.already_decided, decided);
+    assert.equal(item.already_in_gallery, gallery || null);
+    assert.equal(item.existing_image_id, gallery ? 901 : null);
+    assert.equal(item.source_index, 0);
+    assert.equal(item.can_import, true);
+  }
+});
+
+Deno.test("scan prioritizes explicit rejection across galleries and leaves unfinished rejects retryable", async () => {
+  using app = fixture([post(1)]);
+  for (
+    const [main, streaming, is_inbox, expected] of [
+      [[], ["meta:no_import"], false, "no_import"],
+      [["meta:import"], ["meta:no_import"], undefined, "no_import"],
+      [["meta:no_import"], ["meta:import"], true, "no_import"],
+      [["meta:no_import"], ["meta:no_import"], true, "no_import"],
+      [[], ["meta:no_import"], true, null],
+      [[], ["meta:streaming"], true, "import"],
+    ] as const
+  ) {
+    app.state.duplicateFields = { tags: streaming, is_inbox };
+    app.state.otherFields = { tags: main };
+    const { items: [item] } = await app.events();
+    assert.equal(item.already_decided, expected);
+    assert.equal(item.already_in_gallery, "default");
+    assert.equal(item.existing_image_id, 902);
+  }
 });
 
 Deno.test("pages advance, clamp limits, deduplicate IDs and preserve cursors when SFW hides posts", async () => {
@@ -507,7 +680,7 @@ Deno.test("preview uses the sample and import verifies the original, uploads cat
     "general:solo",
     "rating:general",
   ]);
-  assert.deepEqual(JSON.parse(String(form.get("client_tags"))), ["meta:import"]);
+  assert.deepEqual(JSON.parse(String(form.get("client_tags"))), ["meta:import", "meta:manual_search"]);
   assert.equal(await (form.get("file") as File).text(), "original png");
   const [mismatch] = await app.push([second.import_token]);
   assert.equal(mismatch.status, "error");
@@ -516,7 +689,290 @@ Deno.test("preview uses the sample and import verifies the original, uploads cat
   assert.equal(app.calls.forms.length, 1);
   app.state.duplicate = "";
   await app.push([token], "streaming");
-  assert.deepEqual(JSON.parse(String(app.calls.forms[1].form.get("client_tags"))), ["meta:streaming"]);
+  assert.deepEqual(JSON.parse(String(app.calls.forms[1].form.get("client_tags"))), [
+    "meta:streaming",
+    "meta:manual_search",
+  ]);
+});
+
+Deno.test("existing images receive provenance and parent links without reconciling source tags", async () => {
+  using app = fixture([{ ...post(1), parent_id: 77 }]);
+  app.state.duplicateFields = { tags: ["meta:streaming", "meta:manual_search", "artist:existing"] };
+  const { items: [{ import_token: token }] } = await app.events();
+  assert.equal((await app.push([token], "streaming"))[0].status, "duplicate");
+  assert.deepEqual(app.calls.enrichments, [{
+    path: "/api/v1/images/901/enrich",
+    gallery: "streaming",
+    body: {
+      source: "danbooru",
+      post_id: "1",
+      url: site + "/posts/1",
+      parent_url: site + "/posts/77",
+      original: post(1).source,
+      source_md5: md5,
+      post_width: 1200,
+      post_height: 900,
+      post_ext: "png",
+      post_size: bytes.length,
+      tags: [],
+      withheld_categories: ["artist", "character", "copyright", "general", "meta", "rating"],
+    },
+  }]);
+  app.state.enrichStatus = 404;
+  assert.equal((await app.push([token], "streaming"))[0].status, "duplicate");
+  assert.equal(app.calls.enrichments.length, 2);
+  assert.deepEqual(app.calls.forms, []);
+  assert.deepEqual(app.calls.files, []);
+  assert.deepEqual(app.calls.tagPosts, []);
+  assert.deepEqual(app.calls.tagDeletes, []);
+});
+
+Deno.test("coalesced imports keep the second post's provenance for identical bytes", async () => {
+  using app = fixture([post(1), { ...post(2), md5, parent_id: 45 }]);
+  const { items } = await app.events();
+  const results = await app.push(items.map((item) => item.import_token));
+  assert.equal(results[0].status, "imported");
+  assert.equal(results[1].status, "duplicate");
+  assert.equal(app.calls.forms.length, 1);
+  assert.equal(app.calls.enrichments.length, 1);
+  const [extra] = app.calls.enrichments;
+  assert.equal(extra.path, "/api/v1/images/12345/enrich");
+  assert.equal(extra.gallery, "default");
+  assert.equal(extra.body.url, site + "/posts/2");
+  assert.equal(extra.body.parent_url, site + "/posts/45");
+});
+
+Deno.test("swipes override gallery and upload only the requested client labels, closing rejects", async () => {
+  using app = fixture([{
+    ...post(1),
+    tag_string_meta: "import no_import streaming manual_search highres",
+    tag_string: "meta:import meta:no_import meta:streaming meta:manual_search",
+  }]);
+  app.state.duplicate = "";
+  const { items: [{ import_token: token }] } = await app.events();
+  for (
+    const [decision, gallery, required] of [
+      ["accept", "default", ["meta:import", "meta:manual_search"]],
+      ["reject", "streaming", ["meta:no_import", "meta:manual_search"]],
+    ] as const
+  ) {
+    app.state.upload = () =>
+      Response.json({ image: { id: 42, is_inbox: true, tags: required } }, { status: 201 });
+    const other = gallery === "default" ? "streaming" : "default";
+    assert.deepEqual(await app.push([token, token], other, decision), [
+      { token, status: "imported", decision, gallery, image_id: 42, md5 },
+      { token, status: "duplicate", decision, gallery, image_id: 42, md5 },
+    ]);
+    const upload = app.calls.forms.at(-1)!;
+    assert.equal(upload.gallery, gallery);
+    assert.equal(upload.form.get("gallery"), gallery);
+    assert.deepEqual(JSON.parse(String(upload.form.get("client_tags"))), required);
+    const tags: string[] = JSON.parse(String(upload.form.get("tags")));
+    assert.deepEqual(tags.filter((tag) => tag.startsWith("meta:")), ["meta:highres"]);
+    assert.equal(app.calls.patches.length, decision === "reject" ? 1 : 0);
+  }
+  assert.equal(app.calls.forms.length, 2);
+  assert.deepEqual(app.calls.tagPosts, []);
+  assert.deepEqual(app.calls.tagDeletes, []);
+  assert.deepEqual(app.calls.patches, [
+    { path: "/api/v1/images/42", gallery: "streaming", body: { is_inbox: false } },
+  ]);
+});
+
+Deno.test("accept reconciles a streaming copy and closes a true or unknown inbox", async () => {
+  for (const is_inbox of [true, undefined, false]) {
+    using app = fixture([post(1)]);
+    app.state.duplicateFields = { tags: ["meta:no_import"], is_inbox };
+    app.state.tagResponse = (_, method) =>
+      Response.json(method === "POST" ? ["meta:no_import", "meta:import"] : ["meta:import"]);
+    const { items: [{ import_token: token }] } = await app.events();
+    assert.deepEqual(await app.push([token], undefined, "accept"), [
+      { token, status: "imported", decision: "accept", gallery: "default", image_id: 12345, md5 },
+    ]);
+    assert.deepEqual(app.calls.searches.slice(2).map((url) => url.searchParams.get("gallery")), [
+      "default",
+      "streaming",
+    ]);
+    assert.equal(app.calls.searches.at(-1)!.searchParams.get("q"), "md5:" + md5);
+    const copy = { path: "/api/v1/images/901/tags", gallery: "streaming" };
+    assert.deepEqual(app.calls.tagPosts, [{ ...copy, tags: ["meta:import"] }]);
+    assert.deepEqual(app.calls.tagDeletes, [{ ...copy, tags: ["meta:no_import"] }]);
+    assert.deepEqual(
+      app.calls.patches,
+      is_inbox === false ? [] : [
+        { path: "/api/v1/images/901", gallery: "streaming", body: { is_inbox: false } },
+      ],
+    );
+    assert.deepEqual(app.calls.enrichments, []);
+  }
+});
+
+Deno.test("reject labels the default copy after confirming the streaming duplicate", async () => {
+  using app = fixture([post(1)]);
+  const required = ["meta:no_import", "meta:manual_search"];
+  app.state.duplicateFields = { tags: required, is_inbox: true };
+  app.state.otherFields = { tags: ["meta:import"] };
+  app.state.tagResponse = (_, method) =>
+    Response.json(method === "POST" ? [...required, "meta:import"] : required);
+  const { items: [{ import_token: token }] } = await app.events();
+  assert.deepEqual(await app.push([token], undefined, "reject"), [
+    { token, status: "duplicate", decision: "reject", gallery: "streaming", image_id: 901, md5 },
+  ]);
+  assert.deepEqual(app.calls.patches, [
+    { path: "/api/v1/images/901", gallery: "streaming", body: { is_inbox: false } },
+  ]);
+  const copy = { path: "/api/v1/images/902/tags", gallery: "default" };
+  assert.deepEqual(app.calls.tagPosts, [{ ...copy, tags: required }]);
+  assert.deepEqual(app.calls.tagDeletes, [{ ...copy, tags: ["meta:import"] }]);
+  assert.equal(app.calls.enrichments[0].path, "/api/v1/images/901/enrich");
+  assert.deepEqual(app.calls.forms, []);
+});
+
+Deno.test("accept fails if the streaming copy still has the opposite label", async () => {
+  using app = fixture([post(1)]);
+  const tags = ["meta:import", "meta:no_import"];
+  app.state.duplicateFields = { tags, is_inbox: false };
+  app.state.tagResponse = () => Response.json(tags);
+  const { items: [{ import_token: token }] } = await app.events();
+  const [result] = await app.push([token], undefined, "accept");
+  assert.equal(result.status, "error");
+  assert.match(result.error, /meta:no_import/);
+  assert.deepEqual(app.calls.tagPosts, []);
+  assert.equal(app.calls.tagDeletes[0].gallery, "streaming");
+});
+
+Deno.test("swipes repair existing labels in place and preserve unrelated tags", async () => {
+  for (
+    const [decision, gallery, initial, missing, opposite] of [
+      ["accept", "default", ["meta:no_import"], ["meta:import", "meta:manual_search"], "meta:no_import"],
+      ["reject", "streaming", ["meta:import"], ["meta:no_import", "meta:manual_search"], "meta:import"],
+      ["reject", "streaming", ["meta:no_import"], ["meta:manual_search"], null],
+      ["reject", "streaming", ["meta:manual_search"], ["meta:no_import"], null],
+      ["accept", "default", ["meta:import", "meta:manual_search", "meta:no_import"], [], "meta:no_import"],
+      ["accept", "default", ["meta:import"], ["meta:manual_search"], null],
+    ] as const
+  ) {
+    using app = fixture([post(1)]);
+    app.state.duplicate = gallery;
+    const tags = new Set<string>(["general:cat", ...initial]);
+    app.state.duplicateFields = { tags: [...tags], is_inbox: true };
+    app.state.patchResponse = () => Response.json({ id: 901, tags: [...tags], is_inbox: false });
+    app.state.tagResponse = (changes, method) => {
+      for (const tag of changes) {
+        if (method === "POST") tags.add(tag);
+        else tags.delete(tag);
+      }
+      return Response.json({ tags: [...tags] });
+    };
+    const { items: [{ import_token: token }] } = await app.events();
+    assert.deepEqual(await app.push([token], undefined, decision), [
+      { token, status: "duplicate", decision, gallery, image_id: 901, md5 },
+    ]);
+    const path = "/api/v1/images/901/tags";
+    assert.deepEqual(app.calls.tagPosts, missing.length ? [{ path, gallery, tags: missing }] : []);
+    assert.deepEqual(app.calls.tagDeletes, opposite ? [{ path, gallery, tags: [opposite] }] : []);
+    const patch = { path: "/api/v1/images/901", gallery, body: { is_inbox: false } };
+    assert.deepEqual(app.calls.patches, decision === "reject" ? [patch] : []);
+    const expected = decision === "reject"
+      ? ["meta:no_import", "meta:manual_search"]
+      : ["meta:import", "meta:manual_search"];
+    assert.deepEqual(tags, new Set(["general:cat", ...expected]));
+    assert.deepEqual(app.calls.files, []);
+    assert.deepEqual(app.calls.forms, []);
+  }
+});
+
+Deno.test("reject retries only the inbox PATCH and requires an explicit false", async () => {
+  using app = fixture([post(1)]);
+  const tags = ["meta:no_import", "meta:manual_search"];
+  app.state.duplicateFields = { tags };
+  const { items: [{ import_token: token }] } = await app.events();
+  app.state.patchResponse = () => Response.json({ image: { is_inbox: app.calls.patches.length === 1 } });
+  assert.deepEqual(await app.push([token], undefined, "reject"), [
+    { token, status: "duplicate", decision: "reject", gallery: "streaming", image_id: 901, md5 },
+  ]);
+  assert.equal(app.calls.patches.length, 2);
+  app.state.patchResponse = () => Response.json({});
+  const [failed] = await app.push([token], undefined, "reject");
+  assert.deepEqual(failed, {
+    token,
+    decision: "reject",
+    status: "error",
+    error: "Monbooru не подтвердил удаление из входящих.",
+  });
+  assert.equal(app.calls.patches.length, 4);
+  app.state.duplicateFields = { tags, is_inbox: false };
+  assert.equal((await app.push([token], undefined, "reject"))[0].status, "duplicate");
+  assert.equal(app.calls.patches.length, 4);
+  assert.deepEqual(app.calls.tagPosts, []);
+  assert.deepEqual(app.calls.forms, []);
+});
+
+Deno.test("swipes fail if Monbooru leaves conflicting tags or drops a required tag", async () => {
+  using app = fixture([post(1)]);
+  app.state.duplicate = "";
+  const { items: [{ import_token: token }] } = await app.events();
+  for (
+    const [decision, initial, final, unconfirmed] of [
+      ["accept", ["meta:import", "meta:manual_search", "meta:no_import"], [
+        "meta:import",
+        "meta:manual_search",
+        "meta:no_import",
+      ], "meta:no_import"],
+      ["accept", [], [], "meta:import"],
+      ["accept", ["meta:import"], ["meta:import"], "meta:manual_search"],
+      ["reject", ["meta:no_import"], ["meta:no_import"], "meta:manual_search"],
+      ["reject", ["meta:manual_search"], ["meta:manual_search"], "meta:no_import"],
+      [
+        "reject",
+        ["meta:import", "meta:no_import", "meta:manual_search"],
+        ["meta:no_import"],
+        "meta:manual_search",
+      ],
+    ] as const
+  ) {
+    app.state.upload = () => Response.json({ image: { id: 12, tags: initial, is_inbox: true } });
+    app.state.tagResponse = () => Response.json(final);
+    const [result] = await app.push([token], undefined, decision);
+    assert.deepEqual(result, { token, status: "error", decision, error: result.error });
+    assert.ok(result.error.includes(unconfirmed));
+  }
+  assert.equal(app.calls.patches.length, 3);
+});
+
+Deno.test("invalid swipe decisions fail before any import work", async () => {
+  using app = fixture([]);
+  for (const decision of ["skip", "", "Accept", null, 0, false, ["reject"], {}]) {
+    await assert.rejects(app.push(["token"], "default", decision), { status: 400 });
+  }
+  assert.equal(app.calls.disposed, 0);
+});
+
+Deno.test("a refused replacement leaves the old decision intact", async () => {
+  using app = fixture([post(1)]);
+  app.state.duplicate = "default";
+  app.state.duplicateFields = { tags: ["meta:no_import"] };
+  app.state.tagResponse = () =>
+    Response.json({ tags: ["meta:import", "meta:no_import"], rejected_tags: ["meta:import"] });
+  const { items: [{ import_token: token }] } = await app.events();
+  const [failed] = await app.push([token], undefined, "accept");
+  assert.equal(failed.status, "error");
+  assert.match(failed.error, /meta:import/);
+  assert.deepEqual(app.calls.tagDeletes, []);
+});
+
+Deno.test("a change to SFW stops a pending reject before retry or tag repair", async () => {
+  using app = fixture([post(1, "e")]);
+  const { items: [{ import_token: token }] } = await app.events();
+  app.state.patchResponse = () => {
+    app.state.sfw = true;
+    return Response.json({ is_inbox: true });
+  };
+  assert.deepEqual(await app.push([token], undefined, "reject"), [
+    { token, status: "error", decision: "reject", error: "Скрыто режимом SFW." },
+  ]);
+  assert.equal(app.calls.patches.length, 1);
+  assert.deepEqual(app.calls.tagPosts, []);
 });
 
 Deno.test("SFW is checked again for preview, import and every stream pull", async () => {
@@ -757,6 +1213,7 @@ Deno.test("computed MD5 unlocks imported and duplicate images without becoming a
   assert.deepEqual(await app.push([token], "streaming"), [
     { token, status: "duplicate", gallery: "streaming", image_id: 901, md5 },
   ]);
+  assert.equal(app.calls.enrichments[0].body.source_md5, null);
   assert.deepEqual(await app.push([token, token]), [
     { token, status: "imported", gallery: "default", image_id: 12345, md5 },
     { token, status: "duplicate", gallery: "default", image_id: 12345, md5 },
@@ -790,7 +1247,8 @@ Deno.test("required tags are verified on search hits, bare uploads and duplicate
   using app = fixture([post(1)]);
   const { items: [item] } = await app.events();
   const token = item.import_token;
-  app.state.tagResponse = (name) => Response.json({ tags: [{ name, category: "meta" }] });
+  app.state.tagResponse = (tags) =>
+    Response.json({ tags: tags.map((tag) => ({ name: tag.split(":")[1], category: "meta" })) });
   await app.push([token], "streaming");
   app.state.upload = () => Response.json({ id: 21, tags: [] }, { status: 201 });
   assert.deepEqual(await app.push([token]), [{
@@ -802,9 +1260,14 @@ Deno.test("required tags are verified on search hits, bare uploads and duplicate
   }]);
   app.state.upload = () =>
     Response.json({
-      image: { id: 22, tags: [{ category: "meta", name: "import" }] },
+      image: {
+        id: 22,
+        tags: [{ category: "meta", name: "import" }, { category: "meta", name: "manual_search" }],
+      },
       rejected_tags: ["meta:import"],
     });
+  // POST /tags returns all tags, including the already confirmed manual_search.
+  app.state.tagResponse = (tags) => Response.json([...tags, "meta:manual_search"]);
   assert.deepEqual(await app.push([token]), [{
     token,
     status: "duplicate",
@@ -813,8 +1276,8 @@ Deno.test("required tags are verified on search hits, bare uploads and duplicate
     md5,
   }]);
   assert.deepEqual(app.calls.tagPosts, [
-    { path: "/api/v1/images/901/tags", gallery: "streaming", tags: ["meta:streaming"] },
-    { path: "/api/v1/images/21/tags", gallery: "default", tags: ["meta:import"] },
+    { path: "/api/v1/images/901/tags", gallery: "streaming", tags: ["meta:streaming", "meta:manual_search"] },
+    { path: "/api/v1/images/21/tags", gallery: "default", tags: ["meta:import", "meta:manual_search"] },
     { path: "/api/v1/images/22/tags", gallery: "default", tags: ["meta:import"] },
   ]);
   app.state.tagResponse = () => Response.json({ tags: [], rejected_tags: ["meta:import"] });
