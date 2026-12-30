@@ -30,7 +30,7 @@ struct MonLearnerApplication: App {
         WindowGroup("MonLearner") {
             AppShellView()
                 .environment(appState)
-                .frame(minWidth: 960, minHeight: 640)
+                .frame(minHeight: 640)
                 .onAppear {
                     appDelegate.onTerminate = { [appState] in
                         MainActor.assumeIsolated {

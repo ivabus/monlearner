@@ -55,4 +55,12 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
+ICON_INFO="$(mktemp -d)"
+trap 'rm -f "$ICON_INFO/partial.plist"; rmdir "$ICON_INFO"' EXIT
+xcrun actool "$ROOT/../ios/MonLearnerIOS/MonLearner.icon" \
+  --platform macosx --minimum-deployment-target "$SDK_VER" --target-device mac \
+  --app-icon MonLearner --compile "$APP_DIR/Contents/Resources" \
+  --output-partial-info-plist "$ICON_INFO/partial.plist" --warnings --notices --errors
+/usr/libexec/PlistBuddy -c "Merge '$ICON_INFO/partial.plist'" "$APP_DIR/Contents/Info.plist"
+
 echo "[bundle] Ready: $APP_DIR"

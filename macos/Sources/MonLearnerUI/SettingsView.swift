@@ -4,6 +4,7 @@ import SwiftUI
 public struct SettingsView: View {
     @Environment(AppState.self) private var appState
     #if os(iOS)
+    @Environment(\.dynamicTypeSize) private var textSize
     @Environment(\.dismiss) private var dismiss
     #endif
     @ViewState private var urlDraft = ""
@@ -15,60 +16,93 @@ public struct SettingsView: View {
         @Bindable var state = appState
         let validURL = AppState.validatedServerURL(urlDraft) != nil
 
+        let address = Binding(
+            get: { urlDraft },
+            set: { draft in
+                if Self.origin(urlDraft) != Self.origin(draft) { token = "" }
+                urlDraft = draft
+            }
+        )
         Form {
             Section("Сервер MonLearner") {
-                TextField("Адрес API", text: Binding(
-                    get: { urlDraft },
-                    set: { draft in
-                        if Self.origin(urlDraft) != Self.origin(draft) { token = "" }
-                        urlDraft = draft
-                    }
-                ))
-                    #if os(macOS)
+                #if os(macOS)
+                TextField("Адрес API", text: address)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { if validURL { apply() } }
-                    #elseif os(iOS)
-                    .keyboardType(.URL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    #endif
+                #elseif os(iOS)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Адрес сервера")
+                        .font(.subheadline)
+                        .foregroundStyle(HIGColor.detailText)
+                        .accessibilityHidden(true)
+                    TextField("Адрес сервера", text: address, prompt: Text("http://mac.local:8766"),
+                              axis: textSize.isAccessibilitySize ? .vertical : .horizontal)
+                        .fontWidth(textSize >= .accessibility3 ? .condensed : .standard)
+                        .lineLimit(1...4)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+                #endif
                 if !validURL {
                     Label("Укажите полный адрес сервера с http:// или https://", systemImage: "exclamationmark.triangle")
                         .font(.callout)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(HIGColor.detailText)
                 }
-                SecureField("API-токен (если включён --api-token)", text: $token)
-                    #if os(macOS)
+                #if os(iOS)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("API-токен")
+                        .font(.subheadline)
+                        .foregroundStyle(HIGColor.detailText)
+                        .accessibilityHidden(true)
+                    SecureField("API-токен", text: $token, prompt: Text("Необязательно"))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .onSubmit { if validURL { apply() } }
+                }
+                #else
+                SecureField("API-токен", text: $token, prompt: Text("Необязательно"))
                     .textFieldStyle(.roundedBorder)
-                    #elseif os(iOS)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    #endif
                     .onSubmit { if validURL { apply() } }
+                #endif
                 #if os(macOS)
                 Toggle("Автоматически запускать локальный Deno-сервер", isOn: $state.autoStartServer)
                 #elseif os(iOS)
-                Text("Запустите сервер на Mac и укажите его адрес в локальной сети (например, http://celerrime-x.local:8766) или IP-адрес Tailscale с портом 8766.")
+                Text("Укажите адрес Mac в локальной сети или Tailscale и порт сервера. Токен вводится без префикса Bearer.")
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(HIGColor.detailText)
                 #endif
-                Button("Применить и переподключиться", action: apply)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!validURL)
+                Button(action: apply) {
+                    Text("Применить и переподключиться")
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        #if os(iOS)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        #endif
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(HIGColor.filledAction)
+                .disabled(!validURL)
             }
 
             Section("Кэш изображений") {
-                Picker("Лимит кэша в памяти", selection: $state.imageCacheLimitMB) {
-                    Text("128 МБ (экономный)").tag(128)
-                    Text("256 МБ (рекомендуется для 8 ГБ RAM)").tag(256)
+                Picker("Лимит в памяти", selection: $state.imageCacheLimitMB) {
+                    Text("128 МБ").tag(128)
+                    Text("256 МБ").tag(256)
                     Text("512 МБ").tag(512)
                     if ![128, 256, 512].contains(appState.imageCacheLimitMB) {
                         Text("\(appState.imageCacheLimitMB) МБ").tag(appState.imageCacheLimitMB)
                     }
                 }
-                Button("Очистить кэш изображений", role: .destructive) {
+                Button(role: .destructive) {
                     appState.imageCache.purgeAll()
                     appState.showToast("Кэш изображений очищен")
+                } label: {
+                    Label("Очистить кэш", systemImage: "trash")
+                        .foregroundStyle(HIGColor.destructiveText)
+                        #if os(iOS)
+                        .frame(minHeight: 44)
+                        #endif
                 }
             }
         }

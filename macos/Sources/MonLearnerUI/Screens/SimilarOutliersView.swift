@@ -12,6 +12,9 @@ private enum ReviewAxis: String, CaseIterable, Sendable {
 
 private enum ReviewSource: String, Sendable {
     case oof, final
+
+    var title: String { self == .oof ? "Вне фолда (OOF)" : "Итоговая модель" }
+    var shortTitle: String { self == .oof ? "OOF" : "Итоговая" }
 }
 
 private func reviewValue<T: Comparable>(_ key: String, in range: ClosedRange<T>, fallback: T) -> T {
@@ -19,6 +22,67 @@ private func reviewValue<T: Comparable>(_ key: String, in range: ClosedRange<T>,
         return fallback
     }
     return value
+}
+
+private extension Color {
+    static var reviewWarning: Color { .orange.mix(with: .primary, by: 0.26) }
+}
+
+// Fit related controls together, with an unbounded line count at larger text sizes.
+private struct ReviewRow<Content: View>: View {
+    var spacing: CGFloat = 12
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: spacing) { content() }
+            VStack(alignment: .leading, spacing: 6) { content() }
+        }
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func reviewHitArea(macMinimum: CGFloat? = nil) -> some View {
+        #if os(iOS)
+        frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+        #else
+        if let macMinimum {
+            frame(minWidth: macMinimum, minHeight: macMinimum).contentShape(Rectangle())
+        } else {
+            self
+        }
+        #endif
+    }
+
+    // The system menu picker can clip a two-line selection at accessibility sizes.
+    func reviewMenu(_ label: String, value: String) -> some View {
+        Menu {
+            self.pickerStyle(.inline)
+        } label: {
+            #if os(macOS)
+            Text(value)
+            #else
+            HStack(spacing: 4) {
+                Text(value)
+                    .lineLimit(nil)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption.weight(.medium))
+                    .accessibilityHidden(true)
+            }
+            .reviewHitArea()
+            #endif
+        }
+        #if os(macOS)
+        .menuIndicator(.visible)
+        #else
+        .menuIndicator(.hidden)
+        #endif
+        .accessibilityLabel(label)
+        .accessibilityValue(value)
+    }
 }
 
 private struct SourcePicker: View {
@@ -31,42 +95,98 @@ private struct SourcePicker: View {
             Text("Вне фолда (OOF)").tag(ReviewSource.oof).disabled(!oofAvailable)
             Text("Итоговая модель").tag(ReviewSource.final).disabled(!finalAvailable)
         }
-        .fixedSize()
+        #if os(macOS)
+        .reviewMenu("Источник прогноза", value: source.title)
+        #else
+        .reviewMenu("Источник прогноза", value: source.shortTitle)
+        #endif
+        .accessibilityValue(source.title)
         .help(oofAvailable ? "Источник прогнозов" : "В отчёте нет OOF-прогнозов")
     }
 }
 
-private struct AxisPicker: View {
+private struct ReviewAxisControls: View {
     @Binding var axis: ReviewAxis
+    @Binding var minGap: Double
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
+        ReviewRow(spacing: 8) {
+            axisPicker
+            GapControl(value: $minGap)
+        }
+        #if os(macOS)
+        // Shrink the search field before splitting the axis and threshold controls.
+        .layoutPriority(1)
+        #endif
+    }
+
+    @ViewBuilder private var axisPicker: some View {
+        if typeSize.isAccessibilitySize {
+            picker.reviewMenu("Ось", value: axis.title)
+        } else {
+            picker.higSegmentedPicker()
+                .labelsHidden()
+                #if os(iOS)
+                .frame(minWidth: 132, idealWidth: 132, maxWidth: .infinity, minHeight: 44)
+                #else
+                .fixedSize()
+                #endif
+        }
+    }
+
+    private var picker: some View {
         Picker("Ось", selection: $axis) {
             ForEach(ReviewAxis.allCases, id: \.self) { axis in
                 Text(axis.title).tag(axis)
             }
         }
-        .pickerStyle(.segmented)
-        .fixedSize()
     }
 }
 
 private struct GapControl: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
     @Binding var value: Double
+    @ScaledMetric(relativeTo: .body) private var fieldWidth: CGFloat = 58
 
     var body: some View {
-        HStack(spacing: 5) {
-            Text("Расхождение от")
-            TextField("Минимальное расхождение", value: Binding(
+        ReviewRow(spacing: 6) {
+            #if os(iOS)
+            Text("Δ от").accessibilityLabel("Разница от")
+            #else
+            Text("Разница от")
+            #endif
+            let field = TextField("Минимальная разница", value: Binding(
                 get: { value },
                 set: { value = min(29, max(0, $0)) }
             ), format: .number.grouping(.never))
-            .labelsHidden()
-            .frame(width: 60)
-            .multilineTextAlignment(.trailing)
-            Stepper("Минимальное расхождение", value: $value, in: 0...29, step: 0.25)
+                .textFieldStyle(.roundedBorder)
                 .labelsHidden()
+                .accessibilityLabel("Минимальная разница")
+                .frame(width: min(fieldWidth, 184))
+                .multilineTextAlignment(.trailing)
+            let stepper = Stepper("Минимальная разница", value: $value, in: 0...29, step: 0.25)
+                .labelsHidden()
+                .accessibilityValue(decimal(value))
+            ViewThatFits(in: .horizontal) {
+                if typeSize < .accessibility3 {
+                    HStack(spacing: 6) {
+                        field
+                        stepper
+                    }
+                    .fixedSize()
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    field
+                    stepper
+                }
+            }
         }
-        .monospacedDigit().fixedSize()
+        .monospacedDigit()
+        #if os(iOS)
+        // Let the axis segments shrink before wrapping the gap label onto its own row.
+        .fixedSize(horizontal: !typeSize.isAccessibilitySize, vertical: false)
+        #endif
         .help("Минимальная разница оценок по выбранным осям, от 0 до 29")
     }
 }
@@ -75,19 +195,34 @@ private struct ReviewSearch: View {
     @Binding var text: String
 
     var body: some View {
-        HStack(spacing: 5) {
-            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-            TextField("ID / MD5", text: $text).textFieldStyle(.plain)
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                #if os(iOS)
+                .imageScale(.small)
+                #endif
+                .foregroundStyle(HIGColor.detailText)
+                .accessibilityHidden(true)
+            TextField("ID или MD5", text: $text, prompt: Text("ID или MD5").foregroundStyle(HIGColor.detailText))
+                .textFieldStyle(.plain)
+                .reviewHitArea(macMinimum: 28)
+                .accessibilityLabel("Поиск по ID или MD5")
             if !text.isEmpty {
-                Button("Очистить поиск", systemImage: "xmark.circle.fill") { text = "" }
-                    .labelStyle(.iconOnly)
-                    .buttonStyle(.borderless)
-                    .help("Очистить поиск")
+                Button { text = "" } label: {
+                    Image(systemName: "xmark.circle.fill").reviewHitArea(macMinimum: 28)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Очистить поиск")
+                .help("Очистить поиск")
             }
         }
-        .padding(6)
-        .frame(minWidth: 130, maxWidth: 260)
-        .higContentCard(cornerRadius: 7)
+        .padding(.leading, 9)
+        .padding(.trailing, text.isEmpty ? 7 : 0)
+        #if os(iOS)
+        .frame(minWidth: 144, idealWidth: 180, maxWidth: .infinity, minHeight: 44)
+        #else
+        .frame(minWidth: 128, idealWidth: 148, maxWidth: 260)
+        #endif
+        .higContentCard(cornerRadius: 10)
     }
 }
 
@@ -215,50 +350,104 @@ private final class ReviewStore<Report: Decodable & Sendable> {
     }
 }
 
+private struct MinHeightContainer: Layout {
+    let minHeight: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let child = subviews.first else {
+            return CGSize(width: proposal.width ?? 0, height: minHeight)
+        }
+        let natural = child.sizeThatFits(proposal)
+        return CGSize(width: proposal.width ?? natural.width, height: max(natural.height, minHeight))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let child = subviews.first else { return }
+        child.place(at: bounds.origin, proposal: ProposedViewSize(width: bounds.width, height: bounds.height))
+    }
+}
+
+// On a short screen a fixed filter bar can cover every card. Keep a single
+// scroll view, including the filters only when there isn't space above it.
+private struct ReviewScroll: ViewModifier {
+    let includesFilters: Bool
+    var minHeight: CGFloat = 0
+    #if os(iOS)
+    @Environment(\.verticalSizeClass) private var heightClass
+    @Environment(\.dynamicTypeSize) private var typeSize
+    #endif
+
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        let scrollFilters = heightClass == .compact || typeSize.isAccessibilitySize
+        #else
+        let scrollFilters = false
+        #endif
+        if includesFilters == scrollFilters {
+            ScrollView {
+                if minHeight > 0 {
+                    MinHeightContainer(minHeight: minHeight) { content }
+                } else {
+                    content
+                }
+            }
+        } else {
+            content
+        }
+    }
+}
+
 private struct ReviewPage<Report: Decodable & Sendable, Controls: View, Results: View>: View {
     @Environment(AppState.self) private var appState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #if os(iOS)
+    @Environment(\.colorScheme) private var colorScheme
+    #endif
 
-    let title: String
     let path: String
     var query: [URLQueryItem] = []
     let store: ReviewStore<Report>
     @ViewBuilder let controls: () -> Controls
-    @ViewBuilder let results: (Report) -> Results
+    @ViewBuilder let results: (Report, CGFloat) -> Results
 
     var body: some View {
         let request = ReviewRequest(client: ObjectIdentifier(appState.client), nonce: appState.sfwNonce,
                                     query: query, revision: store.revision)
         let current = store.loadedRequest == request
-        VStack(spacing: 0) {
-            HStack(alignment: .top, spacing: 12) {
-                controls()
-                Spacer(minLength: 0)
-                Button(action: store.reload) {
-                    Image(systemName: "arrow.clockwise")
-                        .symbolEffect(.bounce, value: reduceMotion ? 0 : store.revision)
+        GeometryReader { proxy in
+            VStack(spacing: 0) {
+                HStack(alignment: .top, spacing: 8) {
+                    controls().frame(maxWidth: .infinity, alignment: .leading)
+                    Button(action: store.reload) {
+                        Image(systemName: "arrow.clockwise")
+                            .symbolEffect(.bounce, value: reduceMotion ? 0 : store.revision)
+                            .reviewHitArea(macMinimum: 28)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Обновить")
+                    .accessibilityLabel("Обновить")
+                    .disabled(!current)
                 }
-                .buttonStyle(.borderless)
-                .help("Обновить")
-                .accessibilityLabel("Обновить")
-                .disabled(!current)
+                .padding(.horizontal, 14).padding(.vertical, 8)
+                Divider()
+                if !current || appState.isTogglingSfw {
+                    ProgressView("Загрузка…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let failure = store.failure {
+                    HIGEmptyState("Не удалось загрузить данные", symbol: "exclamationmark.triangle",
+                                  message: failure, actionTitle: "Повторить", action: store.reload)
+                } else if let report = store.report {
+                    results(report, proxy.size.width)
+                }
             }
-            .padding(14)
-            Divider()
-            if !current || appState.isTogglingSfw {
-                ProgressView("Загрузка…").frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let failure = store.failure {
-                HIGEmptyState("Не удалось загрузить данные", symbol: "exclamationmark.triangle",
-                              message: failure, actionTitle: "Повторить", action: store.reload)
-            } else if let report = store.report {
-                results(report)
-            }
+            .modifier(ReviewScroll(includesFilters: true, minHeight: proxy.size.height))
         }
+        #if os(iOS)
+        .tint(HIGColor.link(in: colorScheme))
+        #endif
         .disabled(store.saving || appState.isTogglingSfw)
         .overlay(alignment: .top) {
             if store.saving { ProgressView().progressViewStyle(.linear) }
         }
-        .navigationTitle(title)
         .task(id: appState.isTogglingSfw ? nil : request) {
             guard !appState.isTogglingSfw else { return }
             await store.load(path, request: request, appState: appState)
@@ -305,6 +494,8 @@ private struct FilteredReviews<Filters: Hashable & Sendable, Row: Sendable, Cont
 
 private struct ReviewGrid<Row: Identifiable, Card: View, Footer: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var typeSize
+    let width: CGFloat
     let rows: [Row]
     let summary: String
     let warning: String?
@@ -312,8 +503,9 @@ private struct ReviewGrid<Row: Identifiable, Card: View, Footer: View>: View {
     let card: (Row) -> Card
     let footer: Footer
 
-    init(rows: [Row], summary: String, warning: String?, minimum: CGFloat = 258,
+    init(width: CGFloat, rows: [Row], summary: String, warning: String?, minimum: CGFloat = 258,
          @ViewBuilder card: @escaping (Row) -> Card, @ViewBuilder footer: () -> Footer = { EmptyView() }) {
+        self.width = width
         self.rows = rows
         self.summary = summary
         self.warning = warning
@@ -326,12 +518,16 @@ private struct ReviewGrid<Row: Identifiable, Card: View, Footer: View>: View {
         VStack(alignment: .leading, spacing: 6) {
             Text(summary)
                 .font(.subheadline.monospacedDigit())
-                .foregroundStyle(.secondary)
+                .foregroundStyle(HIGColor.detailText)
                 .contentTransition(reduceMotion ? .identity : .numericText())
                 .animation(reduceMotion ? nil : HIGMotion.snappy, value: summary)
             if let warning, !warning.isEmpty {
-                Label(warning, systemImage: "exclamationmark.triangle")
-                    .font(.callout).foregroundStyle(.orange)
+                Label {
+                    Text(warning).foregroundStyle(HIGColor.detailText)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle").foregroundStyle(Color.reviewWarning)
+                }
+                .font(.callout)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -341,16 +537,16 @@ private struct ReviewGrid<Row: Identifiable, Card: View, Footer: View>: View {
             HIGEmptyState("Совпадений нет", symbol: "magnifyingglass",
                           message: "Попробуйте изменить фильтры или параметры поиска.")
         } else {
-            GeometryReader { proxy in
-                let column: GridItem.Size = proxy.size.width < minimum + 28 ? .flexible() : .adaptive(minimum: minimum)
-                ScrollView {
-                    LazyVGrid(columns: [GridItem(column, spacing: 14, alignment: .top)], spacing: 14) {
-                        ForEach(rows) { row in card(row) }
-                    }
-                    .padding(14)
-                    footer
+            let column: GridItem.Size = typeSize.isAccessibilitySize || width < minimum + 28
+                ? .flexible(minimum: 0) : .adaptive(minimum: minimum)
+            VStack(spacing: 0) {
+                LazyVGrid(columns: [GridItem(column, spacing: 14, alignment: .top)], spacing: 14) {
+                    ForEach(rows) { row in card(row) }
                 }
+                .padding(14)
+                footer
             }
+            .modifier(ReviewScroll(includesFilters: false))
         }
     }
 }
@@ -436,6 +632,7 @@ private struct EditRatingButton: View {
     let rating: ReviewRating
     let axes: Axes
     var prediction: ReviewPoint?
+    var iconOnly = false
     let save: (RatingEdit) -> Void
     @ViewState private var editing = false
     @ViewState private var x = ""
@@ -453,28 +650,49 @@ private struct EditRatingButton: View {
         y = String(point.y)
     }
 
-    var body: some View {
-        Button("Исправить оценку", systemImage: "pencil") {
+    private var trigger: some View {
+        Button {
             fill(rating.point)
             editing = true
+        } label: {
+            Label("Исправить оценку", systemImage: "pencil").reviewHitArea()
+        }
+        .accessibilityLabel("Исправить оценку #\(rating.image_id)")
+    }
+
+    var body: some View {
+        Group {
+            if iconOnly {
+                trigger
+                    .labelStyle(.iconOnly)
+                    #if os(iOS)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.tint)
+                    #endif
+            } else {
+                trigger
+            }
         }
         .popover(isPresented: $editing) {
-            VStack(alignment: .leading, spacing: 12) {
+            ReviewPopover {
                 Text("Оценка #\(rating.image_id)").font(.headline)
-                Grid(alignment: .leading, horizontalSpacing: 12) {
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
                     GridRow {
                         Text(axes.x)
-                        TextField("X", text: $x).frame(width: 94)
+                        TextField("X", text: $x).frame(minWidth: 94)
+                            .accessibilityLabel("X, \(axes.x)")
                     }
                     GridRow {
                         Text(axes.y)
-                        TextField("Y", text: $y).frame(width: 94)
+                        TextField("Y", text: $y).frame(minWidth: 94)
+                            .accessibilityLabel("Y, \(axes.y)")
                     }
                 }
+                .multilineTextAlignment(.trailing)
                 .textFieldStyle(.roundedBorder)
                 .monospacedDigit()
                 Text("От −10 до +10 по каждой оси")
-                    .font(.caption).foregroundStyle(point == nil ? Color.red : Color.secondary)
+                    .font(.footnote).foregroundStyle(point == nil ? HIGColor.destructiveText : HIGColor.detailText)
                 if let prediction {
                     Button("Взять прогноз модели") { fill(prediction) }
                 }
@@ -487,12 +705,36 @@ private struct EditRatingButton: View {
                         save(RatingEdit(entries: [rating.entry(changes: point)]))
                     }
                     .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
+                    .tint(HIGColor.filledAction)
                     .disabled(point == nil || point == rating.point)
                 }
             }
-            .controlSize(.regular)
-            .padding(16).frame(width: 290)
         }
+    }
+}
+
+private struct ReviewPopover<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        #if os(iOS)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) { content() }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding()
+        }
+        .buttonStyle(.automatic)
+        .labelStyle(.automatic)
+        .controlSize(.regular)
+        .frame(idealWidth: 380, idealHeight: 420)
+        #else
+        VStack(alignment: .leading, spacing: 12) { content() }
+            .buttonStyle(.automatic)
+            .labelStyle(.automatic)
+            .controlSize(.regular)
+            .padding(16).frame(width: 350)
+        #endif
     }
 }
 
@@ -644,44 +886,61 @@ private struct OpenMonbooruButton: View {
                 }
             }
         } label: {
-            if opening {
-                ProgressView().controlSize(.mini)
-            } else {
-                Image(systemName: "arrow.up.right.square")
+            Group {
+                if opening {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Image(systemName: "arrow.up.right.square")
+                }
             }
+            .reviewHitArea()
         }
         .disabled(opening)
         .help("Открыть в Monbooru")
-        .accessibilityLabel("Открыть в Monbooru")
+        .accessibilityLabel("Открыть #\(rating.image_id) в Monbooru")
     }
 }
 
 private struct PairCard: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.dynamicTypeSize) private var typeSize
     let pair: SimilarPair
     let axes: Axes
+    let width: CGFloat
     let store: ReviewStore<SimilarReport>
     let remove: (RemoveSmaller) -> Void
     @ViewState private var confirming = false
 
     var body: some View {
         VStack(spacing: 10) {
-            HStack {
-                MetricPill("Расхождение \(decimal(pair.gap))", tint: .orange)
-                Spacer()
-                MetricPill(pair.metric, tint: .accentColor)
+            ReviewRow {
+                Text("Разница \(decimal(pair.gap))")
+                    .font(.subheadline.weight(.semibold))
+                Text(pair.metric)
+                    .font(.subheadline)
+                    .foregroundStyle(HIGColor.detailText)
+                    .help(pair.similarity == nil ? "Расстояние pHash" : "Косинусное сходство эмбеддингов")
             }
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .top, spacing: 12) { sides }
-                    .frame(minWidth: 496, idealWidth: 496, maxWidth: .infinity)
+            .monospacedDigit()
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if typeSize.isAccessibilitySize || width < 352 {
                 VStack(spacing: 12) { sides }
+            } else {
+                HStack(alignment: .top, spacing: 10) { sides }
             }
             Divider()
             if let smaller = pair.smaller {
                 let target = smaller == 0 ? pair.left : pair.right
-                Button("Убрать оценку меньшего изображения", systemImage: "trash", role: .destructive) {
+                Button(role: .destructive) {
                     confirming = true
+                } label: {
+                    Label("Убрать оценку #\(target.image_id)", systemImage: "trash")
+                        .foregroundStyle(HIGColor.destructiveText)
+                        .reviewHitArea()
                 }
+                .tint(HIGColor.destructiveText)
+                .help("Убрать оценку меньшего изображения")
+                .accessibilityHint("Потребуется подтверждение. Файл останется в Monbooru.")
                 .confirmationDialog("Убрать оценку #\(target.image_id)?", isPresented: $confirming,
                                     titleVisibility: .visible) {
                     Button("Убрать из датасета", role: .destructive) {
@@ -696,7 +955,7 @@ private struct PairCard: View {
                 }
             } else {
                 Text("По доступным размерам нельзя выбрать меньшее изображение.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(HIGColor.detailText)
             }
         }
         .padding(12)
@@ -709,41 +968,78 @@ private struct PairCard: View {
     }
 
     private func side(_ rating: ReviewRating, smaller: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let item = rating.inspected(sfwVerified: appState.sfw)
+        let selected = appState.showInspector && appState.inspectedImage?.identity == item.identity
+        return VStack(alignment: .leading, spacing: 6) {
             Button { store.inspect(rating.inspected(sfwVerified: appState.sfw), appState: appState) } label: {
-                ReviewThumbnail(path: rating.thumbnail, height: 196)
+                ReviewThumbnail(path: rating.thumbnail,
+                                height: width < 460 && !typeSize.isAccessibilitySize ? 152 : 196)
+                    .overlay {
+                        if selected {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(Color.accentColor, lineWidth: 2)
+                        }
+                    }
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Показать #\(rating.image_id) в инспекторе")
-            HStack {
-                Text("#\(rating.image_id)").font(.headline).lineLimit(1)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .help("Открыть в инспекторе")
+            HStack(spacing: 4) {
+                Text("#\(rating.image_id)").font(.headline)
+                    .layoutPriority(1)
                     .help(rating.name ?? rating.md5)
-                Spacer(minLength: 2)
-                if smaller { MetricPill("Меньшая", tint: .orange) }
+                if smaller {
+                    ViewThatFits(in: .horizontal) {
+                        Text("Меньше")
+                        Image(systemName: "arrow.down.right.and.arrow.up.left")
+                    }
+                    .font(.caption)
+                    .foregroundStyle(HIGColor.detailText)
+                    .accessibilityLabel("Меньшее изображение")
+                    .help("Меньшее изображение")
+                }
             }
-            Text(rating.point.caption).monospacedDigit()
-                .help("\(axes.x) / \(axes.y)")
+            ReviewRow(spacing: 10) {
+                Text("X \(decimal(rating.x))")
+                Text("Y \(decimal(rating.y))")
+            }
+            .font(.subheadline.monospacedDigit())
+            .help("\(axes.x) / \(axes.y)")
             Text(rating.size?.caption ?? "Размер неизвестен")
-                .font(.caption).foregroundStyle(.secondary)
-            HStack {
-                EditRatingButton(rating: rating, axes: axes) { body in
+                .font(.caption).foregroundStyle(HIGColor.detailText)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 6) {
+                EditRatingButton(rating: rating, axes: axes, iconOnly: true) { body in
                     store.save(appState, message: "Оценка #\(rating.image_id) сохранена") { client in
                         let _: RatingEditResult = try await client.post("/api/rating-edit", body: body)
                         return .reload
                     }
                 }
-                .labelStyle(.iconOnly)
                 .help("Исправить оценку")
-                Button("Инспектор", systemImage: "sidebar.trailing") {
+                Button {
                     store.inspect(rating.inspected(sfwVerified: appState.sfw), appState: appState)
+                } label: {
+                    Image(systemName: "info.circle").reviewHitArea()
                 }
-                .labelStyle(.iconOnly).help("Показать в инспекторе")
+                #if os(iOS)
+                .buttonStyle(.plain)
+                .foregroundStyle(.tint)
+                #endif
+                .accessibilityLabel("Подробности #\(rating.image_id)")
+                .help("Показать в инспекторе")
                 OpenMonbooruButton(rating: rating)
+                    #if os(iOS)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.tint)
+                    #endif
             }
-            .controlSize(.small)
+            #if os(iOS)
+            .frame(maxWidth: .infinity)
+            #endif
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -780,27 +1076,24 @@ public struct SimilarView: View {
     public var body: some View {
         let query = filters + [URLQueryItem(name: "page", value: "1"),
                                URLQueryItem(name: "page_size", value: "20")]
-        ReviewPage(title: "Похожие изображения", path: "/api/similar", query: query, store: store) {
-            VStack(alignment: .leading, spacing: 10) {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 16) { methods }
-                    VStack(alignment: .leading) { methods }
+        ReviewPage(path: "/api/similar", query: query, store: store) {
+            ReviewRow {
+                ReviewRow(spacing: 8) {
+                    method
+                    threshold
                 }
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 16) { thresholds }
-                    VStack(alignment: .leading) { thresholds }
-                }
+                ReviewAxisControls(axis: $axis, minGap: $minGap)
             }
-        } results: { report in
-            let summary = "Найдено пар — \(report.count) · Сравнено \(report.covered) из \(report.rated) изображений"
+        } results: { report, width in
+            let summary = "Пар \(report.count) · Сравнено \(report.covered) из \(report.rated)"
             let axes = report.axes
             let selected = store.selection.flatMap { item in
                 report.pairs.lazy
                     .first { $0.left.matches(item) || $0.right.matches(item) }
                     .map { ($0.left.matches(item) ? $0.left : $0.right).inspected(sfwVerified: appState.sfw) }
             }
-            ReviewGrid(rows: report.pairs, summary: summary, warning: report.warning, minimum: 520) { pair in
-                PairCard(pair: pair, axes: axes, store: store, remove: remove)
+            ReviewGrid(width: width, rows: report.pairs, summary: summary, warning: report.warning, minimum: 480) { pair in
+                PairCard(pair: pair, axes: axes, width: width, store: store, remove: remove)
             } footer: {
                 InfiniteScrollFooter(count: report.pairs.count, total: report.count,
                                      hasMore: report.page < report.pages, failure: store.appendFailure) {
@@ -818,18 +1111,33 @@ public struct SimilarView: View {
         }
         .safeAreaInset(edge: .top, spacing: 0) {
             if let removal = removals.last, !appState.isTogglingSfw {
-                HStack {
-                    Text("Удалено оценок для #\(removal.removed.image_id) — \(removal.affected_count)")
-                        .monospacedDigit()
-                    Spacer()
-                    Button("Отменить удаление", systemImage: "arrow.uturn.backward") { restore(removal) }
-                        .disabled(store.saving)
-                    Button("Скрыть", systemImage: "xmark.circle.fill") { _ = removals.popLast() }
-                        .labelStyle(.iconOnly).buttonStyle(.borderless)
-                        .help("Скрыть предложение отмены для этой оценки").disabled(store.saving)
+                VStack(spacing: 0) {
+                    ReviewRow {
+                        Text("#\(removal.removed.image_id) · Удалено оценок \(removal.affected_count)")
+                            .font(.subheadline.monospacedDigit())
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        HStack {
+                            Button { restore(removal) } label: {
+                                Label("Отменить удаление", systemImage: "arrow.uturn.backward")
+                                    #if os(iOS)
+                                    .reviewHitArea()
+                                    #endif
+                            }
+                            .disabled(store.saving)
+                            Button { _ = removals.popLast() } label: {
+                                Image(systemName: "xmark.circle.fill").reviewHitArea(macMinimum: 28)
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Скрыть предложение отмены для этой оценки")
+                            .accessibilityLabel("Скрыть предложение отмены")
+                            .disabled(store.saving)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12).padding(.vertical, 6)
+                    Divider()
                 }
-                .padding(12)
-                Divider()
+                .background(HIGColor.windowBackground)
             }
         }
         .onChange(of: ObjectIdentifier(appState.client)) { removals.removeAll() }
@@ -862,23 +1170,31 @@ public struct SimilarView: View {
         }
     }
 
-    @ViewBuilder private var methods: some View {
+    private var method: some View {
         Picker("Метрика", selection: $metric) {
             Text("pHash").tag(SimilarMetric.phash)
             Text("Эмбеддинги").tag(SimilarMetric.embedding)
         }
-        .pickerStyle(.segmented).fixedSize()
-        AxisPicker(axis: $axis)
+        #if os(macOS)
+        .higSegmentedPicker().labelsHidden().fixedSize()
+        .help("Метрика сходства изображений")
+        #else
+        .reviewMenu("Метрика", value: metric == .phash ? "pHash" : "Эмбеддинги")
+        #endif
     }
 
-    @ViewBuilder private var thresholds: some View {
+    @ViewBuilder private var threshold: some View {
         if metric == .phash {
-            Stepper("Не более \(maxBits) бит", value: $maxBits, in: 0...64).monospacedDigit().fixedSize()
+            Stepper("До \(maxBits) бит", value: $maxBits, in: 0...64)
+                .monospacedDigit()
+                .accessibilityLabel("Максимум отличий pHash")
+                .accessibilityValue("\(maxBits) бит")
         } else {
-            Stepper("Сходство от \(decimal(minSimilarity)) %", value: $minSimilarity,
-                    in: -100...100, step: 0.5).monospacedDigit().fixedSize()
+            Stepper("От \(decimal(minSimilarity)) %", value: $minSimilarity, in: -100...100, step: 0.5)
+                .monospacedDigit()
+                .accessibilityLabel("Минимальное сходство эмбеддингов")
+                .accessibilityValue("\(decimal(minSimilarity)) %")
         }
-        GapControl(value: $minGap)
     }
 }
 
@@ -956,8 +1272,70 @@ private struct XYReport: Decodable, Sendable {
     }
 }
 
+private struct ReviewHeading: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let imageID: String
+    let badge: String
+    var tint: Color = HIGColor.detailText
+
+    var body: some View {
+        let identifier = HStack(spacing: 6) {
+            Text("#\(imageID)").font(.headline)
+            Image(systemName: "info.circle")
+                .foregroundStyle(HIGColor.link(in: colorScheme))
+                .accessibilityHidden(true)
+        }
+        let value = Text(badge)
+            .font(.subheadline.monospacedDigit().weight(.medium))
+            .foregroundStyle(tint)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) {
+                identifier
+                Spacer(minLength: 0)
+                value
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                identifier
+                value
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct ReviewDetail: View {
+    let title: String
+    let value: String
+    var warning = false
+
+    var body: some View {
+        let key = HStack(spacing: 4) {
+            if warning {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(Color.reviewWarning).accessibilityHidden(true)
+            }
+            Text(title).foregroundStyle(warning ? Color.primary : HIGColor.detailText)
+        }
+        let detail = Text(value).monospacedDigit()
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                key
+                Spacer(minLength: 0)
+                detail
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                key
+                detail
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+}
+
 private struct XYOutlierCard: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.dynamicTypeSize) private var typeSize
     let row: XYOutlier
     let axes: Axes
     let axis: ReviewAxis
@@ -966,24 +1344,20 @@ private struct XYOutlierCard: View {
     var body: some View {
         let rating = row.rating
         let item = rating.inspected(sfwVerified: appState.sfw)
+        let selected = appState.showInspector && appState.inspectedImage?.identity == item.identity
         VStack(spacing: 10) {
             Button { store.inspect(item, appState: appState) } label: {
-                VStack(spacing: 9) {
+                VStack(spacing: 8) {
                     ReviewThumbnail(path: rating.thumbnail)
-                    HStack {
-                        Text("#\(rating.image_id)").font(.headline).lineLimit(1)
-                        Spacer()
-                        MetricPill("Δ \(decimal(row.discrepancy(axis)))", tint: .orange)
-                            .accessibilityLabel("Расхождение \(decimal(row.discrepancy(axis)))")
-                    }
-                    LabeledContent("Человек", value: rating.point.caption)
-                    LabeledContent("Модель", value: row.prediction.caption)
+                    ReviewHeading(imageID: rating.image_id, badge: "Δ \(decimal(row.discrepancy(axis)))", tint: .primary)
+                    comparison
                 }
-                .monospacedDigit()
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Открыть в инспекторе · \(rating.md5)")
+            .accessibilityLabel(spokenComparison)
+            .accessibilityAddTraits(selected ? .isSelected : [])
             Divider()
             EditRatingButton(rating: rating, axes: axes, prediction: row.prediction) { body in
                 store.save(appState, message: "Оценка #\(rating.image_id) сохранена") { client in
@@ -995,7 +1369,49 @@ private struct XYOutlierCard: View {
             }
         }
         .padding(12)
-        .higContentCard(selected: appState.showInspector && appState.inspectedImage?.identity == item.identity)
+        .higContentCard(selected: selected)
+    }
+
+    // GridRow forwards accessibility modifiers to every cell, so name the whole card once.
+    private var spokenComparison: String {
+        let rating = row.rating
+        let prediction = row.prediction
+        return "Изображение #\(rating.image_id). Разница по \(axis.title) \(decimal(row.discrepancy(axis))). "
+            + "Человек, X \(decimal(rating.x)), Y \(decimal(rating.y)). "
+            + "Модель, X \(decimal(prediction.x)), Y \(decimal(prediction.y))."
+    }
+
+    @ViewBuilder private var comparison: some View {
+        if typeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Человек").font(.headline)
+                Text(row.rating.point.caption)
+                Text("Модель").font(.headline)
+                Text(row.prediction.caption)
+            }
+            .monospacedDigit()
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            Grid(alignment: .trailing, horizontalSpacing: 14, verticalSpacing: 4) {
+                GridRow {
+                    Text("")
+                    Text("X").help(axes.x)
+                    Text("Y").help(axes.y)
+                }
+                .font(.caption.weight(.medium)).foregroundStyle(HIGColor.detailText)
+                comparisonRow("Человек", row.rating.point)
+                comparisonRow("Модель", row.prediction)
+            }
+            .monospacedDigit()
+        }
+    }
+
+    private func comparisonRow(_ title: String, _ point: ReviewPoint) -> some View {
+        GridRow {
+            Text(title).foregroundStyle(HIGColor.detailText).frame(maxWidth: .infinity, alignment: .leading)
+            Text(decimal(point.x)).fontWeight(axis == .x ? .semibold : .regular)
+            Text(decimal(point.y)).fontWeight(axis == .y ? .semibold : .regular)
+        }
     }
 }
 
@@ -1014,35 +1430,23 @@ public struct OutliersView: View {
     public init() {}
 
     public var body: some View {
-        ReviewPage(title: "Выбросы модели X/Y", path: "/api/outliers",
+        ReviewPage(path: "/api/outliers",
                    query: [URLQueryItem(name: "prediction", value: source.rawValue)], store: store) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 16) {
-                    options
-                    GapControl(value: $minGap)
+            ReviewRow {
+                ReviewRow {
+                    sourcePicker
                     ReviewSearch(text: $search)
                 }
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 16) { options }
-                    HStack(spacing: 16) {
-                        GapControl(value: $minGap)
-                        ReviewSearch(text: $search)
-                    }
-                }
-                VStack(alignment: .leading, spacing: 10) {
-                    options
-                    GapControl(value: $minGap)
-                    ReviewSearch(text: $search)
-                }
+                ReviewAxisControls(axis: $axis, minGap: $minGap)
             }
-        } results: { report in
+        } results: { report, width in
             let filters = XYFilters(axis: axis, search: search, minGap: minGap)
             FilteredReviews(version: store.reportVersion, filters: filters, select: report.filtered) { applied, rows in
-                let summary = "К разбору — \(rows.count) · С прогнозом \(report.ratings.count) из \(report.total)"
+                let summary = "К разбору \(rows.count) · С прогнозом \(report.ratings.count) из \(report.total)"
                 let selected = store.selection.flatMap { item in
                     rows.first { $0.rating.matches(item) }?.rating.inspected(sfwVerified: appState.sfw)
                 }
-                ReviewGrid(rows: rows, summary: summary, warning: report.notices) { row in
+                ReviewGrid(width: width, rows: rows, summary: summary, warning: report.notices) { row in
                     XYOutlierCard(row: row, axes: report.axes, axis: applied.axis, store: store)
                 }
                 .onChange(of: selected, initial: true) {
@@ -1060,7 +1464,7 @@ public struct OutliersView: View {
         .onChange(of: minGap) { UserDefaults.standard.set(minGap, forKey: "monlearner.outliers.minGap") }
     }
 
-    @ViewBuilder private var options: some View {
+    private var sourcePicker: some View {
         // Only a picker selection should replace the preference when a report lacks OOF.
         SourcePicker(source: Binding(
             get: { source },
@@ -1069,7 +1473,6 @@ public struct OutliersView: View {
                 UserDefaults.standard.set($0.rawValue, forKey: "monlearner.outliers.source")
             }
         ), oofAvailable: store.report?.oof_available ?? true)
-        AxisPicker(axis: $axis)
     }
 }
 
@@ -1218,19 +1621,24 @@ private struct DecisionPopover: View {
     @ViewState private var confirmDeletion = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("\(choice.title) изображение #\(row.image_id) из \(row.gallery)?").font(.headline)
+        ReviewPopover {
+            Text("\(choice.title) #\(row.image_id)?").font(.headline)
+            ReviewDetail(title: "Галерея", value: row.gallery)
             if let tags {
-                LabeledContent("Сейчас в Monbooru", value: tags.current)
-                LabeledContent("Новая метка", value: choice.tag)
+                ReviewDetail(title: "Сейчас в Monbooru", value: tags.current)
+                ReviewDetail(title: "Новая метка", value: choice.tag)
                 if tags.training {
-                    Text("Тег meta:train для обучения X/Y сохранится.").foregroundStyle(.secondary)
+                    Text("Тег meta:train для обучения X/Y сохранится.").foregroundStyle(HIGColor.detailText)
                 } else {
                     Toggle("Добавить в обучение X/Y (meta:train)", isOn: $train)
                 }
                 if row.gallery == "streaming", choice == .reject {
-                    Label(effects(tags), systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                    Label {
+                        Text(effects(tags)).fixedSize(horizontal: false, vertical: true)
+                    } icon: {
+                        Image(systemName: "exclamationmark.triangle").foregroundStyle(Color.reviewWarning)
+                    }
+                    .font(.callout)
                 }
                 HStack {
                     Spacer()
@@ -1243,6 +1651,7 @@ private struct DecisionPopover: View {
                         }
                     }
                     .buttonStyle(.borderedProminent)
+                    .tint(choice == .reject ? HIGColor.destructiveText : HIGColor.filledAction)
                 }
                 .alert("Удалить исходник #\(row.image_id) после импорта?", isPresented: $confirmDeletion) {
                     Button("Импортировать и удалить исходник", role: .destructive) { commit(tags) }
@@ -1251,13 +1660,12 @@ private struct DecisionPopover: View {
                     Text(effects(tags))
                 }
             } else if let failure {
-                Text(failure).foregroundStyle(.red)
+                Text(failure).foregroundStyle(HIGColor.destructiveText)
                 Button("Повторить") { retry += 1 }
             } else {
                 ProgressView("Проверка тегов Monbooru…").controlSize(.small)
             }
         }
-        .padding(16).frame(idealWidth: 350, maxWidth: 350)
         .task(id: retry) {
             failure = nil
             do {
@@ -1301,44 +1709,50 @@ private struct ImportOutlierCard: View {
 
     var body: some View {
         let item = row.inspected(sfwVerified: appState.sfw)
+        let selected = appState.showInspector && appState.inspectedImage?.identity == item.identity
         VStack(spacing: 10) {
             Button { store.inspect(item, appState: appState) } label: {
-                VStack(spacing: 9) {
+                VStack(spacing: 8) {
                     ReviewThumbnail(path: row.thumbnail)
-                    HStack {
-                        Text("#\(row.image_id)").font(.headline).lineLimit(1)
-                        Spacer()
-                        MetricPill(row.gallery, monospaced: false)
-                    }
-                    LabeledContent("Метка", value: row.label == 1 ? "meta:import" : "meta:no_import")
-                    LabeledContent("Модель") {
-                        Text(row.predicted == 1 ? "За импорт" : "Против импорта")
-                            .foregroundStyle(row.predicted == 1 ? Color.green : Color.red)
-                    }
-                    LabeledContent("Прогноз / порог", value: "\(decimal(row.score, digits: 4)) / \(decimal(threshold, digits: 4))")
-                        .monospacedDigit()
-                    if row.uncertain { MetricPill("Зона сомнения", tint: .orange) }
+                    ReviewHeading(imageID: row.image_id,
+                                  badge: row.uncertain ? "\(row.gallery) · Зона сомнения" : row.gallery)
+                    ReviewDetail(title: "Метка", value: row.label == 1 ? "meta:import" : "meta:no_import")
+                    ReviewDetail(title: "Модель", value: row.predicted == 1 ? "За импорт" : "Против импорта")
+                    ReviewDetail(title: "Прогноз / порог",
+                                 value: "\(decimal(row.score, digits: 4)) / \(decimal(threshold, digits: 4))")
                     if let elo = row.arena_elo {
                         let conflict = row.arena_conflict == true
-                        let caption = "Арена · \(decimal(elo, digits: 0)) Elo · \(row.arena_matches ?? 0) боёв"
-                        MetricPill(caption, tint: conflict ? .red : .secondary)
-                        if conflict {
-                            Label("Двойной конфликт", systemImage: "exclamationmark.triangle.fill")
-                                .font(.caption.weight(.medium)).foregroundStyle(.orange)
-                        }
+                        let caption = "\(decimal(elo, digits: 0)) Elo · боёв \(row.arena_matches ?? 0)"
+                        ReviewDetail(title: conflict ? "Двойной конфликт" : "Арена",
+                                     value: caption, warning: conflict)
+                            .font(.subheadline)
+                            .help(conflict ? "Арена и модель расходятся с меткой" : "Рейтинг и число боёв")
                     }
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Открыть в инспекторе · \(row.md5)")
+            .accessibilityAddTraits(selected ? .isSelected : [])
             Divider()
             if row.editable {
-                HStack {
-                    Button("Отклонить") { choice = .reject }
-                        .tint(.red)
-                    Button("Импортировать") { choice = .approve }
-                        .tint(.green)
+                Group {
+                    ReviewRow(spacing: 8) {
+                        Button("Отклонить", role: .destructive) { choice = .reject }
+                            .tint(HIGColor.destructiveText)
+                            .accessibilityLabel("Отклонить #\(row.image_id)")
+                            .accessibilityHint("Показывает изменения перед подтверждением")
+                        Button("Импортировать") { choice = .approve }
+                            #if os(iOS)
+                            .tint(Color.primary)
+                            #endif
+                            .accessibilityLabel("Импортировать #\(row.image_id)")
+                            .accessibilityHint("Показывает изменения перед подтверждением")
+                    }
+                    .buttonStyle(.bordered)
+                    #if os(iOS)
+                    .controlSize(.large)
+                    #endif
                 }
                 .popover(item: $choice) { selection in
                     DecisionPopover(row: row, choice: selection) { body in
@@ -1347,11 +1761,11 @@ private struct ImportOutlierCard: View {
                 }
             } else {
                 Text("Решения доступны для default и streaming.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(HIGColor.detailText)
             }
         }
         .padding(12)
-        .higContentCard(selected: appState.showInspector && appState.inspectedImage?.identity == item.identity)
+        .higContentCard(selected: selected)
     }
 
     private func save(_ body: DecisionBody, choice: ImportChoice) {
@@ -1373,27 +1787,29 @@ public struct ImportOutliersView: View {
     public init() {}
 
     public var body: some View {
-        ReviewPage(title: "Выбросы рекомендаций", path: "/api/import-outliers", store: store) {
-            VStack(alignment: .leading, spacing: 10) {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 16) { pickers }
-                    VStack(alignment: .leading) { pickers }
+        ReviewPage(path: "/api/import-outliers", store: store) {
+            ReviewRow(spacing: 16) {
+                ReviewRow {
+                    ReviewRow { pickers }
+                    ReviewSearch(text: $filters.search)
                 }
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 16) { toggles }
-                    VStack(alignment: .leading) { toggles }
-                }
+                ReviewRow(spacing: 8) { toggles }
+                    #if os(iOS)
+                    .toggleStyle(.button)
+                    .buttonStyle(.plain)
+                    .font(.subheadline)
+                    #endif
             }
-        } results: { report in
+        } results: { report, width in
             FilteredReviews(version: store.reportVersion, filters: filters, select: report.filtered) { applied, rows in
                 let bucket = report.bucket(for: applied.source)
-                let summary = "Показано \(rows.count) из \(bucket.errors.count) ошибок · С прогнозом \(bucket.scored) из \(report.total)"
+                let summary = "Ошибок \(rows.count) из \(bucket.errors.count) · С прогнозом \(bucket.scored) из \(report.total)"
                 let warning = report.skipped > 0 ? "Пропущено строк отчёта — \(report.skipped)" : nil
                 let selected = store.selection.flatMap { item in
                     rows.first { $0.gallery == item.gallery && $0.image_id == item.imageID && $0.md5 == item.md5 }?
                         .inspected(sfwVerified: appState.sfw)
                 }
-                ReviewGrid(rows: rows, summary: summary, warning: warning) { row in
+                ReviewGrid(width: width, rows: rows, summary: summary, warning: warning, minimum: 276) { row in
                     ImportOutlierCard(row: row, threshold: report.threshold, store: store)
                 }
                 .onChange(of: selected, initial: true) {
@@ -1429,12 +1845,40 @@ public struct ImportOutliersView: View {
             Text("FP: метка 0, модель за").tag(0)
             Text("FN: метка 1, модель против").tag(1)
         }
-        .fixedSize()
-        ReviewSearch(text: $filters.search)
+        .reviewMenu("Тип ошибки", value: errorTitle(filters.label))
+        .help("FP — модель за импорт при метке 0. FN — против при метке 1.")
+    }
+
+    private func errorTitle(_ label: Int) -> String {
+        switch label {
+        case 0: "FP · Лишний импорт"
+        case 1: "FN · Пропуск импорта"
+        default: "Все ошибки"
+        }
     }
 
     @ViewBuilder private var toggles: some View {
-        Toggle("Только двойной конфликт (Арена + Модель)", isOn: $filters.onlyConflict)
-        Toggle("Скрыть зону сомнения", isOn: $filters.hideUncertain)
+        filterToggle("Двойной конфликт", isOn: $filters.onlyConflict)
+            .help("Арена и модель расходятся с меткой")
+            .accessibilityLabel("Только двойной конфликт")
+            .accessibilityHint("Арена и модель расходятся с меткой")
+        filterToggle("Вне зоны сомнения", isOn: $filters.hideUncertain)
+            .accessibilityLabel("Скрыть зону сомнения")
+    }
+
+    private func filterToggle(_ title: String, isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: isOn) {
+            #if os(iOS)
+            HStack(spacing: 5) {
+                Image(systemName: isOn.wrappedValue ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(isOn.wrappedValue ? Color.accentColor : HIGColor.detailText)
+                    .accessibilityHidden(true)
+                Text(title)
+            }
+            .reviewHitArea()
+            #else
+            Text(title)
+            #endif
+        }
     }
 }

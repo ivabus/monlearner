@@ -1,0 +1,268 @@
+{
+  "fill-specializations" : [
+    {
+      "value" : {
+        "linear-gradient" : [
+          "extended-srgb:0.03137,0.49804,1.00000,1.00000",
+          "extended-srgb:0.21176,0.13725,0.78824,1.00000"
+        ],
+        "orientation" : {
+          "start" : {
+            "x" : 0.45,
+            "y" : 0
+          },
+          "stop" : {
+            "x" : 0.55,
+            "y" : 1
+          }
+        }
+      }
+    },
+    {
+      "appearance" : "dark",
+      "value" : {
+        "linear-gradient" : [
+          "extended-srgb:0.14118,0.15294,0.20392,1.00000",
+          "extended-srgb:0.05098,0.05490,0.09020,1.00000"
+        ],
+        "orientation" : {
+          "start" : {
+            "x" : 0.45,
+            "y" : 0
+          },
+          "stop" : {
+            "x" : 0.55,
+            "y" : 1
+          }
+        }
+      }
+    }
+  ],
+  "groups" : [
+    {
+      "name" : "Landscape",
+      "layers" : [
+        {
+          "fill-specializations" : [
+            {
+              "value" : {
+                "linear-gradient" : [
+                  "extended-srgb:1.00000,0.74902,0.08627,1.00000",
+                  "extended-srgb:1.00000,0.45882,0.09412,1.00000"
+                ],
+                "orientation" : {
+                  "start" : {
+                    "x" : 0.45,
+                    "y" : 0
+                  },
+                  "stop" : {
+                    "x" : 0.55,
+                    "y" : 1
+                  }
+                }
+              }
+            },
+            {
+              "appearance" : "dark",
+              "value" : {
+                "linear-gradient" : [
+                  "extended-srgb:1.00000,0.87059,0.31373,1.00000",
+                  "extended-srgb:1.00000,0.58039,0.06275,1.00000"
+                ],
+                "orientation" : {
+                  "start" : {
+                    "x" : 0.45,
+                    "y" : 0
+                  },
+                  "stop" : {
+                    "x" : 0.55,
+                    "y" : 1
+                  }
+                }
+              }
+            },
+            {
+              "appearance" : "tinted",
+              "value" : {
+                "solid" : "extended-srgb:0.09020,0.09020,0.09020,1.00000"
+              }
+            }
+          ],
+          "image-name" : "Sun.svg",
+          "name" : "Sun"
+        },
+        {
+          "fill-specializations" : [
+            {
+              "value" : {
+                "linear-gradient" : [
+                  "extended-srgb:0.00000,0.54118,1.00000,1.00000",
+                  "extended-srgb:0.19608,0.11373,0.82745,1.00000"
+                ],
+                "orientation" : {
+                  "start" : {
+                    "x" : 0.45,
+                    "y" : 0
+                  },
+                  "stop" : {
+                    "x" : 0.55,
+                    "y" : 1
+                  }
+                }
+              }
+            },
+            {
+              "appearance" : "dark",
+              "value" : {
+                "linear-gradient" : [
+                  "extended-srgb:0.58824,1.00000,0.95294,1.00000",
+                  "extended-srgb:0.10196,0.79216,1.00000,1.00000"
+                ],
+                "orientation" : {
+                  "start" : {
+                    "x" : 0.45,
+                    "y" : 0
+                  },
+                  "stop" : {
+                    "x" : 0.55,
+                    "y" : 1
+                  }
+                }
+              }
+            },
+            {
+              "appearance" : "tinted",
+              "value" : {
+                "solid" : "extended-srgb:0.03137,0.03137,0.03137,1.00000"
+              }
+            }
+          ],
+          "image-name" : "Ridge.svg",
+          "name" : "Ridge"
+        }
+      ],
+      "shadow" : {
+        "kind" : "neutral",
+        "opacity" : 0.11
+      },
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.06
+      }
+    },
+    {
+      "name" : "Print",
+      "layers" : [
+        {
+          "fill-specializations" : [
+            {
+              "value" : {
+                "solid" : "extended-srgb:1.00000,1.00000,1.00000,1.00000"
+              }
+            },
+            {
+              "appearance" : "dark",
+              "value" : {
+                "linear-gradient" : [
+                  "extended-srgb:0.25882,0.35294,0.81569,1.00000",
+                  "extended-srgb:0.10588,0.13333,0.47843,1.00000"
+                ],
+                "orientation" : {
+                  "start" : {
+                    "x" : 0.45,
+                    "y" : 0
+                  },
+                  "stop" : {
+                    "x" : 0.55,
+                    "y" : 1
+                  }
+                }
+              }
+            },
+            {
+              "appearance" : "tinted",
+              "value" : {
+                "solid" : "extended-srgb:1.00000,1.00000,1.00000,1.00000"
+              }
+            }
+          ],
+          "image-name" : "Photo.svg",
+          "name" : "Photo"
+        }
+      ],
+      "shadow" : {
+        "kind" : "neutral",
+        "opacity" : 0.3
+      },
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.11
+      }
+    },
+    {
+      "name" : "Stack",
+      "layers" : [
+        {
+          "fill-specializations" : [
+            {
+              "value" : {
+                "linear-gradient" : [
+                  "extended-srgb:0.31765,0.99216,0.92157,1.00000",
+                  "extended-srgb:0.00000,0.67843,1.00000,1.00000"
+                ],
+                "orientation" : {
+                  "start" : {
+                    "x" : 0.45,
+                    "y" : 0
+                  },
+                  "stop" : {
+                    "x" : 0.55,
+                    "y" : 1
+                  }
+                }
+              }
+            },
+            {
+              "appearance" : "dark",
+              "value" : {
+                "linear-gradient" : [
+                  "extended-srgb:0.34118,0.92941,1.00000,1.00000",
+                  "extended-srgb:0.00000,0.35686,0.87843,1.00000"
+                ],
+                "orientation" : {
+                  "start" : {
+                    "x" : 0.45,
+                    "y" : 0
+                  },
+                  "stop" : {
+                    "x" : 0.55,
+                    "y" : 1
+                  }
+                }
+              }
+            },
+            {
+              "appearance" : "tinted",
+              "value" : {
+                "solid" : "extended-srgb:0.54902,0.54902,0.54902,1.00000"
+              }
+            }
+          ],
+          "image-name" : "Card.svg",
+          "name" : "Card"
+        }
+      ],
+      "shadow" : {
+        "kind" : "neutral",
+        "opacity" : 0.23
+      },
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.21
+      }
+    }
+  ],
+  "supported-platforms" : {
+    "squares" : "shared"
+  }
+}

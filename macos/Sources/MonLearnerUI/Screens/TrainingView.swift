@@ -114,7 +114,26 @@ public struct TrainingView: View {
     public var body: some View {
         TrainingSession(client: appState.client)
             .id(ObjectIdentifier(appState.client))
-            .navigationTitle("Модели")
+    }
+}
+
+// On iOS, tint controls directly but only style the disclosure label so that
+// the expanded form keeps its system switch colors and prominent button fills.
+private struct TrainingActionInk: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    var disclosureLabel = false
+
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        let ink = HIGColor.link(in: colorScheme)
+        if disclosureLabel {
+            content.foregroundStyle(ink)
+        } else {
+            content.tint(ink)
+        }
+        #else
+        content
+        #endif
     }
 }
 
@@ -122,6 +141,7 @@ private struct TrainingSession: View {
     let client: APIClient
 
     @Environment(AppState.self) private var appState
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @ViewState private var jobs: [ModelKind: TrainingState] = [:]
     @ViewState private var errors: [ModelKind: String] = [:]
     @ViewState private var showXYTraining = false
@@ -153,22 +173,34 @@ private struct TrainingSession: View {
                 if let progress {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
-                        Text(progress).foregroundStyle(.secondary)
+                        Text(progress).foregroundStyle(HIGColor.detailText).fixedSize(horizontal: false, vertical: true)
                     }
                 } else if let notice {
                     Label(notice, systemImage: noticeIsError ? "exclamationmark.triangle" : "checkmark.circle")
-                        .foregroundStyle(noticeIsError ? Color.orange : Color.secondary)
+                        .foregroundStyle(noticeIsError ? HIGColor.destructiveText : HIGColor.detailText)
+                        .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                 }
                 trainingCard(.recommender)
                 if hasXY {
-                    DisclosureGroup("Обучение X/Y", isExpanded: $showXYTraining) {
+                    DisclosureGroup(isExpanded: $showXYTraining) {
                         trainingCard(.xy)
                             .padding(.top, 8)
+                    } label: {
+                        Label("Обучение X/Y", systemImage: ModelKind.xy.symbol)
+                            .font(.headline)
+                            .modifier(TrainingActionInk(disclosureLabel: true))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            #if os(iOS)
+                            .frame(minHeight: 44)
+                            #else
+                            .frame(minHeight: 24)
+                            #endif
+                            .contentShape(Rectangle())
                     }
                 }
             }
-            .padding(20)
+            .padding(sizeClass == .compact ? 12 : 18)
             .frame(maxWidth: 1_040, alignment: .leading)
             .frame(maxWidth: .infinity)
         }
@@ -369,6 +401,8 @@ private struct TrainingCard: View {
     let perform: (TrainingCommand) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.dynamicTypeSize) private var typeSize
     @ViewState private var preferences: TrainingPreferences
     @ViewState private var confirmActivation = false
     @ViewState private var pendingStart: [String: JSONValue]?
@@ -387,15 +421,19 @@ private struct TrainingCard: View {
     private var disabled: Bool { locked || job?.status == .unavailable || error != nil }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: sizeClass == .compact ? 12 : 10) {
             Label(kind.title, systemImage: kind.symbol)
                 .font(.title2.weight(.semibold))
+                .fixedSize(horizontal: false, vertical: true)
                 .accessibilityAddTraits(.isHeader)
             if let error {
                 Label(error, systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.red)
+                    .foregroundStyle(HIGColor.destructiveText)
+                    .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
                 Button("Повторить") { perform(.refresh) }
+                    .buttonStyle(.bordered)
+                    .modifier(TrainingActionInk())
                     .disabled(locked)
             }
             if let job {
@@ -412,10 +450,10 @@ private struct TrainingCard: View {
                 if !job.loss.isEmpty {
                     LossChart(series: job.loss)
                 } else if job.status == .running {
-                    Text("Ожидаю первую эпоху…").foregroundStyle(.secondary)
+                    Text("Ожидаю первую эпоху…").foregroundStyle(HIGColor.detailText)
                 }
                 if !job.log.isEmpty {
-                    DisclosureGroup("Журнал обучения · последние 40 строк", isExpanded: Binding(
+                    DisclosureGroup(isExpanded: Binding(
                         get: { revealFailureLog || (preferences.showLog ?? (job.status == .failed)) },
                         set: {
                             revealFailureLog = false
@@ -423,11 +461,22 @@ private struct TrainingCard: View {
                         }
                     )) {
                         TrainingLog(lines: job.log, follow: $preferences.followLog)
+                    } label: {
+                        Text("Журнал обучения · последние 40 строк")
+                            .modifier(TrainingActionInk(disclosureLabel: true))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            #if os(iOS)
+                            .frame(minHeight: 44)
+                            #else
+                            .frame(minHeight: 22)
+                            #endif
+                            .contentShape(Rectangle())
                     }
                 }
             }
         }
-        .padding(18)
+        .padding(sizeClass == .compact ? 14 : 18)
         .frame(maxWidth: .infinity, alignment: .leading)
         .higContentCard()
         .onChange(of: preferences) { preferences.save(for: kind) }
@@ -438,20 +487,29 @@ private struct TrainingCard: View {
     }
 
     private func status(_ job: TrainingState) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
+        let compact = sizeClass == .compact && typeSize >= .accessibility4 && job.status == .succeeded
+        return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
                 if job.status == .running {
                     ProgressView().controlSize(.small)
+                        .accessibilityHidden(true)
                 } else {
                     Image(systemName: job.status.symbol)
+                        .foregroundStyle(job.status.tint)
                         .symbolEffect(.bounce, value: reduceMotion ? nil : job.status)
+                        .accessibilityHidden(true)
                 }
-                Text(job.status.title).fontWeight(.medium)
+                Text(compact ? "Готово" : job.status.title)
+                    .fontWeight(.medium)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel(job.status.title)
             }
-            .foregroundStyle(job.status.tint)
+            .foregroundStyle(job.status == .idle ? HIGColor.detailText : Color.primary)
+            .accessibilityElement(children: .combine)
             if !job.message.isEmpty {
                 Text(job.message)
-                    .foregroundStyle(.secondary)
+                    .font(.callout)
+                    .foregroundStyle(HIGColor.detailText)
                     .monospacedDigit()
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
@@ -460,45 +518,85 @@ private struct TrainingCard: View {
     }
 
     private func modelDetails(_ info: TrainingInfo) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(info.checkpoint ?? "Модель не загружена")
-                    .font(.headline)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer(minLength: 4)
-                if let revision = info.revision {
-                    Text(String(revision.prefix(12)))
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                        .help(revision)
+        DisclosureGroup(isExpanded: $preferences.showDetails) {
+            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 9) {
+                detail("Энкодер", info.encoder)
+                detail("Архитектура", info.architecture)
+                detail("Ревизия", info.revision)
+                detail("Обучена", dateLabel(info.trained_at))
+                detail("Активирована", dateLabel(info.activated_at))
+                detail("Результат", info.output)
+                detail("Полный журнал", job?.log_path)
+            }
+            .font(.callout)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 8)
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .firstTextBaseline, spacing: 12) { checkpoint(info) }.fixedSize()
+                    VStack(alignment: .leading, spacing: 3) { checkpoint(info) }
+                }
+                if let type = info.model_type {
+                    ViewThatFits(in: .horizontal) {
+                        Text(type).fixedSize()
+                        // Keep both ends of a score range together at large Dynamic Type sizes.
+                        Text(type.replacingOccurrences(of: " [", with: "\n["))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityLabel(type)
+                    }
+                    .font(.callout)
+                    .foregroundStyle(HIGColor.detailText)
                 }
             }
-            if let type = info.model_type {
-                Text(type).foregroundStyle(.secondary)
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            #if os(iOS)
+            .frame(minHeight: 44)
+            #else
+            .frame(minHeight: 24)
+            #endif
+            .contentShape(Rectangle())
+            .accessibilityElement(children: .combine)
+            #if os(macOS)
+            .help("Сведения об активной модели")
+            #else
+            .accessibilityHint("Сведения об активной модели")
+            #endif
+        }
+    }
+
+    @ViewBuilder private func checkpoint(_ info: TrainingInfo) -> some View {
+        Text(info.checkpoint ?? "Модель не загружена")
+            .font(.headline)
+            .modifier(TrainingActionInk(disclosureLabel: true))
+            .fixedSize(horizontal: false, vertical: true)
+        if let revision = info.revision {
+            let prefix = String(revision.prefix(12))
+            ViewThatFits(in: .horizontal) {
+                Text(prefix).fixedSize()
+                Text(String(revision.prefix(8))).accessibilityLabel(prefix)
             }
-            DisclosureGroup("Сведения о модели", isExpanded: $preferences.showDetails) {
-                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 7) {
-                    detail("Энкодер", info.encoder)
-                    detail("Архитектура", info.architecture)
-                    detail("Ревизия", info.revision)
-                    detail("Обучена", dateLabel(info.trained_at))
-                    detail("Активирована", dateLabel(info.activated_at))
-                    detail("Результат", info.output)
-                    detail("Полный журнал", job?.log_path)
-                }
-                .font(.callout)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, 6)
-            }
+            .font(.caption.monospaced())
+            .foregroundStyle(HIGColor.detailText)
+            .help(revision)
         }
     }
 
     @ViewBuilder private func detail(_ title: String, _ value: String?) -> some View {
         if let value, !value.isEmpty {
-            GridRow(alignment: .firstTextBaseline) {
-                Text(title).foregroundStyle(.secondary)
-                Text(value).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            if sizeClass == .compact || typeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title).font(.caption).foregroundStyle(HIGColor.detailText)
+                    Text(value).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityElement(children: .combine)
+            } else {
+                GridRow(alignment: .firstTextBaseline) {
+                    Text(title).foregroundStyle(HIGColor.detailText).fixedSize()
+                    Text(value).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityElement(children: .combine)
             }
         }
     }
@@ -511,38 +609,81 @@ private struct TrainingCard: View {
     }
 
     private func launchControls(_ info: TrainingInfo) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            DisclosureGroup("Настройки запуска", isExpanded: $preferences.showSettings) {
+        let stacked = VStackLayout(alignment: .leading, spacing: 12)
+        #if os(macOS)
+        let inline = !preferences.showSettings && info.trained_available != true && validationError == nil
+        let layout = inline ? AnyLayout(HStackLayout(spacing: 12)) : AnyLayout(stacked)
+        #else
+        let layout = stacked
+        #endif
+        return layout {
+            DisclosureGroup(isExpanded: $preferences.showSettings) {
                 LaunchForm(kind: kind, info: info, settings: $preferences.settings)
                     .padding(.top, 8)
                     .disabled(disabled)
                     .onChange(of: preferences.settings) { validationError = nil }
+            } label: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Настройки запуска")
+                        .modifier(TrainingActionInk(disclosureLabel: true))
+                        .fixedSize(horizontal: false, vertical: true)
+                    if kind == .recommender, let preset = preferences.settings.importPreset(info) {
+                        Text(preset)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(HIGColor.detailText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                #if os(iOS)
+                .frame(minHeight: 44)
+                #else
+                .frame(minHeight: 22)
+                #endif
+                .contentShape(Rectangle())
             }
             if let validationError {
-                Label(validationError, systemImage: "exclamationmark.circle").foregroundStyle(.red)
+                Label(validationError, systemImage: "exclamationmark.circle").foregroundStyle(HIGColor.destructiveText)
             }
             if info.trained_available == true {
-                Label("Готов новый чекпойнт", systemImage: "checkmark.seal")
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(.green)
+                Label {
+                    Text("Готов новый чекпойнт")
+                        .foregroundStyle(.primary)
+                } icon: {
+                    Image(systemName: "checkmark.seal")
+                        .foregroundStyle(.green)
+                }
+                .font(.callout.weight(.medium))
+                .fixedSize(horizontal: false, vertical: true)
                 if kind == .xy {
                     Text("После активации X/Y переобучите рекомендатель перед загрузкой моделей на рантайм.")
                         .font(.callout)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(HIGColor.detailText)
                 }
             }
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) { buttons(info) }.fixedSize()
-                VStack(alignment: .leading, spacing: 8) { buttons(info) }
+            Group {
+                #if os(iOS)
+                if sizeClass == .compact || typeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 8) { buttons(info) }
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) { buttons(info) }.fixedSize()
+                        VStack(alignment: .leading, spacing: 8) { buttons(info) }
+                    }
+                }
+                #else
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { buttons(info) }.fixedSize()
+                    VStack(alignment: .leading, spacing: 8) { buttons(info) }
+                }
+                .fixedSize(horizontal: inline, vertical: false)
+                #endif
             }
+            #if os(iOS)
+            .controlSize(.large)
+            #endif
             .disabled(disabled)
-            if kind == .recommender, let preset = preferences.settings.importPreset(info) {
-                Text(preset)
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-            }
         }
         .confirmationDialog("Заменить активный чекпойнт?", isPresented: $confirmActivation, titleVisibility: .visible) {
             Button("Активировать чекпойнт") { perform(.activate(kind, info.candidate_revision)) }
@@ -562,7 +703,7 @@ private struct TrainingCard: View {
     }
 
     @ViewBuilder private func buttons(_ info: TrainingInfo) -> some View {
-        Button("Начать обучение", systemImage: "play.fill") {
+        Button {
             do {
                 var body = try preferences.settings.payload(for: kind, info: info)
                 body["expected_candidate_revision"] = JSONValue(info.candidate_revision.map { .string($0) } ?? .null)
@@ -578,12 +719,24 @@ private struct TrainingCard: View {
                     validationError = error.localizedDescription
                 }
             }
+        } label: {
+            actionLabel("Начать обучение", symbol: "play.fill")
         }
         .buttonStyle(.borderedProminent)
+        .tint(HIGColor.filledAction)
         if info.trained_available == true {
-            Button("Активировать чекпойнт", systemImage: "checkmark.seal") { confirmActivation = true }
-                .buttonStyle(.bordered)
+            Button { confirmActivation = true } label: {
+                actionLabel("Активировать чекпойнт", symbol: "checkmark.seal")
+            }
+            .buttonStyle(.bordered)
+            .modifier(TrainingActionInk())
         }
+    }
+
+    private func actionLabel(_ title: String, symbol: String) -> some View {
+        Label(title, systemImage: symbol)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: (sizeClass == .compact || typeSize.isAccessibilitySize) ? .infinity : nil)
     }
 }
 
@@ -689,72 +842,84 @@ private struct LaunchForm: View {
     let kind: ModelKind
     let info: TrainingInfo
     @Binding var settings: LaunchSettings
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    private var stacked: Bool { sizeClass == .compact || typeSize.isAccessibilitySize }
 
     var body: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 10) {
-                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 8) {
-                    field("Скорость обучения", $settings.learningRate, info.supports_learning_rate)
-                    if kind == .xy {
-                        field("Эпохи X", $settings.epochsX, info.supports_epochs)
-                        field("Эпохи Y", $settings.epochsY, info.supports_epochs)
-                    } else {
-                        field("Эпохи", $settings.epochs, info.supports_epochs)
-                        field("Вес парного BT", $settings.pairwiseWeight, info.supports_pairwise_weight)
-                        field("Dropout", $settings.dropout, info.supports_dropout)
-                        field("Размер батча", $settings.batchSize, info.supports_batch_size,
-                              prompt: String(info.defaultBatchSize))
-                        if info.supports_ensemble_size == true {
-                            GridRow {
-                                Text("Ансамбль (MLP)")
-                                Picker("Ансамбль (MLP)", selection: Binding(
-                                    get: { settings.ensembleCount(info) },
-                                    set: { settings.ensembleSize = $0 }
-                                )) {
-                                    ForEach([1, 3, 5, 7], id: \.self) { size in
-                                        Text(String(size)).tag(size)
-                                    }
-                                }
-                                .labelsHidden()
-                                .pickerStyle(.segmented)
-                                .frame(maxWidth: 180)
+        VStack(alignment: .leading, spacing: 12) {
+            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: stacked ? 12 : 8) {
+                field("Скорость обучения", $settings.learningRate, info.supports_learning_rate)
+                if kind == .xy {
+                    field("Эпохи X", $settings.epochsX, info.supports_epochs)
+                    field("Эпохи Y", $settings.epochsY, info.supports_epochs)
+                } else {
+                    field("Эпохи", $settings.epochs, info.supports_epochs)
+                    field("Вес парного BT", $settings.pairwiseWeight, info.supports_pairwise_weight)
+                    field("Dropout", $settings.dropout, info.supports_dropout)
+                    field("Размер батча", $settings.batchSize, info.supports_batch_size,
+                          prompt: String(info.defaultBatchSize))
+                    if info.supports_ensemble_size == true {
+                        formRow("Ансамбль (MLP)") {
+                            Picker("Ансамбль (MLP)", selection: Binding(
+                                get: { settings.ensembleCount(info) },
+                                set: { settings.ensembleSize = $0 }
+                            )) {
+                                ForEach([1, 3, 5, 7], id: \.self) { size in Text(String(size)).tag(size) }
                             }
+                            .labelsHidden()
+                            .higSegmentedPicker()
                         }
                     }
                 }
-                Divider()
-                if kind == .recommender {
-                    Toggle("Без OOF-фолдов (быстрое обучение)", isOn: $settings.noOOF)
-                        .disabled(info.supports_no_oof != true)
-                    if info.supports_tune_threshold == true {
-                        Toggle("Подбор порога (OOF)", isOn: Binding(
-                            get: { settings.tunesThreshold(info) },
-                            set: { settings.tuneThreshold = $0 }
-                        ))
-                        .disabled(settings.skipsOOF(info))
-                    }
-                    Toggle("Офлайн-режим", isOn: $settings.offline)
-                }
-                Toggle("Использовать MonEmbedDB", isOn: $settings.externalEmbeddings)
-                    .disabled(info.supports_external_embeddings != true || settings.offline)
-                Text(settings.offline ? "В офлайн-режиме MonEmbedDB не используется."
-                     : "MonEmbedDB отдаёт готовые эмбеддинги. Недостающие вычисляются локально.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
-            .padding(8)
+            Divider()
+            if kind == .recommender {
+                Toggle("Без OOF-фолдов (быстрое обучение)", isOn: $settings.noOOF)
+                    .disabled(info.supports_no_oof != true)
+                if info.supports_tune_threshold == true {
+                    Toggle("Подбор порога (OOF)", isOn: Binding(
+                        get: { settings.tunesThreshold(info) },
+                        set: { settings.tuneThreshold = $0 }
+                    ))
+                    .disabled(settings.skipsOOF(info))
+                }
+                Toggle("Офлайн-режим", isOn: $settings.offline)
+            }
+            Toggle("Использовать MonEmbedDB", isOn: $settings.externalEmbeddings)
+                .disabled(info.supports_external_embeddings != true || settings.offline)
+            Text(settings.offline ? "В офлайн-режиме MonEmbedDB не используется."
+                 : "MonEmbedDB отдаёт готовые эмбеддинги. Недостающие вычисляются локально.")
+                .font(.caption)
+                .foregroundStyle(HIGColor.detailText)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .multilineTextAlignment(.leading)
+    }
+
+    @ViewBuilder private func formRow<Control: View>(_ label: String, @ViewBuilder control: () -> Control) -> some View {
+        if stacked {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(label).font(.subheadline).fixedSize(horizontal: false, vertical: true)
+                control().frame(maxWidth: .infinity)
+            }
+        } else {
+            GridRow(alignment: .firstTextBaseline) {
+                Text(label)
+                control().frame(maxWidth: 180)
+            }
         }
     }
 
     private func field(_ label: String, _ value: Binding<String>, _ supported: Bool?,
                        prompt: String = "По умолчанию") -> some View {
-        GridRow(alignment: .firstTextBaseline) {
-            Text(label)
-            TextField(label, text: value, prompt: Text(prompt))
+        formRow(label) {
+            TextField(label, text: value, prompt: Text(prompt).foregroundStyle(HIGColor.detailText))
                 .labelsHidden()
+                .accessibilityLabel(label)
                 .textFieldStyle(.roundedBorder)
                 .monospacedDigit()
-                .frame(maxWidth: 180)
         }
         .disabled(supported != true)
     }
@@ -890,6 +1055,9 @@ private struct TrainingMetrics: View {
     private let sliceHeaders: [String]
     private let slices: [[String]]
 
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @ScaledMetric(relativeTo: .caption) private var columnWidth: CGFloat = 88
+
     init(metrics: [String: JSONValue], architecture: String?, isExpanded: Binding<Bool>) {
         self.isExpanded = isExpanded
         let splits = [("validation", "Валидация"), ("train", "Обучение"), ("oof", "OOF")].compactMap {
@@ -918,7 +1086,7 @@ private struct TrainingMetrics: View {
 
     var body: some View {
         if !main.isEmpty || !slices.isEmpty {
-            DisclosureGroup("Метрики активной модели", isExpanded: isExpanded) {
+            DisclosureGroup(isExpanded: isExpanded) {
                 VStack(alignment: .leading, spacing: 12) {
                     if !main.isEmpty { adaptiveTable(headers, rows: main) }
                     if !slices.isEmpty {
@@ -927,6 +1095,17 @@ private struct TrainingMetrics: View {
                     }
                 }
                 .padding(.vertical, 8)
+            } label: {
+                Text(typeSize.isAccessibilitySize ? "Метрики модели" : "Метрики активной модели")
+                    .modifier(TrainingActionInk(disclosureLabel: true))
+                    .accessibilityLabel("Метрики активной модели")
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    #if os(iOS)
+                    .frame(minHeight: 44)
+                    #endif
+                    .contentShape(Rectangle())
             }
         }
     }
@@ -934,8 +1113,59 @@ private struct TrainingMetrics: View {
     private func adaptiveTable(_ titles: [String], rows: [[String]]) -> some View {
         ViewThatFits(in: .horizontal) {
             table(titles, rows: rows).fixedSize(horizontal: true, vertical: false)
-            ScrollView(.horizontal) { table(titles, rows: rows).padding(.bottom, 8) }
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(rows.indices, id: \.self) { index in
+                    if index != 0 { Divider() }
+                    let row = rows[index]
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(row[0]).font(.callout.weight(.medium))
+                            .fixedSize(horizontal: false, vertical: true)
+                        compactValues(row, titles: titles)
+                    }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityAddTraits(.isStaticText)
+                    .accessibilityLabel(rowLabel(row, titles: titles))
+                }
+            }
+            .textSelection(.enabled)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func compactValues(_ row: [String], titles: [String]) -> some View {
+        let large = typeSize.isAccessibilitySize
+        let column = GridItem(large ? .flexible() : .adaptive(minimum: columnWidth), alignment: .topLeading)
+        return LazyVGrid(columns: [column], alignment: .leading, spacing: large ? 4 : 6) {
+            ForEach(1..<titles.count, id: \.self) { i in
+                let label = Text(titles[i]).font(.caption).foregroundStyle(HIGColor.detailText)
+                let value = Text(row[i]).font(.callout.monospacedDigit())
+                let stacked = VStack(alignment: .leading, spacing: 2) {
+                    label
+                    value
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                if large {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            label.fixedSize()
+                            Spacer(minLength: 0)
+                            value.fixedSize()
+                        }
+                        stacked
+                    }
+                } else {
+                    stacked
+                }
+            }
+        }
+    }
+
+    private func rowLabel(_ row: [String], titles: [String]) -> String {
+        let values = titles.indices.dropFirst().map { column in
+            let value = row[column] == "—" ? "нет данных" : row[column]
+            return "\(titles[column]) \(value)"
+        }
+        return ([row[0]] + values).joined(separator: ", ")
     }
 
     private func table(_ titles: [String], rows: [[String]]) -> some View {
@@ -944,7 +1174,7 @@ private struct TrainingMetrics: View {
                 ForEach(titles.indices, id: \.self) { column in
                     Text(titles[column])
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(HIGColor.detailText)
                         .gridColumnAlignment(column == 0 ? .leading : .trailing)
                 }
             }
@@ -957,7 +1187,9 @@ private struct TrainingMetrics: View {
                             .fixedSize(horizontal: column != 0, vertical: true)
                     }
                 }
-                .accessibilityElement(children: .combine)
+                .accessibilityElement(children: .ignore)
+                .accessibilityAddTraits(.isStaticText)
+                .accessibilityLabel(rowLabel(rows[index], titles: titles))
             }
         }
         .font(.callout.monospacedDigit())
@@ -970,23 +1202,19 @@ private struct TrainingMetrics: View {
 private struct TrainingLog: View {
     let lines: [String]
     @Environment(AppState.self) private var appState
+    @ScaledMetric(relativeTo: .caption) private var logHeight: CGFloat = 184
     @Binding var follow: Bool
 
     var body: some View {
         let text = lines.joined(separator: "\n")
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Toggle("Прокручивать вниз", isOn: $follow)
-                Spacer()
-                Button("Скопировать", systemImage: "doc.on.doc") {
-                    HIGClipboard.copy(text)
-                    appState.showToast("Журнал скопирован", symbol: "doc.on.doc")
-                }
-                #if os(iOS)
-                .labelStyle(.iconOnly)
-                #endif
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 16) { logActions(text) }.fixedSize()
+                VStack(alignment: .leading, spacing: 8) { logActions(text) }
             }
+            #if os(macOS)
             .controlSize(.small)
+            #endif
             ScrollViewReader { reader in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
@@ -999,7 +1227,7 @@ private struct TrainingLog: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
                 }
-                .frame(height: 184)
+                .frame(height: min(logHeight, 360))
                 .defaultScrollAnchor(.bottom, for: .initialOffset)
                 .background(HIGColor.windowBackground, in: RoundedRectangle(cornerRadius: 8))
                 .onChange(of: text, initial: true) {
@@ -1011,6 +1239,22 @@ private struct TrainingLog: View {
             }
         }
         .padding(.top, 8)
+    }
+
+    @ViewBuilder private func logActions(_ text: String) -> some View {
+        Toggle("Прокручивать вниз", isOn: $follow)
+        Button {
+            HIGClipboard.copy(text)
+            appState.showToast("Журнал скопирован", symbol: "doc.on.doc")
+        } label: {
+            Label("Скопировать", systemImage: "doc.on.doc")
+                #if os(iOS)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+                #endif
+        }
+        .accessibilityLabel("Скопировать журнал")
+        .modifier(TrainingActionInk())
     }
 }
 
@@ -1042,18 +1286,6 @@ private struct TrainingLossSeries: Decodable, Sendable {
     var group: String {
         label.components(separatedBy: " · ").last ?? label
     }
-
-    var color: Color {
-        switch stage {
-        case .final:
-            if group == "Y" || group == "MLP 2/3" { return .accentColor.opacity(0.65) }
-            if group == "MLP 3/3" { return .accentColor.opacity(0.4) }
-            return .accentColor
-        case .tuning: return .secondary
-        case .fold: return .secondary.opacity(0.55)
-        case .other: return .secondary
-        }
-    }
 }
 
 private enum LossStage: String, CaseIterable {
@@ -1075,38 +1307,83 @@ private enum LossStage: String, CaseIterable {
 
 private struct LossChart: View {
     let series: [TrainingLossSeries]
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ScaledMetric(relativeTo: .caption) private var plotHeight: CGFloat = 210
+    @ScaledMetric(relativeTo: .caption) private var legendWidth: CGFloat = 96
 
     var body: some View {
         if let latest = series.last(where: { !$0.points.isEmpty }), let point = latest.points.last {
-            let plan = latest.stage == .tuning ? "" : latest.planned_epochs.map { " из \($0)" } ?? ""
+            let plan = latest.stage == .tuning ? nil : latest.planned_epochs
+            let epoch = "\(point.epoch)" + (plan.map { " из\u{00A0}\($0)" } ?? "")
+            let compactEpoch = "\(point.epoch)" + (plan.map { "/\($0)" } ?? "")
             VStack(alignment: .leading, spacing: 8) {
                 Divider()
-                HStack(alignment: .firstTextBaseline) {
-                    Text("Лосс обучения").font(.headline)
-                    Text("Лог. шкала").font(.caption).foregroundStyle(.secondary)
-                    Spacer(minLength: 4)
-                    Text(lossLabel(point.loss))
-                        .font(.title3.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(Color.accentColor)
-                        .contentTransition(reduceMotion ? .identity : .numericText())
-                        .animation(reduceMotion ? nil : HIGMotion.snappy, value: point.loss)
-                }
-                Text("\(latest.label) · \(latest.metric) · эпоха \(point.epoch)\(plan)")
-                    .font(.callout.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                chartHeader(loss: point.loss)
+                chartCaption(latest, epoch: epoch, compactEpoch: compactEpoch)
                 Canvas { context, size in
                     draw(in: &context, size: size, latest: latest)
                 }
-                .frame(height: 217)
-                .accessibilityLabel("Лосс по эпохам, логарифмическая шкала")
-                .accessibilityValue("Эпоха \(point.epoch), \(lossLabel(point.loss))")
+                .frame(height: min(plotHeight, 360))
+                .accessibilityElement(children: .ignore)
+                .accessibilityAddTraits(.isImage)
+                .accessibilityLabel("Функция потерь по эпохам, логарифмическая шкала. \(latest.label), эпоха \(epoch), \(lossLabel(point.loss))")
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 14) { legend }.fixedSize()
-                    VStack(alignment: .leading, spacing: 5) { legend }
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: legendWidth), alignment: .leading)],
+                              alignment: .leading, spacing: 6) { legend }
                 }
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(HIGColor.detailText)
+            }
+        }
+    }
+
+    private func chartCaption(_ curve: TrainingLossSeries, epoch: String, compactEpoch: String) -> some View {
+        let details = "\(curve.label) · \(curve.metric)"
+        let stacked = details.replacingOccurrences(of: " · ", with: "\n")
+        let caption = "\(details) · эпоха \(epoch)"
+        return ViewThatFits(in: .horizontal) {
+            Text(caption).fixedSize()
+            Text("\(details)\nЭпоха \(epoch)").fixedSize()
+            Text("\(stacked)\nЭпоха \(compactEpoch)").fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.callout.monospacedDigit())
+        .foregroundStyle(HIGColor.detailText)
+        .accessibilityLabel(caption)
+    }
+
+    private func chartHeader(loss: Double) -> some View {
+        let value = Text(lossLabel(loss))
+            .font(.title3.monospacedDigit().weight(.semibold))
+            .contentTransition(reduceMotion ? .identity : .numericText())
+            .animation(reduceMotion ? nil : HIGMotion.snappy, value: loss)
+        let title = Text("Функция потерь").font(.headline)
+        let fullScale = Text("Логарифмическая шкала").font(.caption).foregroundStyle(HIGColor.detailText)
+        return ViewThatFits(in: .horizontal) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                title.fixedSize()
+                fullScale.fixedSize()
+                Spacer(minLength: 0)
+                value.fixedSize()
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .firstTextBaseline) {
+                        title.fixedSize()
+                        Spacer(minLength: 8)
+                        value.fixedSize()
+                    }
+                    VStack(alignment: .leading) {
+                        title
+                        value
+                    }
+                }
+                ViewThatFits(in: .horizontal) {
+                    fullScale.fixedSize()
+                    Text("Лог. шкала").font(.caption).foregroundStyle(HIGColor.detailText)
+                        .accessibilityLabel("Логарифмическая шкала")
+                }
             }
         }
     }
@@ -1127,10 +1404,26 @@ private struct LossChart: View {
         }
     }
 
+    private func finalIndex(_ curve: TrainingLossSeries) -> Int {
+        series.prefix { $0.label != curve.label }.count { $0.stage == .final }
+    }
+
+    private func color(for curve: TrainingLossSeries) -> Color {
+        switch curve.stage {
+        case .fold: return HIGColor.detailText.opacity(0.82)
+        case .tuning, .other: return HIGColor.detailText
+        case .final:
+            // A user accent can be identical to one of the other series.
+            let colors: [Color] = [.blue, .teal, .orange, .purple, .green, .indigo, .brown]
+            let color = colors[finalIndex(curve) % colors.count]
+            return colorScheme == .light ? color.mix(with: .black, by: 0.24) : color
+        }
+    }
+
     private func stroke(for curve: TrainingLossSeries) -> StrokeStyle {
         var style = curve.stage.stroke
         guard curve.stage == .final else { return style }
-        let index = series.prefix { $0.label != curve.label }.count { $0.stage == .final }
+        let index = finalIndex(curve)
         switch index {
         case 0: break
         case 1: style.dash = [9, 5]
@@ -1146,11 +1439,19 @@ private struct LossChart: View {
                 var path = Path()
                 path.move(to: CGPoint(x: 1, y: size.height / 2))
                 path.addLine(to: CGPoint(x: size.width - 1, y: size.height / 2))
-                context.stroke(path, with: .color(curve.color), style: stroke(for: curve))
+                context.stroke(path, with: .color(color(for: curve)), style: stroke(for: curve))
             }
             .frame(width: 24, height: 8)
-            Text(label)
+            Text(label).fixedSize(horizontal: false, vertical: true)
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityAddTraits(.isStaticText)
+        .accessibilityLabel(legendLabel(curve, label: label))
+    }
+
+    private func legendLabel(_ curve: TrainingLossSeries, label: String) -> String {
+        guard curve.stage == .final, let point = curve.points.last else { return label }
+        return "\(label), эпоха \(point.epoch), значение функции потерь \(lossLabel(point.loss))"
     }
 
     private func lossLabel(_ value: Double) -> String {
@@ -1170,8 +1471,29 @@ private struct LossChart: View {
             [1.0, 2.0, 5.0].map { Double(power) + log10($0) }
         }.filter { (low...high).contains($0) }
         if ticks.count >= 3 { return ticks }
-        // A short run can stay well within a single decade.
+        // Use round labels for a short run that stays within one decade.
+        let lower = pow(10, low), upper = pow(10, high)
+        let target = (upper - lower) / 5
+        let unit = pow(10, floor(log10(target)))
+        if unit.isFinite, unit > 0 {
+            let step = ([1.0, 2, 5, 10].first { $0 * unit >= target } ?? 10) * unit
+            let first = ceil(lower / step) * step
+            return (0...5).map { first + Double($0) * step }
+                .filter { $0 > 0 && $0 <= upper }.map { log10($0) }
+        }
         return (0...4).map { low + span * Double($0) / 4 }
+    }
+
+    private func epochTicks(last: Int, intervals: Int) -> [Int] {
+        guard last > 1 else { return [1] }
+        guard intervals > 1 else { return [1, last] }
+        if last <= intervals + 1 { return Array(1...last) }
+        let target = Double(last - 1) / Double(intervals)
+        let unit = pow(10, floor(log10(target)))
+        let step = Int(([1.0, 2, 5, 10].first { $0 * unit >= target } ?? 10) * unit)
+        let minDelta = max(1, Int(ceil(Double(step) * 0.6)))
+        let interior = stride(from: step, to: last, by: step).filter { $0 - 1 >= minDelta && last - $0 >= minDelta }
+        return [1] + interior + [last]
     }
 
     private func draw(in context: inout GraphicsContext, size: CGSize, latest: TrainingLossSeries) {
@@ -1198,12 +1520,23 @@ private struct LossChart: View {
         low -= padding
         high += padding
 
-        let left: CGFloat = 66
-        let right = size.width - 20
-        let top: CGFloat = 12
-        let bottom = size.height - 38
+        func tick(_ text: String) -> Text {
+            Text(text).font(.caption.monospacedDigit()).foregroundStyle(HIGColor.detailText)
+        }
+        func measure(_ text: String) -> CGSize {
+            context.resolve(tick(text)).measure(in: CGSize(width: CGFloat.greatestFiniteMagnitude,
+                                                            height: CGFloat.greatestFiniteMagnitude))
+        }
+        let ticks = hasPositive ? logTicks(low: low, high: high) : []
+        let epochSize = measure(String(maxEpoch))
+        let lineHeight = epochSize.height
+        let labelWidth = ticks.map { measure(lossLabel(pow(10, $0))).width }.max() ?? measure("0").width
+        let left = max(labelWidth + 8, measure("1").width / 2 + 5)
+        let right = size.width - max(6, epochSize.width / 2 + 2)
+        let top = lineHeight / 2 + 4
+        let bottom = size.height - 2 * lineHeight - 12
         // Zero cannot be mapped through log10. Reserve a separate baseline when needed.
-        let logBottom = bottom - (hasZero ? 19 : 0)
+        let logBottom = bottom - (hasZero ? lineHeight + 5 : 0)
         guard right > left, logBottom > top else { return }
         func x(_ epoch: Int) -> CGFloat {
             left + CGFloat(epoch - 1) / CGFloat(max(1, maxEpoch - 1)) * (right - left)
@@ -1213,16 +1546,15 @@ private struct LossChart: View {
                 ? logBottom - (log10(point.loss) - low) / (high - low) * (logBottom - top) : bottom
             return CGPoint(x: x(point.epoch), y: y)
         }
-        func tick(_ text: String) -> Text {
-            Text(text).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
-        }
         var grid = Path()
         if hasPositive {
-            for exponent in logTicks(low: low, high: high) {
+            var lastLabelY = CGFloat.infinity
+            for exponent in ticks {
                 let fraction = (exponent - low) / (high - low)
                 let y = logBottom - fraction * (logBottom - top)
                 let value = pow(10, exponent)
-                guard value.isFinite && value > 0 else { continue }
+                guard value.isFinite && value > 0, lastLabelY - y >= lineHeight + 3 else { continue }
+                lastLabelY = y
                 grid.move(to: CGPoint(x: left, y: y))
                 grid.addLine(to: CGPoint(x: right, y: y))
                 context.draw(tick(lossLabel(value)), at: CGPoint(x: left - 8, y: y), anchor: .trailing)
@@ -1233,31 +1565,74 @@ private struct LossChart: View {
             grid.addLine(to: CGPoint(x: right, y: bottom))
             context.draw(tick("0"), at: CGPoint(x: left - 8, y: bottom), anchor: .trailing)
         }
-        let intervals = min(maxEpoch - 1, max(1, Int((right - left) / 64)))
-        for index in 0...intervals {
-            let epoch = 1 + Int((Double(maxEpoch - 1) * Double(index) / Double(max(1, intervals))).rounded())
-            grid.move(to: CGPoint(x: x(epoch), y: top))
-            grid.addLine(to: CGPoint(x: x(epoch), y: bottom))
-            context.draw(tick(String(epoch)), at: CGPoint(x: x(epoch), y: bottom + 12))
+        let spacing = max(50, epochSize.width + 12)
+        let intervals = min(8, max(1, Int((right - left) / spacing)))
+        let minEpochGap = epochSize.width + 6
+        let lastX = x(maxEpoch)
+        var lastDrawnX = -CGFloat.infinity
+        for epoch in epochTicks(last: maxEpoch, intervals: intervals) {
+            let px = x(epoch)
+            let isFirst = epoch == 1
+            let isLast = epoch == maxEpoch
+            if !isFirst {
+                guard px - lastDrawnX >= minEpochGap else { continue }
+                if !isLast {
+                    guard lastX - px >= minEpochGap else { continue }
+                }
+            }
+            lastDrawnX = px
+            grid.move(to: CGPoint(x: px, y: top))
+            grid.addLine(to: CGPoint(x: px, y: bottom))
+            context.draw(tick(String(epoch)), at: CGPoint(x: px, y: bottom + 6 + lineHeight / 2))
         }
         context.stroke(grid, with: .color(.secondary.opacity(0.24)), lineWidth: 0.6)
-        context.draw(tick("Эпоха"), at: CGPoint(x: (left + right) / 2, y: size.height - 9))
+        context.draw(tick("Эпоха"), at: CGPoint(x: (left + right) / 2, y: size.height - lineHeight / 2 - 1))
 
+        var latestDraw: (path: Path, end: CGPoint, curve: TrainingLossSeries)?
         for stage in LossStage.allCases {
+            // Stroke the overlapping folds once to avoid an opaque band over the active curves.
+            var auxiliary = Path()
+            var auxiliaryDots: [(CGPoint, Color)] = []
+            var foreground: [(path: Path, end: CGPoint, curve: TrainingLossSeries)] = []
             for curve in series where curve.stage == stage {
                 guard let first = curve.points.first, let last = curve.points.last else { continue }
                 var path = Path()
                 path.move(to: position(first))
                 for point in curve.points.dropFirst() { path.addLine(to: position(point)) }
-                context.stroke(path, with: .color(curve.color), style: stroke(for: curve))
-                let isLatest = curve.label == latest.label
-                if isLatest || stage == .final || curve.points.count == 1 {
-                    let end = position(last)
-                    let radius: CGFloat = isLatest ? 4 : 2.5
-                    let dot = CGRect(x: end.x - radius, y: end.y - radius, width: radius * 2, height: radius * 2)
-                    context.fill(Path(ellipseIn: dot), with: .color(curve.color))
+                let end = position(last)
+                if curve.label == latest.label {
+                    latestDraw = (path, end, curve)
+                } else if stage == .final {
+                    foreground.append((path, end, curve))
+                } else {
+                    auxiliary.addPath(path)
+                    if curve.points.count == 1 {
+                        auxiliaryDots.append((end, color(for: curve)))
+                    }
                 }
             }
+            if !auxiliary.isEmpty, let curve = series.first(where: { $0.stage == stage }) {
+                context.stroke(auxiliary, with: .color(color(for: curve)), style: stage.stroke)
+            }
+            for (end, dotColor) in auxiliaryDots {
+                let radius: CGFloat = 2.5
+                let dot = CGRect(x: end.x - radius, y: end.y - radius, width: radius * 2, height: radius * 2)
+                context.fill(Path(ellipseIn: dot), with: .color(dotColor))
+            }
+            for item in foreground {
+                let curveColor = color(for: item.curve)
+                context.stroke(item.path, with: .color(curveColor), style: stroke(for: item.curve))
+                let radius: CGFloat = 2.5
+                let dot = CGRect(x: item.end.x - radius, y: item.end.y - radius, width: radius * 2, height: radius * 2)
+                context.fill(Path(ellipseIn: dot), with: .color(curveColor))
+            }
+        }
+        if let active = latestDraw {
+            let curveColor = color(for: active.curve)
+            context.stroke(active.path, with: .color(curveColor), style: stroke(for: active.curve))
+            let radius: CGFloat = 4
+            let dot = CGRect(x: active.end.x - radius, y: active.end.y - radius, width: radius * 2, height: radius * 2)
+            context.fill(Path(ellipseIn: dot), with: .color(curveColor))
         }
     }
 }

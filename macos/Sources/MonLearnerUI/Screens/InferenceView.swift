@@ -277,12 +277,22 @@ private enum InferenceTab: String, CaseIterable {
     case result = "Результат и хитмап"
     case layers = "Активации и веса"
     case compare = "Сравнение моделей"
+
+    // Keep the stored values and the full VoiceOver labels independent of segment width.
+    var title: String {
+        switch self {
+        case .result: "Прогноз"
+        case .layers: "Слои"
+        case .compare: "Сравнение"
+        }
+    }
 }
 
 private struct InferenceWorkspace: View {
     private static let galleryDefaultsKey = "monlearner.inference.gallery"
     @Environment(AppState.self) private var appState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var typeSize
     @ViewState private var query = UserDefaults.standard.string(forKey: "monlearner.inference.query") ?? ""
     @ViewState private var gallery = ""
     private enum InputField { case gallery, query }
@@ -294,6 +304,7 @@ private struct InferenceWorkspace: View {
     @ViewState private var problem: String?
     @ViewState private var refresh = 0
     #if os(iOS)
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var sizeClass
     @ViewState private var photoItem: PhotosPickerItem?
     @ViewState private var importingFile = false
@@ -319,17 +330,26 @@ private struct InferenceWorkspace: View {
         return appState.config?.hasXY == true
     }
 
+    private var compactAccessibility: Bool {
+        isCompactPhone && typeSize.isAccessibilitySize
+    }
+
     private var predictionMessage: String {
         hasXY ? "После расчёта здесь появятся оценки X и Y и рекомендация к импорту."
             : "После расчёта здесь появятся оценки Import и Rank."
     }
 
     var body: some View {
-        Group {
-            if isCompactPhone {
-                compactBody
-            } else {
-                regularBody
+        GeometryReader { proxy in
+            workspace(size: proxy.size)
+        }
+        .contentShape(Rectangle())
+        .overlay {
+            if targeted {
+                RoundedRectangle(cornerRadius: 16)
+                    .strokeBorder(Color.accentColor, lineWidth: 3)
+                    .padding(4)
+                    .allowsHitTesting(false)
             }
         }
         .onChange(of: query) { UserDefaults.standard.set(query, forKey: "monlearner.inference.query") }
@@ -376,117 +396,158 @@ private struct InferenceWorkspace: View {
         .onDisappear { cancelPrediction() }
     }
 
-    private var regularBody: some View {
-        VStack(spacing: 12) {
-            HStack {
-                HStack {
-                    Text("Инференс").font(.title2.bold())
-                    Spacer()
-                    RuntimePill(refresh: refresh)
+    private func workspace(size: CGSize) -> some View {
+        let inset: CGFloat = isCompactPhone ? 12 : 16
+        let split = result != nil && !isCompactPhone && !typeSize.isAccessibilitySize
+            && size.width >= 780 && size.height >= 440
+        let narrow = split || isCompactPhone || size.width < 780
+        let landscape = isCompactPhone && size.width >= 680 && size.width > size.height && typeSize < .xxLarge
+        let spacing: CGFloat = isCompactPhone && result != nil ? 8 : 12
+        let layout = split
+            ? AnyLayout(HStackLayout(alignment: .top, spacing: 16))
+            : AnyLayout(VStackLayout(spacing: spacing))
+        // Keep the preview and details mounted as the inspector changes the available width.
+        // In two columns only the details scroll. In one column the whole workspace scrolls.
+        return ScrollViewReader { reader in
+            ScrollView(split ? [] : .vertical) {
+                VStack(spacing: spacing) {
+                    if let result {
+                        sourceBar
+                        status
+                        let ratio = CGFloat(result.image.height) / CGFloat(result.image.width)
+                        let imageWidth = landscape
+                            ? max(0, (size.width - 2 * inset - 12) / 2)
+                            : max(0, size.width - 2 * inset)
+                        let fit = imageWidth * ratio
+                        let limit = max(150, size.height * (landscape ? 0.70 : 0.63))
+                        layout {
+                            preview(result, maxHeight: split ? nil : min(fit, limit), controlsBesideImage: landscape)
+                                .frame(maxWidth: .infinity, maxHeight: split ? .infinity : nil)
+                            VStack(spacing: spacing) {
+                                if !landscape { tabPicker }
+                                resultDetails(reader, narrow: narrow, split: split)
+                            }
+                            .frame(width: split ? min(460, max(352, size.width * 0.39)) : nil)
+                        }
+                    } else {
+                        tabPicker
+                        if tab == .result {
+                            if !compactAccessibility { Spacer(minLength: 0) }
+                            sourceSelection
+                            if !compactAccessibility { Spacer(minLength: 0) }
+                        } else {
+                            sourceBar
+                            status
+                            details(reader, narrow: narrow)
+                        }
+                    }
                 }
-                inputActions.disabled(request != nil)
+                .frame(maxWidth: .infinity, minHeight: max(0, size.height - 2 * inset), alignment: .top)
+                .padding(inset)
             }
-            ViewThatFits(in: .horizontal) {
-                HStack {
-                    galleryField.frame(width: 145)
-                    queryField.frame(minWidth: 200)
-                    submit
-                }
-                VStack {
-                    queryField
-                    HStack { galleryField; submit }
-                }
-            }
-            .disabled(request != nil)
-            if let problem {
-                Label(problem, systemImage: "exclamationmark.triangle")
-                    .font(.callout).foregroundStyle(.red)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
-            }
-            GeometryReader { proxy in
-                let wide = proxy.size.width >= 880
-                let layout = wide ? AnyLayout(HStackLayout(spacing: 16)) : AnyLayout(VStackLayout(spacing: 12))
-                layout {
-                    stage
-                        .frame(height: wide ? nil : max(155, proxy.size.height * 0.48))
-                    details
-                        .frame(width: wide ? min(510, max(440, proxy.size.width * 0.42)) : nil)
-                }
-            }
+            #if os(iOS)
+            .tint(HIGColor.link(in: colorScheme))
+            #endif
         }
-        .padding(16)
     }
 
-    private var compactBody: some View {
-        ScrollViewReader { reader in
-            compactBody(reader)
+    @ViewBuilder private func resultDetails(_ reader: ScrollViewProxy, narrow: Bool, split: Bool) -> some View {
+        let panel = details(reader, narrow: narrow)
+        let column = ScrollView(split ? .vertical : []) {
+            panel.frame(maxWidth: .infinity, alignment: .leading)
         }
+        #if os(iOS)
+        // On iPhone the workspace is always the only scroll target, even in landscape.
+        if UIDevice.current.userInterfaceIdiom == .phone { panel } else { column }
+        #else
+        column
+        #endif
     }
 
-    private func compactBody(_ reader: ScrollViewProxy) -> some View {
-        ScrollView {
-            VStack(spacing: 10) {
-                HStack(spacing: 8) {
-                    inputActions
-                        .controlSize(.small)
-                        .disabled(request != nil)
-                    Spacer(minLength: 0)
-                    RuntimePill(refresh: refresh)
+    private var sourceSelection: some View {
+        VStack(spacing: 20) {
+            VStack(spacing: compactAccessibility ? 8 : 12) {
+                if !compactAccessibility {
+                    Image(systemName: "photo.badge.plus")
+                        .font(.system(size: 44, weight: .medium))
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(Color.accentColor)
+                        .symbolEffect(.bounce, value: !reduceMotion && targeted)
+                        .accessibilityHidden(true)
                 }
-
-                HStack(spacing: 6) {
-                    queryField
-                        .textFieldStyle(.roundedBorder)
-                    submit
-                        .controlSize(.small)
+                #if os(macOS)
+                Text("Перетащите изображение")
+                    .font(.title2.bold())
+                #elseif os(iOS)
+                Text(compactAccessibility ? "Источник" : "Выберите изображение")
+                    .font(.title2.bold())
+                    .accessibilityLabel("Выберите изображение")
+                    .accessibilityAddTraits(.isHeader)
+                #endif
+                Text(appState.sfw ? "В режиме SFW доступны только проверенные изображения general." : predictionMessage)
+                    .font(.callout)
+                    .foregroundStyle(.primary.opacity(0.82))
+                    .fixedSize(horizontal: false, vertical: true)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { sourceButtons }.fixedSize()
+                    HStack(spacing: 8) { sourceButtons }.labelStyle(.titleOnly).fixedSize()
+                    VStack(spacing: 10) { sourceButtons }
                 }
+                .buttonStyle(.bordered)
                 .disabled(request != nil)
-
-                if let problem {
-                    Label(problem, systemImage: "exclamationmark.triangle")
-                        .font(.caption).foregroundStyle(.red)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-
-                stage
-                    .frame(minHeight: 320)
-
-                if request != nil {
-                    predictionProgress
-                }
-
-                detailsCompact(reader)
+                .padding(.top, compactAccessibility ? 0 : 4)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, compactAccessibility ? 0 : (isCompactPhone ? 16 : 36))
+            #if os(macOS)
+            .padding(.horizontal, 16)
+            .controlSize(.large)
+            .background(HIGColor.controlBackground, in: RoundedRectangle(cornerRadius: 16))
+            .overlay {
+                RoundedRectangle(cornerRadius: 16)
+                    .strokeBorder(Color.secondary.opacity(0.35), style: StrokeStyle(lineWidth: 1, dash: [6, 4]))
+                    .allowsHitTesting(false)
+            }
+            #endif
+
+            VStack(alignment: .leading, spacing: 8) {
+                let heading = typeSize.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout())
+                heading {
+                    Text("Monbooru").font(.headline)
+                    if !typeSize.isAccessibilitySize { Spacer(minLength: 4) }
+                    RuntimePill(refresh: refresh)
+                }
+                lookup
+                    .disabled(request != nil)
+            }
+            status
         }
+        .frame(maxWidth: 580)
     }
 
-    private func detailsCompact(_ reader: ScrollViewProxy) -> some View {
-        VStack(spacing: 10) {
-            Picker("Раздел", selection: tabSelection) {
-                ForEach(InferenceTab.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .controlSize(.small)
-
+    private func details(_ reader: ScrollViewProxy, narrow: Bool) -> some View {
+        VStack(spacing: 16) {
             switch tab {
             case .result:
                 if let result {
-                    PredictionSummary(prediction: result.prediction, hasXY: hasXY)
-                } else {
-                    HIGEmptyState("Нет прогноза", symbol: "chart.xyaxis.line",
-                                  message: predictionMessage)
+                    PredictionSummary(prediction: result.prediction, hasXY: hasXY, compact: isCompactPhone)
                 }
             case .layers:
-                NetworkPanel(prediction: result?.prediction, hasXY: hasXY) {
-                    reader.scrollTo("inference.inspector", anchor: .top)
+                NetworkPanel(prediction: result?.prediction, hasXY: hasXY,
+                             verticalDiagram: narrow) {
+                    if isCompactPhone {
+                        reader.scrollTo("inference.inspector", anchor: .top)
+                    } else {
+                        reader.scrollTo("inference.inspector")
+                    }
                 }
             case .compare:
                 ComparisonPanel(hasXY: hasXY, forbidden: forbidden)
+                    .frame(maxWidth: 780)
             }
+            RuntimePill(refresh: refresh)
         }
     }
 
@@ -502,91 +563,157 @@ private struct InferenceWorkspace: View {
         }
     }
 
-    private var inputActions: some View {
-        HStack {
-            Button("Вставить", systemImage: "doc.on.clipboard") {
-                predict { try await Upload.pasted() }
-            }
-            .keyboardShortcut(focusedField == nil ? KeyboardShortcut("v", modifiers: .command) : nil)
-            .help("Вставить изображение из буфера обмена (⌘V)")
-            #if os(macOS)
-            Button("Выбрать файл…", systemImage: "folder", action: chooseFile)
-            #elseif os(iOS)
-            PhotosPicker(selection: $photoItem, matching: .images, preferredItemEncoding: .current) {
-                Label("Фото", systemImage: "photo.on.rectangle")
-            }
-            Button("Файлы", systemImage: "folder") { importingFile = true }
+    private func actionLabel(_ title: LocalizedStringKey, icon: String) -> some View {
+        Label(title, systemImage: icon)
+            #if os(iOS)
+            // The regular bordered style adds its own vertical insets.
+            .frame(minWidth: 20, minHeight: 30)
             #endif
+    }
+
+    @ViewBuilder private var sourceButtons: some View {
+        Button {
+            predict { try await Upload.pasted() }
+        } label: {
+            actionLabel("Вставить", icon: "doc.on.clipboard")
+        }
+        .keyboardShortcut(focusedField == nil ? KeyboardShortcut("v", modifiers: .command) : nil)
+        .help("Вставить изображение из буфера обмена (⌘V)")
+        #if os(macOS)
+        Button("Выбрать файл…", systemImage: "folder", action: chooseFile)
+            .fixedSize()
+            .help("Выбрать изображение на диске")
+        #elseif os(iOS)
+        PhotosPicker(selection: $photoItem, matching: .images, preferredItemEncoding: .current) {
+            Label("Фото", systemImage: "photo.on.rectangle")
+                .frame(minWidth: 20, minHeight: 30)
+        }
+        Button { importingFile = true } label: { actionLabel("Файлы", icon: "folder") }
+        #endif
+    }
+
+    private var sourceBar: some View {
+        Group {
+            if isCompactPhone {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 6) {
+                        sourceButtons
+                        queryField.frame(minWidth: 132)
+                        submit
+                    }
+                    .labelStyle(.iconOnly)
+                    VStack(spacing: 8) {
+                        HStack(spacing: 8) { sourceButtons }.labelStyle(.iconOnly)
+                        lookup
+                    }
+                }
+                .buttonStyle(.bordered)
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) {
+                        lookup.frame(minWidth: 448)
+                        Divider().frame(height: 20)
+                        sourceButtons
+                    }
+                    HStack(spacing: 8) {
+                        lookup
+                        HStack { sourceButtons }.labelStyle(.iconOnly)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: 1100)
+        .disabled(request != nil)
+    }
+
+    @ViewBuilder private var lookup: some View {
+        if isCompactPhone {
+            if typeSize >= .xxLarge {
+                VStack(spacing: 8) {
+                    queryField
+                    ViewThatFits(in: .horizontal) {
+                        submit.fixedSize()
+                        submit.labelStyle(.titleOnly)
+                    }
+                }
+            } else {
+                HStack(spacing: 8) {
+                    queryField
+                    submit.fixedSize()
+                }
+            }
+        } else {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    galleryField.frame(width: 142)
+                    queryField.frame(minWidth: 164)
+                    submit.fixedSize()
+                }
+                VStack(spacing: 8) {
+                    queryField
+                    HStack { galleryField; submit }
+                }
+            }
         }
     }
 
     private var galleryField: some View {
-        TextField("Галерея (любая)", text: $gallery)
+        TextField("Галерея (любая)", text: $gallery,
+                  prompt: Text("Галерея (любая)").foregroundStyle(HIGColor.detailText))
+            .textFieldStyle(.roundedBorder)
             .focused($focusedField, equals: .gallery)
             .help("Искать только в указанной галерее Monbooru")
             .onSubmit { predict() }
     }
 
     private var queryField: some View {
-        TextField("ID, MD5 или запрос Monbooru", text: $query)
+        TextField("ID, MD5 или запрос Monbooru", text: $query,
+                  prompt: Text("ID, MD5 или теги").foregroundStyle(HIGColor.detailText))
+            .textFieldStyle(.roundedBorder)
+            #if os(iOS)
+            .frame(minHeight: 44)
+            #endif
             .focused($focusedField, equals: .query)
             .help("Оставьте поле пустым для случайного изображения")
             .onSubmit { predict() }
     }
 
     private var submit: some View {
-        Button(query.isEmpty ? "Случайное" : "Рассчитать", systemImage: query.isEmpty ? "shuffle" : "play.fill") {
+        Button {
             predict()
+        } label: {
+            actionLabel(query.isEmpty ? "Случайное" : "Рассчитать", icon: query.isEmpty ? "shuffle" : "play.fill")
         }
         .buttonStyle(.borderedProminent)
+        .tint(HIGColor.filledAction)
     }
 
-    private var stage: some View {
-        ZStack {
-            if let result {
-                PreviewStage(result: result, hasXY: hasXY, loading: request != nil,
-                             editing: focusedField != nil, forbidden: forbidden)
-                    .id(result.id)
-            } else if request == nil {
-                VStack(spacing: 10) {
-                    Image(systemName: "photo.badge.plus")
-                        .font(.system(size: 36)).foregroundStyle(Color.accentColor)
-                        .symbolEffect(.bounce, value: !reduceMotion && targeted)
-                    #if os(macOS)
-                    Text("Перетащите изображение").font(.headline)
-                    #elseif os(iOS)
-                    Text("Выберите изображение").font(.headline)
-                    #endif
-                    Text(appState.sfw ? "В режиме SFW доступны только проверенные изображения general."
-                         : "Или найдите изображение в Monbooru по ID или MD5.")
-                        .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+    private func preview(_ result: PredictionResult, maxHeight: CGFloat?, controlsBesideImage: Bool = false) -> some View {
+        PreviewStage(result: result, hasXY: hasXY, loading: request != nil,
+                     editing: focusedField != nil, maxImageHeight: maxHeight,
+                     sideTabs: controlsBesideImage ? tabPicker : nil, forbidden: forbidden)
+            .id(result.id)
+    }
+
+    @ViewBuilder private var status: some View {
+        if request != nil {
+            let layout = typeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout()) : AnyLayout(HStackLayout())
+            layout {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text("Расчёт прогноза…")
                 }
-                .padding()
+                Button("Отменить", role: .cancel) { cancelPrediction() }
+                    .keyboardShortcut(.cancelAction)
             }
-            if request != nil && !isCompactPhone {
-                predictionProgress
-                    .padding(12)
-                    .floatingGlassChrome(in: Capsule())
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(HIGColor.controlBackground, in: RoundedRectangle(cornerRadius: 14))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14)
-                .strokeBorder(targeted ? Color.accentColor : Color.secondary.opacity(0.25),
-                              style: StrokeStyle(lineWidth: targeted ? 2 : 1, dash: result == nil ? [6, 4] : []))
-                .allowsHitTesting(false)
-                .animation(reduceMotion ? nil : HIGMotion.snappy, value: targeted)
-        }
-        .contentShape(Rectangle())
-    }
-
-    private var predictionProgress: some View {
-        HStack {
-            ProgressView().controlSize(.small)
-            Text("Расчёт прогноза…")
-            Button("Отменить", role: .cancel) { cancelPrediction() }
-                .keyboardShortcut(.cancelAction)
+        } else if let problem {
+            Label(problem, systemImage: "exclamationmark.triangle")
+                .font(.callout)
+                .foregroundStyle(HIGColor.destructiveText)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
         }
     }
 
@@ -597,41 +724,27 @@ private struct InferenceWorkspace: View {
         })
     }
 
-    private var details: some View {
-        VStack(spacing: 12) {
-            ViewThatFits(in: .horizontal) {
-                tabPicker.fixedSize(horizontal: true, vertical: false)
-                Picker("Раздел", selection: tabSelection) {
-                    ForEach(InferenceTab.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }
-                .labelsHidden()
-            }
-            ScrollViewReader { reader in
-                ScrollView {
-                    switch tab {
-                    case .result:
-                        if let result {
-                            PredictionSummary(prediction: result.prediction, hasXY: hasXY)
-                        } else {
-                            HIGEmptyState("Нет прогноза", symbol: "chart.xyaxis.line",
-                                          message: predictionMessage)
-                        }
-                    case .layers:
-                        NetworkPanel(prediction: result?.prediction, hasXY: hasXY) { reader.scrollTo("inference.inspector") }
-                    case .compare:
-                        ComparisonPanel(hasXY: hasXY, forbidden: forbidden)
-                    }
+    @ViewBuilder private var tabPicker: some View {
+        if typeSize.isAccessibilitySize {
+            Picker("Раздел", selection: tabSelection) {
+                ForEach(InferenceTab.allCases, id: \.self) {
+                    Text($0.title).tag($0).accessibilityLabel($0.rawValue)
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .pickerStyle(.menu)
+            .labelsHidden()
+        } else {
+            Picker("Раздел", selection: tabSelection) {
+                ForEach(InferenceTab.allCases, id: \.self) { item in
+                    Text(item.title).tag(item)
+                        .accessibilityLabel(item.rawValue)
+                        .help(item.rawValue)
+                }
+            }
+            .higSegmentedPicker()
+            .labelsHidden()
+            .frame(maxWidth: 440)
         }
-    }
-
-    private var tabPicker: some View {
-        Picker("Раздел", selection: tabSelection) {
-            ForEach(InferenceTab.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-        }
-        .pickerStyle(.segmented).labelsHidden().controlSize(.small)
     }
 
     private var imageTypes: [UTType] {
@@ -994,15 +1107,25 @@ private struct PatchOverlay: View {
             Canvas { context, size in
                 guard let raster else { return }
                 context.draw(Image(decorative: raster.image, scale: 1), in: CGRect(origin: .zero, size: size))
-                guard showPeaks else { return }
+                // Inset only the badges. The heatmap raster and point sampling
+                // stay registered to the full extent of the original image.
+                let radius = min(9, max(6, min(size.width, size.height) / 28))
+                let inset = radius + 3
+                guard showPeaks, min(size.width, size.height) >= 2 * inset else { return }
                 for peak in raster.peaks {
-                    let center = CGPoint(x: peak.center.x * size.width, y: peak.center.y * size.height)
-                    let ring = Path(ellipseIn: CGRect(x: center.x - 9, y: center.y - 9, width: 18, height: 18))
+                    let center = CGPoint(
+                        x: min(size.width - inset, max(inset, peak.center.x * size.width)),
+                        y: min(size.height - inset, max(inset, peak.center.y * size.height))
+                    )
+                    let ring = Path(ellipseIn: CGRect(x: center.x - radius, y: center.y - radius,
+                                                      width: 2 * radius, height: 2 * radius))
                     let tint: Color = peak.positive ? .green : .red
                     context.fill(ring, with: .color(.black.opacity(0.58)))
-                    context.stroke(ring, with: .color(.black.opacity(0.25)), lineWidth: 3)
+                    context.stroke(ring, with: .color(.black.opacity(0.25)), lineWidth: radius / 3)
                     context.stroke(ring, with: .color(tint), lineWidth: 1.5)
-                    let sign = Text(peak.positive ? "+" : "−").font(.system(size: 14, weight: .bold)).foregroundStyle(.white)
+                    let sign = Text(peak.positive ? "+" : "−")
+                        .font(.system(size: max(11, radius + 5), weight: .bold))
+                        .foregroundStyle(.white)
                     context.draw(sign, at: center)
                 }
             }
@@ -1027,9 +1150,10 @@ private struct PatchOverlay: View {
     }
 }
 
-private struct PreviewStage: View {
+private struct PreviewStage<SectionPicker: View>: View {
     @Environment(AppState.self) private var appState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var typeSize
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var sizeClass
     #endif
@@ -1037,6 +1161,8 @@ private struct PreviewStage: View {
     let hasXY: Bool
     let loading: Bool
     let editing: Bool
+    let maxImageHeight: CGFloat?
+    let sideTabs: SectionPicker?
     let forbidden: (String) -> Void
     @ViewState private var visible = UserDefaults.standard.bool(forKey: "monlearner.inference.heatmapVisible")
     @AppStorage("monlearner.inference.head") private var preferredHead = HeatmapHead.x
@@ -1090,7 +1216,11 @@ private struct PreviewStage: View {
     }
 
     var body: some View {
-        VStack(spacing: 8) {
+        // Keep the tabs above the Home indicator without shrinking the photo.
+        // AnyLayout preserves the preview's identity on rotation.
+        let controlsBesideImage = sideTabs != nil
+        let layout = controlsBesideImage ? AnyLayout(HStackLayout(spacing: 12)) : AnyLayout(VStackLayout(spacing: 8))
+        layout {
             Image(decorative: result.image, scale: 1)
                 .resizable()
                 .scaledToFit()
@@ -1103,16 +1233,27 @@ private struct PreviewStage: View {
                     }
                 }
                 .accessibilityLabel(result.prediction.name)
-                .frame(maxWidth: .infinity, minHeight: isCompactPhone ? 240 : nil, maxHeight: isCompactPhone ? 360 : .infinity)
-                .overlay(alignment: .bottom) {
-                    if !loading && !isCompactPhone && !availableHeads.isEmpty { controls.padding(.bottom, 8) }
+                .frame(maxWidth: .infinity)
+                .frame(height: maxImageHeight)
+                .background(HIGColor.controlBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+            if controlsBesideImage || (!loading && !availableHeads.isEmpty) {
+                VStack(spacing: 8) {
+                    if !loading && !availableHeads.isEmpty {
+                        if isCompactPhone {
+                            compactControls
+                        } else {
+                            controls
+                        }
+                        if visible { feedback }
+                    }
+                    if let sideTabs { sideTabs }
                 }
-            if !loading && isCompactPhone && !availableHeads.isEmpty {
-                compactControls
+                .frame(maxWidth: controlsBesideImage ? .infinity : nil)
+                .fixedSize(horizontal: false, vertical: true)
             }
-            if visible && !loading && !availableHeads.isEmpty { feedback }
         }
-        .padding(8)
         .onChange(of: visible) { UserDefaults.standard.set(visible, forKey: "monlearner.inference.heatmapVisible") }
         .onChange(of: opacity) { UserDefaults.standard.set(opacity, forKey: "monlearner.inference.opacity") }
         .onChange(of: edgeGuided) { UserDefaults.standard.set(edgeGuided, forKey: "monlearner.inference.edgeGuided") }
@@ -1122,39 +1263,61 @@ private struct PreviewStage: View {
     }
 
     private var compactControls: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 8) {
-                headPicker
-
-                Picker("Слой", selection: layerSelection) {
-                    ForEach(AttributionLayer.allCases, id: \.self) { item in
-                        Text(item.rawValue).tag(item).disabled(map?.values(item) == nil)
+        VStack(spacing: 6) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    compactToggle(visibility).labelStyle(.iconOnly)
+                    headPicker
+                    compactLayerPicker
+                }
+                VStack(spacing: 6) {
+                    headPicker
+                    HStack {
+                        compactToggle(visibility)
+                        Spacer(minLength: 4)
+                        compactLayerPicker
                     }
                 }
-                .labelsHidden()
-                .fixedSize()
-                .disabled(!visible || map == nil)
             }
-            HStack(spacing: 8) {
-                visibility.labelStyle(.iconOnly)
-                lineArt.labelStyle(.iconOnly)
-                Slider(value: $opacity, in: 0...1) { Text("Непрозрачность") }
-                    .labelsHidden()
-                    .disabled(!visible || map == nil)
-                Text(percent(opacity, digits: 0))
-                    .font(.caption.monospacedDigit())
-                    .frame(width: 38, alignment: .trailing)
-                    .foregroundStyle(.secondary)
-            }
-            HStack {
-                palette
-                peaks
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    compactToggle(lineArt)
+                    compactToggle(peaks)
+                    palette.fixedSize()
+                    strength.frame(minWidth: 110)
+                }
+                .labelStyle(.iconOnly)
+                VStack(spacing: 6) {
+                    HStack(spacing: 6) {
+                        compactToggle(lineArt)
+                        compactToggle(peaks)
+                        palette
+                    }
+                    .labelStyle(.iconOnly)
+                    strength
+                }
             }
         }
-        .controlSize(.small)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .higContentCard(cornerRadius: 10)
+    }
+
+    private func compactToggle<V: View>(_ control: V) -> some View {
+        control
+            #if os(iOS)
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+            #endif
+    }
+
+    private var compactLayerPicker: some View {
+        Picker("Слой", selection: layerSelection) {
+            ForEach(AttributionLayer.allCases, id: \.self) { item in
+                Text(item.rawValue).tag(item).disabled(map?.values(item) == nil)
+            }
+        }
+        .labelsHidden()
+        .fixedSize()
+        .disabled(!visible || map == nil)
+        .frame(minHeight: 44)
     }
 
     private var controls: some View {
@@ -1190,7 +1353,7 @@ private struct PreviewStage: View {
         }
         .controlSize(.small)
         .padding(.horizontal, 12).padding(.vertical, 7)
-        .floatingGlassChrome(in: RoundedRectangle(cornerRadius: 19))
+        .higContentCard(cornerRadius: 12)
         .background {
             if !editing {
                 Button("Переключить хитмап", action: cycleHeatmap)
@@ -1203,15 +1366,29 @@ private struct PreviewStage: View {
         }
     }
 
-    private var palette: some View {
-        Picker("Палитра", selection: $style) {
-            Text("Яркая").tag(HeatmapStyle.vivid)
-            Text("Фокус").tag(HeatmapStyle.spotlight)
+    @ViewBuilder private var palette: some View {
+        if typeSize.isAccessibilitySize {
+            Picker("Палитра", selection: $style) {
+                Text("Яркая").tag(HeatmapStyle.vivid)
+                Text("Фокус").tag(HeatmapStyle.spotlight)
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            #if os(iOS)
+            .frame(minHeight: 44)
+            #endif
+            .disabled(!visible || map == nil)
+            .help("В режиме «Фокус» участки со слабым влиянием затемняются")
+        } else {
+            Picker("Палитра", selection: $style) {
+                Text("Яркая").tag(HeatmapStyle.vivid)
+                Text("Фокус").tag(HeatmapStyle.spotlight)
+            }
+            .labelsHidden()
+            .higSegmentedPicker()
+            .disabled(!visible || map == nil)
+            .help("В режиме «Фокус» участки со слабым влиянием затемняются")
         }
-        .labelsHidden()
-        .pickerStyle(.segmented)
-        .disabled(!visible || map == nil)
-        .help("В режиме «Фокус» участки со слабым влиянием затемняются")
     }
 
     private var peaks: some View {
@@ -1260,15 +1437,29 @@ private struct PreviewStage: View {
         }
     }
 
-    private var headPicker: some View {
-        Picker("Прогноз", selection: headSelection) {
-            ForEach(displayedHeads, id: \.self) { target in
-                Text(target.title).tag(target).disabled(!availableHeads.contains(target))
+    @ViewBuilder private var headPicker: some View {
+        if typeSize.isAccessibilitySize {
+            Picker("Прогноз", selection: headSelection) {
+                ForEach(displayedHeads, id: \.self) { target in
+                    Text(target.title).tag(target).disabled(!availableHeads.contains(target))
+                }
             }
+            .pickerStyle(.menu)
+            .labelsHidden()
+            #if os(iOS)
+            .frame(minHeight: 44)
+            #endif
+            .onChange(of: head) { visible = true }
+        } else {
+            Picker("Прогноз", selection: headSelection) {
+                ForEach(displayedHeads, id: \.self) { target in
+                    Text(target.title).tag(target).disabled(!availableHeads.contains(target))
+                }
+            }
+            .higSegmentedPicker()
+            .labelsHidden()
+            .onChange(of: head) { visible = true }
         }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .onChange(of: head) { visible = true }
     }
 
     private var selectors: some View {
@@ -1284,11 +1475,23 @@ private struct PreviewStage: View {
         .labelsHidden()
     }
 
+    private var feedbackFont: Font {
+        #if os(macOS)
+        .subheadline.monospacedDigit()
+        #else
+        .caption.monospacedDigit()
+        #endif
+    }
+
     private var strength: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 6) {
             Slider(value: $opacity, in: 0...1) { Text("Непрозрачность") }
-                .labelsHidden().frame(width: 76)
-            Text(percent(opacity, digits: 0)).monospacedDigit().frame(width: 36)
+                .labelsHidden()
+                .frame(minWidth: 60, idealWidth: 90, maxWidth: isCompactPhone ? .infinity : 150)
+            Text(percent(opacity, digits: 0))
+                .font(feedbackFont)
+                .fixedSize()
+                .foregroundStyle(Color.primary.opacity(0.82))
                 .contentTransition(reduceMotion ? .identity : .numericText())
         }
         .disabled(!visible || map == nil)
@@ -1302,14 +1505,15 @@ private struct PreviewStage: View {
                 let siglip = map.value(.siglip, at: hoveredPoint).map { "SigLIP 2 " + signed($0) }
                 let parts = [dino, siglip].compactMap { $0 }.joined(separator: " · ")
                 Text(parts.isEmpty ? point : "\(point) (\(parts))")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(value < 0 ? Color.red : Color.green)
+                    .font(feedbackFont)
+                    .foregroundStyle((value < 0 ? Color.red : Color.green).mix(with: .primary, by: 0.5))
+                    .multilineTextAlignment(.center)
             } else {
                 summary(map)
             }
         } else if let problem {
             HStack {
-                Text(problem).foregroundStyle(.secondary).font(.caption)
+                Text(problem).foregroundStyle(HIGColor.detailText).font(.caption)
                 Button("Повторить") { retry += 1 }.controlSize(.small)
             }
         } else {
@@ -1329,20 +1533,26 @@ private struct PreviewStage: View {
                 legend
             }
         }
-        .font(.caption.monospacedDigit())
+        .font(feedbackFont)
     }
 
     private func shares(_ map: PatchMap) -> some View {
         let staleNote = map.grid_cols < 48 ? " (перезапустите сервер для 48×48)" : ""
         return Text("\(map.grid_cols)×\(map.grid_rows)\(staleNote) · DINOv3 \(percent(map.dino_share)) · SigLIP 2 \(percent(map.siglip_share))")
-            .foregroundStyle(map.grid_cols < 48 ? Color.orange : Color.secondary)
+            .foregroundStyle(map.grid_cols < 48 ? Color.orange.mix(with: .primary, by: 0.5) : Color.primary.opacity(0.82))
     }
 
     private var legend: some View {
         HStack(spacing: 8) {
-            Label("Повышает", systemImage: "plus.circle.fill").foregroundStyle(.green)
-            Label("Снижает", systemImage: "minus.circle.fill").foregroundStyle(.red)
+            Label { Text("Повышает") } icon: {
+                Image(systemName: "plus.circle.fill").foregroundStyle(.green).accessibilityHidden(true)
+            }
+            Label { Text("Снижает") } icon: {
+                Image(systemName: "minus.circle.fill").foregroundStyle(.red).accessibilityHidden(true)
+            }
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Зелёный плюс повышает оценку, красный минус снижает")
     }
 
     private func load() async {
@@ -1386,37 +1596,53 @@ private func decimal(_ value: Double) -> String {
 
 private struct PredictionSummary: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.dynamicTypeSize) private var typeSize
     let prediction: Prediction
     let hasXY: Bool
+    let compact: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: compact ? 10 : 14) {
+            let layout = typeSize >= .xxLarge
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(HStackLayout(spacing: 12))
+            layout {
                 Text(prediction.name)
                     .font(.headline)
-                    .lineLimit(1)
+                    .lineLimit(2)
                     .truncationMode(.middle)
-                    .minimumScaleFactor(0.85)
                     .help(prediction.name)
-                Spacer(minLength: 4)
-                if let page = prediction.page, let url = URL(string: page),
-                   url.scheme == "https" || url.scheme == "http" {
-                    Link(destination: url) { Image(systemName: "arrow.up.right.square") }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 10) {
+                    if let page = prediction.page, let url = URL(string: page),
+                       url.scheme == "https" || url.scheme == "http" {
+                        Link(destination: url) {
+                            Image(systemName: "arrow.up.right.square")
+                                #if os(iOS)
+                                .frame(minWidth: 44, minHeight: 44)
+                                #else
+                                .frame(minWidth: 22, minHeight: 22)
+                                #endif
+                                .contentShape(Rectangle())
+                        }
                         .help("Открыть в Monbooru")
                         .accessibilityLabel("Открыть в Monbooru")
+                    }
+                    Button {
+                        appState.inspect(prediction.inspected(sfwVerified: appState.sfw))
+                    } label: {
+                        Label("Инспектор", systemImage: "info.circle")
+                            #if os(iOS)
+                            .frame(minHeight: 30)
+                            #endif
+                    }
+                    .buttonStyle(.bordered)
                 }
-                Button("Инспектор", systemImage: "info.circle") {
-                    appState.inspect(prediction.inspected(sfwVerified: appState.sfw))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .fixedSize()
                 .layoutPriority(1)
             }
             if hasXY {
-                HStack(spacing: 24) {
+                layout {
                     if let x = prediction.x, let y = prediction.y {
-                        plane(x: x, y: y).frame(width: 142, height: 142)
+                        plane(x: x, y: y).frame(width: 132, height: 132)
                     }
                     VStack(alignment: .leading, spacing: 14) {
                         if let x = prediction.x {
@@ -1426,8 +1652,8 @@ private struct PredictionSummary: View {
                             score("Y", prediction.axes?.y ?? "Y", y)
                         }
                     }
-                    Spacer(minLength: 0)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(12)
                 .higContentCard()
             }
@@ -1436,72 +1662,121 @@ private struct PredictionSummary: View {
             } else {
                 Label(prediction.recommendation_error ?? "Модель импорта не загружена.",
                       systemImage: "info.circle")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(HIGColor.detailText)
             }
             Divider()
-            VStack(alignment: .leading, spacing: 6) {
-                LabeledContent("Энкодер", value: "\(prediction.encoder_name) · \(prediction.image_size)×\(prediction.image_size)")
-                if hasXY, let revision = prediction.model_revision {
-                    LabeledContent("Версия X/Y", value: revision)
-                }
-                if let recommendation = prediction.recommendation {
-                    LabeledContent(hasXY ? "Версия импорта" : "Версия Rank / Import", value: recommendation.revision)
-                    if let architecture = recommendation.import_architecture {
-                        LabeledContent("Архитектура", value: architecture)
-                    }
-                }
-                LabeledContent("MD5", value: prediction.md5)
-            }
-            .font(.caption.monospacedDigit())
-            .textSelection(.enabled)
+            metadata
         }
         .padding(.horizontal, 4)
+    }
+
+    private var fields: [(label: String, value: String)] {
+        var rows: [(label: String, value: String)] = [
+            ("Энкодер", "\(prediction.encoder_name) · \(prediction.image_size)×\(prediction.image_size)")
+        ]
+        if hasXY, let revision = prediction.model_revision {
+            rows.append(("Версия X/Y", revision))
+        }
+        if let recommendation = prediction.recommendation {
+            rows.append((hasXY ? "Версия импорта" : "Версия Rank / Import", recommendation.revision))
+            if let architecture = recommendation.import_architecture {
+                rows.append(("Архитектура", architecture))
+            }
+        }
+        rows.append(("MD5", prediction.md5))
+        return rows
+    }
+
+    private var metadata: some View {
+        let rows = fields
+        return ViewThatFits(in: .horizontal) {
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 7) {
+                ForEach(rows.indices, id: \.self) { i in
+                    GridRow {
+                        Text(rows[i].label)
+                        metadataValue(rows[i].value)
+                    }
+                }
+            }
+            .fixedSize()
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(rows.indices, id: \.self) { i in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(rows[i].label)
+                        metadataValue(rows[i].value)
+                    }
+                }
+            }
+        }
+        .font(.caption.weight(.medium))
+        .textSelection(.enabled)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func metadataValue(_ value: String) -> some View {
+        Text(value)
+            .font(.caption.monospaced())
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private func score(_ axis: String, _ name: String, _ value: Double) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(name == axis ? axis : "\(axis) · \(name)")
-                .foregroundStyle(.secondary).font(.subheadline)
+                .foregroundStyle(.primary.opacity(0.82)).font(.subheadline)
             Text(signed(value)).font(.title.monospacedDigit().weight(.medium))
         }
     }
 
     private func recommendationCard(_ recommendation: Prediction.Recommendation) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            HStack {
-                Text(recommendation.rank != nil ? "Rank / Import" : "Импорт").font(.headline)
-                Spacer()
+        let probability = recommendation.calibrated && recommendation.mode != "regression"
+        let layout = typeSize >= .xxLarge
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+            : AnyLayout(HStackLayout(alignment: .top, spacing: 12))
+        return VStack(alignment: .leading, spacing: compact ? 8 : 12) {
+            layout {
                 MetricPill(recommendation.title, tint: HIGScoreColor.forCategory(recommendation.category),
                            monospaced: false)
-            }
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(recommendation.calibrated && recommendation.mode != "regression" ? "Вероятность" : "Import")
-                    .foregroundStyle(.secondary)
-                Text(recommendation.format(recommendation.score)).font(.title3.weight(.semibold))
-                if let std = recommendation.std {
-                    Text("± \(decimal(std))").foregroundStyle(.secondary)
-                }
-                Spacer()
                 if let threshold = recommendation.threshold {
+                    if typeSize < .xxLarge { Spacer(minLength: 0) }
                     Text("Порог \(recommendation.format(threshold))")
-                        .font(.callout).foregroundStyle(.secondary)
+                        .font(.callout.monospacedDigit()).foregroundStyle(.primary.opacity(0.82))
                 }
             }
-            .monospacedDigit()
-            if let rank = recommendation.rank {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text("Rank").foregroundStyle(.secondary)
-                    Text(signed(rank)).font(.title3.weight(.semibold)).foregroundStyle(.purple)
-                    if let rankStd = recommendation.rank_std {
-                        Text("± \(decimal(rankStd))").foregroundStyle(.secondary)
-                    }
-                    Spacer()
+            layout {
+                metric(probability ? "Вероятность" : "Import", value: recommendation.format(recommendation.score),
+                       deviation: recommendation.std)
+                if let rank = recommendation.rank {
+                    metric("Rank", value: signed(rank), deviation: recommendation.rank_std)
                 }
-                .monospacedDigit()
             }
         }
-        .padding(12)
+        .padding(compact ? 10 : 12)
         .higContentCard()
+    }
+
+    private func metric(_ name: String, value: String, deviation: Double?) -> some View {
+        let score = Text(value).font(.title2.monospacedDigit().weight(.semibold))
+        return VStack(alignment: .leading, spacing: 3) {
+            Text(name).font(.subheadline).foregroundStyle(.primary.opacity(0.82))
+            if let deviation {
+                let spread = Text("± \(decimal(deviation))")
+                    .font(.caption.monospacedDigit()).foregroundStyle(.primary.opacity(0.82))
+                if compact {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .firstTextBaseline, spacing: 5) { score; spread }
+                            .fixedSize()
+                        VStack(alignment: .leading, spacing: 3) { score; spread }
+                    }
+                } else {
+                    score
+                    spread
+                }
+            } else {
+                score
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
     }
 
     private func plane(x xValue: Double, y yValue: Double) -> some View {
@@ -1557,13 +1832,25 @@ private struct RuntimeMetrics: Decodable, Sendable {
 private struct RuntimePill: View {
     @Environment(AppState.self) private var appState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var typeSize
     @ViewState private var metrics: RuntimeMetrics?
     @ViewState private var errorText: String?
     let refresh: Int
 
+    @ViewBuilder private var summary: some View {
+        let label = metrics?.summary ?? (errorText == nil ? "Очередь …" : "Метрики недоступны")
+        if typeSize.isAccessibilitySize {
+            Text(label)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(HIGColor.detailText)
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            MetricPill(label).lineLimit(1)
+        }
+    }
+
     var body: some View {
-        MetricPill(metrics?.summary ?? (errorText == nil ? "Очередь …" : "Метрики недоступны"))
-            .lineLimit(1)
+        summary
             .help(metrics?.detail ?? errorText ?? "Загрузка метрик")
             .animation(reduceMotion ? nil : HIGMotion.snappy, value: metrics?.summary)
             .task(id: refresh) {
@@ -1864,8 +2151,10 @@ private struct ModelFlow: Sendable {
 
 private struct NetworkPanel: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.dynamicTypeSize) private var typeSize
     let prediction: Prediction?
     let hasXY: Bool
+    let verticalDiagram: Bool
     let revealInspector: () -> Void
     @AppStorage("monlearner.inference.networkHead") private var preferredHead = PredictionHead.x
     @ViewState private var weights: ModelWeights?
@@ -1887,38 +2176,57 @@ private struct NetworkPanel: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 if showXY {
-                    Picker("Прогноз", selection: $preferredHead) {
-                        ForEach(PredictionHead.allCases, id: \.self) { Text($0.title).tag($0) }
+                    if typeSize.isAccessibilitySize {
+                        Picker("Прогноз", selection: $preferredHead) {
+                            ForEach(PredictionHead.allCases, id: \.self) { Text($0.title).tag($0) }
+                        }
+                        .pickerStyle(.menu).labelsHidden()
+                        #if os(iOS)
+                        .frame(minHeight: 44)
+                        #endif
+                        Spacer(minLength: 0)
+                    } else {
+                        Picker("Прогноз", selection: $preferredHead) {
+                            ForEach(PredictionHead.allCases, id: \.self) { Text($0.title).tag($0) }
+                        }
+                        .higSegmentedPicker().labelsHidden()
                     }
-                    .pickerStyle(.segmented).labelsHidden()
                 } else {
+                    Text("Активации и веса").font(.headline)
                     Spacer()
                 }
-                Button("Обновить веса", systemImage: "arrow.clockwise") { retry += 1 }
-                    .labelStyle(.iconOnly)
-                    .help("Обновить веса")
+                Button { retry += 1 } label: {
+                    Label("Обновить веса", systemImage: "arrow.clockwise")
+                        .labelStyle(.iconOnly)
+                        #if os(iOS)
+                        // The regular bordered style adds 12 pt per side and 7 pt vertically.
+                        .frame(minWidth: 20, minHeight: 30)
+                        #endif
+                }
+                .buttonStyle(.bordered)
+                .help("Обновить веса")
             }
             if let problem {
-                Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary)
+                Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(HIGColor.detailText)
             } else if weights == nil {
                 ProgressView("Загрузка весов…").controlSize(.small)
             } else if stale {
                 Label("Модель обновлена. Пересчитайте прогноз, чтобы сопоставить активации и веса.",
-                      systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                      systemImage: "exclamationmark.triangle").foregroundStyle(Color.orange.mix(with: .primary, by: 0.5))
             } else if flow.weights.isEmpty {
-                Text("Нет весов для этой модели.").foregroundStyle(.secondary)
+                Text("Нет весов для этой модели.").foregroundStyle(HIGColor.detailText)
             }
             if flow.activations.isEmpty {
                 Text(prediction == nil ? "Рассчитайте прогноз, чтобы увидеть активации." : "Нет активаций для этой модели.")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(HIGColor.detailText)
             }
             if !flow.nodes.isEmpty, prediction != nil || snapshot != nil {
-                ModelArchitectureCanvas(flow: flow, revealInspector: revealInspector)
+                ModelArchitectureCanvas(flow: flow, compact: verticalDiagram, revealInspector: revealInspector)
                     .id(head)
             }
             if let snapshot, !stale {
                 Text("Версия \(snapshot.revision)").font(.caption.monospaced())
-                    .foregroundStyle(.secondary).textSelection(.enabled)
+                    .foregroundStyle(HIGColor.detailText).textSelection(.enabled)
             }
         }
         .padding(.horizontal, 4)
@@ -1944,21 +2252,12 @@ private struct NodeBounds: PreferenceKey {
 
 private struct ModelArchitectureCanvas: View {
     let flow: ModelFlow
+    let compact: Bool
     let revealInspector: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    #if os(iOS)
-    @Environment(\.horizontalSizeClass) private var sizeClass
-    #endif
+    @Environment(\.dynamicTypeSize) private var typeSize
     @ViewState private var selected: String?
     @ViewState private var member: String?
-
-    private var compact: Bool {
-        #if os(iOS)
-        sizeClass == .compact || UIDevice.current.userInterfaceIdiom == .phone
-        #else
-        false
-        #endif
-    }
 
     var body: some View {
         let current = member.flatMap { flow.members.contains($0) ? $0 : nil } ?? flow.members.first
@@ -1968,16 +2267,24 @@ private struct ModelArchitectureCanvas: View {
         let choice = selected.flatMap { names.contains($0) ? $0 : nil }
             ?? names.first(where: { flow.weights[$0] != nil && flow.activations[$0] != nil })
             ?? names.first(where: { flow.weights[$0] != nil || flow.activations[$0] != nil })
-        HStack {
+        let heading = typeSize >= .xxLarge
+            ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout())
+        heading {
             Label("Архитектура", systemImage: "point.3.connected.trianglepath.dotted").font(.headline)
-            Spacer()
+            if typeSize < .xxLarge { Spacer(minLength: 0) }
             if flow.members.count > 1, let current {
                 Picker("Участник", selection: Binding(get: { current }, set: { member = $0 })) {
                     ForEach(Array(flow.members.enumerated()), id: \.element) { index, id in
                         Text("Участник \(index + 1) из \(flow.members.count)").tag(id)
                     }
                 }
-                .pickerStyle(.menu).labelsHidden().controlSize(.small)
+                .pickerStyle(.menu).labelsHidden()
+                #if os(iOS)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+                #else
+                .controlSize(.small)
+                #endif
             }
         }
         if compact {
@@ -1989,10 +2296,10 @@ private struct ModelArchitectureCanvas: View {
             .scrollIndicatorsFlash(onAppear: true)
         }
         if let choice {
-            HStack(alignment: .firstTextBaseline) {
+            heading {
                 Text(layers.first(where: { $0.name == choice })?.label ?? "Слой").font(.headline)
-                Spacer()
-                Text(choice).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+                if typeSize < .xxLarge { Spacer(minLength: 0) }
+                Text("Слой \(choice)").font(.caption.monospaced()).foregroundStyle(HIGColor.detailText).textSelection(.enabled)
             }
             .id("inference.inspector")
             VStack(alignment: .leading, spacing: 10) {
@@ -2002,7 +2309,7 @@ private struct ModelArchitectureCanvas: View {
                 if let weight = flow.weights[choice] {
                     TensorPanel(title: "Веса", tensor: weight, activation: false)
                 } else if flow.activations[choice] == nil {
-                    Text("Для этого слоя нет значений.").foregroundStyle(.secondary)
+                    Text("Для этого слоя нет значений.").foregroundStyle(HIGColor.detailText)
                 }
             }
             .id(choice)
@@ -2011,16 +2318,28 @@ private struct ModelArchitectureCanvas: View {
     }
 
     private func diagram(_ stages: [[ModelGraphNode]], choice: String?) -> some View {
-        let pipeline = compact ? AnyLayout(VStackLayout(spacing: 24)) : AnyLayout(HStackLayout(spacing: 32))
-        let parallel = compact ? AnyLayout(HStackLayout(spacing: 8)) : AnyLayout(VStackLayout(spacing: 12))
+        let gap: CGFloat = 20
+        let inset: CGFloat = 3
+        let count = CGFloat(max(1, stages.count))
+        let accessibility = typeSize.isAccessibilitySize
+        let pipeline = compact ? AnyLayout(VStackLayout(spacing: 24)) : AnyLayout(HStackLayout(spacing: gap))
+        let parallel = compact && !accessibility
+            ? AnyLayout(HStackLayout(spacing: 8))
+            : AnyLayout(VStackLayout(spacing: compact ? 8 : 12))
         return pipeline {
             ForEach(stages.indices, id: \.self) { index in
                 parallel {
                     ForEach(stages[index]) { node in
                         card(node, choice: choice)
-                            .frame(width: compact ? nil : 174)
                             .anchorPreference(key: NodeBounds.self, value: .bounds) { [node.id: $0] }
                     }
+                }
+                // Fit all stages when possible. Keep longer graphs scrollable
+                // instead of squeezing the labels into illegible columns.
+                .containerRelativeFrame(compact ? [] : .horizontal) { width, _ in
+                    if typeSize >= .xxLarge { return 258 }
+                    let available = width - 2 * inset - (count - 1) * gap
+                    return min(184, max(148, floor(available / count)))
                 }
             }
         }
@@ -2030,7 +2349,7 @@ private struct ModelArchitectureCanvas: View {
                 links(frames)
             }
         }
-        .padding(.horizontal, 3)
+        .padding(.horizontal, inset)
         .padding(.vertical, 10)
     }
 
@@ -2077,7 +2396,7 @@ private struct ModelArchitectureCanvas: View {
                 Text(node.label).font(.subheadline.weight(.semibold))
                     .fixedSize(horizontal: false, vertical: true)
                 if !node.detail.isEmpty {
-                    Text(node.detail).font(.caption).foregroundStyle(.secondary)
+                    Text(node.detail).font(.caption).foregroundStyle(HIGColor.detailText)
                 }
                 if encoder, let dino = flow.dinoShare {
                     let share = node.id == "dino" ? dino : 1 - dino
@@ -2089,7 +2408,8 @@ private struct ModelArchitectureCanvas: View {
                     }
                     .frame(height: 5)
                     .accessibilityHidden(true)
-                    Text("Вход · \(percent(share))").font(.caption.monospacedDigit()).foregroundStyle(tint)
+                    Text("Вход · \(percent(share))").font(.caption.monospacedDigit().weight(.medium))
+                        .foregroundStyle(.primary)
                         .help("Доля суммы модулей входных признаков")
                 }
             }
@@ -2108,16 +2428,20 @@ private struct ModelArchitectureCanvas: View {
                     .accessibilityAddTraits(choice == name ? .isSelected : [])
                     .help(name)
                 } else {
-                    Text([layer.label, layer.detail].filter { !$0.isEmpty }.joined(separator: " · "))
-                        .font(.caption).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    let parts = [layer.label, layer.detail].filter { !$0.isEmpty }
+                    ViewThatFits(in: .horizontal) {
+                        Text(parts.joined(separator: " · ")).fixedSize()
+                        Text(parts.joined(separator: "\n"))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .font(.caption).foregroundStyle(HIGColor.detailText)
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)
-        .background(tint.opacity(encoder ? 0.08 : 0.035), in: RoundedRectangle(cornerRadius: 16))
-        .floatingGlassChrome(in: RoundedRectangle(cornerRadius: 16))
+        .background(tint.opacity(encoder ? 0.08 : 0.035), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .higContentCard(cornerRadius: 16)
     }
 
     private func layerRow(_ layer: ModelGraphNode.Layer, name: String, chosen: Bool) -> some View {
@@ -2128,11 +2452,11 @@ private struct ModelArchitectureCanvas: View {
                 HStack(spacing: 4) {
                     Text(layer.label).fontWeight(.medium)
                     Spacer(minLength: 0)
-                    Text(detail).foregroundStyle(.secondary)
+                    Text(detail).foregroundStyle(HIGColor.detailText)
                 }
                 VStack(alignment: .leading, spacing: 1) {
                     Text(layer.label).fontWeight(.medium)
-                    Text(detail).foregroundStyle(.secondary)
+                    Text(detail).foregroundStyle(HIGColor.detailText)
                 }
             }
             if let activation {
@@ -2167,10 +2491,11 @@ private struct ModelArchitectureCanvas: View {
         }
         return Text("\(rank ? "Rank" : flow.head.title)  \(score ?? "—")")
             .font(.headline.monospacedDigit())
-            .foregroundStyle(color)
+            .foregroundStyle(.primary)
             .frame(maxWidth: .infinity)
+            .padding(.horizontal, 8)
             .padding(.vertical, 7)
-            .background(color.opacity(0.13), in: Capsule())
+            .background(color.opacity(0.13), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 }
 
@@ -2205,6 +2530,11 @@ private struct TensorPanel: View {
     let activation: Bool
     private let topIndices: [Int]
     @ViewState private var hover: Int?
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiate
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @ScaledMetric(relativeTo: .caption) private var activationWidth: CGFloat = 100
 
     init(title: String, tensor: Tensor, activation: Bool) {
         self.title = title
@@ -2218,11 +2548,20 @@ private struct TensorPanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(title).font(.headline)
-                Spacer()
-                Text(tensor.shape.map(String.init).joined(separator: " × "))
-                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            let heading = Text(title).font(.headline)
+            let shape = Text(tensor.shape.map(String.init).joined(separator: " × "))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(contrast == .increased ? Color.primary : HIGColor.detailText)
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    heading
+                    Spacer()
+                    shape
+                }
+                VStack(alignment: .leading) {
+                    heading
+                    shape
+                }
             }
             if tensor.grid.count == 2, !tensor.values.isEmpty,
                tensor.grid[0] > 0, tensor.grid[1] > 0,
@@ -2231,31 +2570,84 @@ private struct TensorPanel: View {
                 let columns = activation ? min(64, tensor.values.count) : tensor.grid[1]
                 let rows = (tensor.values.count - 1) / columns + 1
                 heatGrid(tensor, rows: rows, columns: columns)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                HStack {
-                    if let hover, tensor.values.indices.contains(hover) {
-                        let position = activation ? "№ \(hover + 1)" : weightPosition(hover, rows: rows, columns: columns)
-                        Text("\(position)  \(signed(tensor.values[hover], digits: 4))")
-                    } else if !activation, tensor.shape != tensor.grid {
-                        Text("Сетка \(rows) × \(columns)")
-                    } else {
-                        Text("RMS \(decimal(tensor.rms))")
+                let info = readout(rows: rows, columns: columns)
+                ViewThatFits(in: .horizontal) {
+                    HStack {
+                        info
+                        Spacer(minLength: 2)
+                        limits
                     }
-                    Spacer(minLength: 2)
-                    if let low = tensor.range.first, let high = tensor.range.last {
-                        Text(decimal(low)).foregroundStyle(.red)
-                        Text("…")
-                        Text(decimal(high)).foregroundStyle(.green)
+                    VStack(alignment: .leading) {
+                        info
+                        limits
                     }
                 }
                 .font(.caption.monospacedDigit())
+                .fixedSize(horizontal: false, vertical: true)
                 if activation { strongest }
             } else {
-                Text("Нет данных слоя.").foregroundStyle(.secondary)
+                Text("Нет данных слоя.").foregroundStyle(HIGColor.detailText)
             }
         }
         .padding(12)
         .higContentCard()
+    }
+
+    @ViewBuilder private func readout(rows: Int, columns: Int) -> some View {
+        if let hover, tensor.values.indices.contains(hover) {
+            let position = activation ? "№ \(hover + 1)" : weightPosition(hover, rows: rows, columns: columns)
+            Text("\(position)  \(signed(tensor.values[hover], digits: 4))")
+        } else if !activation, tensor.shape != tensor.grid {
+            Text("Сетка \(rows) × \(columns)")
+        } else {
+            Text("RMS \(decimal(tensor.rms))")
+        }
+    }
+
+    private var negative: Color { differentiate ? .orange : Color(red: 1, green: 0.18, blue: 0.34) }
+    private var positive: Color { differentiate ? .blue : Color(red: 0, green: 0.78, blue: 0.52) }
+
+    @ViewBuilder private var limits: some View {
+        if let low = tensor.range.first, let high = tensor.range.last {
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    bound(low)
+                    Text("…")
+                    bound(high)
+                }
+                VStack(alignment: .leading) {
+                    HStack {
+                        Text("От")
+                        bound(low)
+                    }
+                    HStack {
+                        Text("До")
+                        bound(high)
+                    }
+                }
+            }
+        }
+    }
+
+    private func bound(_ value: Double) -> some View {
+        let tint = value < 0 ? negative : positive
+        return HStack(spacing: 4) {
+            if differentiate && value != 0 {
+                Canvas { context, size in
+                    let rect = CGRect(origin: .zero, size: size)
+                    context.fill(Path(rect), with: .color(tint))
+                    if value < 0 {
+                        var line = Path()
+                        addDiagonal(to: &line, in: rect)
+                        context.stroke(line, with: .color(.black), lineWidth: 1.5)
+                    }
+                }
+                .frame(width: 11, height: 11)
+                .accessibilityHidden(true)
+            }
+            Text(decimal(value))
+                .foregroundStyle(contrast == .increased || value == 0 ? Color.primary : tint.mix(with: .primary, by: 0.5))
+        }
     }
 
     private func weightPosition(_ index: Int, rows: Int, columns: Int) -> String {
@@ -2273,19 +2665,25 @@ private struct TensorPanel: View {
     }
 
     private var strongest: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 98), spacing: 5)], alignment: .leading, spacing: 5) {
+        let size: GridItem.Size = typeSize.isAccessibilitySize ? .flexible() : .adaptive(minimum: activationWidth)
+        return LazyVGrid(columns: [GridItem(size, spacing: 6)], alignment: .leading, spacing: 6) {
             ForEach(topIndices, id: \.self) { index in
                 let value = tensor.values[index]
-                let tint: Color = value < 0 ? .red : .green
+                let tint = value < 0 ? negative : positive
                 Button {
                     hover = hover == index ? nil : index
                 } label: {
                     Text("№\(index + 1)  \(signed(value))")
                         .font(.caption.monospacedDigit())
-                        .foregroundStyle(tint)
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 8)
                         .padding(.vertical, 5)
                         .frame(maxWidth: .infinity)
-                        .background(tint.opacity(hover == index ? 0.22 : 0.09), in: Capsule())
+                        .background(tint.opacity(hover == index ? 0.22 : 0.09), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        #if os(iOS)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                        #endif
                 }
                 .buttonStyle(.plain)
             }
@@ -2293,27 +2691,70 @@ private struct TensorPanel: View {
         .accessibilityLabel("Самые сильные активации")
     }
 
+    private func addDiagonal(to path: inout Path, in rect: CGRect) {
+        let line = rect.insetBy(dx: rect.width * 0.18, dy: rect.height * 0.18)
+        path.move(to: CGPoint(x: line.minX, y: line.maxY))
+        path.addLine(to: CGPoint(x: line.maxX, y: line.minY))
+    }
+
+    private func selectionOutline(index: Int, columns: Int, width: CGFloat, height: CGFloat) -> (rect: CGRect, line: CGFloat) {
+        let cell = CGRect(x: CGFloat(index % columns) * width, y: CGFloat(index / columns) * height,
+                          width: width, height: height)
+        // Reserve the cell's center for its color and diagonal. At low resolution both lines go outside.
+        let scale = max(1, displayScale)
+        let pixels = min(width, height) * scale
+        let line = min(1, max(1, floor(pixels / 6)) / scale)
+        let outset = pixels < 6 ? 2 * line : line
+        // Snap both edges independently so a fractional cell width cannot consume a line of the outline.
+        func snap(_ value: CGFloat) -> CGFloat { (value * scale).rounded() / scale }
+        let left = snap(cell.minX), top = snap(cell.minY)
+        let bounds = CGRect(x: left, y: top, width: snap(cell.maxX) - left, height: snap(cell.maxY) - top)
+        return (bounds.insetBy(dx: -outset, dy: -outset), line)
+    }
+
     private func heatGrid(_ tensor: Tensor, rows: Int, columns: Int) -> some View {
-        GeometryReader { proxy in
+        #if os(iOS)
+        let minimumHeight: CGFloat = 44
+        #else
+        let minimumHeight: CGFloat = 32
+        #endif
+        let hatch = differentiate
+        let highContrast = contrast == .increased
+        let low = negative, high = positive
+        return GeometryReader { proxy in
             let width = proxy.size.width / CGFloat(columns)
             let height = proxy.size.height / CGFloat(rows)
             Canvas { context, _ in
                 let limit = tensor.limit > 0 ? tensor.limit : 1
+                var diagonals = Path()
                 for (index, value) in tensor.values.enumerated() {
                     let rect = CGRect(x: CGFloat(index % columns) * width, y: CGFloat(index / columns) * height,
                                       width: width, height: height)
                     let level = asinh(4 * min(1, abs(value) / limit)) / asinh(4.0)
-                    let color = value < 0 ? Color(red: 1, green: 0.18, blue: 0.34) : Color(red: 0, green: 0.78, blue: 0.52)
+                    let color = value < 0 ? low : high
                     context.fill(Path(rect), with: .color(color.opacity(level)),
                                  style: FillStyle(antialiased: false))
+                    if hatch && value < 0 { addDiagonal(to: &diagonals, in: rect) }
+                }
+                if hatch {
+                    // Batch all marks. A light edge keeps the dark line visible on near-zero cells in dark mode.
+                    let stroke = min(1.5, min(width, height) * (highContrast ? 0.32 : 0.23))
+                    context.stroke(diagonals, with: .color(.white), lineWidth: stroke * 1.7)
+                    context.stroke(diagonals, with: .color(.black), lineWidth: stroke)
                 }
             }
             .background(Color.secondary.opacity(0.08))
+            .clipShape(RoundedRectangle(cornerRadius: min(6, min(width, height) / 2)))
             .overlay(alignment: .topLeading) {
-                if let hover {
-                    Rectangle().strokeBorder(.primary, lineWidth: 1)
-                        .frame(width: width, height: height)
-                        .offset(x: CGFloat(hover % columns) * width, y: CGFloat(hover / columns) * height)
+                if let hover, tensor.values.indices.contains(hover) {
+                    let outline = selectionOutline(index: hover, columns: columns, width: width, height: height)
+                    Rectangle()
+                        .strokeBorder(.white, lineWidth: 2 * outline.line, antialiased: false)
+                        .overlay {
+                            Rectangle().strokeBorder(.black, lineWidth: outline.line, antialiased: false)
+                        }
+                        .frame(width: outline.rect.width, height: outline.rect.height)
+                        .offset(x: outline.rect.minX, y: outline.rect.minY)
                         .allowsHitTesting(false)
                 }
             }
@@ -2329,7 +2770,7 @@ private struct TensorPanel: View {
             }
             #endif
         }
-        .frame(height: min(170, max(32, CGFloat(rows) * 8)))
+        .frame(height: min(170, max(minimumHeight, CGFloat(rows) * 8)))
         .accessibilityLabel("\(title), \(tensor.title), сетка \(rows) на \(columns)")
     }
 
@@ -2373,6 +2814,7 @@ private struct Comparison: Decodable, Sendable {
 
 private struct ComparisonPanel: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.dynamicTypeSize) private var typeSize
     let hasXY: Bool
     let forbidden: (String) -> Void
     @ViewState private var preferredKind = "import"
@@ -2382,25 +2824,50 @@ private struct ComparisonPanel: View {
     @ViewState private var retry = 0
     @ViewState private var flipsOnly = false
 
+    private var rowLayout: AnyLayout {
+        typeSize >= .xxLarge
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+            : AnyLayout(HStackLayout(spacing: 8))
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 if hasXY {
-                    Picker("Модель", selection: $preferredKind) {
-                        Text("Импорт").tag("import")
-                        Text("X/Y").tag("xy")
+                    if typeSize.isAccessibilitySize {
+                        Picker("Модель", selection: $preferredKind) {
+                            Text("Импорт").tag("import")
+                            Text("X/Y").tag("xy")
+                        }
+                        .pickerStyle(.menu).labelsHidden()
+                        #if os(iOS)
+                        .frame(minHeight: 44)
+                        #endif
+                        Spacer(minLength: 0)
+                    } else {
+                        Picker("Модель", selection: $preferredKind) {
+                            Text("Импорт").tag("import")
+                            Text("X/Y").tag("xy")
+                        }
+                        .higSegmentedPicker().labelsHidden()
                     }
-                    .pickerStyle(.segmented).labelsHidden()
                 } else {
                     Text("Rank / Import").font(.headline)
                     Spacer()
                 }
-                Button("Обновить сравнение", systemImage: "arrow.clockwise") { retry += 1 }
-                    .labelStyle(.iconOnly)
-                    .help("Обновить сравнение")
+                Button { retry += 1 } label: {
+                    Label("Обновить сравнение", systemImage: "arrow.clockwise")
+                        .labelStyle(.iconOnly)
+                        #if os(iOS)
+                        // The regular bordered style adds 12 pt per side and 7 pt vertically.
+                        .frame(minWidth: 20, minHeight: 30)
+                        #endif
+                }
+                .buttonStyle(.bordered)
+                .help("Обновить сравнение")
             }
             if let problem {
-                Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary)
+                Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(HIGColor.detailText)
             } else if let comparison, comparison.kind == kind {
                 if comparison.available {
                     summary(comparison)
@@ -2443,9 +2910,9 @@ private struct ComparisonPanel: View {
             LabeledContent("Активная", value: value.active_revision ?? "—")
             LabeledContent("Кандидат .trained/", value: value.candidate_revision ?? "—")
             if let flips = value.threshold_flips {
-                HStack {
+                rowLayout {
                     Text("Смена решения · \(flips.total)")
-                    Spacer()
+                    if typeSize < .xxLarge { Spacer(minLength: 0) }
                     MetricPill("К импорту \(flips.to_recommended)", tint: .green)
                     MetricPill("Отказ \(flips.to_rejected)", tint: .red)
                 }
@@ -2456,22 +2923,33 @@ private struct ComparisonPanel: View {
     }
 
     private func metricTable(_ value: Comparison) -> some View {
-        Grid(alignment: .trailing, horizontalSpacing: 12, verticalSpacing: 7) {
-            GridRow {
-                Text("Метрика").gridColumnAlignment(.leading)
-                Text("Активная")
-                Text(".trained/")
-                Text("Δ")
-            }
-            .foregroundStyle(.secondary)
-            Divider()
-            ForEach(value.keys, id: \.self) { key in
+        let keys = value.keys
+        return ViewThatFits(in: .horizontal) {
+            Grid(alignment: .trailing, horizontalSpacing: 10, verticalSpacing: 7) {
                 GridRow {
-                    Text(key).frame(maxWidth: .infinity, alignment: .leading)
-                        .lineLimit(2).help(key)
-                    Text((value.active_metrics[key] ?? nil).map(decimal) ?? "—")
-                    Text((value.candidate_metrics[key] ?? nil).map(decimal) ?? "—")
-                    Text((value.delta_metrics[key] ?? nil).map { signed($0, digits: 4) } ?? "—")
+                    Text("Метрика").gridColumnAlignment(.leading)
+                    Text("Активная")
+                    Text(".trained/")
+                    Text("Δ")
+                }
+                .foregroundStyle(HIGColor.detailText)
+                Divider()
+                ForEach(keys, id: \.self) { key in
+                    GridRow {
+                        Text(key).frame(maxWidth: .infinity, alignment: .leading)
+                        Text((value.active_metrics[key] ?? nil).map(decimal) ?? "—")
+                        Text((value.candidate_metrics[key] ?? nil).map(decimal) ?? "—")
+                        Text((value.delta_metrics[key] ?? nil).map { signed($0, digits: 4) } ?? "—")
+                    }
+                }
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(keys, id: \.self) { key in
+                    if key != keys.first { Divider() }
+                    Text(key).fontWeight(.semibold)
+                    LabeledContent("Активная", value: (value.active_metrics[key] ?? nil).map(decimal) ?? "—")
+                    LabeledContent(".trained/", value: (value.candidate_metrics[key] ?? nil).map(decimal) ?? "—")
+                    LabeledContent("Δ", value: (value.delta_metrics[key] ?? nil).map { signed($0, digits: 4) } ?? "—")
                 }
             }
         }
@@ -2484,31 +2962,31 @@ private struct ComparisonPanel: View {
     private func movers(_ value: Comparison) -> some View {
         let rows = flipsOnly ? value.top_flips ?? [] : value.top_movers
         return VStack(alignment: .leading, spacing: 8) {
-            HStack {
+            rowLayout {
                 Text("Наибольшие изменения").font(.headline)
-                Spacer()
+                if typeSize < .xxLarge { Spacer(minLength: 0) }
                 if value.top_flips?.isEmpty == false {
-                    Toggle("Смена решения", isOn: $flipsOnly).controlSize(.small)
+                    Toggle("Смена решения", isOn: $flipsOnly)
                 }
             }
             if value.kind == "xy" {
                 Text("Для каждого изображения показана ось с наибольшим изменением.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(HIGColor.detailText)
             }
             if rows.isEmpty {
-                Text("Нет доступных изображений.").foregroundStyle(.secondary)
+                Text("Нет доступных изображений.").foregroundStyle(HIGColor.detailText)
             }
             ForEach(rows, id: \.md5) { mover in
                 Divider()
-                HStack {
+                rowLayout {
                     VStack(alignment: .leading, spacing: 2) {
                         if let id = mover.image_id {
                             Text("\(mover.gallery ?? "") #\(id)").lineLimit(1)
                         }
-                        Text(mover.md5).font(.caption.monospaced()).foregroundStyle(.secondary)
+                        Text(mover.md5).font(.caption.monospaced()).foregroundStyle(HIGColor.detailText)
                             .lineLimit(1).truncationMode(.middle).help(mover.md5)
                     }
-                    Spacer()
+                    if typeSize < .xxLarge { Spacer(minLength: 0) }
                     if let flip = mover.flip, flip != 0 {
                         Image(systemName: flip > 0 ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
                             .foregroundStyle(flip > 0 ? Color.green : Color.red)

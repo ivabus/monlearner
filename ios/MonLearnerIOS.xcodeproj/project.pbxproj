@@ -10,12 +10,14 @@
 		A10000000000000000000001 /* MonLearnerIOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000001 /* MonLearnerIOSApp.swift */; };
 		A10000000000000000000002 /* MonLearnerUI in Frameworks */ = {isa = PBXBuildFile; productRef = AB0000000000000000000001 /* MonLearnerUI */; };
 		A10000000000000000000003 /* MonLearnerCore in Frameworks */ = {isa = PBXBuildFile; productRef = AB0000000000000000000002 /* MonLearnerCore */; };
+		A10000000000000000000004 /* MonLearner.icon in Resources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000004 /* MonLearner.icon */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
 		A20000000000000000000001 /* MonLearnerIOSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MonLearnerIOSApp.swift; sourceTree = "<group>"; };
 		A20000000000000000000002 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		A20000000000000000000003 /* MonLearnerIOS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = MonLearnerIOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A20000000000000000000004 /* MonLearner.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; path = MonLearner.icon; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -44,6 +46,7 @@
 			children = (
 				A20000000000000000000001 /* MonLearnerIOSApp.swift */,
 				A20000000000000000000002 /* Info.plist */,
+				A20000000000000000000004 /* MonLearner.icon */,
 			);
 			path = MonLearnerIOS;
 			sourceTree = "<group>";
@@ -116,6 +119,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A10000000000000000000004 /* MonLearner.icon in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -162,6 +166,7 @@
 		A80000000000000000000003 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = MonLearner;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -178,6 +183,7 @@
 		A80000000000000000000004 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = MonLearner;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = NO;

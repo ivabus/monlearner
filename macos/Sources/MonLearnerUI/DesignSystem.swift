@@ -16,6 +16,106 @@ public typealias ViewState<Value> = SwiftUI.State<Value>
 // MARK: - Apple HIG Motion & Semantic Tokens
 
 public enum HIGColor {
+    /// Also used inside system containers whose default secondary label can
+    /// fall below 4.5:1 on a white sheet or grouped background.
+    static var detailText: Color { Color.primary.opacity(0.74) }
+
+    /// Small labels need more contrast than the default red in Light Mode,
+    /// while keeping system red in Dark Mode instead of washing it into pink.
+    static var destructiveText: Color {
+        #if os(macOS)
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let dark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            return dark ? NSColor.systemRed : NSColor(Color.red.mix(with: .black, by: 0.28))
+        })
+        #else
+        Color(uiColor: UIColor { traits in
+            traits.userInterfaceStyle == .dark ? .systemRed : UIColor(Color.red.mix(with: .black, by: 0.28))
+        })
+        #endif
+    }
+
+    // Inside a tint modifier Color.accentColor can resolve to the tint we are
+    // defining. Use the system source directly so the mix survives in Forms.
+    private static var actionColor: Color {
+        #if os(macOS)
+        Color(nsColor: .controlAccentColor)
+        #else
+        Color(uiColor: .systemBlue)
+        #endif
+    }
+
+    static var filledAction: Color {
+        #if os(macOS)
+        return adaptiveAccent(actionColor) { resolved, dark in
+            let mixed = Color(resolved).mix(with: .black, by: dark ? 0.14 : 0.26)
+            var env = EnvironmentValues()
+            env.colorScheme = dark ? .dark : .light
+            return Color(adjustedAccent(mixed.resolve(in: env), onDark: false))
+        }
+        #else
+        return Color(uiColor: UIColor { traits in
+            let dark = traits.userInterfaceStyle == .dark
+            return UIColor(actionColor.mix(with: .black, by: dark ? 0.16 : 0.26))
+        })
+        #endif
+    }
+
+    static func link(in scheme: ColorScheme) -> Color {
+        let ink = scheme == .light ? actionColor.mix(with: .black, by: 0.20) : actionColor
+        #if os(macOS)
+        return adaptiveAccent(ink) { resolved, _ in
+            Color(adjustedAccent(resolved, onDark: scheme == .dark))
+        }
+        #else
+        return ink
+        #endif
+    }
+
+    #if os(macOS)
+    // macOS lets the user choose a very bright accent, including yellow.
+    // Keep dynamic colors and account for the sidebar's gray background.
+    private static func adaptiveAccent(
+        _ color: Color, transform: @escaping @Sendable (Color.Resolved, Bool) -> Color
+    ) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let dark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            var environment = EnvironmentValues()
+            environment.colorScheme = dark ? .dark : .light
+            return NSColor(transform(color.resolve(in: environment), dark))
+        })
+    }
+
+    // The active sidebar row uses the unmodified system accent as its fill.
+    static var selectionInk: Color {
+        adaptiveAccent(actionColor) { resolved, _ in selectionInk(on: resolved) }
+    }
+
+    static func selectionInk(on background: Color.Resolved) -> Color {
+        let luma = relativeLuminance(background)
+        let contrastOnBlack = (luma + 0.05) / 0.05
+        let contrastOnWhite = 1.05 / (luma + 0.05)
+        return contrastOnBlack >= contrastOnWhite ? .black : .white
+    }
+
+    private static func relativeLuminance(_ color: Color.Resolved) -> Float {
+        0.2126 * color.linearRed + 0.7152 * color.linearGreen + 0.0722 * color.linearBlue
+    }
+
+    static func adjustedAccent(_ color: Color.Resolved, onDark: Bool) -> Color.Resolved {
+        let luma = relativeLuminance(color)
+        let target: Float = onDark ? 0.42 : 0.14
+        guard onDark ? luma < target : luma > target else { return color }
+        let end: Float = onDark ? 1 : 0
+        let scale = (target - end) / (luma - end)
+        var ink = color
+        ink.linearRed = end + (color.linearRed - end) * scale
+        ink.linearGreen = end + (color.linearGreen - end) * scale
+        ink.linearBlue = end + (color.linearBlue - end) * scale
+        return ink
+    }
+    #endif
+
     public static var windowBackground: Color {
         #if os(macOS)
         Color(nsColor: .windowBackgroundColor)
@@ -165,6 +265,15 @@ public struct GlassActionGroup<Content: View>: View {
 }
 
 public extension View {
+    /// AppKit draws white labels on the selected segment in content pickers.
+    /// Toolbar segments use their own system selection material.
+    internal func higSegmentedPicker() -> some View {
+        self.pickerStyle(.segmented)
+            #if os(macOS)
+            .tint(HIGColor.filledAction)
+            #endif
+    }
+
     /// Applies native Liquid Glass to floating control chrome on macOS and iOS 26+ with a material fallback.
     /// Per Apple HIG, use ONLY on floating bars/HUDs/toasts — never on content cards or images.
     @ViewBuilder
@@ -237,7 +346,8 @@ public struct MetricPill: View {
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
             .background(
-                Capsule(style: .continuous)
+                // A capsule cuts into the first and last lines at large text sizes.
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(tint.opacity(tint == .secondary ? 0.12 : 0.16))
             )
             .contentTransition(reduceMotion ? .identity : .numericText())
@@ -267,15 +377,24 @@ public struct HIGEmptyState: View {
 
     public var body: some View {
         ContentUnavailableView {
-            Label(title, systemImage: symbol)
+            Label {
+                Text(title).foregroundStyle(Color.primary)
+            } icon: {
+                Image(systemName: symbol).foregroundStyle(HIGColor.detailText)
+            }
         } description: {
             if let message, !message.isEmpty {
                 Text(message)
+                    .foregroundStyle(HIGColor.detailText)
             }
         } actions: {
             if let actionTitle, let action {
                 Button(actionTitle, action: action)
                     .buttonStyle(.borderedProminent)
+                    .tint(HIGColor.filledAction)
+                    #if os(iOS)
+                    .controlSize(.large)
+                    #endif
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -399,8 +518,8 @@ public struct ZoomableImageView: NSViewRepresentable {
         zoomScroll.onSwipeChanged = onSwipeChanged
         zoomScroll.onSwipeEnded = onSwipeEnded
 
-        let sizeChanged = zoomScroll.lastImage !== cgImage
-        if sizeChanged {
+        let imageChanged = zoomScroll.lastImage !== cgImage
+        if imageChanged {
             zoomScroll.lastImage = cgImage
             if let cgImage {
                 let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
@@ -411,8 +530,8 @@ public struct ZoomableImageView: NSViewRepresentable {
         }
         let loupeChanged = zoomScroll.loupeEnabled != loupe100
         zoomScroll.loupeEnabled = loupe100
-        if sizeChanged || loupeChanged {
-            zoomScroll.applyLayout(animated: !sizeChanged && !context.environment.accessibilityReduceMotion)
+        if imageChanged || loupeChanged {
+            zoomScroll.applyLayout(reset: loupeChanged)
         }
     }
 
@@ -422,7 +541,7 @@ public struct ZoomableImageView: NSViewRepresentable {
         var onClick: (() -> Void)?
         var onSwipeChanged: ((CGFloat) -> Void)?
         var onSwipeEnded: ((CGFloat) -> Void)?
-        private var lastLoupe: Bool = false
+        private var displayScale: CGFloat = 0
         private var mouseDownPoint: NSPoint?
         private var swipeActive = false
         private var swipeAxisLocked: Bool? = nil // true = horizontal swipe, false = vertical ignore
@@ -503,47 +622,46 @@ public struct ZoomableImageView: NSViewRepresentable {
 
         override func layout() {
             super.layout()
-            applyLayout(animated: false)
+            applyLayout()
         }
 
-        func applyLayout(animated: Bool) {
-            guard let imageView = documentView as? NSImageView else { return }
-            if loupeEnabled && !lastLoupe {
-                magnification = 1.0
-            }
-            let boundsSize = contentView.bounds.size
-            guard boundsSize.width > 1, boundsSize.height > 1 else { return }
+        override func viewDidChangeBackingProperties() {
+            super.viewDidChangeBackingProperties()
+            needsLayout = true
+        }
 
-            if loupeEnabled, let cg = lastImage {
-                let scale = window?.backingScaleFactor ?? 2.0
-                let nativeW = max(boundsSize.width, CGFloat(cg.width) / scale)
-                let nativeH = max(boundsSize.height, CGFloat(cg.height) / scale)
-                if imageView.frame.size != NSSize(width: nativeW, height: nativeH) {
-                    imageView.frame = NSRect(origin: .zero, size: NSSize(width: nativeW, height: nativeH))
-                    let origin = NSPoint(
-                        x: max(0, (nativeW - boundsSize.width) / 2),
-                        y: max(0, (nativeH - boundsSize.height) / 2)
-                    )
-                    contentView.scroll(to: origin)
-                    reflectScrolledClipView(contentView)
-                }
-                hasVerticalScroller = true
-                hasHorizontalScroller = true
+        func applyLayout(reset: Bool = false) {
+            guard let imageView = documentView as? NSImageView else { return }
+            if reset && magnification != 1 { magnification = 1 }
+            // The clip view's bounds shrink during a pinch. Using its unscaled
+            // frame keeps the document stable as NSScrollView magnifies it.
+            let viewport = contentView.frame.size
+            guard viewport.width > 1, viewport.height > 1 else { return }
+            let scale = window?.backingScaleFactor ?? 2
+            var size = viewport
+            if loupeEnabled, let image = lastImage {
+                let native = NSSize(width: CGFloat(image.width) / scale, height: CGFloat(image.height) / scale)
+                if imageView.imageScaling != .scaleNone { imageView.imageScaling = .scaleNone }
+                if imageView.image?.size != native { imageView.image?.size = native }
+                size = NSSize(width: max(viewport.width, native.width), height: max(viewport.height, native.height))
             } else {
-                if imageView.frame.size != boundsSize {
-                    imageView.frame = NSRect(origin: .zero, size: boundsSize)
+                if imageView.imageScaling != .scaleProportionallyUpOrDown {
+                    imageView.imageScaling = .scaleProportionallyUpOrDown
                 }
-                if lastLoupe != loupeEnabled {
-                    if animated {
-                        animator().magnification = 1.0
-                    } else {
-                        magnification = 1.0
-                    }
-                }
-                hasVerticalScroller = magnification > 1.01
-                hasHorizontalScroller = magnification > 1.01
             }
-            lastLoupe = loupeEnabled
+            if imageView.frame.size != size { imageView.frame = NSRect(origin: .zero, size: size) }
+            if reset || displayScale != scale {
+                displayScale = scale
+                contentView.scroll(to: NSPoint(
+                    x: max(0, (size.width - viewport.width) / 2),
+                    y: max(0, (size.height - viewport.height) / 2)
+                ))
+                reflectScrolledClipView(contentView)
+            }
+            let scrollX = size.width * magnification > viewport.width + 0.5
+            let scrollY = size.height * magnification > viewport.height + 0.5
+            if hasHorizontalScroller != scrollX { hasHorizontalScroller = scrollX }
+            if hasVerticalScroller != scrollY { hasVerticalScroller = scrollY }
         }
     }
 }

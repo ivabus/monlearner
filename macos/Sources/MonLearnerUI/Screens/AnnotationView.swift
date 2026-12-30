@@ -298,37 +298,68 @@ private struct RatingDraft {
 private struct RatingFields: View {
     @Binding var draft: RatingDraft
     let focusedAxis: FocusState<String?>.Binding
+    var besidePlane = false
 
     var body: some View {
-        VStack(spacing: 5) {
-            HStack(spacing: 14) {
-                field("X", text: $draft.x, other: $draft.y)
-                field("Y", text: $draft.y, other: $draft.x)
-            }
-            if draft.point == nil && (!draft.x.isEmpty || !draft.y.isEmpty) {
-                Text("Введите обе координаты от −10 до +10.")
-                    .font(.caption).foregroundStyle(.orange)
-            }
+        #if os(iOS)
+        let layout = AnyLayout(VStackLayout(spacing: besidePlane ? 6 : 8))
+        #else
+        let layout = besidePlane ? AnyLayout(VStackLayout(spacing: 12)) : AnyLayout(HStackLayout(spacing: 14))
+        #endif
+        layout {
+            field("X", text: $draft.x, other: $draft.y)
+            field("Y", text: $draft.y, other: $draft.x)
         }
     }
 
     private func field(_ axis: String, text: Binding<String>, other: Binding<String>) -> some View {
-        HStack(spacing: 5) {
-            Text(axis).font(.headline)
-            TextField(axis, text: Binding(
-                get: { text.wrappedValue },
-                set: { value in
-                    text.wrappedValue = value
-                    if other.wrappedValue.isEmpty && !value.isEmpty { other.wrappedValue = "0" }
+        #if os(iOS)
+        let layout = besidePlane ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 6))
+        #else
+        let layout = AnyLayout(HStackLayout(spacing: 6))
+        #endif
+        return layout {
+            HStack(spacing: 6) {
+                Text(axis).font(.headline).accessibilityHidden(true)
+                TextField(axis, text: Binding(
+                    get: { text.wrappedValue },
+                    set: { value in
+                        text.wrappedValue = value
+                        if other.wrappedValue.isEmpty && !value.isEmpty { other.wrappedValue = "0" }
+                    }
+                ), prompt: Text("—").foregroundStyle(HIGColor.detailText))
+                .focused(focusedAxis, equals: axis)
+                .multilineTextAlignment(.trailing)
+                .monospacedDigit()
+                .accessibilityLabel("Оценка \(axis)")
+                .accessibilityHint("От минус десяти до десяти")
+                .accessibilityIdentifier("rating.\(axis)")
+                #if os(iOS)
+                .keyboardType(.numbersAndPunctuation)
+                .textFieldStyle(.plain)
+                .padding(.horizontal, 10)
+                .frame(minHeight: 44)
+                .background(HIGColor.controlBackground, in: RoundedRectangle(cornerRadius: 10))
+                .overlay {
+                    let focused = focusedAxis.wrappedValue == axis
+                    RoundedRectangle(cornerRadius: 10)
+                        .strokeBorder(focused ? Color.accentColor : Color.primary.opacity(0.46),
+                                      lineWidth: focused ? 2 : 1)
+                        .allowsHitTesting(false)
                 }
-            ), prompt: Text("0"))
-            .focused(focusedAxis, equals: axis)
-            .multilineTextAlignment(.trailing)
-            .monospacedDigit()
-            .textFieldStyle(.roundedBorder)
+                .contentShape(Rectangle())
+                #else
+                .textFieldStyle(.roundedBorder)
+                #endif
+            }
             Stepper(axis, onIncrement: { step(0.5, text: text, other: other) },
                     onDecrement: { step(-0.5, text: text, other: other) })
                 .labelsHidden()
+                .accessibilityValue(text.wrappedValue.isEmpty ? "Не задана" : text.wrappedValue)
+                .help("Изменить \(axis) на \(shortScore(0.5))")
+                #if os(iOS)
+                .frame(minHeight: 44)
+                #endif
         }
     }
 
@@ -368,7 +399,7 @@ private struct RatingPlane: View {
             let size = proxy.size
             ZStack {
                 Canvas { context, bounds in
-                    for index in 0...20 {
+                    for index in 1..<20 {
                         let x = (bounds.width * CGFloat(index) / 20 * scale).rounded() / scale
                         let y = (bounds.height * CGFloat(index) / 20 * scale).rounded() / scale
                         var lines = Path()
@@ -376,15 +407,15 @@ private struct RatingPlane: View {
                         lines.addLine(to: CGPoint(x: x, y: bounds.height))
                         lines.move(to: CGPoint(x: 0, y: y))
                         lines.addLine(to: CGPoint(x: bounds.width, y: y))
-                        let alpha = index == 10 ? 0.6 : (index % 5 == 0 ? 0.3 : 0.14)
-                        context.stroke(lines, with: .color(.secondary.opacity(alpha)),
-                                       lineWidth: index == 10 ? 1 : 1 / scale)
+                        let line = index == 10 ? Color.primary.opacity(0.62)
+                            : Color.secondary.opacity(index % 5 == 0 ? 0.45 : 0.2)
+                        context.stroke(lines, with: .color(line), lineWidth: index == 10 ? 1 : 1 / scale)
                     }
                 }
                 .background(HIGColor.controlBackground)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
-                .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(.secondary.opacity(0.25)) }
-                axisLabels(size)
+                .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(.secondary.opacity(0.35)) }
+                if size.width >= 80 { axisLabels(size) }
                 if let modelPoint {
                     Rectangle().fill(.blue)
                         .overlay { Rectangle().strokeBorder(HIGColor.controlBackground, lineWidth: 1.5) }
@@ -394,10 +425,10 @@ private struct RatingPlane: View {
                 }
                 if let point = draft.point {
                     RatingRay(x: point.x, y: point.y)
-                        .stroke(Color.accentColor.opacity(0.65), lineWidth: 1.5)
+                        .stroke(Color.accentColor.opacity(0.7), lineWidth: 1.5)
                     Circle().fill(Color.accentColor)
                         .overlay { Circle().strokeBorder(HIGColor.controlBackground, lineWidth: 2) }
-                        .frame(width: 15, height: 15)
+                        .frame(width: 16, height: 16)
                         .position(location(point, size))
                 }
             }
@@ -419,7 +450,9 @@ private struct RatingPlane: View {
             })
         }
         .aspectRatio(1, contentMode: .fit)
+        .padding(9)
         .accessibilityElement(children: .ignore)
+        .accessibilityIdentifier("rating.plane")
         .accessibilityLabel("Плоскость оценок. X — \(axes.x), Y — \(axes.y)")
         .accessibilityValue("X \(shortScore(draft.point?.x)), Y \(shortScore(draft.point?.y))")
     }
@@ -429,18 +462,29 @@ private struct RatingPlane: View {
                 y: size.height * (10 - min(10, max(-10, point.y))) / 20)
     }
 
-    private func axisLabels(_ size: CGSize) -> some View {
-        Group {
-            Text(axes.y).frame(width: size.width * 0.41, alignment: .leading)
-                .position(x: size.width * 0.73, y: 13)
-            Text(axes.x).frame(width: size.width * 0.41, alignment: .trailing)
-                .position(x: size.width * 0.77, y: size.height / 2 - 13)
-            Text("+10").position(x: size.width / 2 - 19, y: 13)
-            Text("−10").position(x: size.width / 2 - 19, y: size.height - 13)
-            Text("−10").position(x: 20, y: size.height / 2 + 13)
-            Text("+10").position(x: size.width - 20, y: size.height / 2 + 13)
+    private func axisTitle(_ name: String, abbreviation: String) -> some View {
+        ViewThatFits(in: .horizontal) {
+            Text(name).fixedSize(horizontal: true, vertical: false)
+            Text(abbreviation)
         }
-        .font(.caption.weight(.medium)).lineLimit(1).foregroundStyle(.secondary)
+    }
+
+    private func axisLabels(_ size: CGSize) -> some View {
+        let half = max(0, size.width / 2 - 12)
+        return Group {
+            axisTitle(axes.y, abbreviation: "Y").frame(width: half, alignment: .leading)
+                .position(x: size.width * 0.75, y: 14)
+            axisTitle(axes.x, abbreviation: "X").frame(width: half, alignment: .trailing)
+                .position(x: size.width * 0.75, y: size.height / 2 - 14)
+            if size.width >= 104 {
+                Text("+10").position(x: size.width / 2 - 20, y: 14)
+                Text("−10").position(x: size.width / 2 - 20, y: size.height - 14)
+                Text("−10").position(x: 21, y: size.height / 2 + 14)
+                Text("+10").position(x: size.width - 21, y: size.height / 2 + 14)
+            }
+        }
+        .font(.caption.weight(.medium)).lineLimit(1).foregroundStyle(HIGColor.detailText)
+        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
     }
 }
 
@@ -455,7 +499,8 @@ public struct AnnotationView: View {
     public var body: some View {
         ZStack {
             if !appState.hasXY {
-                ContentUnavailableView("Разметка X/Y недоступна", systemImage: "photo.on.rectangle")
+                ContentUnavailableView("Разметка X/Y недоступна", systemImage: "photo.on.rectangle",
+                                       description: Text("На этом сервере нет модели X/Y."))
             } else if appState.isTogglingSfw {
                 ProgressView()
             } else {
@@ -477,7 +522,9 @@ private struct AnnotationWorkspace: View {
     private enum Operation { case load, back, save, skip, refreshImage }
 
     @Environment(AppState.self) private var appState
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var typeSize
     @Binding var audit: Bool
     @FocusState private var focusedAxis: String?
     @ViewState private var state: AnnotationState?
@@ -513,16 +560,41 @@ private struct AnnotationWorkspace: View {
     }
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 0) {
-                imageArea.frame(minWidth: 220, idealWidth: 250, maxWidth: .infinity)
-                Divider()
-                panel.frame(minWidth: 250, idealWidth: 290, maxWidth: 336)
-            }
-            VStack(spacing: 0) {
-                imageArea
-                Divider()
-                panel.frame(minHeight: 230, maxHeight: 360)
+        GeometryReader { proxy in
+            let size = proxy.size
+            // In a tall, narrow split view, a side panel would halve the width of the preview.
+            let sideBySide = size.width >= 580 && size.width >= min(736, size.height)
+            if image == nil {
+                emptyWorkspace
+            } else if sideBySide, size.height >= 540, !typeSize.isAccessibilitySize {
+                HStack(spacing: 0) {
+                    imageArea(compact: false)
+                    Divider()
+                    panel.frame(width: min(340, max(286, size.width * 0.34)))
+                }
+            } else if sideBySide {
+                let width = min(366, size.width * 0.53)
+                HStack(spacing: 0) {
+                    imageArea(compact: true)
+                    Divider()
+                    compactPanel(width: width, height: size.height)
+                        .frame(width: width)
+                }
+            } else {
+                #if os(macOS)
+                let summary = size.width >= 528 && size.height >= 540 && !typeSize.isAccessibilitySize
+                #else
+                let summary = false
+                #endif
+                let minImageAreaHeight = targetSize + 120
+                let maxPanelHeight = max(120, min(size.height * 0.55, size.height - minImageAreaHeight))
+                VStack(spacing: 0) {
+                    imageArea(compact: !summary)
+                        .frame(minHeight: min(size.height * 0.45, minImageAreaHeight))
+                    Divider()
+                    compactPanel(width: size.width, height: maxPanelHeight, summary: summary, topPadding: 6)
+                        .frame(maxHeight: maxPanelHeight)
+                }
             }
         }
         .onChange(of: loupe) { UserDefaults.standard.set(loupe, forKey: "monlearner.annotation.loupe") }
@@ -552,120 +624,181 @@ private struct AnnotationWorkspace: View {
         }
     }
 
-    private var imageArea: some View {
+    private var emptyWorkspace: some View {
         VStack(spacing: 0) {
-            canvas.frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
-            if let image {
-                Divider()
-                metadata(image)
+            if !busy {
+                HStack(spacing: 12) {
+                    if canGoBack {
+                        backButton
+                            #if os(iOS)
+                            .buttonStyle(.bordered)
+                            .controlSize(.large)
+                            #endif
+                    }
+                    modePicker
+                    moreMenu(includeMode: false)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .frame(maxWidth: 430)
+                if state?.configured == true {
+                    ratingProgress.padding(.horizontal, 16).frame(maxWidth: 430)
+                }
+            }
+            if busy {
+                ProgressView("Загрузка изображения…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if state?.configured == false {
+                HIGEmptyState("Подключите Monbooru", symbol: "network", message: "Укажите адрес сервера и токен для чтения.",
+                              actionTitle: "Настроить источник") { settings = true }
+            } else {
+                HIGEmptyState(exhausted ? "Очередь закончилась" : "Не удалось загрузить изображение",
+                              symbol: exhausted ? "checkmark.circle" : "photo.badge.exclamationmark",
+                              message: message, actionTitle: exhausted ? "Начать заново" : "Повторить") {
+                    operation = .load
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    @ViewBuilder private var canvas: some View {
-        if let pixels, let image {
-            ZoomableImageView(cgImage: pixels, loupe100: loupe)
-                .id(reduceMotion && loupe)
-                .overlay(alignment: .topTrailing) {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(alignment: .top, spacing: 0) {
-                            if !image.lookup {
-                                queueStatus
-                                Spacer(minLength: 12)
-                            }
-                            loupeButton
-                        }
-                        VStack(alignment: .trailing, spacing: 10) {
-                            if !image.lookup { queueStatus.frame(maxWidth: .infinity, alignment: .leading) }
-                            loupeButton
-                        }
-                    }
-                    .padding(12)
-                }
-        } else if busy {
-            ProgressView("Загрузка изображения…")
-        } else if state?.configured == false {
-            HIGEmptyState("Подключите Monbooru", symbol: "network", message: "Укажите адрес сервера и токен для чтения.",
-                          actionTitle: "Настроить источник") { settings = true }
-        } else {
-            HIGEmptyState(exhausted ? "Очередь закончилась" : "Не удалось загрузить изображение",
-                          symbol: exhausted ? "checkmark.circle" : "photo.badge.exclamationmark",
-                          message: message, actionTitle: exhausted ? "Начать заново" : "Повторить") {
-                operation = .load
+    private func imageArea(compact: Bool) -> some View {
+        VStack(spacing: 0) {
+            if let pixels, let image {
+                ZoomableImageView(cgImage: pixels, loupe100: loupe)
+                    .id(reduceMotion && loupe)
+                    .transition(.identity)
+                    .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+                    .clipped()
+                    .accessibilityLabel("Изображение №\(image.entry.image_id)")
+                Divider()
+                metadata(image, compact: compact)
             }
         }
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
     }
 
-    private var queueStatus: some View {
-        HStack(spacing: 7) {
-            if busy {
-                ProgressView().controlSize(.small)
-            } else {
-                Image(systemName: audit ? "eye.slash" : "photo.stack")
-            }
-            if audit {
-                if let metrics {
-                    Text("Аудит · \(metrics.reviewed) из \(metrics.sampled)")
-                } else {
-                    Text("Аудит")
-                }
-            } else {
-                Text("В очереди \(queue.count)")
-                if queueError != nil { Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange) }
-                if let progress { Text("· \(progress.rated) из \(progress.total)") }
-            }
-        }
-        .font(.caption.weight(.medium)).monospacedDigit()
-        .contentTransition(reduceMotion ? .identity : .numericText())
-        .padding(.horizontal, 12).padding(.vertical, 7)
-        .floatingGlassChrome(in: Capsule())
-        .help(queueError ?? (queueEnded ? "Конец очереди" : "Загруженные изображения"))
-    }
-
-    @ViewBuilder
-    private var loupeButton: some View {
-        #if os(macOS)
-        Button {
-            loupe.toggle()
-        } label: {
-            Label("100%", systemImage: loupe ? "arrow.down.right.and.arrow.up.left" : "plus.magnifyingglass")
-        }
-        .keyboardShortcut(focusedAxis == nil ? KeyboardShortcut("l", modifiers: []) : nil)
-        .higGlassButton(prominent: loupe)
-        .help("Масштаб 100% (L)")
+    private var targetSize: CGFloat {
+        #if os(iOS)
+        44
+        #else
+        28
         #endif
     }
 
-    private func metadata(_ image: AnnotationImage) -> some View {
+    private func metadata(_ image: AnnotationImage, compact: Bool) -> some View {
         let entry = image.entry
-        return HStack(spacing: 10) {
-            Text("#\(entry.image_id)").font(.headline).lineLimit(1)
-            Text(entry.md5).font(.caption.monospaced()).foregroundStyle(.secondary)
+        return HStack(spacing: 8) {
+            if audit { Image(systemName: "eye.slash") }
+            Text("#\(entry.image_id)").font(.headline).lineLimit(1).layoutPriority(1)
+            if compact {
+                progressCount
+                    .font(.callout).foregroundStyle(HIGColor.detailText).lineLimit(1)
+                    .layoutPriority(1)
+            }
+            Text(entry.md5).font(.caption.monospaced()).foregroundStyle(HIGColor.detailText)
                 .textSelection(.enabled).lineLimit(1).truncationMode(.middle).help(entry.md5)
             Spacer(minLength: 0)
+            if busy {
+                ProgressView().controlSize(.small)
+            } else if queueError != nil || progressError != nil {
+                Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                    .accessibilityLabel("Проблема с загрузкой очереди")
+            }
+            #if os(macOS)
+            Button { loupe.toggle() } label: {
+                Label(loupe ? "Вписать" : "100%", systemImage: loupe ? "arrow.down.right.and.arrow.up.left" : "plus.magnifyingglass")
+                    .fixedSize().frame(minHeight: targetSize)
+                    .contentShape(Rectangle())
+                    .foregroundStyle(loupe ? HIGColor.link(in: colorScheme) : HIGColor.detailText)
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut(focusedAxis == nil ? KeyboardShortcut("l", modifiers: []) : nil)
+            .help(loupe ? "Вписать изображение (L)" : "Масштаб 100% (L)")
+            #endif
             if !audit {
-                if let page = image.page, let url = URL(string: page) {
-                    Link(destination: url) { Label("Monbooru", systemImage: "arrow.up.right.square") }
-                        .help("Открыть в Monbooru")
-                }
-                Button {
-                    operation = .refreshImage
-                } label: {
-                    Label("Обновить изображение", systemImage: "arrow.clockwise")
-                }
-                .help("Загрузить изображение и оценку заново")
-                .disabled(busy)
                 Button {
                     appState.inspect(inspectedImage(for: image))
                 } label: {
                     Label("Инспектор", systemImage: "sidebar.trailing")
+                        .labelStyle(.iconOnly)
+                        .frame(width: targetSize, height: targetSize)
+                        .contentShape(Rectangle())
                 }
                 .help("Показать в инспекторе")
             }
+            if compact { moreMenu(includeMode: true) }
         }
-        .buttonStyle(.borderless).labelStyle(.iconOnly)
-        .padding(.horizontal, 14).padding(.vertical, 10)
+        .buttonStyle(.borderless)
+        .padding(.horizontal, 12)
+        #if os(macOS)
+        .padding(.vertical, 4)
+        #endif
+    }
+
+    private var modePicker: some View {
+        Picker("Режим", selection: $audit) {
+            Text("Разметка").tag(false)
+            Text("Слепой аудит").tag(true)
+        }
+        .higSegmentedPicker().labelsHidden().disabled(busy)
+    }
+
+    private func moreMenu(includeMode: Bool) -> some View {
+        Menu {
+            if includeMode {
+                Picker("Режим", selection: $audit) {
+                    Text("Разметка").tag(false)
+                    Text("Слепой аудит").tag(true)
+                }
+                .pickerStyle(.inline)
+                .disabled(busy)
+                Section(audit ? "Слепой аудит" : "По запросу") {
+                    if audit {
+                        Text("Сдвиг   X \(shortScore(metrics?.drift_x))   Y \(shortScore(metrics?.drift_y))")
+                        Text("MAE      X \(shortScore(metrics?.mae_x))   Y \(shortScore(metrics?.mae_y))")
+                    } else {
+                        Text(state?.query.isEmpty == false ? state?.query ?? "" : "Все изображения")
+                        if let state { Text("Всего оценок \(state.count)") }
+                        if image?.lookup == false { Text("В очереди \(queue.count)") }
+                        if let queueError { Text(queueError) }
+                        if let modelPoint {
+                            Text("Модель   X \(shortScore(modelPoint.x))   Y \(shortScore(modelPoint.y))")
+                        }
+                    }
+                }
+            }
+            if let image, !audit {
+                Section {
+                    if let page = image.page, let url = URL(string: page) {
+                        Link(destination: url) { Label("Открыть в Monbooru", systemImage: "arrow.up.right.square") }
+                    }
+                    Button("Обновить изображение", systemImage: "arrow.clockwise") { operation = .refreshImage }
+                        .disabled(busy)
+                }
+            }
+            Section {
+                Button("Источник и запрос…", systemImage: "slider.horizontal.3") { settings = true }
+                    .disabled(busy || state == nil)
+                if !audit {
+                    Button("Восстановить оценку…", systemImage: "arrow.uturn.backward.circle") { restoring = true }
+                        .disabled(busy)
+                }
+            }
+        } label: {
+            Label("Действия разметки", systemImage: "ellipsis.circle")
+                .labelStyle(.iconOnly)
+                .frame(width: targetSize, height: targetSize)
+                .contentShape(Rectangle())
+        }
+        #if os(macOS)
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .frame(minWidth: targetSize, minHeight: targetSize)
+        .contentShape(Rectangle())
+        #endif
+        .menuIndicator(.hidden)
+        .help("Режим, источник и действия с изображением")
     }
 
     private func inspectedImage(for image: AnnotationImage) -> InspectedImage {
@@ -696,80 +829,171 @@ private struct AnnotationWorkspace: View {
         }
     }
 
+    private var plane: some View {
+        RatingPlane(draft: $draft, axes: (state?.axes ?? appState.axes).manualRatingAxes,
+                    modelPoint: audit ? nil : modelPoint)
+            .disabled(image == nil || busy)
+    }
+
+    private func fields(besidePlane: Bool) -> some View {
+        RatingFields(draft: $draft, focusedAxis: $focusedAxis, besidePlane: besidePlane)
+            .disabled(image == nil || busy)
+            .onSubmit { if canSave { operation = .save } }
+    }
+
+    @ViewBuilder private var modeAndProgress: some View {
+        HStack(spacing: 10) {
+            modePicker
+            moreMenu(includeMode: false)
+        }
+        ratingProgress
+    }
+
     private var panel: some View {
-        VStack(spacing: 0) {
-            ScrollView {
-                VStack(spacing: 14) {
-                    Picker("Режим", selection: $audit) {
-                        Text("Разметка").tag(false)
-                        Text("Слепой аудит").tag(true)
-                    }
-                    .pickerStyle(.segmented).labelsHidden().disabled(busy)
-                    ratingProgress
-                    Divider()
-                    HStack {
-                        Text(image?.saved == nil ? "Ваша оценка" : "Изменить оценку").font(.headline)
-                        Spacer()
-                        Text("X \(shortScore(draft.point?.x))  Y \(shortScore(draft.point?.y))")
-                            .monospacedDigit().foregroundStyle(Color.accentColor)
-                            .contentTransition(reduceMotion ? .identity : .numericText())
-                            .animation(reduceMotion ? nil : HIGMotion.snappy, value: draft.point)
-                    }
-                    RatingPlane(draft: $draft, axes: (state?.axes ?? appState.axes).manualRatingAxes,
-                                modelPoint: audit ? nil : modelPoint)
-                        .disabled(image == nil || busy)
-                    RatingFields(draft: $draft, focusedAxis: $focusedAxis)
-                        .disabled(image == nil || busy)
-                        .onSubmit { if canSave { operation = .save } }
-                    if !audit, image != nil {
-                        HStack {
-                            Image(systemName: "diamond.fill").foregroundStyle(.blue)
-                            if let modelPoint {
-                                Text("Модель   X \(shortScore(modelPoint.x))   Y \(shortScore(modelPoint.y))")
-                                    .monospacedDigit().contentTransition(reduceMotion ? .identity : .numericText())
-                            } else {
-                                Text(predictionError == nil ? "Расчёт прогноза…" : "Прогноз недоступен")
-                                    .help(predictionError ?? "")
-                            }
-                            Spacer()
-                        }
-                        .font(.callout).foregroundStyle(.secondary)
-                    }
-                    if image != nil, let message {
-                        Text(message).font(.callout).foregroundStyle(.red).textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-                .padding(16)
-            }
+        VStack(spacing: 12) {
+            modeAndProgress
             Divider()
-            actions.padding(14)
+            HStack {
+                Text(image?.saved == nil ? "Ваша оценка" : "Изменить оценку").font(.headline)
+                Spacer()
+                if !audit, image?.lookup == false {
+                    Text("В очереди \(queue.count)")
+                        .font(.callout).foregroundStyle(HIGColor.detailText).monospacedDigit()
+                        .help(queueError ?? (queueEnded ? "Конец очереди" : "Изображений в очереди"))
+                }
+            }
+            plane
+            fields(besidePlane: false)
+            feedback(compact: false)
+            actions
+            Spacer(minLength: 0)
+        }
+        .padding(16)
+    }
+
+    private func compactPanel(width: CGFloat, height: CGFloat, summary: Bool = false, topPadding: CGFloat = 0) -> some View {
+        let sideActions = height < 208
+        let inlineFields = width >= 340 && (height < 272 || (height < 430 && focusedAxis != nil))
+        let fieldWidth: CGFloat = sideActions ? 208
+            : (typeSize.isAccessibilitySize ? 154 : 128) + (inlineFields ? 56 : 0)
+        let feedbackBelow = !inlineFields && height >= 272 && height < 320 && typeSize <= .xLarge
+            && message == nil && !invalidDraft
+        let reservedHeight: CGFloat = (sideActions ? 4 : (feedbackBelow || typeSize.isAccessibilitySize ? 94 : 76)) + topPadding
+        let available = max(60, height - reservedHeight)
+        let side = max(60, min(228, width - fieldWidth - 30, available))
+        let fieldHeight: CGFloat = sideActions ? 164 : (inlineFields ? 136 : (feedbackBelow ? 182 : 220))
+        let rowHeight = min(available, max(side, fieldHeight))
+        let scrollActions = sideActions && rowHeight < 110
+        return VStack(spacing: 6) {
+            HStack(spacing: 6) {
+                // Keep vertical drags on the plot independent of the scrolling fields.
+                plane.frame(width: side, height: side)
+                VStack(spacing: 4) {
+                    ScrollView {
+                        VStack(spacing: summary ? 12 : 4) {
+                            if summary { modeAndProgress }
+                            fields(besidePlane: !summary && !inlineFields)
+                            if scrollActions { actions }
+                            if !feedbackBelow && (!sideActions || message != nil || invalidDraft) {
+                                feedback(compact: !summary)
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .defaultScrollAnchor(.center, for: .alignment)
+                    .scrollBounceBehavior(.basedOnSize)
+                    if sideActions && !scrollActions { actions }
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .frame(height: rowHeight)
+            if feedbackBelow { feedback(compact: true, inline: true) }
+            if !sideActions { actions }
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, topPadding)
+        .padding(.bottom, sideActions ? 4 : 8)
+    }
+
+    private var invalidDraft: Bool {
+        draft.point == nil && (!draft.x.isEmpty || !draft.y.isEmpty)
+    }
+
+    @ViewBuilder
+    private func feedback(compact: Bool, inline: Bool = false) -> some View {
+        if let message {
+            Text(message).font(.callout).foregroundStyle(HIGColor.destructiveText).textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else if invalidDraft {
+            Text("X и Y от −10 до +10")
+                .font(.caption).foregroundStyle(HIGColor.destructiveText)
+                .accessibilityLabel("Введите обе координаты от минус десяти до десяти.")
+        } else if !audit {
+            let layout = compact && !inline ? AnyLayout(VStackLayout(spacing: 1)) : AnyLayout(HStackLayout(spacing: 6))
+            layout {
+                if let modelPoint {
+                    Label {
+                        Text("Прогноз модели")
+                    } icon: {
+                        Image(systemName: "diamond.fill").foregroundStyle(.blue)
+                    }
+                    Text("X \(shortScore(modelPoint.x))  Y \(shortScore(modelPoint.y))")
+                        .monospacedDigit().contentTransition(reduceMotion ? .identity : .numericText())
+                } else {
+                    Text(predictionError == nil ? "Расчёт прогноза…" : "Прогноз недоступен")
+                        .help(predictionError ?? "")
+                }
+            }
+            .font(compact ? .caption : .callout)
+            .foregroundStyle(HIGColor.detailText)
+            .accessibilityElement(children: .combine)
+        } else if compact {
+            Label("Слепой аудит", systemImage: "eye.slash")
+                .font(.caption).foregroundStyle(HIGColor.detailText)
+        }
+    }
+
+    private var done: Int? { audit ? metrics?.reviewed : progress?.rated }
+    private var total: Int? { audit ? metrics?.sampled : progress?.total }
+
+    @ViewBuilder private var progressCount: some View {
+        if let done, let total {
+            Text("\(done) из \(total)").monospacedDigit()
+                .accessibilityLabel(audit ? "Проверено \(done) из \(total)" : "Оценено \(done) из \(total)")
+        } else if let progressError {
+            Button("Повторить") { progressRevision += 1 }
+                .buttonStyle(.borderless).help(progressError)
+        } else {
+            Text("—")
         }
     }
 
     private var ratingProgress: some View {
-        let done = audit ? metrics?.reviewed : progress?.rated
-        let total = audit ? metrics?.sampled : progress?.total
-        return VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(audit ? "Проверено" : "По запросу").foregroundStyle(.secondary)
+                Text(audit ? "Проверено" : "По запросу").foregroundStyle(HIGColor.detailText)
                 Spacer()
-                if let done, let total {
-                    Text("\(done) из \(total)").monospacedDigit()
-                } else if let progressError {
-                    Button("Повторить") { progressRevision += 1 }
-                        .buttonStyle(.borderless).help(progressError)
-                } else {
-                    Text("—")
-                }
+                progressCount
             }
             .font(.callout)
             if let done, let total, total > 0 {
-                ProgressView(value: Double(done), total: Double(total)).progressViewStyle(.linear)
+                ProgressView(value: Double(done), total: Double(total))
+                    .progressViewStyle(.linear)
+                    .accessibilityHidden(true)
             }
             if audit {
-                Text("Сдвиг   X \(shortScore(metrics?.drift_x))   Y \(shortScore(metrics?.drift_y))")
-                Text("MAE      X \(shortScore(metrics?.mae_x))   Y \(shortScore(metrics?.mae_y))")
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 5) {
+                    GridRow {
+                        Text("Сдвиг")
+                        Text("X \(shortScore(metrics?.drift_x))")
+                        Text("Y \(shortScore(metrics?.drift_y))")
+                    }
+                    GridRow {
+                        Text("MAE")
+                        Text("X \(shortScore(metrics?.mae_x))")
+                        Text("Y \(shortScore(metrics?.mae_y))")
+                    }
+                }
             } else {
                 HStack {
                     Text(state?.query.isEmpty == false ? state?.query ?? "" : "Все изображения")
@@ -777,7 +1001,7 @@ private struct AnnotationWorkspace: View {
                     Spacer()
                     if let state { Text("Всего оценок \(state.count)").fixedSize() }
                 }
-                .foregroundStyle(.secondary)
+                .foregroundStyle(HIGColor.detailText)
             }
         }
         .font(.caption).monospacedDigit().contentTransition(reduceMotion ? .identity : .numericText())
@@ -785,53 +1009,54 @@ private struct AnnotationWorkspace: View {
         .animation(reduceMotion ? nil : HIGMotion.snappy, value: state?.count)
     }
 
+    private var canGoBack: Bool {
+        !busy && !settings && !audit && (!history.isEmpty || state?.can_go_back == true)
+    }
+
+    private var backButton: some View {
+        Button {
+            operation = .back
+        } label: {
+            Label("Предыдущее изображение", systemImage: "backward.end")
+        }
+        .labelStyle(.iconOnly)
+        .keyboardShortcut("[", modifiers: .command)
+        .disabled(!canGoBack)
+        .help("Предыдущее изображение (⌘[)")
+    }
+
     private var actions: some View {
-        VStack(spacing: 10) {
+        HStack(spacing: 10) {
+            backButton
+            Button {
+                operation = .skip
+            } label: {
+                Label("Пропустить", systemImage: "forward.end")
+            }
+            .labelStyle(.iconOnly)
+            .keyboardShortcut(focusedAxis == nil ? KeyboardShortcut(.space, modifiers: []) : nil)
+            .disabled(busy || settings || image == nil || image?.lookup == true)
+            .help("Пропустить (пробел)")
             Button {
                 operation = .save
             } label: {
-                HStack {
-                    Image(systemName: "checkmark.circle.fill")
-                        .symbolEffect(.bounce, value: reduceMotion ? 0 : saves)
+                ViewThatFits(in: .horizontal) {
+                    Label("Сохранить", systemImage: "checkmark")
                     Text("Сохранить")
+                    Image(systemName: "checkmark")
                 }
+                .symbolEffect(.bounce, value: reduceMotion ? 0 : saves)
                 .frame(maxWidth: .infinity)
             }
+            .accessibilityLabel("Сохранить оценку")
             .keyboardShortcut(focusedAxis == nil ? KeyboardShortcut(.return, modifiers: []) : nil)
-            .controlSize(.large).buttonStyle(.borderedProminent)
+            .buttonStyle(.borderedProminent)
+            .tint(HIGColor.filledAction)
             .disabled(!canSave)
-            HStack {
-                Button {
-                    operation = .back
-                } label: {
-                    Label("Назад", systemImage: "arrow.uturn.backward").frame(maxWidth: .infinity)
-                }
-                .keyboardShortcut("[", modifiers: .command)
-                .disabled(busy || settings || audit || (history.isEmpty && state?.can_go_back != true))
-                Button {
-                    operation = .skip
-                } label: {
-                    Label("Пропустить", systemImage: "forward.end").frame(maxWidth: .infinity)
-                }
-                .keyboardShortcut(focusedAxis == nil ? KeyboardShortcut(.space, modifiers: []) : nil)
-                .disabled(busy || settings || image == nil || image?.lookup == true)
-            }
-            Divider()
-            VStack(alignment: .leading, spacing: 8) {
-                Button {
-                    settings = true
-                } label: {
-                    Label("Источник и запрос", systemImage: "slider.horizontal.3")
-                }
-                .help("Настройки источника, запроса и осей")
-                .disabled(state == nil)
-                if !audit {
-                    Button("Восстановить оценку…", systemImage: "arrow.uturn.backward.circle") { restoring = true }
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .buttonStyle(.borderless).disabled(busy)
+            .help("Сохранить оценку (Return)")
         }
+        .controlSize(.large)
+        .buttonStyle(.bordered)
     }
 }
 
@@ -1104,6 +1329,61 @@ private extension AnnotationWorkspace {
 
 // MARK: - Source and recovery
 
+private struct AnnotationSheet<Content: View>: View {
+    let title: String
+    let actionTitle: String
+    var cancelTitle = "Отмена"
+    let saving: Bool
+    var ready = true
+    var defaultAction = true
+    let cancel: () -> Void
+    let confirm: () -> Void
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        #if os(iOS)
+        NavigationStack {
+            content()
+                .disabled(saving)
+                .navigationTitle(title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button(action: cancel) { Label(cancelTitle, systemImage: "xmark") }
+                            .keyboardShortcut(.cancelAction)
+                            .disabled(saving)
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        if saving {
+                            ProgressView()
+                        } else {
+                            Button(action: confirm) { Label(actionTitle, systemImage: "checkmark") }
+                                .keyboardShortcut(defaultAction ? .defaultAction : nil)
+                                .disabled(!ready)
+                        }
+                    }
+                }
+        }
+        #else
+        VStack(alignment: .leading, spacing: 14) {
+            Text(title).font(.headline)
+            content()
+            HStack {
+                if saving { ProgressView().controlSize(.small) }
+                Spacer()
+                Button(cancelTitle, action: cancel).keyboardShortcut(.cancelAction)
+                Button(actionTitle, action: confirm)
+                    .tint(HIGColor.filledAction)
+                    .disabled(!ready)
+                    .keyboardShortcut(defaultAction ? .defaultAction : nil)
+            }
+        }
+        .padding(18)
+        .disabled(saving)
+        #endif
+    }
+}
+
 private struct AnnotationSettings: View {
     @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
@@ -1130,9 +1410,19 @@ private struct AnnotationSettings: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Настройки разметки").font(.title2.bold())
+        AnnotationSheet(title: "Настройки разметки", actionTitle: "Применить",
+                        cancelTitle: changed ? "Закрыть" : "Отмена", saving: saving,
+                        cancel: { close() }, confirm: { saving = true }) {
             Form {
+                if let errorText {
+                    Section {
+                        if changed {
+                            Text("Часть изменений уже применена. При закрытии они сохранятся.")
+                                .foregroundStyle(HIGColor.detailText)
+                        }
+                        Text(errorText).foregroundStyle(HIGColor.destructiveText).textSelection(.enabled)
+                    }
+                }
                 Section("Источник Monbooru") {
                     TextField("Адрес", text: $url)
                     SecureField("API-токен", text: $token,
@@ -1147,34 +1437,19 @@ private struct AnnotationSettings: View {
                             ForEach(state.galleries, id: \.self) { name in Text(name).tag(name) }
                         }
                         if state.galleries.count > 1 {
-                            Text("Сервер ищет во всех подключённых галереях.").font(.caption).foregroundStyle(.secondary)
+                            Text("Сервер ищет во всех подключённых галереях.").font(.caption).foregroundStyle(HIGColor.detailText)
                         }
                     }
                     TextField("Запрос", text: $query, prompt: Text("Все изображения"), axis: .vertical)
                         .lineLimit(1...4)
                 }
                 Section("Названия осей") {
-                    TextField("X", text: $x)
-                    TextField("Y", text: $y)
+                    LabeledContent("X") { TextField("Стиль", text: $x).labelsHidden() }
+                    LabeledContent("Y") { TextField("Качество", text: $y).labelsHidden() }
                 }
             }
-            .formStyle(.grouped).disabled(saving)
-            if let errorText {
-                if changed {
-                    Text("Часть изменений уже применена. При закрытии они сохранятся.")
-                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                }
-                Text(errorText).foregroundStyle(.red).textSelection(.enabled)
-            }
-            HStack {
-                if saving { ProgressView().controlSize(.small) }
-                Spacer()
-                Button(changed ? "Закрыть" : "Отмена") { close() }.keyboardShortcut(.cancelAction)
-                Button("Применить") { saving = true }.keyboardShortcut(.defaultAction)
-            }
-            .disabled(saving)
+            .formStyle(.grouped)
         }
-        .padding(20)
         #if os(macOS)
         .frame(width: 490, height: 480)
         #endif
@@ -1231,6 +1506,25 @@ private struct RestoreRatingView: View {
     @ViewState private var saving = false
     @ViewState private var errorText: String?
 
+    private var restoreForm: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Вставьте JSON удалённой оценки с исходными timestamp и phash или полный ответ об удалении пары.")
+                .foregroundStyle(HIGColor.detailText).fixedSize(horizontal: false, vertical: true)
+            TextEditor(text: $source)
+                .font(.body.monospaced())
+                .frame(height: 154)
+                .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(HIGColor.separator) }
+                .accessibilityLabel("JSON удалённой оценки")
+            if let payload, let id = payload["image_id"]?.stringValue {
+                let x = shortScore(payload["x"]?.doubleValue)
+                let y = shortScore(payload["y"]?.doubleValue)
+                Text("#\(id)   X \(x)   Y \(y)")
+                    .monospacedDigit()
+            }
+            if let errorText { Text(errorText).foregroundStyle(HIGColor.destructiveText).textSelection(.enabled) }
+        }
+    }
+
     // Accept either a single saved row or the complete remove-smaller operation.
     private var payload: [String: JSONValue]? {
         let decoder = JSONDecoder()
@@ -1245,25 +1539,19 @@ private struct RestoreRatingView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Восстановить оценку").font(.title2.bold())
-            Text("Вставьте JSON удалённой оценки с исходными timestamp и phash или полный ответ об удалении пары.")
-                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            TextEditor(text: $source).font(.body.monospaced()).frame(height: 154)
-                .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(.secondary.opacity(0.35)) }
-                .disabled(saving)
-            if let errorText { Text(errorText).foregroundStyle(.red) }
-            HStack {
-                if let payload, let id = payload["image_id"]?.stringValue {
-                    Text("#\(id)   X \(shortScore(payload["x"]?.doubleValue))   Y \(shortScore(payload["y"]?.doubleValue))")
-                }
-                Spacer()
-                Button("Отмена") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Восстановить") { saving = true }.disabled(payload == nil).keyboardShortcut(.defaultAction)
+        AnnotationSheet(title: "Восстановить оценку", actionTitle: "Восстановить", saving: saving,
+                        ready: payload != nil, cancel: { dismiss() }, confirm: { saving = true }) {
+            #if os(iOS)
+            ScrollView {
+                restoreForm.padding(16)
             }
-            .disabled(saving)
+            #else
+            restoreForm
+            #endif
         }
-        .padding(20).frame(idealWidth: 460, maxWidth: 460)
+        #if os(macOS)
+        .frame(width: 460)
+        #endif
         .interactiveDismissDisabled(saving)
         .task(id: saving) {
             guard saving, let payload else { return }
@@ -1371,7 +1659,9 @@ public struct AxisView: View {
 
 private struct AxisGallery: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var typeSize
     @Binding var filters: AxisFilters
     @ViewState private var rows: [RatedImage] = []
     @ViewState private var refresh = 0
@@ -1380,44 +1670,49 @@ private struct AxisGallery: View {
     @ViewState private var issue: String?
     @ViewState private var selection: InspectedImage?
 
+    private var tileWidth: CGFloat {
+        #if os(iOS)
+        typeSize.isAccessibilitySize ? 270 : 156
+        #else
+        180
+        #endif
+    }
+
     var body: some View {
         let matches = filters.select(rows)
         let selectionVisible = selection.map { selected in
             matches.contains { $0.image_id == selected.imageID && $0.md5 == selected.md5 }
         }
         VStack(spacing: 0) {
-            VStack(spacing: 12) {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 16) {
-                        ordering
-                        Spacer(minLength: 8)
-                        search
-                    }
-                    VStack(spacing: 10) {
-                        ViewThatFits(in: .horizontal) {
-                            HStack { ordering; Spacer() }
-                            VStack(spacing: 6) { ordering }
-                        }
-                        search
-                    }
-                }
+            VStack(spacing: 6) {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 12) {
-                        Toggle("Диапазон", isOn: $filters.limited)
-                        bounds
+                        ordering
                         countLabel(matches.count)
+                        Spacer(minLength: 8)
+                        search
+                        reloadButton
                     }
-                    VStack(spacing: 6) {
-                        HStack {
-                            Toggle("Диапазон", isOn: $filters.limited)
-                            Spacer()
-                            countLabel(matches.count)
+                    VStack(spacing: 4) {
+                        HStack(spacing: 8) {
+                            ordering
+                            Spacer(minLength: 0)
+                            reloadButton
                         }
-                        bounds
+                        HStack(spacing: 12) { search; countLabel(matches.count) }
                     }
                 }
+                if filters.limited {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 16) { bounds }
+                        VStack(spacing: 0) { bounds }
+                    }
+                    .foregroundStyle(Color.primary)
+                }
             }
-            .padding(16)
+            .animation(reduceMotion ? nil : HIGMotion.snappy, value: filters.limited)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
             Divider()
             if loading {
                 ProgressView("Загрузка оценок…").frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1434,7 +1729,8 @@ private struct AxisGallery: View {
                 }
             } else {
                 ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 180, maximum: 260), spacing: 12)], spacing: 12) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: tileWidth, maximum: max(260, tileWidth)),
+                                                spacing: 12, alignment: .top)], spacing: 12) {
                         ForEach(matches) { row in
                             AxisTile(row: row, axis: filters.axis, sfwVerified: verifiedSfw) { item in
                                 selection = item
@@ -1477,63 +1773,122 @@ private struct AxisGallery: View {
 
     private func countLabel(_ count: Int) -> some View {
         Text("\(count) из \(rows.count)")
-            .font(.callout).monospacedDigit().foregroundStyle(.secondary)
+            .font(.callout).monospacedDigit().foregroundStyle(HIGColor.detailText)
             .contentTransition(reduceMotion ? .identity : .numericText())
             .animation(reduceMotion ? nil : HIGMotion.snappy, value: count)
             .fixedSize()
+    }
+
+    private var controlSide: CGFloat {
+        #if os(iOS)
+        44
+        #else
+        28
+        #endif
     }
 
     @ViewBuilder private var ordering: some View {
         Picker("Ось", selection: $filters.axis) {
             ForEach(RatingAxis.allCases, id: \.self) { axis in Text(axis.title).tag(axis) }
         }
-        .pickerStyle(.segmented).labelsHidden().frame(width: 158)
-        Picker("Порядок", selection: $filters.descending) {
-            Text("От высоких к низким").tag(true)
-            Text("От низких к высоким").tag(false)
+        .higSegmentedPicker().labelsHidden()
+        .frame(minWidth: 120, idealWidth: 178, maxWidth: 220)
+        Menu {
+            Picker("Порядок", selection: $filters.descending) {
+                Text("От высоких к низким").tag(true)
+                Text("От низких к высоким").tag(false)
+            }
+            .pickerStyle(.inline)
+        } label: {
+            Label("Порядок", systemImage: filters.descending ? "arrow.down" : "arrow.up")
+                .labelStyle(.iconOnly)
+                .frame(width: controlSide, height: controlSide)
+                .contentShape(Rectangle())
         }
-        .labelsHidden().fixedSize()
+        #if os(macOS)
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .frame(minWidth: controlSide, minHeight: controlSide)
+        .contentShape(Rectangle())
+        #endif
+        .menuIndicator(.hidden)
+        .accessibilityValue(filters.descending ? "По убыванию" : "По возрастанию")
+        .help("Изменить порядок сортировки")
+        Toggle(isOn: $filters.limited) {
+            Label("Диапазон", systemImage: filters.limited ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                .labelStyle(.iconOnly)
+                .foregroundStyle(filters.limited ? Color.accentColor : HIGColor.detailText)
+                .frame(width: controlSide, height: controlSide)
+                .contentShape(Rectangle())
+        }
+        .toggleStyle(.button)
+        .buttonStyle(.borderless)
+        .accessibilityValue(filters.limited ? "Включён" : "Выключен")
+        .help(filters.limited ? "Отключить фильтр по диапазону" : "Ограничить диапазон")
     }
 
     private var search: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 5) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("ID / MD5", text: $filters.search).textFieldStyle(.plain)
-                if !filters.search.isEmpty {
-                    Button { filters.search = "" } label: { Label("Очистить", systemImage: "xmark.circle.fill") }
-                        .buttonStyle(.plain).foregroundStyle(.secondary).labelStyle(.iconOnly)
-                        .help("Очистить поиск")
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass").foregroundStyle(HIGColor.detailText)
+                .accessibilityHidden(true)
+            TextField("ID / MD5", text: $filters.search, prompt: Text("ID / MD5").foregroundStyle(HIGColor.detailText))
+                .textFieldStyle(.plain)
+                .accessibilityLabel("Поиск по ID или MD5")
+                .frame(minHeight: controlSide)
+                .contentShape(Rectangle())
+            if !filters.search.isEmpty {
+                Button { filters.search = "" } label: {
+                    Label("Очистить", systemImage: "xmark.circle.fill")
+                        .frame(minWidth: controlSide, minHeight: controlSide)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain).foregroundStyle(HIGColor.detailText).labelStyle(.iconOnly)
+                .help("Очистить поиск")
             }
-            .padding(.horizontal, 8).padding(.vertical, 5)
-            .higContentCard(cornerRadius: 7).frame(minWidth: 140, maxWidth: 270)
-            Button {
-                refresh += 1
-            } label: {
-                Label("Обновить оценки", systemImage: "arrow.clockwise")
-                    .symbolEffect(.bounce, value: reduceMotion ? 0 : refresh)
-            }
-            .labelStyle(.iconOnly).buttonStyle(.borderless)
-            .disabled(loading).help("Обновить оценки")
         }
+        .padding(.horizontal, 9)
+        .frame(minWidth: 110, idealWidth: 230, maxWidth: 340, minHeight: controlSide)
+        .higContentCard(cornerRadius: 9)
     }
 
-    private var bounds: some View {
+    private var reloadButton: some View {
+        Button {
+            refresh += 1
+        } label: {
+            Label("Обновить оценки", systemImage: "arrow.clockwise")
+                .symbolEffect(.bounce, value: reduceMotion ? 0 : refresh)
+                .frame(width: controlSide, height: controlSide)
+                .contentShape(Rectangle())
+        }
+        .labelStyle(.iconOnly).buttonStyle(.borderless)
+        .disabled(loading).help("Обновить оценки")
+    }
+
+    @ViewBuilder private var bounds: some View {
         HStack(spacing: 8) {
-            Text("От \(shortScore(filters.lower))").frame(minWidth: 52, alignment: .trailing)
+            Text("От \(shortScore(filters.lower))")
+                .lineLimit(1)
+                .fixedSize()
+                .frame(minWidth: 52, alignment: .trailing)
             Slider(value: Binding(get: { filters.lower }, set: {
                 filters.lower = min($0, filters.upper)
                 filters.limited = true
             }), in: filters.axis.domain, step: 0.5) { Text("Минимум") }
-            Text("до \(shortScore(filters.upper))").frame(minWidth: 52, alignment: .trailing)
+        }
+        .labelsHidden().monospacedDigit().font(.callout)
+        .frame(minWidth: 154, minHeight: controlSide)
+        HStack(spacing: 8) {
+            Text("до \(shortScore(filters.upper))")
+                .lineLimit(1)
+                .fixedSize()
+                .frame(minWidth: 52, alignment: .trailing)
             Slider(value: Binding(get: { filters.upper }, set: {
                 filters.upper = max($0, filters.lower)
                 filters.limited = true
             }), in: filters.axis.domain, step: 0.5) { Text("Максимум") }
         }
         .labelsHidden().monospacedDigit().font(.callout)
-        .foregroundStyle(filters.limited ? Color.primary : Color.secondary)
+        .frame(minWidth: 154, minHeight: controlSide)
     }
 
     private func reload() async {
@@ -1578,7 +1933,7 @@ private struct AxisTile: View {
             sfwVerified: sfwVerified
         )
         let selected = appState.showInspector && appState.inspectedImage?.identity == item.identity
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 4) {
             Button {
                 onSelect(item)
             } label: {
@@ -1598,13 +1953,21 @@ private struct AxisTile: View {
             }
             .buttonStyle(.plain).help("#\(row.image_id) · \(row.md5)")
             .accessibilityLabel("Показать #\(row.image_id) в инспекторе. X \(ratingText(row.x)), Y \(ratingText(row.y))")
+            .accessibilityAddTraits(selected ? .isSelected : [])
             HStack {
-                Text("#\(row.image_id)").font(.caption.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
+                Text("#\(row.image_id)").font(.caption.monospacedDigit()).foregroundStyle(HIGColor.detailText).lineLimit(1)
                 Spacer()
                 Button { editing = true } label: {
                     Label("Изменить оценку", systemImage: "pencil")
+                        #if os(iOS)
+                        .frame(width: 44, height: 44)
+                        #else
+                        .frame(width: 28, height: 28)
+                        #endif
+                        .contentShape(Rectangle())
                 }
                 .labelStyle(.iconOnly).buttonStyle(.borderless).help("Изменить оценку")
+                .accessibilityLabel("Изменить оценку #\(row.image_id)")
                 .popover(isPresented: $editing) {
                     AxisRatingEditor(row: row) { updated in
                         editing = false
@@ -1614,7 +1977,8 @@ private struct AxisTile: View {
             }
             .padding(.horizontal, 3)
         }
-        .padding(9)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
         .higContentCard(selected: selected)
     }
 
@@ -1647,24 +2011,27 @@ private struct AxisRatingEditor: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Оценка #\(row.image_id)").font(.headline)
-            RatingPlane(draft: $draft, axes: appState.axes.manualRatingAxes, modelPoint: nil)
-            RatingFields(draft: $draft, focusedAxis: $focusedAxis)
-                .onSubmit {
-                    if draft.point != nil, draft.point != row.point { saving = true }
-                }
-            if let issue { Text(issue).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
-            HStack {
-                if saving { ProgressView().controlSize(.small) }
-                Spacer()
-                Button("Отмена") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Сохранить") { saving = true }
-                    .disabled(draft.point == nil || draft.point == row.point)
-                    .keyboardShortcut(focusedAxis == nil ? .defaultAction : nil)
+        let ready = draft.point != nil && draft.point != row.point
+        AnnotationSheet(title: "Оценка #\(row.image_id)", actionTitle: "Сохранить",
+                        saving: saving, ready: ready, defaultAction: focusedAxis == nil,
+                        cancel: { dismiss() }, confirm: { saving = true }) {
+            #if os(iOS)
+            ScrollView {
+                editorContent
+                    .padding(16)
+                    .frame(maxWidth: 440)
+                    .frame(maxWidth: .infinity)
             }
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(idealWidth: 375, idealHeight: 540)
+            #else
+            editorContent
+            #endif
         }
-        .padding(16).frame(width: 314).disabled(saving).interactiveDismissDisabled(saving)
+        #if os(macOS)
+        .frame(width: 318)
+        #endif
+        .interactiveDismissDisabled(saving)
         .task(id: saving) {
             guard saving, let point = draft.point else { return }
             let client = appState.client
@@ -1684,6 +2051,23 @@ private struct AxisRatingEditor: View {
                     issue = error.localizedDescription
                     saving = false
                 }
+            }
+        }
+    }
+
+    private var editorContent: some View {
+        VStack(spacing: 10) {
+            RatingPlane(draft: $draft, axes: appState.axes.manualRatingAxes, modelPoint: nil)
+            RatingFields(draft: $draft, focusedAxis: $focusedAxis)
+                .onSubmit {
+                    if draft.point != nil, draft.point != row.point { saving = true }
+                }
+            if draft.point == nil && (!draft.x.isEmpty || !draft.y.isEmpty) {
+                Text("Введите обе координаты от −10 до +10.")
+                    .font(.caption).foregroundStyle(HIGColor.destructiveText)
+            }
+            if let issue {
+                Text(issue).font(.callout).foregroundStyle(HIGColor.destructiveText).fixedSize(horizontal: false, vertical: true)
             }
         }
     }

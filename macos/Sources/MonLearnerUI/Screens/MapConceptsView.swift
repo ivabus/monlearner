@@ -4,6 +4,7 @@ private typealias PlatformColor = NSColor
 private typealias PlatformFont = NSFont
 #elseif os(iOS)
 import UIKit
+import simd
 private typealias PlatformColor = UIColor
 private typealias PlatformFont = UIFont
 #endif
@@ -366,6 +367,50 @@ private enum MapColor: String, CaseIterable, Sendable {
     }
 }
 
+private extension View {
+    func mapIconTarget() -> some View {
+        self
+            .labelStyle(.iconOnly)
+            #if os(iOS)
+            .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+            #endif
+            .mapControlTarget()
+    }
+
+    func mapControlTarget() -> some View {
+        self
+            #if os(iOS)
+            .frame(minWidth: 44, minHeight: 44)
+            #else
+            .frame(minWidth: 26, minHeight: 26)
+            #endif
+    }
+}
+
+private struct FloatingHUDChrome: ViewModifier {
+    let vertical: Bool
+
+    func body(content: Content) -> some View {
+        if vertical {
+            content.floatingGlassChrome(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        } else {
+            content.floatingGlassChrome(in: Capsule())
+        }
+    }
+}
+
+private struct MapProgress: View {
+    let title: LocalizedStringKey
+
+    var body: some View {
+        ProgressView {
+            Text(title)
+                .foregroundStyle(HIGColor.detailText)
+                .multilineTextAlignment(.center)
+        }
+    }
+}
+
 public struct MapConceptsView: View {
     @Environment(AppState.self) private var appState
     @ViewState private var mode = MapMode(
@@ -388,7 +433,7 @@ public struct MapConceptsView: View {
         // Replacing the whole session also removes outstanding popovers, native scenes,
         // image views and their structured tasks in the same SFW update.
         if appState.isTogglingSfw {
-            ProgressView("Изменение режима SFW…")
+            MapProgress(title: "Изменение режима SFW…")
         } else {
             MapSession(
                 mode: $mode,
@@ -410,6 +455,12 @@ public struct MapConceptsView: View {
 private struct MapSession: View {
     @Environment(AppState.self) private var app
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var typeSize
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    #endif
+    @ScaledMetric(relativeTo: .caption) private var legendDot: CGFloat = 9
     @Binding var mode: MapMode
     @Binding var dataset: MapDataset
     @Binding var axis: DiscoveryAxis
@@ -458,7 +509,9 @@ private struct MapSession: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            controls.padding(12)
+            controls
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
             Divider()
             if mode == .concepts {
                 conceptPanel
@@ -498,37 +551,47 @@ private struct MapSession: View {
         }
     }
 
+    private var preferCompactModeMenu: Bool {
+        #if os(iOS)
+        sizeClass == .compact || typeSize.isAccessibilitySize
+        #else
+        typeSize.isAccessibilitySize
+        #endif
+    }
+
     private var controls: some View {
-        VStack(spacing: 9) {
+        VStack(spacing: 5) {
             ViewThatFits(in: .horizontal) {
-                HStack {
-                    modePicker.pickerStyle(.segmented).fixedSize()
-                    Spacer(minLength: 10)
-                    searchBar.frame(minWidth: 270)
-                    if mode != .concepts { colorPicker }
-                    refreshButton
-                }
-                VStack(spacing: 8) {
-                    HStack { modePicker.pickerStyle(.segmented).fixedSize(); Spacer(); refreshButton }
-                    HStack { searchBar.frame(minWidth: 250); if mode != .concepts { colorPicker } }
-                }
-                VStack(spacing: 8) {
+                if !typeSize.isAccessibilitySize {
                     HStack {
-                        Menu {
-                            modePicker.pickerStyle(.inline)
-                        } label: {
-                            Text(mode.shortTitle)
-                        }
-                        .accessibilityLabel("Режим карты, \(mode.title)")
+                        modePicker.higSegmentedPicker().fixedSize()
+                        Spacer(minLength: 10)
+                        searchBar.frame(minWidth: 270)
+                        if mode != .concepts { colorPicker }
+                        refreshButton
+                    }
+                }
+                #if os(iOS)
+                if preferCompactModeMenu {
+                    HStack(spacing: 6) {
+                        compactModePicker.fixedSize()
+                        searchBar.frame(minWidth: 295)
+                        if mode != .concepts { compactColorPicker }
+                        refreshButton
+                    }
+                }
+                #endif
+                if !typeSize.isAccessibilitySize {
+                    VStack(spacing: 5) {
+                        HStack { modePicker.higSegmentedPicker().fixedSize(); Spacer(); refreshButton }
+                        HStack { searchBar.frame(minWidth: 250); if mode != .concepts { colorPicker } }
+                    }
+                }
+                VStack(spacing: 4) {
+                    HStack(spacing: 6) {
+                        compactModePicker
                         Spacer(minLength: 0)
-                        if mode != .concepts {
-                            Menu {
-                                colorOptions.pickerStyle(.inline)
-                            } label: {
-                                Label("Цвет точек", systemImage: "paintpalette").labelStyle(.iconOnly)
-                            }
-                            .accessibilityValue(color.title(hasXY: hasXY))
-                        }
+                        if mode != .concepts { compactColorPicker }
                         refreshButton
                     }
                     searchBar
@@ -541,10 +604,38 @@ private struct MapSession: View {
                     .onChange(of: negative) { invalidateSearch() }
             }
             if let searchError {
-                Text(searchError).foregroundStyle(.orange).font(.callout).textSelection(.enabled)
+                Label(searchError, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(HIGColor.destructiveText)
+                    .font(.callout)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
             }
         }
         .controlSize(.regular)
+    }
+
+    private var compactModePicker: some View {
+        Menu {
+            modePicker.pickerStyle(.inline)
+        } label: {
+            HStack(spacing: 4) {
+                Text(mode.shortTitle).lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption2.weight(.medium))
+                    .accessibilityHidden(true)
+            }
+            .mapControlTarget()
+        }
+        .accessibilityLabel("Режим карты, \(mode.title)")
+    }
+
+    private var compactColorPicker: some View {
+        Menu {
+            colorOptions.pickerStyle(.inline)
+        } label: {
+            Label("Цвет точек", systemImage: "paintpalette").mapIconTarget()
+        }
+        .accessibilityValue(color.title(hasXY: hasXY))
     }
 
     private var modePicker: some View {
@@ -572,40 +663,57 @@ private struct MapSession: View {
 
     private var refreshButton: some View {
         Button(action: refresh) {
-            Image(systemName: "arrow.clockwise")
+            Label("Обновить данные", systemImage: "arrow.clockwise")
                 .symbolEffect(.bounce, options: .nonRepeating, value: !reduceMotion && loading)
+                .mapIconTarget()
         }
+        .buttonStyle(.borderless)
         .help("Обновить данные")
         .accessibilityLabel("Обновить данные")
     }
 
     private var searchBar: some View {
-        HStack(spacing: 6) {
-            TextField("Поиск по смыслу", text: $query)
-                .textFieldStyle(.roundedBorder)
-                .onSubmit(submit)
-                .onChange(of: query) { invalidateSearch() }
-                .overlay(alignment: .trailing) {
-                    if !query.isEmpty {
-                        Button {
-                            query = ""
-                            negative = ""
-                            invalidateSearch()
-                        } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
-                        .buttonStyle(.plain).padding(.trailing, 6).help("Очистить поиск")
+        HStack(spacing: 4) {
+            HStack(spacing: 2) {
+                TextField("Поиск по смыслу", text: $query)
+                    .textFieldStyle(.plain)
+                    .onSubmit(submit)
+                    .onChange(of: query) { invalidateSearch() }
+                    .padding(.leading, 9)
+                    .padding(.trailing, query.isEmpty ? 9 : 0)
+                    .padding(.vertical, 6)
+                if !query.isEmpty {
+                    Button {
+                        query = ""
+                        negative = ""
+                        invalidateSearch()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(HIGColor.detailText)
+                            .mapIconTarget()
                     }
+                    .buttonStyle(.plain).help("Очистить поиск")
                 }
+            }
+            #if os(iOS)
+            .frame(minHeight: 44)
+            #endif
+            .background(.quaternary, in: RoundedRectangle(cornerRadius: 9))
             if searching {
-                ProgressView().controlSize(.small)
+                ProgressView().controlSize(.small).mapControlTarget()
             } else {
-                Button(action: submit) { Image(systemName: "magnifyingglass") }
+                Button(action: submit) { Image(systemName: "magnifyingglass").mapIconTarget() }
+                    .buttonStyle(.borderless)
                     .disabled(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .help("Найти изображения")
             }
-            Toggle(isOn: $excluding) { Image(systemName: "minus.circle") }
-                .toggleStyle(.button).help("Добавить исключающий запрос")
-                .onChange(of: excluding) { invalidateSearch() }
-            Button { vocabulary.toggle() } label: { Image(systemName: "book") }
+            Toggle(isOn: $excluding) {
+                Image(systemName: excluding ? "minus.circle.fill" : "minus.circle").mapIconTarget()
+            }
+            .toggleStyle(.button).buttonStyle(.borderless).help("Добавить исключающий запрос")
+            .onChange(of: excluding) { invalidateSearch() }
+            Button { vocabulary.toggle() } label: { Image(systemName: "book").mapIconTarget() }
+                .buttonStyle(.borderless)
                 .help("Словарь вкуса").accessibilityLabel("Словарь вкуса")
                 .popover(isPresented: $vocabulary) {
                     TasteVocabulary(hasXY: hasXY) { pair in
@@ -757,11 +865,17 @@ private struct MapSession: View {
     }
 
     private var datasetControls: some View {
-        HStack(spacing: 10) {
+        MapAdaptiveRow {
             Picker("Выборка", selection: $dataset) {
                 ForEach(MapDataset.allCases.filter { hasXY || $0 != .manual }, id: \.self) { Text($0.title).tag($0) }
             }
-            .labelsHidden().fixedSize().help("Выборка изображений")
+            .labelsHidden()
+            #if os(iOS)
+            .tint(HIGColor.detailText)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+            #endif
+            .help("Выборка изображений")
             if let data {
                 let total = data.total ?? data.gallery_count ?? data.ratings.count
                 MetricPill("\(data.ratings.count) из \(total)")
@@ -778,7 +892,7 @@ private struct MapSession: View {
                     Spacer(minLength: 0)
                     if let plot { legend(plot).fixedSize() }
                 }
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 4) {
                     datasetControls
                     if let plot {
                         ViewThatFits(in: .horizontal) {
@@ -791,14 +905,17 @@ private struct MapSession: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .font(.caption).controlSize(.small).padding(.horizontal, 12).padding(.vertical, 7)
+            .font(.caption).controlSize(.regular)
+            .padding(.horizontal, 12).padding(.vertical, 4)
             if let message = data?.warning ?? mapError ?? predictions?.problem, data != nil {
-                Text(message).font(.caption).foregroundStyle(.orange).textSelection(.enabled).padding(.bottom, 6)
+                Label(message, systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(HIGColor.detailText)
+                    .textSelection(.enabled).padding(.horizontal, 12).padding(.bottom, 6)
             }
             if let plot, !plot.points.isEmpty {
                 map(plot)
             } else if loading || (data != nil && plot == nil) {
-                ProgressView("Загрузка карты…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                MapProgress(title: "Загрузка карты…").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 HIGEmptyState(
                     mapError == nil ? "Нет оценок" : "Не удалось загрузить карту",
@@ -827,35 +944,38 @@ private struct MapSession: View {
                         .accessibilityElement(children: .ignore)
                         .accessibilityLabel("Цвет по высоте \(plot.heightAxis.title) от −10 до +10")
                     } else if plot.heightAxis == .rank {
-                        key("Ниже", .red)
-                        key("Средний", .orange)
-                        key("Топ", .green)
+                        key("Ниже", .rejected)
+                        key("Средний", .uncertain)
+                        key("Топ", .recommended)
                     } else {
-                        key("Нет", .red)
-                        if predictions?.uncertainty != nil { key("Неясно", .orange) }
-                        key("Импорт", .green)
+                        key("Нет", .rejected)
+                        if predictions?.uncertainty != nil { key("Неясно", .uncertain) }
+                        key("Импорт", .recommended)
                     }
                     if mode == .space {
                         Text(plot.heightAxis.axisLabel).fontWeight(.medium)
                     }
                     if plot.heightAxis == .importScore, let threshold = predictions?.threshold {
-                        Text("Порог \(metric(threshold))").foregroundStyle(.secondary)
+                        Text("Порог \(metric(threshold))").foregroundStyle(HIGColor.detailText)
                     } else if mode == .flat && plot.heightAxis == .rank {
-                        Text("Rank −10…+10").foregroundStyle(.secondary)
+                        Text("Rank −10…+10").foregroundStyle(Color.mapCaption)
                     }
                 }
             } else {
-                Text(loading ? "Расчёт прогноза…" : "Нет прогноза · Z = 0").foregroundStyle(.secondary)
+                Text(loading ? "Расчёт прогноза…" : "Нет прогноза · Z = 0").foregroundStyle(HIGColor.detailText)
             }
         case .label:
             if plot.hasLabels {
-                HStack { key("no_import", .red); key("import", .green) }
+                HStack { key("no_import", .rejected); key("import", .recommended) }
             } else {
                 Button("Показать метки рекомендателя") { dataset = .recommender }
                     .buttonStyle(.borderless).disabled(dataset == .recommender)
+                    #if os(iOS)
+                    .frame(minHeight: 44)
+                    #endif
             }
         case .semantic where semantic == nil:
-            Text("Введите запрос, чтобы выделить совпадения").foregroundStyle(.secondary)
+            Text("Введите запрос, чтобы выделить совпадения").foregroundStyle(HIGColor.detailText)
         case .semantic:
             HStack {
                 Text("Совпадений \(plot.matches) из \(plot.points.count)")
@@ -868,15 +988,18 @@ private struct MapSession: View {
                         }
                     }
                     .fixedSize()
+                    #if os(iOS)
+                    .frame(minHeight: 44)
+                    #endif
                 }
-                key("Ниже", .blue)
-                key("Выше", .orange)
+                key("Ниже", .low)
+                key("Выше", .highest)
             }
         case .density:
             HStack {
-                key("\(axisSymbols.x) < \(axisSymbols.y)", .purple)
-                key("\(axisSymbols.x) ≈ \(axisSymbols.y)", .blue)
-                key("\(axisSymbols.x) > \(axisSymbols.y)", .green)
+                key("\(axisSymbols.x) < \(axisSymbols.y)", .less)
+                key("\(axisSymbols.x) ≈ \(axisSymbols.y)", .equal)
+                key("\(axisSymbols.x) > \(axisSymbols.y)", .greater)
             }
             .help("Чем насыщеннее цвет, тем больше точек в ячейке.")
         }
@@ -891,53 +1014,79 @@ private struct MapSession: View {
         return LinearGradient(colors: colors, startPoint: .leading, endPoint: .trailing)
     }
 
-    private func key(_ title: String, _ tint: Color) -> some View {
+    private func key(_ title: String, _ ink: Ink) -> some View {
         HStack(spacing: 4) {
-            Circle().fill(tint).frame(width: 7, height: 7)
+            Circle().fill(ink.color(in: colorScheme)).frame(width: legendDot, height: legendDot)
             Text(title)
         }
     }
 
     private func map(_ plot: MapPlot) -> some View {
-        ZStack {
-            if mode == .flat {
-                RatingCanvas(plot: plot, axes: axes, selected: selected) { select($0) }
-            } else {
-                TasteScene(
-                    plot: plot, axes: sceneAxes, selected: selected, reset: cameraReset,
-                    showTerrain: showTerrain, showShadows: showShadows
-                ) { select($0) }
-                .accessibilityLabel("3D-карта. \(sceneAxes.x), \(sceneAxes.y), \(plot.heightAxis.axisLabel)")
-            }
-        }
-        .background(HIGColor.controlBackground)
-        .clipped()
-        .overlay {
-            GeometryReader { proxy in
-                let compact = proxy.size.height < 360 || proxy.size.width < 520
-                let short = proxy.size.height < 250
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        if let selected, plot.points.indices.contains(selected) {
-                            preview(plot.points[selected], height: plot.heightAxis, compact: compact)
-                                .transition(reduceMotion ? .identity : .opacity)
-                        }
-                        Spacer(minLength: 0)
-                        if short && mode == .space { sceneOptionsMenu }
-                    }
-                    Spacer(minLength: 0)
-                    if !short && mode == .space {
-                        // Near-square windows leave little room below the front edge of the grid.
-                        if proxy.size.width < 620 && proxy.size.height < proxy.size.width + 90 {
+        GeometryReader { proxy in
+            let size = proxy.size
+            let sideBySide = size.width > size.height + 245
+            let compact = size.height < 360 || size.width < 520
+            let stage = Group {
+                if mode == .flat {
+                    RatingCanvas(plot: plot, axes: axes, selected: selected) { select($0) }
+                } else {
+                    MapStage {
+                        TasteScene(
+                            plot: plot, axes: sceneAxes, hasXY: hasXY, selected: selected, reset: cameraReset,
+                            showTerrain: showTerrain, showShadows: showShadows
+                        ) { select($0) }
+                        .accessibilityLabel("3D-карта. \(sceneAxes.x), \(sceneAxes.y), \(plot.heightAxis.axisLabel)")
+                    } controls: { vertical in
+                        if size.height < 250 || (size.width < 620 && size.height < size.width + 90) {
                             sceneOptionsMenu
-                                .frame(maxWidth: .infinity, alignment: .trailing)
                         } else {
-                            sceneControls.frame(maxWidth: .infinity, alignment: .trailing)
+                            sceneControls(vertical: vertical)
                         }
                     }
                 }
-                .padding(compact ? 8 : 12)
             }
+            VStack(spacing: 0) {
+                stage
+                if !sideBySide, let selected, plot.points.indices.contains(selected) {
+                    preview(plot.points[selected], height: plot.heightAxis, compact: compact)
+                        .padding(.horizontal, 8)
+                        .padding(.bottom, 8)
+                        .transition(reduceMotion ? .identity : .opacity)
+                }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if sideBySide, let selected, plot.points.indices.contains(selected) {
+                    let card = preview(plot.points[selected], height: plot.heightAxis, compact: compact)
+                    Group {
+                        #if os(iOS)
+                        if UIDevice.current.userInterfaceIdiom == .phone {
+                            ViewThatFits(in: .vertical) {
+                                card
+                                ScrollView { card }
+                            }
+                        } else {
+                            card
+                        }
+                        #else
+                        card
+                        #endif
+                    }
+                    .frame(maxWidth: min(compact ? 300 : 360, size.width * 0.45), alignment: .trailing)
+                    .padding(12)
+                    .transition(reduceMotion ? .identity : .opacity)
+                }
+            }
+            #if os(iOS)
+            // Move the plot and its zoom bar into their final frames before
+            // the card becomes interactive. Point-to-point changes still animate.
+            .transaction(value: selected != nil) { transaction in
+                guard !sideBySide, UIDevice.current.userInterfaceIdiom == .phone else { return }
+                transaction.animation = nil
+                transaction.disablesAnimations = true
+            }
+            #endif
+            .background(HIGColor.controlBackground)
+            .clipped()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -985,7 +1134,7 @@ private struct MapSession: View {
             sceneOptions(inMenu: true)
         } label: {
             Label("Настройки 3D-карты", systemImage: "slider.horizontal.3")
-                .labelStyle(.iconOnly)
+                .mapIconTarget()
         }
         .menuStyle(.button)
         .menuIndicator(.hidden)
@@ -994,12 +1143,13 @@ private struct MapSession: View {
         .help("Настройки 3D-карты")
     }
 
-    private var sceneControls: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 3) {
+    private func sceneControls(vertical: Bool) -> some View {
+        let layout = vertical ? AnyLayout(VStackLayout(spacing: 3)) : AnyLayout(HStackLayout(spacing: 3))
+        return ViewThatFits(in: vertical ? .vertical : .horizontal) {
+            layout {
                 if hasRank {
-                    heightPicker.pickerStyle(.segmented).labelsHidden().fixedSize()
-                    Divider().frame(height: 18)
+                    heightPicker.higSegmentedPicker().labelsHidden().fixedSize()
+                    if !vertical { Divider().frame(height: 18) }
                 }
                 Group { sceneOptions(inMenu: false) }
                     .toggleStyle(.button)
@@ -1012,8 +1162,8 @@ private struct MapSession: View {
                     #endif
             }
             .fixedSize()
-            .padding(.horizontal, 8).padding(.vertical, 4)
-            .floatingGlassChrome()
+            .padding(.horizontal, 8).padding(.vertical, vertical ? 8 : 4)
+            .modifier(FloatingHUDChrome(vertical: vertical))
             sceneOptionsMenu
         }
     }
@@ -1050,7 +1200,7 @@ private struct MapSession: View {
     private func preview(_ point: MapPlot.Point, height: MapHeightAxis, compact: Bool) -> some View {
         let row = point.rating
         let image = row.image.resolved(using: verifiedSelection)
-        let side: CGFloat = compact ? 44 : 80
+        let side: CGFloat = compact ? 60 : 80
         let z = height == .rank ? point.rank : point.importScore
         return HStack(spacing: 8) {
             if let path = image.thumbnail, !app.sfw || image.rating == "general" {
@@ -1060,6 +1210,7 @@ private struct MapSession: View {
                     RemoteImageView(path: path, maxPixelSize: 200)
                         .id(row.md5)
                         .frame(width: side, height: side)
+                        .background(HIGColor.windowBackground, in: RoundedRectangle(cornerRadius: 9))
                         .clipShape(RoundedRectangle(cornerRadius: 9))
                 }
                 .buttonStyle(.plain)
@@ -1095,26 +1246,31 @@ private struct MapSession: View {
                     if let similarity = point.similarity { Text("Сходство \(metric(similarity))").lineLimit(1) }
                 } else {
                     if let score = point.importScore {
+                        let categoryTint: Color = if let category = point.prediction?.category, !category.isEmpty {
+                            HIGScoreColor.forCategory(category).conceptInk(in: colorScheme)
+                        } else {
+                            HIGColor.detailText
+                        }
                         Text("Import \(metric(score))" + (point.prediction?.std.map { " ± \(metric($0))" } ?? ""))
-                            .foregroundStyle(HIGScoreColor.forCategory(point.prediction?.category))
+                            .foregroundStyle(categoryTint)
                     }
                     if let rank = point.rank {
                         Text("Rank \(metric(rank))" + (point.prediction?.rank_std.map { " ± \(metric($0))" } ?? ""))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(HIGColor.detailText)
                     }
                     if point.importScore == nil, point.rank == nil {
-                        Text("Без прогноза").foregroundStyle(.secondary)
+                        Text("Без прогноза").foregroundStyle(HIGColor.detailText)
                     }
                     if let similarity = point.similarity { Text("Сходство \(metric(similarity))") }
                     if let label = row.label { Text(label == 1 ? "Принято" : "Отклонено") }
                 }
             }
             .font(.caption.monospacedDigit())
-            .frame(maxWidth: compact ? 140 : 200, alignment: .leading)
+            .frame(maxWidth: compact ? 200 : 240, alignment: .leading)
             Button { select(nil) } label: {
                 Label("Закрыть карточку", systemImage: "xmark.circle.fill")
                     .labelStyle(.iconOnly)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(HIGColor.detailText)
                     #if os(iOS)
                     .frame(width: 44, height: 44)
                     #endif
@@ -1122,14 +1278,14 @@ private struct MapSession: View {
             }
             .buttonStyle(.plain).help("Закрыть карточку")
         }
-        .padding(compact ? 6 : 10)
+        .padding(compact ? 8 : 10)
         .higContentCard(cornerRadius: 14)
         .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
     }
 
     private var conceptPanel: some View {
-        VStack(spacing: 12) {
-            HStack {
+        VStack(spacing: 8) {
+            MapAdaptiveRow {
                 Picker("Ось", selection: Binding(get: { discoveryAxis }, set: { axis = $0 })) {
                     ForEach(hasXY ? DiscoveryAxis.allCases : [.recommendation], id: \.self) {
                         Text($0.title(app.axes)).tag($0)
@@ -1143,13 +1299,14 @@ private struct MapSession: View {
                     discoveryError = nil
                     discovering = false
                 }
-                Spacer()
                 Button("Найти концепты", systemImage: "sparkle.magnifyingglass") { discoveryID = UUID() }
-                    .buttonStyle(.borderedProminent).disabled(discovering)
+                    .buttonStyle(.borderedProminent)
+                    .tint(HIGColor.filledAction)
+                    .disabled(discovering)
             }
-            .padding(.horizontal, 16).padding(.top, 12)
+            .padding(.horizontal, 12).padding(.top, 6)
             if discovering {
-                ProgressView("Поиск концептов и кластеров ошибок…")
+                MapProgress(title: "Поиск концептов и кластеров ошибок…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let result = discovery {
                 ConceptReport(result: result)
@@ -1172,12 +1329,20 @@ private struct PlotKey: Equatable {
 
 // MARK: - Shared spatial index and colors
 
+private extension Color {
+    static var mapCaption: Color { .primary.opacity(0.68) }
+
+    func conceptInk(in scheme: ColorScheme) -> Color {
+        scheme == .light ? mix(with: .black, by: 0.42) : mix(with: .white, by: 0.30)
+    }
+}
+
 private enum Ink: Int, CaseIterable, Sendable {
     case unknown, rejected, uncertain, recommended, low, medium, high, highest, less, equal, greater
 
-    var color: Color {
-        switch self {
-        case .unknown: .secondary
+    func color(in scheme: ColorScheme) -> Color {
+        let tint: Color = switch self {
+        case .unknown: .primary
         case .rejected: .red
         case .uncertain, .highest: .orange
         case .recommended, .high, .greater: .green
@@ -1185,6 +1350,8 @@ private enum Ink: Int, CaseIterable, Sendable {
         case .medium: .accentColor
         case .less: .purple
         }
+        // Small, semitransparent dots need more contrast on a white chart.
+        return scheme == .light && self != .unknown ? tint.mix(with: .black, by: 0.24) : tint
     }
 }
 
@@ -1405,15 +1572,48 @@ private struct MapPlot: Sendable {
     }
 }
 
+private struct MapStage<Content: View, Controls: View>: View {
+    @ViewBuilder let content: () -> Content
+    @ViewBuilder let controls: (Bool) -> Controls
+
+    var body: some View {
+        GeometryReader { proxy in
+            // Reserve a strip outside the plot, along its longer dimension.
+            let vertical = proxy.size.width > proxy.size.height + 130
+            let layout = vertical
+                ? AnyLayout(HStackLayout(spacing: 0))
+                : AnyLayout(VStackLayout(spacing: 0))
+            layout {
+                content()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
+                controls(vertical)
+                    .padding(8)
+                    .layoutPriority(1)
+            }
+        }
+    }
+}
+
 // MARK: - 2D ratings
 
 private struct Viewport {
     var center = CGPoint.zero
     var zoom: CGFloat = 1
 
+    func tickFontSize(in size: CGSize) -> CGFloat {
+        min(14, max(11, min(size.width, size.height) / 22))
+    }
+
     func frame(in size: CGSize) -> CGRect {
-        let side = max(1, min(size.width - 88, size.height - 86))
-        return CGRect(x: (size.width - side) / 2 + 19, y: (size.height - side) / 2 - 15, width: side, height: side)
+        let tickSize = tickFontSize(in: size)
+        let left = tickSize * 4.6 + 9
+        let right = tickSize * 1.6 + 3
+        let top = tickSize + 3
+        let bottom = tickSize * 3 + 18
+        let side = max(1, min(size.width - left - right, size.height - top - bottom))
+        return CGRect(x: (size.width - side + left - right) / 2,
+                      y: (size.height - side + top - bottom) / 2, width: side, height: side)
     }
 
     func project(_ x: Double, _ y: Double, in frame: CGRect) -> CGPoint {
@@ -1464,7 +1664,7 @@ private struct PlotPalette: Sendable {
     let colors: [CGColor]
 
     init(_ environment: EnvironmentValues) {
-        colors = Ink.allCases.map { $0.color.resolve(in: environment).cgColor }
+        colors = Ink.allCases.map { $0.color(in: environment.colorScheme).resolve(in: environment).cgColor }
     }
 
     // The full cloud is rasterized once off the UI actor. At higher magnification
@@ -1476,13 +1676,14 @@ private struct PlotPalette: Sendable {
             space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else { return nil }
         let scale = CGFloat(side) / 20
+        let radius: CGFloat = plot.points.count < 250 ? 14 : 7
         for (index, point) in plot.points.enumerated() {
             if index.isMultiple(of: 512), Task.isCancelled { return nil }
             let x = (point.horizontal.x + 10) * scale
             let y = (point.horizontal.y + 10) * scale
             context.setFillColor(colors[point.ink.rawValue])
             context.setAlpha(point.opacity)
-            context.fillEllipse(in: CGRect(x: x - 7, y: y - 7, width: 14, height: 14))
+            context.fillEllipse(in: CGRect(x: x - radius, y: y - radius, width: radius * 2, height: radius * 2))
         }
         return context.makeImage()
     }
@@ -1503,12 +1704,20 @@ private struct RatingCanvas: View {
 
     var body: some View {
         let palette = PlotPalette(environment)
+        MapStage {
+            chart(palette)
+        } controls: { vertical in
+            zoomHUD(vertical: vertical)
+        }
+    }
+
+    private func chart(_ palette: PlotPalette) -> some View {
         GeometryReader { proxy in
             let size = proxy.size
             let current = viewport
             Canvas { context, size in
                 let frame = current.frame(in: size)
-                drawGrid(&context, frame: frame)
+                drawGrid(&context, frame: frame, current: current, fontSize: current.tickFontSize(in: size))
                 context.clip(to: Path(frame.insetBy(dx: -4, dy: -4)))
                 if let overview, current.zoom <= 2.2 {
                     let origin = current.project(-10, 10, in: frame)
@@ -1531,6 +1740,7 @@ private struct RatingCanvas: View {
                     let center = viewport.project(horizontal.x, horizontal.y, in: frame)
                     let rect = CGRect(x: center.x - 8, y: center.y - 8, width: 16, height: 16)
                     context.fill(Path(ellipseIn: rect), with: .color(.accentColor.opacity(0.18)))
+                    context.stroke(Path(ellipseIn: rect), with: .color(HIGColor.controlBackground), lineWidth: 4)
                     context.stroke(Path(ellipseIn: rect), with: .color(.primary), lineWidth: 2)
                 }
             }
@@ -1561,25 +1771,65 @@ private struct RatingCanvas: View {
             let image = await palette.overview(plot)
             if !Task.isCancelled { overview = image }
         }
-        .overlay(alignment: .bottomTrailing) { zoomHUD.padding(12) }
     }
 
-    private var zoomHUD: some View {
-        HStack(spacing: 10) {
-            Button { zoom(1 / 1.4) } label: { Image(systemName: "minus") }
-                .disabled(viewport.zoom <= 1).help("Уменьшить")
-            Text(percent(viewport.zoom)).font(.callout.monospacedDigit())
-                .contentTransition(reduceMotion ? .identity : .numericText())
-            Button { zoom(1.4) } label: { Image(systemName: "plus") }
-                .disabled(viewport.zoom >= 24).help("Увеличить")
-            Divider().frame(height: 15)
-            Button("Сброс") {
-                withAnimation(reduceMotion ? nil : HIGMotion.snappy) { viewport = Viewport() }
+    private func resetViewport() {
+        withAnimation(reduceMotion ? nil : HIGMotion.snappy) { viewport = Viewport() }
+    }
+
+    private func zoomHUD(vertical: Bool) -> some View {
+        let readout = Text(percent(viewport.zoom))
+            .font(.callout.monospacedDigit())
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
+            .contentTransition(reduceMotion ? .identity : .numericText())
+        let minus = Button { zoom(1 / 1.4) } label: { Image(systemName: "minus").mapIconTarget() }
+            .disabled(viewport.zoom <= 1).help("Уменьшить")
+        let plus = Button { zoom(1.4) } label: { Image(systemName: "plus").mapIconTarget() }
+            .disabled(viewport.zoom >= 24).help("Увеличить")
+        let textReset = Button { resetViewport() } label: {
+            Text("Сброс")
+                .lineLimit(1)
+                .padding(.horizontal, 6)
+                .mapControlTarget()
+        }
+        let iconReset = Button { resetViewport() } label: {
+            Label("Сброс", systemImage: "arrow.counterclockwise").mapIconTarget()
+        }
+        .accessibilityLabel("Сброс масштаба")
+        .help("Сброс")
+
+        return Group {
+            if vertical {
+                VStack(spacing: 2) {
+                    minus
+                    readout
+                    plus
+                    textReset
+                }
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 6) {
+                        minus
+                        readout
+                        plus
+                        Divider().frame(height: 15)
+                        textReset
+                    }
+                    .fixedSize()
+                    HStack(spacing: 4) {
+                        minus
+                        readout
+                        plus
+                        Divider().frame(height: 15)
+                        iconReset
+                    }
+                }
             }
         }
         .buttonStyle(.borderless)
-        .padding(.horizontal, 15).padding(.vertical, 9)
-        .floatingGlassChrome(in: Capsule())
+        .padding(.horizontal, 8).padding(.vertical, vertical ? 8 : 4)
+        .modifier(FloatingHUDChrome(vertical: vertical))
     }
 
     private func zoom(_ factor: CGFloat) {
@@ -1588,16 +1838,23 @@ private struct RatingCanvas: View {
         }
     }
 
-    private func drawGrid(_ context: inout GraphicsContext, frame: CGRect) {
-        let step: Double = viewport.zoom >= 10 ? 0.25 : viewport.zoom >= 5 ? 0.5 : viewport.zoom >= 2 ? 1 : 2
+    private func drawGrid(_ context: inout GraphicsContext, frame: CGRect, current: Viewport, fontSize: CGFloat) {
+        let unit = frame.width * current.zoom / 20
+        let tickFont = Font.system(size: fontSize).monospacedDigit()
+        let axisFont = Font.system(size: fontSize + 2, weight: .medium)
+        let step: Double = [0.25, 0.5, 1, 2, 5, 10].first { step in
+            let example = step == 0.25 ? -9.75 : step == 0.5 ? -9.5 : -10
+            let width = context.resolve(Text(metric(example)).font(tickFont)).measure(in: frame.size).width
+            return unit * CGFloat(step) >= width + 7
+        } ?? 10
         for tick in stride(from: -10.0, through: 10, by: step) {
-            let p = viewport.project(tick, tick, in: frame)
-            let label = Text(metric(tick)).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+            let p = current.project(tick, tick, in: frame)
+            let label = Text(metric(tick)).font(tickFont).foregroundStyle(Color.mapCaption)
             var grid = Path()
             if p.x >= frame.minX - 0.1, p.x <= frame.maxX + 0.1 {
                 grid.move(to: CGPoint(x: p.x, y: frame.minY))
                 grid.addLine(to: CGPoint(x: p.x, y: frame.maxY))
-                context.draw(label, at: CGPoint(x: p.x, y: frame.maxY + 13))
+                context.draw(label, at: CGPoint(x: p.x, y: frame.maxY + fontSize * 0.6 + 7))
             }
             if p.y >= frame.minY - 0.1, p.y <= frame.maxY + 0.1 {
                 grid.move(to: CGPoint(x: frame.minX, y: p.y))
@@ -1607,11 +1864,12 @@ private struct RatingCanvas: View {
             context.stroke(grid, with: .color(.secondary.opacity(tick == 0 ? 0.65 : 0.22)), lineWidth: tick == 0 ? 1.2 : 0.6)
         }
         context.stroke(Path(frame), with: .color(.secondary.opacity(0.45)), lineWidth: 1)
-        context.draw(Text(axes.x).font(.callout), at: CGPoint(x: frame.midX, y: frame.maxY + 34))
+        let titleOffset = fontSize * 2.1 + 10
+        context.draw(Text(axes.x).font(axisFont), at: CGPoint(x: frame.midX, y: frame.maxY + titleOffset))
         var vertical = context
-        vertical.translateBy(x: frame.minX - 49, y: frame.midY)
+        vertical.translateBy(x: frame.minX - fontSize * 3.9 - 6, y: frame.midY)
         vertical.rotate(by: .degrees(-90))
-        vertical.draw(Text(axes.y).font(.callout), at: .zero)
+        vertical.draw(Text(axes.y).font(axisFont), at: .zero)
     }
 }
 
@@ -1880,8 +2138,8 @@ private enum TasteMetalProgram {
         float hemi = mix(0.60, 1.10, n.y * 0.5 + 0.5);
         float diffuse = mix(0.48, 1.08, wrapDiffuse) * hemi;
 
-        float spec = pow(max(dot(n, H), 0.0), 32.0) * (isDark > 0.5 ? 0.32 : 0.24);
-        float rim = pow(1.0 - nz, 2.4) * (isDark > 0.5 ? 0.30 : 0.14);
+        float spec = pow(max(dot(n, H), 0.0), 32.0) * (isDark > 0.5 ? 0.32 : 0.14);
+        float rim = pow(1.0 - nz, 2.4) * (isDark > 0.5 ? 0.30 : 0.05);
         float elevGlow = smoothstep(0.66, 1.0, in.heightNorm) * (isDark > 0.5 ? 0.18 : 0.06);
 
         float3 baseRGB = in.color.rgb;
@@ -1927,6 +2185,9 @@ private enum TasteBuffers: Sendable {
         let count: Int
         let vertices, colors, indices: Data
         let meta, normals: Data?
+        #if os(iOS)
+        var tickObstacles: [SIMD4<Float>] = []
+        #endif
 
         init(vertices: [SIMD3<Float>], colors: [SIMD4<Float>], indices: [UInt32],
              meta: [SIMD2<Float>]? = nil, normals: [SIMD3<Float>]? = nil) {
@@ -1994,15 +2255,44 @@ private enum TasteBuffers: Sendable {
             if index.isMultiple(of: 512) { try Task.checkCancellation() }
             vertices.append(SIMD3(Float(point.horizontal.x), Float(point.z), -Float(point.horizontal.y)))
             // Slightly deepen colors in light mode so spheres remain vivid against bright studio chrome.
-            let adjusted = isDark ? point.tint : (point.tint * 0.90)
+            let adjusted = isDark ? point.tint : (point.tint * 0.80)
             let lin = Self.srgbToLinear(adjusted)
-            colors.append(SIMD4(lin.x, lin.y, lin.z, Float(point.opacity)))
+            let alpha: Float = point.ink == .unknown && point.opacity > 0.5 ? 0.9 : Float(point.opacity)
+            colors.append(SIMD4(lin.x, lin.y, lin.z, isDark ? alpha : min(1, alpha * 1.14)))
             let hNorm = Float(max(0.0, min(1.0, (point.z + 10.0) / 20.0)))
             meta.append(SIMD2(point.sizeScale, hNorm))
         }
         try Task.checkCancellation()
-        return Mesh(vertices: vertices, colors: colors, indices: Array(0..<UInt32(vertices.count)), meta: meta)
+        let mesh = Mesh(vertices: vertices, colors: colors, indices: Array(0..<UInt32(vertices.count)), meta: meta)
+        #if os(iOS)
+        var result = mesh
+        result.tickObstacles = try tickObstacles(vertices)
+        return result
+        #else
+        return mesh
+        #endif
     }
+
+    #if os(iOS)
+    // Keep sparse points exact. For a dense cloud, bound each occupied cell
+    // once on the mesh worker. Orbiting never projects more than 125 spheres.
+    private static func tickObstacles(_ vertices: [SIMD3<Float>]) throws -> [SIMD4<Float>] {
+        guard vertices.count > 125 else { return vertices.map { SIMD4($0, 0) } }
+        var low = [SIMD3<Float>](repeating: SIMD3(repeating: .infinity), count: 125)
+        var high = [SIMD3<Float>](repeating: SIMD3(repeating: -.infinity), count: 125)
+        func bin(_ value: Float) -> Int { Int(min(4, max(0, (value + 10) / 4))) }
+        for (index, p) in vertices.enumerated() {
+            if index.isMultiple(of: 512) { try Task.checkCancellation() }
+            let cell = bin(p.x) + 5 * bin(p.y) + 25 * bin(p.z)
+            low[cell] = simd_min(low[cell], p)
+            high[cell] = simd_max(high[cell], p)
+        }
+        return low.indices.compactMap { i in
+            guard low[i].x.isFinite else { return nil }
+            return SIMD4((low[i] + high[i]) * 0.5, simd_distance(low[i], high[i]) * 0.5)
+        }
+    }
+    #endif
 
     /// Builds a smooth Gaussian-filtered translucent 3D elevation sheet over occupied (X, Y) regions.
     static func terrainGeometry(_ plot: MapPlot, scheme: ColorScheme) throws -> Mesh? {
@@ -2227,14 +2517,14 @@ private enum TasteBuffers: Sendable {
                     b = (base + 0.03 + cB * glow) * ao
                     a = (0.28 + shadow * 0.44) * plinthMask
                 } else {
-                    // Crisp alabaster glass plinth with cool slate studio cast shadow + delicate tint
-                    let base: Float = 0.92
-                    let darkAmt = shadow * 0.42
-                    let tintAmt = sFar * 0.14
-                    r = base * (1 - darkAmt) + cR * tintAmt - darkAmt * 0.03
-                    g = base * (1 - darkAmt) + cG * tintAmt - darkAmt * 0.01
-                    b = base * (1 - darkAmt) + cB * tintAmt + darkAmt * 0.04
-                    a = (0.24 + shadow * 0.48) * plinthMask
+                    // A translucent white floor washes out the projections on
+                    // a light background. Keep a distinct core at each XY pair.
+                    let shade = 1 - shadow * 0.48 - sNear * sNear * 0.14
+                    let tint = sFar * 0.09
+                    r = 0.89 * shade + cR * tint
+                    g = 0.91 * shade + cG * tint
+                    b = 0.94 * shade + cB * tint
+                    a = plinthMask
                 }
                 // Subtle outer border hairline on the plinth
                 if edgeDist > 0.965 {
@@ -2280,6 +2570,11 @@ extension TasteScene: UIViewRepresentable {
         updateScene(context: context)
     }
 
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: OrbitSCNView, context: Context) -> CGSize? {
+        guard let width = proposal.width, let height = proposal.height, width.isFinite, height.isFinite else { return nil }
+        return CGSize(width: width, height: height)
+    }
+
     static func dismantleUIView(_ view: OrbitSCNView, coordinator: Coordinator) {
         coordinator.invalidateLayers()
     }
@@ -2290,6 +2585,7 @@ extension TasteScene: UIViewRepresentable {
 private struct TasteScene {
     let plot: MapPlot
     let axes: Axes
+    let hasXY: Bool
     let selected: Int?
     let reset: Int
     let showTerrain: Bool
@@ -2348,12 +2644,15 @@ private struct TasteScene {
         let scheme = context.environment.colorScheme
         let schemeChanged = coordinator.scheme != scheme
         let plotChanged = coordinator.plot?.id != plot.id
-        if schemeChanged || coordinator.axes != axes || plotChanged {
+        if schemeChanged || coordinator.axes != axes || coordinator.hasXY != hasXY || plotChanged || coordinator.typeSize != context.environment.dynamicTypeSize {
+            coordinator.view?.scene?.background.contents = HIGColor.controlBackground.resolve(in: context.environment).cgColor
             coordinator.drawFrame(
-                axes, thresholdZ: plot.thresholdZ, heightAxis: plot.heightAxis,
+                axes, hasXY: hasXY, thresholdZ: plot.thresholdZ, heightAxis: plot.heightAxis,
                 environment: context.environment
             )
             coordinator.axes = axes
+            coordinator.hasXY = hasXY
+            coordinator.typeSize = context.environment.dynamicTypeSize
         }
         if plotChanged || schemeChanged {
             coordinator.plot = plot
@@ -2366,12 +2665,18 @@ private struct TasteScene {
             let pos = plot.points[selected].position
             coordinator.marker.position = pos
             coordinator.marker.isHidden = false
-            coordinator.updateAnnotationScale()
             coordinator.updateDropLine(to: pos, environment: context.environment)
             coordinator.dropLine.isHidden = false
+            coordinator.updateAnnotationScale()
         } else {
+            #if os(iOS)
+            let deselected = !coordinator.marker.isHidden
+            #endif
             coordinator.marker.isHidden = true
             coordinator.dropLine.isHidden = true
+            #if os(iOS)
+            if deselected { coordinator.updateAnnotationScale() }
+            #endif
         }
     }
 
@@ -2386,7 +2691,21 @@ private struct TasteScene {
         let frame = SCNNode()
         let marker = SCNNode()
         let dropLine = SCNNode()
-        private var captions: [(node: SCNNode, size: CGSize)] = []
+        private let projectionStem = SCNNode()
+        private let projectionRing = SCNNode()
+        private enum CaptionAxis { case x, y, z }
+        private struct Caption {
+            let node: SCNNode
+            let size: CGSize
+            let anchor: SCNVector3
+            let axis: CaptionAxis?
+            let isTick: Bool
+        }
+        private var captions: [Caption] = []
+        #if os(iOS)
+        private var tickObstacles: [SIMD4<Float>] = []
+        #endif
+        private var axisShafts: [SCNNode] = []
         private let keyLightNode = SCNNode()
         private let fillLightNode = SCNNode()
         private let ambientLightNode = SCNNode()
@@ -2401,7 +2720,9 @@ private struct TasteScene {
         }()
         var plot: MapPlot?
         var axes: Axes?
+        var hasXY: Bool?
         var scheme: ColorScheme?
+        var typeSize: DynamicTypeSize?
         var lastReset: Int?
         var select: ((Int?) -> Void)?
         var reduceMotion = false
@@ -2507,23 +2828,164 @@ private struct TasteScene {
             let span = min(size.width, size.height)
             guard span > 0 else { return }
             let frustum = 2 * tan(camera.fieldOfView * .pi / 360) / span
-            func scale(_ node: SCNNode) -> CGPoint {
-                let local = cameraNode.convertPosition(node.position, from: nil)
-                let unitsPerPoint = max(0.001, -CGFloat(local.z) * frustum)
-                node.scale = SCNVector3(unitsPerPoint, unitsPerPoint, unitsPerPoint)
-                return CGPoint(x: CGFloat(local.x) / unitsPerPoint, y: CGFloat(local.y) / unitsPerPoint)
+            func unitsPerPoint(at position: SCNVector3) -> CGFloat {
+                max(0.001, -CGFloat(cameraNode.convertPosition(position, from: nil).z) * frustum)
             }
+            // SceneKit's line primitive is only one pixel wide, even at 3×.
+            // Keep the three principal axes about 1.4 points wide at any zoom.
+            for shaft in axisShafts {
+                let radius = unitsPerPoint(at: shaft.position) * 0.7
+                shaft.scale = SCNVector3(radius, 1, radius)
+            }
+            func project(_ position: SCNVector3) -> CGPoint {
+                let local = cameraNode.convertPosition(position, from: nil)
+                let unit = max(0.001, -CGFloat(local.z) * frustum)
+                return CGPoint(x: CGFloat(local.x) / unit, y: CGFloat(local.y) / unit)
+            }
+            // Screen normals keep horizontal captions clear of the grid at
+            // every pitch. A fixed world-space offset collapses near the horizon.
+            let origin = project(SCNVector3(-10, Self.floorY, 10))
+            let middle = project(SCNVector3(0, Self.floorY, 0))
+            func outward(_ end: SCNVector3) -> CGPoint {
+                let p = project(end)
+                let dx = p.x - origin.x, dy = p.y - origin.y
+                let sign: CGFloat = dx * (middle.y - origin.y) - dy * (middle.x - origin.x) > 0 ? 1 : -1
+                let factor = sign / max(1, hypot(dx, dy))
+                return CGPoint(x: dy * factor, y: -dx * factor)
+            }
+            let xNormal = outward(SCNVector3(10, Self.floorY, 10))
+            let yNormal = outward(SCNVector3(-10, Self.floorY, -10))
+            let viewport = CGRect(x: -size.width / 2, y: -size.height / 2, width: size.width, height: size.height)
             // Axis titles have priority over tick values when orbiting or zooming out.
             var occupied: [CGRect] = []
-            for (node, size) in captions {
-                let center = scale(node)
-                let rect = CGRect(x: center.x - size.width / 2, y: center.y - size.height / 2,
-                                  width: size.width, height: size.height)
-                node.isHidden = occupied.contains { $0.intersects(rect) }
+            #if os(iOS)
+            var checkedCloud = false
+            // A tick can clear every point and title yet still straddle the Y
+            // shaft. Its screen bounds and normal suffice for a segment/box test.
+            let yEnd = project(SCNVector3(-10, Self.floorY, -10))
+            let yBounds = CGRect(
+                x: origin.x, y: origin.y, width: yEnd.x - origin.x, height: yEnd.y - origin.y
+            ).standardized.insetBy(dx: -1, dy: -1)
+            #endif
+            for caption in captions {
+                #if os(iOS)
+                if caption.isTick && !checkedCloud {
+                    checkedCloud = true
+                    reserveCloud(in: &occupied, frustum: frustum, viewport: viewport)
+                    if !marker.isHidden {
+                        let point = project(marker.position)
+                        occupied.append(CGRect(x: point.x - 14, y: point.y - 14, width: 28, height: 28))
+                    }
+                }
+                #endif
+                let node = caption.node
+                let local = cameraNode.convertPosition(caption.anchor, from: nil)
+                let unit = max(0.001, -CGFloat(local.z) * frustum)
+                node.scale = SCNVector3(unit, unit, unit)
+                var center = CGPoint(x: CGFloat(local.x) / unit, y: CGFloat(local.y) / unit)
+                let w = caption.size.width, h = caption.size.height
+                if caption.axis == .z {
+                    // The far end of Y and the bottom of Z meet. Place the Z
+                    // number on the other side of the shaft when they collide.
+                    let margin = w / 2 + 8
+                    let left = CGRect(x: center.x - margin - w / 2, y: center.y - h / 2, width: w, height: h)
+                    let blocked = !viewport.contains(left) || occupied.contains { $0.intersects(left) }
+                    center.x += blocked ? margin : -margin
+                } else if let axis = caption.axis {
+                    let normal = axis == .x ? xNormal : yNormal
+                    let margin = 4 + (abs(normal.x) * w + abs(normal.y) * h) / 2
+                    #if os(iOS)
+                    // On a short landscape plot slide the Y title along its
+                    // shaft, leaving room above it for both corner values.
+                    if axis == .y, !caption.isTick, size.width > size.height {
+                        let gap = hypot(yEnd.x - center.x, yEnd.y - center.y)
+                        let run = hypot(origin.x - center.x, origin.y - center.y)
+                        let shift = min(0.65, max(0, w - gap) / max(1, run))
+                        center.x += (origin.x - center.x) * shift
+                        center.y += (origin.y - center.y) * shift
+                    }
+                    #endif
+                    if axis == .y, caption.anchor.z < 0 {
+                        // Leave a gap between the last digit of +10 and the Z shaft.
+                        let offset = max(abs(normal.x * margin), w / 2 + 5)
+                        center.x += normal.x < 0 ? -offset : offset
+                        #if os(iOS)
+                        // Keep Z −10 on the same side as the other Z values
+                        // when both axes meet at the back corner of the floor.
+                        center.y += normal.y * h * 0.8
+                        #endif
+                    } else {
+                        center.x += normal.x * margin
+                    }
+                    center.y += normal.y * margin
+                }
+                #if os(iOS)
+                // Y +10 and Z −10 share the back corner. If the wider labels
+                // collide, try nearby slots on either side of the Z shaft.
+                let atCorner = (caption.axis == .y && caption.anchor.z < 0)
+                    || (caption.axis == .z && caption.anchor.y < 0)
+                if atCorner && local.z < 0 {
+                    let opposite = 2 * CGFloat(local.x) / unit - center.x
+                    let clearance = (abs(yNormal.x) * w + abs(yNormal.y) * h) / 2 + 1
+                    var placed = false
+                    placement: for step in [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7, -7, 8, -8] {
+                        let y = center.y + CGFloat(step) * h / 4
+                        for x in [center.x, opposite] {
+                            let slot = CGRect(x: x - w / 2, y: y - h / 2, width: w, height: h)
+                            if yBounds.intersects(slot) {
+                                let distance = (x - origin.x) * yNormal.x + (y - origin.y) * yNormal.y
+                                if abs(distance) < clearance { continue }
+                            }
+                            guard viewport.contains(slot), !occupied.contains(where: { $0.intersects(slot) }) else { continue }
+                            center = CGPoint(x: x, y: y)
+                            placed = true
+                            break placement
+                        }
+                    }
+                    if !placed { node.isHidden = true; continue }
+                }
+                #endif
+                if caption.axis != nil {
+                    let displaced = SCNVector3(center.x * unit, center.y * unit, CGFloat(local.z))
+                    node.position = cameraNode.convertPosition(displaced, to: nil)
+                }
+                let rect = CGRect(x: center.x - w / 2, y: center.y - h / 2, width: w, height: h)
+                node.isHidden = local.z >= 0 || !viewport.contains(rect) || occupied.contains { $0.intersects(rect) }
                 if !node.isHidden { occupied.append(rect) }
             }
-            if !marker.isHidden { _ = scale(marker) }
+            if !marker.isHidden {
+                let unit = unitsPerPoint(at: marker.position)
+                marker.scale = SCNVector3(unit, unit, unit)
+                let radius = unitsPerPoint(at: projectionStem.position) * 0.55
+                projectionStem.scale = SCNVector3(radius, 1, radius)
+                let ring = unitsPerPoint(at: projectionRing.position)
+                projectionRing.scale = SCNVector3(ring, ring, ring)
+            }
         }
+
+        #if os(iOS)
+        private func reserveCloud(in occupied: inout [CGRect], frustum: CGFloat, viewport: CGRect) {
+            let transform = cameraNode.simdWorldTransform.inverse
+            let padding = CGFloat(Self.pointStyle(scale: 1).z) * 0.5 + 1
+            occupied.reserveCapacity(occupied.count + tickObstacles.count + 8)
+            for sphere in tickObstacles {
+                let local = transform * SIMD4(sphere.x, sphere.y, sphere.z, 1)
+                let depth = -CGFloat(local.z)
+                let radius = CGFloat(sphere.w)
+                guard depth + radius > 0 else { continue }
+                guard depth > radius else {
+                    occupied.append(viewport)
+                    return
+                }
+                let x = CGFloat(local.x) / (depth * frustum)
+                let y = CGFloat(local.y) / (depth * frustum)
+                // Include perspective growth at the nearer face of a cell.
+                let extent = padding + radius * (1 / frustum + max(abs(x), abs(y))) / (depth - radius)
+                let rect = CGRect(x: x - extent, y: y - extent, width: extent * 2, height: extent * 2)
+                if viewport.intersects(rect) { occupied.append(rect) }
+            }
+        }
+        #endif
 
         private var builds: [TasteBuffers.Layer: Task<Void, Never>] = [:]
         private var ready: Set<TasteBuffers.Layer> = []
@@ -2534,6 +2996,9 @@ private struct TasteScene {
             builds.removeAll()
             ready.removeAll()
             cloud.geometry = nil
+            #if os(iOS)
+            tickObstacles.removeAll()
+            #endif
             terrain.geometry = nil
             shadowPlinth.geometry = nil
             dropPosition = nil
@@ -2575,6 +3040,10 @@ private struct TasteScene {
                 geometry.materials = [material]
                 cloud.renderingOrder = 3
                 cloud.geometry = geometry
+                #if os(iOS)
+                tickObstacles = mesh.tickObstacles
+                updateAnnotationScale()
+                #endif
                 refreshPointStyle()
             case .terrain(let mesh):
                 terrain.geometry = mesh.map { terrainGeometry($0, scheme: scheme) }
@@ -2599,7 +3068,7 @@ private struct TasteScene {
                 ? TasteBuffers.srgbToLinear(SIMD3(0.11, 0.12, 0.15))
                 : TasteBuffers.srgbToLinear(SIMD3(0.95, 0.96, 0.98))
             var params = TasteShaderParams(
-                fogColor: SIMD4(fogRGB.x, fogRGB.y, fogRGB.z, isDark ? 0.30 : 0.20),
+                fogColor: SIMD4(fogRGB.x, fogRGB.y, fogRGB.z, isDark ? 0.30 : 0.075),
                 lightDir: SIMD4(-0.42, 0.56, 0.71, isDark ? 1.0 : 0.0),
                 pointStyle: Self.pointStyle(scale: backingScale)
             )
@@ -2647,9 +3116,16 @@ private struct TasteScene {
             shadowPlinth.renderingOrder = 0
         }
 
-        func drawFrame(_ axes: Axes, thresholdZ: Double, heightAxis: MapHeightAxis, environment: EnvironmentValues) {
+        func drawFrame(_ axes: Axes, hasXY: Bool, thresholdZ: Double, heightAxis: MapHeightAxis, environment: EnvironmentValues) {
             frame.childNodes.forEach { $0.removeFromParentNode() }
             captions.removeAll(keepingCapacity: true)
+            axisShafts.removeAll(keepingCapacity: true)
+            let light = environment.colorScheme == .light
+            // Thin antialiased lines on a light SceneKit surface lose contrast when
+            // blended twice. Resolve the grid against the actual background first.
+            func gridColor(_ strength: Double) -> Color {
+                light ? HIGColor.controlBackground.mix(with: .primary, by: strength) : .primary.opacity(strength)
+            }
             func lines(_ vertices: [SCNVector3], _ color: Color, order: Int = 1) {
                 let element = SCNGeometryElement(indices: Array(0..<UInt16(vertices.count)), primitiveType: .line)
                 let geometry = SCNGeometry(sources: [SCNGeometrySource(vertices: vertices)], elements: [element])
@@ -2679,21 +3155,17 @@ private struct TasteScene {
                 ]
                 if step.isMultiple(of: 2) { major += stripe } else { minor += stripe }
             }
-            lines(minor, .primary.opacity(0.13))
-            lines(major, .primary.opacity(0.26))
-            lines(ticks, .primary.opacity(0.65))
+            lines(minor, gridColor(light ? 0.23 : 0.13))
+            lines(major, gridColor(light ? 0.42 : 0.26))
+            lines(ticks, gridColor(0.72))
 
             let pillars: [SCNVector3] = [
-                SCNVector3(-10, yFloor, -10), SCNVector3(-10, 10, -10),
                 SCNVector3(10, yFloor, -10), SCNVector3(10, 10, -10),
                 SCNVector3(-10, yFloor, 10), SCNVector3(-10, 10, 10),
-                // Clean floor square rim
                 SCNVector3(-10, yFloor, -10), SCNVector3(10, yFloor, -10),
                 SCNVector3(10, yFloor, -10), SCNVector3(10, yFloor, 10),
-                SCNVector3(10, yFloor, 10), SCNVector3(-10, yFloor, 10),
-                SCNVector3(-10, yFloor, 10), SCNVector3(-10, yFloor, -10),
             ]
-            lines(pillars, .secondary.opacity(0.24))
+            lines(pillars, gridColor(light ? 0.25 : 0.14))
 
             // Subtle translucent decision-threshold (Import) or neutral-zero (Rank) horizon frame
             let tz = CGFloat(thresholdZ)
@@ -2703,11 +3175,18 @@ private struct TasteScene {
                 SCNVector3(10, tz, 10), SCNVector3(-10, tz, 10),
                 SCNVector3(-10, tz, 10), SCNVector3(-10, tz, -10),
             ]
-            lines(horizon, (heightAxis == .rank ? Color.purple : Color.orange).opacity(0.32))
+            let tint = heightAxis == .rank ? Color.purple : Color.orange
+            lines(horizon, light ? HIGColor.controlBackground.mix(with: tint, by: 0.65) : tint.opacity(0.32))
 
-            func caption(_ title: String, at position: SCNVector3, tint: Color, size: CGFloat = 13) {
+            func caption(_ title: String, at position: SCNVector3, tint: Color,
+                         size: CGFloat = 13, axis: CaptionAxis? = nil) {
                 let text = SCNText(string: title, extrusionDepth: 0)
-                text.font = PlatformFont.systemFont(ofSize: size, weight: .semibold)
+                #if os(iOS)
+                let fontSize = min(size * 1.65, UIFontMetrics(forTextStyle: .caption1).scaledValue(for: size))
+                #else
+                let fontSize = size
+                #endif
+                text.font = PlatformFont.systemFont(ofSize: fontSize, weight: .semibold)
                 text.flatness = 0.15
                 let material = SCNMaterial()
                 material.lightingModel = .constant
@@ -2725,21 +3204,70 @@ private struct TasteScene {
                 frame.addChildNode(node)
                 let bounds = CGSize(width: CGFloat(box.max.x - box.min.x) + 6,
                                     height: CGFloat(box.max.y - box.min.y) + 4)
-                captions.append((node, bounds))
+                // A threshold or grid line can pass directly behind a title as
+                // the camera orbits. Mask just the title, leaving points in front.
+                if size >= 13 {
+                    let backdrop = SCNPlane(width: bounds.width, height: bounds.height)
+                    backdrop.cornerRadius = 3
+                    let fill = SCNMaterial()
+                    fill.lightingModel = .constant
+                    fill.diffuse.contents = HIGColor.controlBackground.resolve(in: environment).cgColor
+                    fill.writesToDepthBuffer = false
+                    backdrop.materials = [fill]
+                    let plate = SCNNode(geometry: backdrop)
+                    plate.position = SCNVector3(centerX, centerY, -0.01)
+                    plate.renderingOrder = 5
+                    node.addChildNode(plate)
+                }
+                captions.append(Caption(node: node, size: bounds, anchor: position, axis: axis, isTick: size < 13))
             }
 
             let origin = SCNVector3(-10, yFloor, 10)
             let zTint: Color = heightAxis == .rank ? .purple : .orange
-            lines([origin, SCNVector3(10, yFloor, 10)], .blue.opacity(0.9))
-            lines([origin, SCNVector3(-10, yFloor, -10)], .teal.opacity(0.9))
-            lines([SCNVector3(-10, yFloor, -10), SCNVector3(-10, 10, -10)], zTint.opacity(0.9))
-            caption(axes.x, at: SCNVector3(-1, yFloor, 11.6), tint: .primary)
-            caption(axes.y, at: SCNVector3(-11.6, yFloor, 0), tint: .primary)
-            caption(heightAxis.axisLabel, at: SCNVector3(-10, 12.6, -10), tint: .primary)
-            for tick in [-10, 0, 10] {
-                caption(tick > 0 ? "+10" : "\(tick)", at: SCNVector3(-12, tick, -10),
-                        tint: .secondary, size: 10)
+            func shaft(at center: SCNVector3, length: CGFloat = 20, tint: Color, rotation: SCNVector3) {
+                let tube = SCNCylinder(radius: 1, height: length)
+                tube.radialSegmentCount = 8
+                let material = SCNMaterial()
+                let color = light ? tint.mix(with: .black, by: 0.27) : tint
+                material.lightingModel = .constant
+                material.diffuse.contents = color.resolve(in: environment).cgColor
+                material.writesToDepthBuffer = false
+                tube.materials = [material]
+                let node = SCNNode(geometry: tube)
+                node.position = center
+                node.eulerAngles = rotation
+                node.scale = SCNVector3(0.06, 1, 0.06)
+                node.renderingOrder = 2
+                frame.addChildNode(node)
+                axisShafts.append(node)
             }
+            shaft(at: SCNVector3(0, yFloor, 10), tint: .blue, rotation: SCNVector3(0, 0, CGFloat.pi / 2))
+            shaft(at: SCNVector3(-10, yFloor, 0), tint: .teal, rotation: SCNVector3(CGFloat.pi / 2, 0, 0))
+            shaft(at: SCNVector3(-10, (10 + yFloor) / 2, -10), length: 10 - yFloor,
+                  tint: zTint, rotation: SCNVector3Zero)
+            caption(axes.x, at: SCNVector3(0, yFloor, 10), tint: .primary, axis: .x)
+            #if os(iOS)
+            // Shift one grid step toward the near end so the title also
+            // leaves room for Z −10 on the left of the shaft at the home angle.
+            caption(axes.y, at: SCNVector3(-10, yFloor, 2.5), tint: .primary, axis: .y)
+            #else
+            caption(axes.y, at: SCNVector3(-10, yFloor, 0), tint: .primary, axis: .y)
+            #endif
+            caption(heightAxis.axisLabel, at: SCNVector3(-10, 12.6, -10), tint: .primary)
+            let tickTint = gridColor(light ? 0.84 : 0.68)
+            caption("−10", at: origin, tint: tickTint, size: 11, axis: .x)
+            caption("+10", at: SCNVector3(10, yFloor, 10), tint: tickTint, size: 11, axis: .x)
+            #if os(iOS)
+            caption(hasXY ? "Y +10" : "\(axes.y) +10", at: SCNVector3(-10, yFloor, -10), tint: tickTint, size: 11, axis: .y)
+            caption("Z −10", at: SCNVector3(-10, -10, -10), tint: tickTint, size: 11, axis: .z)
+            caption("0", at: SCNVector3(-10, 0, -10), tint: tickTint, size: 11, axis: .z)
+            caption("+10", at: SCNVector3(-10, 10, -10), tint: tickTint, size: 11, axis: .z)
+            #else
+            caption("+10", at: SCNVector3(-10, yFloor, -10), tint: tickTint, size: 11, axis: .y)
+            for (tick, text) in [(-10, "−10"), (0, "0"), (10, "+10")] {
+                caption(text, at: SCNVector3(-10, tick, -10), tint: tickTint, size: 11, axis: .z)
+            }
+            #endif
 
             // A contrasting keyline keeps the focus ring visible against the cloud in either theme.
             marker.childNodes.forEach { $0.removeFromParentNode() }
@@ -2765,28 +3293,31 @@ private struct TasteScene {
         func updateDropLine(to pos: SCNVector3, environment: EnvironmentValues) {
             if let dropPosition, SCNVector3EqualToVector3(dropPosition, pos) { return }
             dropPosition = pos
-            dropLine.childNodes.forEach { $0.removeFromParentNode() }
+            if projectionStem.parent == nil {
+                dropLine.addChildNode(projectionStem)
+                dropLine.addChildNode(projectionRing)
+            }
             let accent = Color.accentColor.resolve(in: environment).cgColor
             let floorPoint = SCNVector3(CGFloat(pos.x), Self.floorY + 0.02, CGFloat(pos.z))
-            let lineElem = SCNGeometryElement(indices: [UInt16(0), UInt16(1)], primitiveType: .line)
-            let lineGeom = SCNGeometry(sources: [SCNGeometrySource(vertices: [pos, floorPoint])], elements: [lineElem])
+            let lineGeom = SCNCylinder(radius: 1, height: CGFloat(pos.y - floorPoint.y))
+            lineGeom.radialSegmentCount = 8
             let lineMat = SCNMaterial()
             lineMat.lightingModel = .constant
             lineMat.diffuse.contents = Color.accentColor.opacity(0.75).resolve(in: environment).cgColor
             lineMat.writesToDepthBuffer = false
             lineGeom.materials = [lineMat]
-            let lineNode = SCNNode(geometry: lineGeom)
-            lineNode.renderingOrder = 9
-            dropLine.addChildNode(lineNode)
+            projectionStem.geometry = lineGeom
+            projectionStem.position = SCNVector3(pos.x, (pos.y + floorPoint.y) / 2, pos.z)
+            // Draw the projection below the label masks and above the cloud.
+            projectionStem.renderingOrder = 4
 
-            let disc = SCNTorus(ringRadius: 0.34, pipeRadius: 0.04)
+            let disc = SCNTorus(ringRadius: 4, pipeRadius: 0.75)
             disc.firstMaterial?.lightingModel = .constant
             disc.firstMaterial?.diffuse.contents = accent
             disc.firstMaterial?.writesToDepthBuffer = false
-            let discNode = SCNNode(geometry: disc)
-            discNode.position = floorPoint
-            discNode.renderingOrder = 9
-            dropLine.addChildNode(discNode)
+            projectionRing.geometry = disc
+            projectionRing.position = floorPoint
+            projectionRing.renderingOrder = 4
         }
 
         func pick(at cursor: CGPoint) {
@@ -2844,6 +3375,18 @@ private struct TasteScene {
 
 // MARK: - Semantic vocabulary
 
+private struct MapAdaptiveRow<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10, content: content).fixedSize(horizontal: true, vertical: false)
+            VStack(alignment: .leading, spacing: 6, content: content)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
 private struct TasteVocabulary: View {
     @Environment(AppState.self) private var app
     let hasXY: Bool
@@ -2853,16 +3396,15 @@ private struct TasteVocabulary: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            MapAdaptiveRow {
                 Text("Словарь вкуса").font(.headline)
-                Spacer()
                 if let vocabulary { MetricPill("Охват \(vocabulary.coverage)") }
             }
             if let errorText {
-                Text(errorText).foregroundStyle(.secondary).textSelection(.enabled)
+                Text(errorText).foregroundStyle(HIGColor.detailText).textSelection(.enabled)
             } else if let vocabulary {
                 Text("Выберите пару, чтобы найти первое понятие и исключить второе.")
-                    .foregroundStyle(.secondary).font(.callout)
+                    .foregroundStyle(HIGColor.detailText).font(.callout)
                 ScrollView {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(vocabulary.concepts, id: \.positive) { pair in
@@ -2870,14 +3412,13 @@ private struct TasteVocabulary: View {
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text("+ \(pair.positive)").fontWeight(.medium)
                                     Text("− \(pair.negative)")
-                                    HStack {
+                                    MapAdaptiveRow {
                                         if hasXY, let x = pair.x_corr { Text("X \(metric(x))") }
                                         if hasXY, let y = pair.y_corr { Text("Y \(metric(y))") }
                                         Text("Import \(metric(pair.import_corr))")
-                                        Spacer()
                                         Text("n = \(pair.support)")
                                     }
-                                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                    .font(.caption.monospacedDigit()).foregroundStyle(HIGColor.detailText)
                                 }
                                 .padding(9).higContentCard(cornerRadius: 9)
                                 .contentShape(Rectangle())
@@ -2886,12 +3427,16 @@ private struct TasteVocabulary: View {
                         }
                     }
                 }
-                .frame(height: 360)
             } else {
-                ProgressView("Загрузка словаря…").frame(maxWidth: .infinity)
+                MapProgress(title: "Загрузка словаря…").frame(maxWidth: .infinity)
             }
         }
-        .padding(16).frame(idealWidth: 380, maxWidth: 380)
+        .padding(16)
+        #if os(macOS)
+        .frame(width: 380, height: 440)
+        #else
+        .frame(idealWidth: 390, maxWidth: .infinity, idealHeight: 460, maxHeight: .infinity, alignment: .top)
+        #endif
         .task {
             do {
                 let result: TasteVocabularyResult = try await app.client.get("/api/search/taste-vocabulary")
@@ -2914,21 +3459,20 @@ private struct ConceptReport: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
                 VStack(alignment: .leading, spacing: 10) {
-                    HStack {
+                    MapAdaptiveRow {
                         Text("Анализ модели").font(.headline)
-                        Spacer()
                         MetricPill("Изображений \(result.analyzed)")
                         MetricPill("Осей \(result.axes.count)")
                     }
-                    HStack(spacing: 14) {
+                    MapAdaptiveRow {
                         Text("R² \(metric(result.global_r2))")
                         Text("Ранг \(metric(result.effective_rank))").help("Эффективный ранг")
                         Text("cos ∇ \(metric(result.mean_grad_cosine))").help("Средний косинус градиентов")
                     }
                     .monospacedDigit()
                     EncoderBar(dino: result.encoder_share.dino, siglip: result.encoder_share.siglip)
-                    if let problem = result.problem { Text(problem).foregroundStyle(.orange) }
-                    if result.axes.isEmpty { Text("Устойчивых осей не найдено.").foregroundStyle(.secondary) }
+                    if let problem = result.problem { Label(problem, systemImage: "exclamationmark.triangle") }
+                    if result.axes.isEmpty { Text("Устойчивых осей не найдено.").foregroundStyle(HIGColor.detailText) }
                 }
                 .padding(14).higContentCard()
 
@@ -2939,17 +3483,16 @@ private struct ConceptReport: View {
                     Text("Слепые зоны модели").font(.title3.weight(.semibold))
                     ForEach(result.blind_spots, id: \.cluster_id) { cluster in
                         VStack(alignment: .leading, spacing: 9) {
-                            HStack {
+                            MapAdaptiveRow {
                                 Text("Кластер \(cluster.cluster_id)").font(.headline)
                                 MetricPill("Изображений \(cluster.count)")
-                                Spacer()
                                 MetricPill(cluster.replicated ? "Подтверждён" : "Не подтверждён",
                                            tint: cluster.replicated ? .green : .secondary, monospaced: false)
                             }
                             Text("MAE \(metric(cluster.mae))  ·  Общая MAE \(metric(cluster.overall_mae))  ·  Смещение \(metric(cluster.signed_bias))")
                             if cluster.eval_mae != nil || cluster.eval_bias != nil {
                                 Text("Проверка  ·  MAE \(metric(cluster.eval_mae))  ·  Смещение \(metric(cluster.eval_bias))")
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(HIGColor.detailText)
                             }
                             ConceptStrip(items: cluster.exemplars)
                         }
@@ -2963,21 +3506,23 @@ private struct ConceptReport: View {
 }
 
 private struct EncoderBar: View {
+    @Environment(\.colorScheme) private var scheme
     let dino, siglip: Double
 
     var body: some View {
+        let dinoColor = Color.blue.conceptInk(in: scheme)
+        let siglipColor = Color.purple.conceptInk(in: scheme)
         VStack(spacing: 5) {
-            HStack {
-                Text("DINOv3  \(percent(dino))").foregroundStyle(.blue)
-                Spacer()
-                Text("SigLIP 2  \(percent(siglip))").foregroundStyle(.purple)
+            MapAdaptiveRow {
+                Text("DINOv3  \(percent(dino))").foregroundStyle(dinoColor)
+                Text("SigLIP 2  \(percent(siglip))").foregroundStyle(siglipColor)
             }
             .font(.caption.monospacedDigit().weight(.medium))
             GeometryReader { proxy in
                 let total = max(1, dino + siglip)
                 HStack(spacing: 0) {
-                    Color.blue.frame(width: proxy.size.width * max(0, dino) / total)
-                    Color.purple.frame(width: proxy.size.width * max(0, siglip) / total)
+                    dinoColor.frame(width: proxy.size.width * max(0, dino) / total)
+                    siglipColor.frame(width: proxy.size.width * max(0, siglip) / total)
                 }
             }
             .frame(height: 6).background(.tertiary).clipShape(Capsule())
@@ -2992,13 +3537,14 @@ private struct AxisCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 11) {
-            HStack {
+            MapAdaptiveRow {
                 Text("Ось \(item.index)").font(.headline)
+                Text(item.label_status == "verified_tags" ? "Проверенные теги" : "Визуальная ось")
+                    .font(.caption).foregroundStyle(HIGColor.detailText)
+            }
+            MapAdaptiveRow {
                 MetricPill("Дисперсия \(percent(item.variance_ratio))")
                 MetricPill("ρ \(metric(item.score_corr))").help("Корреляция Спирмена с оценкой")
-                Spacer()
-                Text(item.label_status == "verified_tags" ? "Проверенные теги" : "Визуальная ось")
-                    .font(.caption).foregroundStyle(.secondary)
             }
             EncoderBar(dino: item.dino_share, siglip: item.siglip_share)
             AxisDirection(axis: axis, item: item, direction: 1)
@@ -3011,6 +3557,8 @@ private struct AxisCard: View {
 
 private struct AxisDirection: View {
     @Environment(AppState.self) private var app
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.dynamicTypeSize) private var typeSize
     let axis: DiscoveryAxis
     let item: ConceptAxis
     let direction: Int
@@ -3021,41 +3569,65 @@ private struct AxisDirection: View {
     private var tags: [ConceptAxis.Tag] { direction == 1 ? item.positive_tags : item.negative_tags }
 
     var body: some View {
+        let stacked = typeSize >= .xxLarge
+        let layout = stacked
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+            : AnyLayout(HStackLayout(spacing: 8))
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Text(sign).font(.title3.bold()).foregroundStyle(direction == 1 ? Color.green : .orange)
-                if item.label_status == "verified_tags", !tags.isEmpty {
-                    ScrollView(.horizontal) {
-                        HStack(spacing: 5) {
-                            ForEach(tags) { tag in
-                                MetricPill(tag.tag, monospaced: false)
-                                    .help("\(tag.category) · log odds \(metric(tag.log_odds)) · +\(tag.top_count) / −\(tag.bottom_count) · Авторов \(tag.artists)")
+            layout {
+                HStack(spacing: 8) {
+                    Text(sign).font(.title3.bold())
+                        .foregroundStyle((direction == 1 ? Color.green : Color.orange).conceptInk(in: scheme))
+                    if item.label_status == "verified_tags", !tags.isEmpty {
+                        ScrollView(.horizontal) {
+                            HStack(spacing: 5) {
+                                ForEach(tags) { tag in
+                                    MetricPill(tag.tag, monospaced: false)
+                                        .help("\(tag.category) · log odds \(metric(tag.log_odds)) · +\(tag.top_count) / −\(tag.bottom_count) · Авторов \(tag.artists)")
+                                }
                             }
                         }
+                        .scrollIndicators(.hidden)
+                        .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text("Без проверенных тегов").font(.caption).foregroundStyle(HIGColor.detailText)
                     }
-                    .scrollIndicators(.hidden)
-                } else {
-                    Text("Без проверенных тегов").font(.caption).foregroundStyle(.secondary)
+                    if !stacked { Spacer(minLength: 0) }
                 }
-                Spacer(minLength: 0)
-                if searchID != nil { ProgressView().controlSize(.small) }
-                Button("Искать \(sign)") {
-                    clearResults()
-                    errorText = nil
-                    searchID = UUID()
+                HStack(spacing: 6) {
+                    if searchID != nil { ProgressView().controlSize(.small) }
+                    Button {
+                        clearResults()
+                        errorText = nil
+                        searchID = UUID()
+                    } label: {
+                        Text("Искать \(sign)")
+                            #if os(iOS)
+                            .mapControlTarget()
+                            #endif
+                    }
+                    #if os(iOS)
+                    .tint(HIGColor.link(in: scheme))
+                    #endif
+                    .controlSize(.regular)
+                    .disabled(!item.steerable || searchID != nil)
+                    .help(item.steerable ? "Поиск в streaming" : "Поиск по этой оси недоступен")
                 }
-                .controlSize(.small)
-                .disabled(!item.steerable || searchID != nil)
-                .help(item.steerable ? "Поиск в streaming" : "Поиск по этой оси недоступен")
+                .layoutPriority(1)
             }
             ConceptStrip(items: direction == 1 ? item.positive_exemplars : item.negative_exemplars)
-            if let errorText { Text(errorText).foregroundStyle(.orange).textSelection(.enabled) }
+            if let errorText { Label(errorText, systemImage: "exclamationmark.triangle").textSelection(.enabled) }
             if let results {
-                HStack {
+                MapAdaptiveRow {
                     Text("streaming · \(results.count)").font(.subheadline.weight(.medium))
-                    Button("Скрыть") { clearResults() }.buttonStyle(.borderless)
+                    Button { clearResults() } label: {
+                        Text("Скрыть")
+                            .foregroundStyle(HIGColor.link(in: scheme))
+                            .mapControlTarget()
+                    }
+                    .buttonStyle(.borderless)
                 }
-                if results.isEmpty { Text("Совпадений нет.").foregroundStyle(.secondary) }
+                if results.isEmpty { Text("Совпадений нет.").foregroundStyle(HIGColor.detailText) }
                 else { ConceptStrip(items: results) }
             }
         }
@@ -3092,6 +3664,7 @@ private struct AxisDirection: View {
 
 private struct ConceptStrip: View {
     @Environment(AppState.self) private var app
+    @ScaledMetric(relativeTo: .caption) private var captionHeight: CGFloat = 24
     let items: [ConceptImage]
     @ViewState private var verified = Set<MapImage>()
 
@@ -3107,10 +3680,13 @@ private struct ConceptStrip: View {
             }
     }
 
+    private var thumbnailSide: CGFloat { min(190, max(78, captionHeight * 2.25)) }
+
     @ViewBuilder
     private func content(_ items: [ConceptImage]) -> some View {
+        let side = thumbnailSide
         if items.isEmpty {
-            Text("Нет примеров").font(.caption).foregroundStyle(.secondary)
+            Text("Нет примеров").font(.caption).foregroundStyle(HIGColor.detailText)
         } else {
             ScrollView(.horizontal) {
                 LazyHStack(spacing: 7) {
@@ -3122,14 +3698,14 @@ private struct ConceptStrip: View {
                                     if let path = image.thumbnail {
                                         RemoteImageView(path: path, maxPixelSize: 200, contentMode: .fill)
                                     } else {
-                                        Text(image.title).font(.caption.monospaced()).foregroundStyle(.secondary)
+                                        Text(image.title).font(.caption.monospaced()).foregroundStyle(HIGColor.detailText)
                                     }
                                 }
-                                .frame(width: 78, height: 78)
+                                .frame(width: side, height: side)
                                 .background(HIGColor.windowBackground)
                                 .clipShape(RoundedRectangle(cornerRadius: 8))
                                 Text(metric(item.similarity ?? item.projection))
-                                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                    .font(.caption.monospacedDigit()).foregroundStyle(HIGColor.detailText)
                             }
                         }
                         .buttonStyle(.plain)
@@ -3138,7 +3714,7 @@ private struct ConceptStrip: View {
                     }
                 }
             }
-            .frame(height: 104)
+            .frame(height: side + 4 + captionHeight)
         }
     }
 

@@ -277,9 +277,12 @@ private struct LoadedSlide {
 
 private struct ViewerSession: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     let nonce: Int
 
@@ -344,6 +347,8 @@ private struct ViewerSession: View {
     @FocusState private var focusedField: ViewerFocus?
 
     private var compactWidth: Bool { horizontalSizeClass == .compact }
+    private var compactHeight: Bool { verticalSizeClass == .compact }
+    private var compactChrome: Bool { compactWidth || compactHeight }
 
     private var activeItem: ViewerItem? {
         items.indices.contains(currentIndex) ? items[currentIndex] : nil
@@ -354,61 +359,106 @@ private struct ViewerSession: View {
     }
 
     private var stageWithHUD: some View {
-        ZStack {
-            HIGColor.windowBackground
-                .ignoresSafeArea()
-
-            contentStage
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            if !hideHUD {
-                VStack(spacing: 0) {
-                    HStack(alignment: .top) {
-                        floatingSearchBar
-                        Spacer(minLength: 0)
+        GeometryReader { geo in
+            let inline = geo.size.width >= 700 && !typeSize.isAccessibilitySize
+            VStack(spacing: 0) {
+                if !hideHUD {
+                    header(inline: inline)
+                    if let seedError {
+                        Text(seedError)
+                            .font(.caption)
+                            .foregroundStyle(HIGColor.destructiveText)
+                            .padding(.horizontal, 10)
                     }
-                    .padding(12)
-
-                    Spacer(minLength: 0)
-
-                    ViewThatFits(in: .horizontal) {
-                        HStack(alignment: .bottom) {
-                            statusPill
-                            Spacer(minLength: 0)
-                            if mode == .slides, !items.isEmpty { slideControlsPill }
-                        }
-                        VStack(alignment: compactWidth ? .center : .leading, spacing: 6) {
-                            ViewThatFits(in: .horizontal) {
-                                statusPill
-                                ScrollView(.horizontal) { statusPill }
-                                    .scrollIndicators(.hidden)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            if mode == .slides, !items.isEmpty { slideControlsPill }
-                        }
-                        .frame(maxWidth: .infinity, alignment: compactWidth ? .center : .leading)
-                    }
-                    .padding(12)
                 }
-                .transition(reduceMotion ? .identity : .opacity)
-            } else {
-                VStack {
-                    HStack {
-                        Spacer()
-                        Button {
-                            withAnimation(reduceMotion ? nil : HIGMotion.snappy) { hideHUD = false }
-                        } label: {
-                            Image(systemName: "eye")
+
+                contentStage
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
+                    .overlay(alignment: .topLeading) {
+                        if !hideHUD, showSuggestions, !tagSuggestions.isEmpty || !history.isEmpty {
+                            ZStack(alignment: compactChrome ? .top : .topLeading) {
+                                (compactChrome ? HIGColor.windowBackground : Color.clear)
+                                    .contentShape(Rectangle())
+                                    .onTapGesture { cancelSearchEditing() }
+                                suggestionsDropdown
+                                    .padding(.horizontal, 10)
+                                    .padding(.top, 4)
+                                    .padding(.bottom, 6)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity,
+                                   alignment: compactChrome ? .top : .topLeading)
                         }
-                        .higGlassButton()
-                        .accessibilityLabel("Показать панель")
-                        .help("Показать панель (H)")
-                        .padding(12)
                     }
-                    Spacer()
+
+                if !hideHUD, !editingSearch, !items.isEmpty, let errorText {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .symbolRenderingMode(.palette)
+                            .foregroundStyle(.black, .orange)
+                            .accessibilityHidden(true)
+                        Text(errorText)
+                            .font(.caption)
+                            .foregroundStyle(HIGColor.destructiveText)
+                            .lineLimit(2)
+                        Spacer(minLength: 4)
+                        Button("Повторить", action: loadNextPage)
+                            .font(.caption.weight(.semibold))
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(loading)
+                        Button {
+                            self.errorText = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(HIGColor.detailText)
+                                .frame(minWidth: buttonSize, minHeight: buttonSize)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Скрыть ошибку")
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 4)
+                    .background(HIGColor.controlBackground, in: Capsule())
+                    .overlay(Capsule().strokeBorder(HIGColor.separator.opacity(0.6), lineWidth: 0.5))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                }
+
+                if !hideHUD, !editingSearch, totalMatches > 0, items.isEmpty || pausedAfterEmptyPages {
+                    ViewThatFits(in: .horizontal) {
+                        statusPill.fixedSize()
+                        ScrollView(.horizontal) { statusPill }
+                            .scrollIndicators(.hidden)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                }
+
+                if !hideHUD, !inline, !items.isEmpty, !editingSearch {
+                    playbackBar(inline: false)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                if hideHUD {
+                    Button {
+                        withAnimation(reduceMotion ? nil : HIGMotion.snappy) { hideHUD = false }
+                    } label: {
+                        icon("eye")
+                    }
+                    .higGlassButton()
+                    .accessibilityLabel("Показать панель")
+                    .help("Показать панель (H)")
+                    .padding(12)
                 }
             }
         }
+        .background(HIGColor.windowBackground)
         .focusable()
         .focusEffectDisabled()
         .focused($focusedField, equals: .stage)
@@ -418,7 +468,7 @@ private struct ViewerSession: View {
     private func handleStageKey(_ key: KeyPress) -> KeyPress.Result {
         guard key.modifiers.isEmpty, !showOptions else { return .ignored }
         if key.key == .escape, showSuggestions {
-            dismissSuggestions()
+            cancelSearchEditing()
             return .handled
         }
         guard focusedField != .search, focusedField != .seed else { return .ignored }
@@ -454,7 +504,8 @@ private struct ViewerSession: View {
     }
 
     private func syncInspector() {
-        guard appState.selectedSection == .viewer, nonce == appState.sfwNonce, !appState.isTogglingSfw else { return }
+        guard appState.selectedSection == .viewer, !appState.showingMoreRoot,
+              nonce == appState.sfwNonce, !appState.isTogglingSfw else { return }
         if let item = activeItem {
             inspect(item, openPanel: false)
         } else if appState.inspectedImage != nil {
@@ -475,6 +526,7 @@ private struct ViewerSession: View {
             .onChange(of: activeItem, initial: true) { syncInspector() }
             .onChange(of: appState.showInspector) { syncInspector() }
             .onChange(of: appState.selectedSection) { syncInspector() }
+            .onChange(of: appState.showingMoreRoot) { syncInspector() }
             .onChange(of: loupeEnabled) { UserDefaults.standard.set(loupeEnabled, forKey: ViewerDefaults.loupeEnabled) }
             .onChange(of: intervalSeconds) { UserDefaults.standard.set(intervalSeconds, forKey: ViewerDefaults.interval) }
             .onChange(of: autoPlay) { UserDefaults.standard.set(autoPlay, forKey: ViewerDefaults.autoPlay) }
@@ -567,6 +619,7 @@ private struct ViewerSession: View {
                         ViewerStripTile(
                             item: item,
                             height: height,
+                            viewportWidth: geo.size.width,
                             selected: idx == currentIndex
                         )
                         .onTapGesture(count: 2) {
@@ -653,142 +706,257 @@ private struct ViewerSession: View {
         }
     }
 
-    // MARK: - Floating Chrome
+    // MARK: - Viewer controls
 
-    private var floatingSearchBar: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 6) {
-                    searchControls
-                    Divider().frame(height: 18)
-                    toolbarControls
-                }
-                VStack(alignment: .leading, spacing: 7) {
-                    searchControls
-                    toolbarControls.labelStyle(.iconOnly)
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .floatingGlassChrome(in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-
-            if showSuggestions, !tagSuggestions.isEmpty || !history.isEmpty {
-                suggestionsDropdown
-            }
-        }
+    private var buttonSize: CGFloat {
+        #if os(iOS)
+        44
+        #else
+        28
+        #endif
     }
 
-    private var searchControls: some View {
+    private func icon(_ symbol: String) -> some View {
+        Image(systemName: symbol)
+            .imageScale(.medium)
+            #if os(iOS)
+            .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+            #endif
+            .frame(minWidth: buttonSize, minHeight: buttonSize)
+            .contentShape(Rectangle())
+    }
+
+    private var editingSearch: Bool { focusedField == .search && showSuggestions }
+
+    private func header(inline: Bool) -> some View {
         HStack(spacing: 6) {
-            HStack(spacing: 5) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
-                    .font(.callout)
-                TextField("Теги и фильтры Monbooru", text: $query)
-                    .textFieldStyle(.plain)
-                    .autocorrectionDisabled()
+            searchField
+                .frame(maxWidth: inline && !editingSearch ? 360 : .infinity)
+            if editingSearch {
+                searchButton
+                    .buttonStyle(.borderedProminent)
+                    .tint(HIGColor.filledAction)
                     #if os(iOS)
-                    .textInputAutocapitalization(.never)
-                    .submitLabel(.search)
+                    .controlSize(.large)
                     #endif
-                    .focused($focusedField, equals: .search)
-                    .frame(minWidth: 0, idealWidth: 260, maxWidth: 340)
-                    .onKeyPress(keys: [.upArrow, .downArrow, .escape], phases: [.down, .repeat]) { key in
-                        guard focusedField == .search, key.modifiers.isEmpty, !showOptions else { return .ignored }
-                        if key.key == .escape {
-                            guard showSuggestions else { return .ignored }
-                            dismissSuggestions()
-                            return .handled
-                        }
-                        let count = tagSuggestions.count + history.count
-                        guard count > 0 else { return .ignored }
-                        showSuggestions = true
-                        if key.key == .downArrow {
-                            selectedSuggestion = ((selectedSuggestion ?? -1) + 1) % count
-                        } else {
-                            selectedSuggestion = ((selectedSuggestion ?? 0) + count - 1) % count
-                        }
+                    .fixedSize()
+                #if os(iOS)
+                Button {
+                    cancelSearchEditing()
+                } label: {
+                    if typeSize.isAccessibilitySize {
+                        icon("xmark")
+                    } else {
+                        Text("Отмена")
+                            .frame(minHeight: buttonSize)
+                            .contentShape(Rectangle())
+                    }
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(HIGColor.link(in: colorScheme))
+                .accessibilityLabel("Отмена")
+                .fixedSize()
+                #endif
+            }
+            filterButton
+            if !editingSearch {
+                if inline { Spacer(minLength: 0) }
+                modePicker
+                    .layoutPriority(1)
+                if items.isEmpty {
+                    hideControlsButton
+                } else if inline {
+                    Spacer(minLength: 0)
+                    playbackBar(inline: true)
+                        .layoutPriority(2)
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, compactWidth ? 3 : 6)
+    }
+
+    private var searchButton: some View {
+        Button(action: submitSearch) {
+            if !editingSearch {
+                icon("magnifyingglass").foregroundStyle(.secondary)
+            } else if typeSize.isAccessibilitySize {
+                Image(systemName: "magnifyingglass")
+                    .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+            } else {
+                Text("Найти")
+            }
+        }
+        .accessibilityLabel("Найти")
+    }
+
+    private var searchPrompt: Text {
+        Text(compactWidth ? "Теги" : "Поиск по тегам").foregroundStyle(Color.primary.opacity(0.75))
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 6) {
+            if !editingSearch {
+                searchButton.buttonStyle(.plain).help("Найти")
+            } else if !compactWidth || typeSize <= .accessibility1 {
+                Image(systemName: "magnifyingglass")
+                    .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
+            TextField("Поиск по тегам", text: $query, prompt: searchPrompt)
+                .textFieldStyle(.plain)
+                .autocorrectionDisabled()
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                .submitLabel(.search)
+                #endif
+                .accessibilityLabel("Поиск по тегам Monbooru")
+                .focused($focusedField, equals: .search)
+                #if os(iOS)
+                .focusedValue(\.viewerSearchActive, true)
+                #endif
+                .onKeyPress(keys: [.upArrow, .downArrow, .escape], phases: [.down, .repeat]) { key in
+                    guard focusedField == .search, key.modifiers.isEmpty, !showOptions else { return .ignored }
+                    if key.key == .escape {
+                        guard showSuggestions || focusedField == .search else { return .ignored }
+                        cancelSearchEditing()
                         return .handled
                     }
-                    .onSubmit {
-                        if showSuggestions, let selectedSuggestion {
-                            chooseSuggestion(selectedSuggestion)
-                        } else {
-                            submitSearch()
+                    let count = tagSuggestions.count + history.count
+                    guard count > 0 else { return .ignored }
+                    showSuggestions = true
+                    if key.key == .downArrow {
+                        selectedSuggestion = ((selectedSuggestion ?? -1) + 1) % count
+                    } else {
+                        selectedSuggestion = ((selectedSuggestion ?? 0) + count - 1) % count
+                    }
+                    return .handled
+                }
+                .onSubmit {
+                    if showSuggestions, let selectedSuggestion {
+                        chooseSuggestion(selectedSuggestion)
+                    } else {
+                        submitSearch()
+                    }
+                }
+                #if os(iOS)
+                // Keep the compact summary legible, with the full chosen size while typing.
+                .dynamicTypeSize(...(compactWidth && focusedField != .search
+                    ? DynamicTypeSize.accessibility1 : .accessibility5))
+                .frame(minHeight: buttonSize)
+                .contentShape(Rectangle())
+                #endif
+            if !query.isEmpty {
+                Button {
+                    query = ""
+                    startFreshSearch()
+                } label: {
+                    icon("xmark.circle.fill").foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Очистить запрос")
+                .help("Очистить запрос")
+            }
+        }
+        .padding(.leading, editingSearch ? 10 : 0)
+        .frame(minHeight: buttonSize)
+        .background(.primary.opacity(0.065), in: Capsule())
+        .contentShape(Capsule())
+    }
+
+    private var modePicker: some View {
+        #if os(iOS)
+        // Keep both modes one tap away without squeezing the current search term.
+        let symbols = typeSize.isAccessibilitySize || (compactWidth && !query.isEmpty)
+        #else
+        let symbols = typeSize.isAccessibilitySize
+        #endif
+        return Picker("Режим просмотра", selection: $mode) {
+            ForEach(ViewerMode.allCases, id: \.self) { option in
+                let title = option == .strip ? "Лента просмотра" : option.title
+                if symbols {
+                    Image(systemName: option.symbol).accessibilityLabel(title).tag(option)
+                } else {
+                    Text(option.title).accessibilityLabel(title).tag(option)
+                }
+            }
+        }
+        .higSegmentedPicker()
+        .labelsHidden()
+        #if os(iOS)
+        .controlSize(.large)
+        .dynamicTypeSize(...(symbols ? DynamicTypeSize.accessibility1 : .accessibility5))
+        .fixedSize(horizontal: !symbols, vertical: true)
+        .frame(width: symbols ? 92 : nil)
+        .frame(minHeight: buttonSize)
+        #else
+        .fixedSize()
+        #endif
+    }
+
+    private var filterButton: some View {
+        let active = !gallery.isEmpty || (!appState.sfw && maxRating != .explicit) ||
+            sort != .standard || order != .standard || skipVariants
+        return Button {
+            cancelSearchEditing()
+            showOptions.toggle()
+        } label: {
+            icon(active ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                .foregroundStyle(active ? HIGColor.link(in: colorScheme) : Color.primary)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Фильтры и слайд-шоу")
+        .accessibilityValue(active ? "Фильтры включены" : "Без фильтров")
+        .help("Галерея, фильтры, сортировка и слайд-шоу")
+        .popover(isPresented: $showOptions, arrowEdge: .bottom) {
+            #if os(iOS)
+            if compactChrome {
+                NavigationStack {
+                    ScrollView { optionsPopover }
+                        .navigationTitle("Параметры просмотра")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("Закрыть") { showOptions = false }
+                            }
                         }
-                    }
-                if !query.isEmpty {
-                    Button {
-                        query = ""
-                        startFreshSearch()
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Очистить запрос")
-                    .help("Очистить запрос")
                 }
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+            } else {
+                ScrollView { optionsPopover }
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-            Button("Найти", action: submitSearch)
-                .buttonStyle(.borderedProminent)
-                .controlSize(compactWidth ? .regular : .small)
+            #else
+            optionsPopover
+            #endif
         }
     }
 
-    private var toolbarControls: some View {
-        HStack(spacing: 6) {
-            Picker("Режим", selection: $mode) {
-                ForEach(ViewerMode.allCases, id: \.self) { m in
-                    Label(m.title, systemImage: m.symbol).tag(m)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .fixedSize(horizontal: !compactWidth, vertical: true)
-
-            Button {
-                dismissSuggestions()
-                showOptions.toggle()
-            } label: {
-                Label("Опции", systemImage: "slider.horizontal.3")
-                    .frame(minWidth: compactWidth ? 44 : nil, minHeight: compactWidth ? 44 : nil)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.borderless)
-            .controlSize(.small)
-            .accessibilityLabel("Параметры просмотра")
-            .popover(isPresented: $showOptions, arrowEdge: .bottom) {
-                optionsPopover
-            }
-
-            Button {
-                focusedField = .stage
-                withAnimation(reduceMotion ? nil : HIGMotion.snappy) { hideHUD = true }
-            } label: {
-                Image(systemName: "eye.slash")
-                    .frame(width: compactWidth ? 44 : nil, height: compactWidth ? 44 : nil)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.borderless)
-            .controlSize(.small)
-            .accessibilityLabel("Скрыть интерфейс")
-            .help("Скрыть интерфейс (H)")
+    private var hideControlsButton: some View {
+        Button {
+            focusedField = .stage
+            withAnimation(reduceMotion ? nil : HIGMotion.snappy) { hideHUD = true }
+        } label: {
+            icon("eye.slash")
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Скрыть интерфейс")
+        .help("Скрыть интерфейс (H)")
     }
 
+    @ViewBuilder
     private var suggestionsDropdown: some View {
         let tags = tagSuggestions
         let saved = history
-        return ScrollViewReader { proxy in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 2) {
+        let row = compactHeight
+        let layout = row ? AnyLayout(HStackLayout(spacing: 6))
+            : AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
+        let list = ScrollViewReader { proxy in
+            ScrollView(row ? .horizontal : .vertical) {
+                layout {
                     ForEach(0..<(tags.count + saved.count), id: \.self) { index in
-                        if index == tags.count && !tags.isEmpty {
+                        if !row && index == tags.count && !tags.isEmpty {
                             Divider().padding(.vertical, 3)
                         }
                         Button {
@@ -810,112 +978,172 @@ private struct ViewerSession: View {
                                         .foregroundStyle(.secondary)
                                     Text(saved[index - tags.count])
                                 }
-                                Spacer(minLength: 0)
+                                if !row { Spacer(minLength: 0) }
                             }
                             .lineLimit(1)
-                            .padding(.horizontal, 8)
+                            .padding(.horizontal, row ? 10 : 8)
                             .padding(.vertical, 5)
+                            .frame(minWidth: buttonSize, minHeight: buttonSize)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .background(Color.accentColor.opacity(selectedSuggestion == index ? 0.18 : 0),
-                                    in: RoundedRectangle(cornerRadius: 6))
+                        .background(selectedSuggestion == index ? Color.accentColor.opacity(0.18)
+                                     : Color.secondary.opacity(row ? 0.1 : 0),
+                                    in: RoundedRectangle(cornerRadius: row ? 12 : 6))
                         .accessibilityAddTraits(selectedSuggestion == index ? .isSelected : [])
                         .id(index)
                     }
                 }
-                .padding(6)
+                .padding(row ? 4 : 6)
             }
             .onChange(of: selectedSuggestion) { _, selected in
                 if let selected { proxy.scrollTo(selected) }
             }
         }
-        .frame(maxWidth: compactWidth ? 340 : 380, maxHeight: 280)
-        .higContentCard(cornerRadius: 12)
-        .shadow(color: .black.opacity(0.18), radius: 14, y: 6)
+        if row {
+            list
+                .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+                .frame(height: buttonSize + 8)
+                .scrollIndicators(.hidden)
+        } else {
+            list
+                .frame(maxWidth: compactChrome ? 340 : 380, maxHeight: 280)
+                .higContentCard(cornerRadius: 12)
+                .shadow(color: .black.opacity(0.18), radius: 14, y: 6)
+        }
+    }
+
+    private var galleryPicker: some View {
+        Picker("Галерея", selection: $gallery) {
+            Text("Активная").tag("")
+            ForEach(availableGalleries, id: \.self) { g in
+                Text(g).tag(g)
+            }
+        }
+        .labelsHidden()
+        .onChange(of: gallery) { startFreshSearch() }
+    }
+
+    private var ratingPicker: some View {
+        Picker("Потолок рейтинга", selection: appState.sfw ? .constant(.general) : $maxRating) {
+            ForEach(ViewerMaxRating.allCases, id: \.self) { r in
+                Text(r.title).tag(r)
+            }
+        }
+        .labelsHidden()
+        .disabled(appState.sfw)
+        .onChange(of: maxRating) { startFreshSearch() }
+    }
+
+    private var sortPicker: some View {
+        Picker("Сортировка", selection: $sort) {
+            ForEach(ViewerSort.allCases, id: \.self) { s in
+                Text(s.title).tag(s)
+            }
+        }
+        .labelsHidden()
+        .onChange(of: sort) { startFreshSearch() }
+    }
+
+    private var orderPicker: some View {
+        Picker("Порядок", selection: $order) {
+            ForEach(ViewerOrder.allCases, id: \.self) { o in
+                Text(o.title).tag(o)
+            }
+        }
+        .labelsHidden()
+        .disabled(sort == .random)
+        .onChange(of: order) { startFreshSearch() }
+    }
+
+    private var seedControl: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                TextField("Случайный", text: $seed)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($focusedField, equals: .seed)
+                    .onChange(of: seed) { seedError = nil }
+                    .onSubmit { startFreshSearch() }
+                Button {
+                    seed = ViewerSeed.generate()
+                    startFreshSearch()
+                } label: {
+                    Image(systemName: "dice")
+                        #if os(iOS)
+                        .frame(minWidth: buttonSize, minHeight: buttonSize)
+                        .contentShape(Rectangle())
+                        #endif
+                }
+                .accessibilityLabel("Создать случайное начальное значение")
+                .help("Новый seed")
+            }
+            if let seedError {
+                Text(seedError)
+                    .font(.caption)
+                    .foregroundStyle(HIGColor.destructiveText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var intervalControl: some View {
+        HStack(spacing: 6) {
+            Slider(value: $intervalSeconds, in: 1...30, step: 0.5)
+                .frame(minWidth: 80, idealWidth: 110, maxWidth: typeSize.isAccessibilitySize ? .infinity : 140)
+            Text(String(format: "%.1fс", intervalSeconds))
+                .monospacedDigit()
+                .frame(minWidth: 44, alignment: .trailing)
+        }
+    }
+
+    private func optionBlock<Control: View>(_ title: String, @ViewBuilder control: () -> Control) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).foregroundStyle(HIGColor.detailText)
+            control()
+        }
+    }
+
+    @ViewBuilder
+    private var optionsFormFields: some View {
+        if typeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 12) {
+                optionBlock("Галерея") { galleryPicker }
+                optionBlock("Потолок рейтинга") { ratingPicker }
+                optionBlock("Сортировка") { sortPicker }
+                optionBlock("Порядок") { orderPicker }
+                if sort == .random {
+                    optionBlock("Seed") { seedControl }
+                }
+                optionBlock("Интервал, сек") { intervalControl }
+            }
+        } else {
+            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
+                GridRow { Text("Галерея").foregroundStyle(HIGColor.detailText); galleryPicker }
+                GridRow { Text("Потолок рейтинга").foregroundStyle(HIGColor.detailText); ratingPicker }
+                GridRow { Text("Сортировка").foregroundStyle(HIGColor.detailText); sortPicker }
+                GridRow { Text("Порядок").foregroundStyle(HIGColor.detailText); orderPicker }
+                if sort == .random {
+                    GridRow { Text("Seed").foregroundStyle(HIGColor.detailText); seedControl }
+                }
+                GridRow { Text("Интервал, сек").foregroundStyle(HIGColor.detailText); intervalControl }
+            }
+        }
     }
 
     private var optionsPopover: some View {
         VStack(alignment: .leading, spacing: 12) {
+            #if os(iOS)
+            if !compactChrome {
+                Text("Параметры просмотра")
+                    .font(.headline)
+            }
+            #else
             Text("Параметры просмотра")
                 .font(.headline)
+            #endif
 
-            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
-                GridRow {
-                    Text("Галерея").foregroundStyle(.secondary)
-                    Picker("Галерея", selection: $gallery) {
-                        Text("Активная").tag("")
-                        ForEach(availableGalleries, id: \.self) { g in
-                            Text(g).tag(g)
-                        }
-                    }
-                    .labelsHidden()
-                    .onChange(of: gallery) { startFreshSearch() }
-                }
-                GridRow {
-                    Text("Потолок рейтинга").foregroundStyle(.secondary)
-                    Picker("Потолок рейтинга", selection: appState.sfw ? .constant(.general) : $maxRating) {
-                        ForEach(ViewerMaxRating.allCases, id: \.self) { r in
-                            Text(r.title).tag(r)
-                        }
-                    }
-                    .labelsHidden()
-                    .disabled(appState.sfw)
-                    .onChange(of: maxRating) { startFreshSearch() }
-                }
-                GridRow {
-                    Text("Сортировка").foregroundStyle(.secondary)
-                    Picker("Сортировка", selection: $sort) {
-                        ForEach(ViewerSort.allCases, id: \.self) { s in
-                            Text(s.title).tag(s)
-                        }
-                    }
-                    .labelsHidden()
-                    .onChange(of: sort) { startFreshSearch() }
-                }
-                GridRow {
-                    Text("Порядок").foregroundStyle(.secondary)
-                    Picker("Порядок", selection: $order) {
-                        ForEach(ViewerOrder.allCases, id: \.self) { o in
-                            Text(o.title).tag(o)
-                        }
-                    }
-                    .labelsHidden()
-                    .disabled(sort == .random)
-                    .onChange(of: order) { startFreshSearch() }
-                }
-                if sort == .random {
-                    GridRow {
-                        Text("Seed").foregroundStyle(.secondary)
-                        HStack(spacing: 4) {
-                            TextField("Случайный", text: $seed)
-                                .textFieldStyle(.roundedBorder)
-                                .focused($focusedField, equals: .seed)
-                                .onChange(of: seed) { seedError = nil }
-                                .onSubmit { startFreshSearch() }
-                            Button {
-                                seed = ViewerSeed.generate()
-                                startFreshSearch()
-                            } label: {
-                                Image(systemName: "dice")
-                            }
-                            .accessibilityLabel("Создать случайное начальное значение")
-                            .help("Новый seed")
-                        }
-                    }
-                }
-                GridRow {
-                    Text("Интервал, сек").foregroundStyle(.secondary)
-                    HStack(spacing: 6) {
-                        Slider(value: $intervalSeconds, in: 1...30, step: 0.5)
-                            .frame(width: 110)
-                        Text(String(format: "%.1fс", intervalSeconds))
-                            .monospacedDigit()
-                            .frame(width: 38, alignment: .trailing)
-                    }
-                }
-            }
-            .controlSize(.small)
+            optionsFormFields
+                .controlSize(compactChrome ? .regular : .small)
 
             Toggle("Пропускать варианты (derivatives)", isOn: $skipVariants)
                 .onChange(of: skipVariants) { startFreshSearch() }
@@ -940,59 +1168,51 @@ private struct ViewerSession: View {
 
             Divider()
 
-            Button("Применить") {
-                showOptions = false
-                startFreshSearch()
+            HStack {
+                #if os(iOS)
+                if !compactChrome {
+                    Button("Закрыть") { showOptions = false }
+                        .controlSize(.regular)
+                }
+                #endif
+                Spacer(minLength: 0)
+                Button("Применить") {
+                    startFreshSearch()
+                    if seedError == nil { showOptions = false }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(HIGColor.filledAction)
+                .controlSize(compactChrome ? .regular : .small)
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-            .frame(maxWidth: .infinity, alignment: .trailing)
         }
         .padding(14)
-        .frame(width: 310)
+        .frame(width: compactChrome ? nil : 360)
     }
 
     private var statusPill: some View {
         HStack(spacing: 8) {
-            if loading {
-                ProgressView().controlSize(.mini)
+            if mode == .slides {
+                Text("\(min(currentIndex + 1, items.count)) / \(items.count) · всего \(totalMatches)")
+                    .monospacedDigit()
+            } else {
+                Text("\(items.count) показано · всего \(totalMatches)")
+                    .monospacedDigit()
             }
-            if let seedError {
-                Text(seedError)
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else if let errorText {
-                Text(errorText)
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
-                Button("Повторить") { loadNextPage() }
-                    .buttonStyle(.borderless)
-            } else if totalMatches > 0 {
-                if mode == .slides {
-                    Text("\(min(currentIndex + 1, items.count)) / \(items.count) · всего \(totalMatches)")
-                        .monospacedDigit()
-                } else {
-                    Text("\(items.count) показано · всего \(totalMatches)")
-                        .monospacedDigit()
-                }
-                if skippedVariants > 0 {
-                    Text("−\(skippedVariants) вар.")
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                }
-                if skippedNonPhotos > 0 {
-                    Text("−\(skippedNonPhotos) не фото")
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                }
-                if variantCheckFailed > 0 {
-                    Text("−\(variantCheckFailed) без проверки")
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                        .help("Не удалось проверить связи этих изображений. Они пропущены.")
-                }
-            } else if !loading {
-                Text("Нет совпадений").foregroundStyle(.secondary)
+            if skippedVariants > 0 {
+                Text("−\(skippedVariants) вар.")
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+            if skippedNonPhotos > 0 {
+                Text("−\(skippedNonPhotos) не фото")
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+            if variantCheckFailed > 0 {
+                Text("−\(variantCheckFailed) без проверки")
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .help("Не удалось проверить связи этих изображений. Они пропущены.")
             }
         }
         .font(.caption)
@@ -1001,71 +1221,159 @@ private struct ViewerSession: View {
         .floatingGlassChrome(in: Capsule())
     }
 
+    private var positionText: String {
+        let filtered = skipVariants || skippedNonPhotos > 0 || variantCheckFailed > 0
+        let total = hasMore && !filtered ? max(totalMatches, items.count) : items.count
+        return "\(currentIndex + 1) / \(total)\(hasMore && filtered ? "+" : "")"
+    }
+
+    @ViewBuilder
+    private var resultIndicator: some View {
+        if loading {
+            ProgressView().controlSize(.small)
+        } else if errorText != nil {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .symbolRenderingMode(.palette)
+                .foregroundStyle(.black, .orange)
+                .accessibilityLabel("Ошибка загрузки")
+        } else if variantCheckFailed > 0 {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .symbolRenderingMode(.palette)
+                .foregroundStyle(.black, .orange)
+                .accessibilityLabel("Есть предупреждения")
+        }
+    }
+
+    private func resultMenu(inline: Bool) -> some View {
+        Menu {
+            Section {
+                Text("Загружено \(items.count) из \(totalMatches)")
+                if skippedVariants > 0 { Text("Пропущено вариантов: \(skippedVariants)") }
+                if skippedNonPhotos > 0 { Text("Других форматов: \(skippedNonPhotos)") }
+                if variantCheckFailed > 0 { Text("Без проверки связей: \(variantCheckFailed)") }
+                if let errorText { Text(errorText) }
+            }
+            if errorText != nil {
+                Button("Повторить", systemImage: "arrow.clockwise") { loadNextPage() }
+            }
+            if mode == .slides, let item = activeItem {
+                Button("Открыть в Monbooru", systemImage: "safari") {
+                    appState.openExternalURL(item.page)
+                }
+            }
+        } label: {
+            #if os(macOS)
+            // AppKit extracts a single title or symbol from a Menu label.
+            Text(positionText)
+            #else
+            HStack(spacing: 4) {
+                resultIndicator
+                if compactWidth && typeSize.isAccessibilitySize {
+                    // Keep the total visible instead of falling back to just the current index.
+                    Text(positionText)
+                        .lineLimit(1)
+                        .allowsTightening(true)
+                        .minimumScaleFactor(0.55)
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        Text(positionText).fixedSize()
+                        Text(positionText.replacingOccurrences(of: " ", with: "")).fixedSize()
+                        Text("\(currentIndex + 1)").fixedSize()
+                        Image(systemName: "ellipsis")
+                    }
+                }
+                Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
+            }
+            .font(.subheadline.monospacedDigit())
+            .dynamicTypeSize(...(compactWidth ? DynamicTypeSize.accessibility1 : .accessibility5))
+            .frame(minWidth: inline && compactWidth ? 52 : buttonSize, minHeight: buttonSize)
+            .contentShape(Rectangle())
+            #endif
+        }
+        #if os(macOS)
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.visible)
+        .fixedSize()
+        #else
+        .menuIndicator(.hidden)
+        #endif
+        .layoutPriority(1)
+        .accessibilityLabel(errorText != nil ? "Результаты и действия · ошибка загрузки" : "Результаты и действия")
+        .accessibilityValue(errorText.map { "\(positionText). Ошибка: \($0)" } ?? positionText)
+        .help(errorText.map { "Ошибка: \($0)" } ?? "Результаты поиска и действия")
+    }
+
     private var autoplayHelp: String {
         if reduceMotion { return "Автопоказ недоступен, пока включено уменьшение движения." }
         if autoPlay { return "Пауза (Пробел)" }
         return "Автопоказ каждые \(String(format: "%.1f", intervalSeconds)) с (Пробел)"
     }
 
-    private func playbackIcon(_ symbol: String) -> some View {
-        Image(systemName: symbol)
-            .frame(width: compactWidth ? 44 : nil, height: compactWidth ? 44 : nil)
-            .contentShape(Rectangle())
-    }
-
-    private var slideControlsPill: some View {
-        GlassActionGroup(spacing: compactWidth ? 2 : 6) {
-            Button { stepSlide(-1) } label: { playbackIcon("chevron.left") }
-                .disabled(currentIndex <= 0)
-                .accessibilityLabel("Предыдущее изображение")
-                .help("Предыдущее (←)")
-
-            Button { autoPlay.toggle() } label: {
-                playbackIcon(autoPlay && !reduceMotion ? "pause.fill" : "play.fill")
-            }
-            .disabled(reduceMotion)
-            .accessibilityLabel(autoPlay && !reduceMotion ? "Приостановить автопоказ" : "Начать автопоказ")
-            .accessibilityHint(autoplayHelp)
-            .help(autoplayHelp)
-
-            Button { stepSlide(1) } label: { playbackIcon("chevron.right") }
-                .disabled(currentIndex >= items.count - 1 && !hasMore)
-                .accessibilityLabel("Следующее изображение")
-                .help("Следующее (→)")
-
-            Divider().frame(height: 15)
-
-            #if os(macOS)
-            Button { loupeEnabled.toggle() } label: {
-                playbackIcon(loupeEnabled ? "minus.magnifyingglass" : "plus.magnifyingglass")
-                    .foregroundStyle(loupeEnabled ? Color.accentColor : Color.primary)
-            }
-            .accessibilityLabel(loupeEnabled ? "Выключить лупу" : "Включить лупу 100%")
-            .help("Лупа 100% (L)")
-            #endif
-
-            if let item = activeItem {
-                Button {
-                    inspect(item)
-                } label: {
-                    playbackIcon("info.circle")
+    private func playbackBar(inline: Bool) -> some View {
+        HStack(spacing: inline ? 4 : 2) {
+            HStack(spacing: 4) {
+                #if os(macOS)
+                if let errorText {
+                    Button(action: loadNextPage) {
+                        resultIndicator
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Ошибка загрузки. Повторить")
+                    .help("\(errorText) — нажмите, чтобы повторить")
+                } else {
+                    resultIndicator
                 }
-                .accessibilityLabel("Открыть инспектор")
-                .help("Инспектор (I)")
-
-                Button {
-                    appState.openExternalURL(item.page)
-                } label: {
-                    playbackIcon("safari")
-                }
-                .accessibilityLabel("Открыть в Monbooru")
-                .help("Открыть в Monbooru")
+                #endif
+                resultMenu(inline: inline)
             }
+            .frame(maxWidth: inline ? nil : .infinity, alignment: .leading)
+
+            if mode == .slides {
+                Button { stepSlide(-1) } label: { icon("chevron.left") }
+                    .disabled(currentIndex <= 0)
+                    .accessibilityLabel("Предыдущее изображение")
+                    .help("Предыдущее (←)")
+
+                Button { autoPlay.toggle() } label: {
+                    icon(autoPlay && !reduceMotion ? "pause.fill" : "play.fill")
+                }
+                .disabled(reduceMotion)
+                .accessibilityLabel(autoPlay && !reduceMotion ? "Приостановить автопоказ" : "Начать автопоказ")
+                .accessibilityHint(autoplayHelp)
+                .help(autoplayHelp)
+
+                Button { stepSlide(1) } label: { icon("chevron.right") }
+                    .disabled(currentIndex >= items.count - 1 && !hasMore)
+                    .accessibilityLabel("Следующее изображение")
+                    .help("Следующее (→)")
+            }
+
+            HStack(spacing: inline ? 4 : 2) {
+                if mode == .slides {
+                    #if os(macOS)
+                    Button { loupeEnabled.toggle() } label: {
+                        icon(loupeEnabled ? "minus.magnifyingglass" : "plus.magnifyingglass")
+                            .foregroundStyle(loupeEnabled ? HIGColor.link(in: colorScheme) : Color.primary)
+                    }
+                    .accessibilityLabel(loupeEnabled ? "Выключить лупу" : "Включить лупу 100%")
+                    .help("Лупа 100% (L)")
+                    #endif
+                    if let item = activeItem {
+                        Button {
+                            inspect(item)
+                        } label: {
+                            icon("info.circle")
+                        }
+                        .accessibilityLabel("Открыть инспектор")
+                        .help("Инспектор (I)")
+                    }
+                }
+                hideControlsButton
+            }
+            .frame(maxWidth: inline ? nil : .infinity, alignment: .trailing)
         }
-        .buttonStyle(.borderless)
-        .controlSize(compactWidth ? .regular : .small)
-        .padding(.horizontal, compactWidth ? 8 : 12)
-        .padding(.vertical, compactWidth ? 2 : 6)
+        .buttonStyle(.plain)
+        .padding(.horizontal, 10)
         .floatingGlassChrome(in: Capsule())
     }
 
@@ -1268,6 +1576,11 @@ private struct ViewerSession: View {
         selectedSuggestion = nil
     }
 
+    private func cancelSearchEditing() {
+        dismissSuggestions()
+        focusedField = nil
+    }
+
     private func chooseSuggestion(_ index: Int) {
         if tagSuggestions.indices.contains(index) {
             applyTagSuggestion(tagSuggestions[index])
@@ -1337,13 +1650,14 @@ private struct ViewerStripTile: View {
     @Environment(AppState.self) private var appState
     let item: ViewerItem
     let height: CGFloat
+    let viewportWidth: CGFloat
     let selected: Bool
     @ViewState private var bitmap: CGImage?
     @ViewState private var failed = false
     @ViewState private var retry = 0
 
     private var tileWidth: CGFloat {
-        max(80, height * item.aspectRatio)
+        min(max(0, viewportWidth), max(80, height * item.aspectRatio))
     }
 
     var body: some View {
@@ -1366,7 +1680,7 @@ private struct ViewerStripTile: View {
         }
         .frame(width: tileWidth, height: height)
         .overlay {
-            if selected {
+            if selected && tileWidth < viewportWidth {
                 Rectangle()
                     .strokeBorder(Color.accentColor.opacity(0.75), lineWidth: 2)
                     .allowsHitTesting(false)

@@ -494,85 +494,6 @@ private enum FeedFilter: String, CaseIterable {
 
 private let feedIdealWidth: CGFloat = 320
 
-// Measure each control at its natural width. Wrap whole controls before compressing text.
-private struct FeedRow: Layout {
-    var spacing: CGFloat = 6
-
-    func makeCache(subviews: Subviews) -> [CGSize] {
-        subviews.map { $0.sizeThatFits(.unspecified) }
-    }
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout [CGSize]) -> CGSize {
-        let width = proposal.width ?? feedIdealWidth
-        return arrange(width: width.isFinite ? max(0, width) : feedIdealWidth, subviews: subviews, sizes: cache)
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout [CGSize]) {
-        _ = arrange(width: bounds.width, subviews: subviews, sizes: cache, origin: bounds.origin)
-    }
-
-    private func arrange(width: CGFloat, subviews: Subviews, sizes: [CGSize], origin: CGPoint? = nil) -> CGSize {
-        var result = CGSize(width: width, height: 0)
-        var start = 0
-        while start < sizes.count {
-            var end = start
-            var line = CGSize.zero
-            while end < sizes.count {
-                let gap = end == start ? 0 : spacing
-                let itemWidth = min(sizes[end].width, width)
-                if end > start && line.width + gap + itemWidth > width { break }
-                let height = sizes[end].width > width
-                    ? subviews[end].sizeThatFits(.init(width: itemWidth, height: nil)).height : sizes[end].height
-                line.width += gap + itemWidth
-                line.height = max(line.height, height)
-                end += 1
-            }
-            if let origin {
-                var x = origin.x
-                for index in start..<end {
-                    let itemWidth = min(sizes[index].width, width)
-                    let proposal = ProposedViewSize(width: itemWidth, height: nil)
-                    subviews[index].place(at: CGPoint(x: x, y: origin.y + result.height + line.height / 2),
-                                          anchor: .leading, proposal: proposal)
-                    x += itemWidth + spacing
-                }
-            }
-            result.height += line.height + (end < sizes.count ? 4 : 0)
-            start = end
-        }
-        return result
-    }
-}
-
-private struct FeedScore: View {
-    let title: String
-    let value: Double?
-    let tint: Color
-    var percent = false
-    var threshold: Double? = nil
-
-    private func formatted(_ number: Double) -> String {
-        percent ? String(format: "%.2f%%", number * 100) : String(format: "%+.2f", number)
-    }
-
-    var body: some View {
-        let score = value.map { formatted($0) }
-        let spoken = (score ?? "Нет оценки") + (threshold.map { ", порог \(formatted($0))" } ?? "")
-        HStack(alignment: .firstTextBaseline, spacing: 4) {
-            Text(title).foregroundStyle(.secondary)
-            Text(score ?? "—").fontWeight(.semibold).monospacedDigit()
-        }
-        .font(.caption)
-        .padding(.horizontal, 7)
-        .padding(.vertical, 3)
-        .background(tint.opacity(0.13), in: Capsule())
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(title)
-        .accessibilityValue(spoken)
-        .help("\(title) \(spoken)")
-    }
-}
-
 @Observable @MainActor
 private final class FeedSwipeState {
     var offset: CGFloat = 0
@@ -675,6 +596,7 @@ private struct FeedDeck {
 
 struct UrlFeedView: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
@@ -692,6 +614,7 @@ struct UrlFeedView: View {
     @ViewState private var swipe = FeedSwipeState()
     @ViewState private var preview: (path: String, image: CGImage)?
     @ViewState private var previewError: String?
+    @ViewState private var dismissedError: String?
     @ViewState private var retryRevision = 0
     @FocusState private var urlFocused: Bool
     @FocusState private var viewerFocused: Bool
@@ -702,11 +625,19 @@ struct UrlFeedView: View {
     #endif
 
     private static let swipeThreshold: CGFloat = 96
+    private var iconButtonSize: CGFloat {
+        #if os(iOS)
+        44
+        #else
+        28
+        #endif
+    }
     private var feed: UrlFeedSession { appState.urlFeed }
     private var active: Bool {
         appState.selectedSection == .urlFeed && !appState.showingMoreRoot && !appState.isTogglingSfw
     }
     private var compact: Bool { horizontalSizeClass == .compact || verticalSizeClass == .compact }
+    private var landscape: Bool { verticalSizeClass == .compact }
     private var presenting: Bool {
         #if os(iOS)
         if horizontalSizeClass == .compact && appState.showInspector && !appState.suppressInspector { return true }
@@ -721,9 +652,10 @@ struct UrlFeedView: View {
         let nearEnd = deck.nearEnd || (filmstripVisible && stripNearEnd)
         let anchor = card?.preview_url ?? feed.scannedURL
         let needsPage = active && feed.canLoadMore && !feed.loadMoreFailed && nearEnd && pageAnchor != anchor
-        VStack(spacing: 0) {
+        let sideControls = landscape && card != nil && !appState.isTogglingSfw
+        FeedStack(vertical: !sideControls) {
             header(deck)
-            Divider()
+            FeedDivider(vertical: sideControls)
             if appState.isTogglingSfw {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let card {
@@ -732,13 +664,8 @@ struct UrlFeedView: View {
                 emptyState(deck)
             }
             if filmstripVisible && !deck.cards.isEmpty && !appState.isTogglingSfw {
-                ViewThatFits(in: .vertical) {
-                    VStack(spacing: 0) {
-                        Divider()
-                        filmstrip(deck)
-                    }
-                    Color.clear.frame(height: 0)
-                }
+                FeedDivider(vertical: sideControls)
+                filmstrip(deck, vertical: sideControls)
             }
         }
         .frame(minWidth: 0, idealWidth: feedIdealWidth, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
@@ -788,6 +715,9 @@ struct UrlFeedView: View {
         .onChange(of: urlFocused) { _, editing in
             if editing { swipe.reset() }
         }
+        .onChange(of: feed.error) { _, error in
+            if error == nil { dismissedError = nil }
+        }
         .onChange(of: sort) { resetPosition(deck) }
         .onChange(of: filter) { resetPosition(deck) }
         .onChange(of: hideDecided) { resetPosition(deck) }
@@ -797,8 +727,12 @@ struct UrlFeedView: View {
         guard active else { return }
         urlFocused = false
         pageAnchor = nil
+        dismissedError = nil
         feed.scan(appState)
-        if feed.scanning { lastURL = feed.scannedURL }
+        if feed.scanning {
+            lastURL = feed.scannedURL
+            if showFilters { showFilters = false }
+        }
     }
 
     private func loadMore() {
@@ -855,65 +789,102 @@ struct UrlFeedView: View {
 
     // MARK: - Header
 
-    private func header(_ deck: FeedDeck) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if wide {
-                HStack(spacing: 6) {
-                    urlField
-                    addressTools
+    @ViewBuilder private func header(_ deck: FeedDeck) -> some View {
+        if compact, let card = deck.current, let index = deck.index, !appState.isTogglingSfw {
+            FeedCompactHeader(vertical: landscape) {
+                filterButton
+                Button { showDetails = true } label: {
+                    let identity = [card.canImport ? card.label : "Нет оригинала", card.rating,
+                                    "\(index + 1) / \(deck.cards.count)"].compactMap { $0 }
+                    forecast(card).summary(identity.joined(separator: " · "), vertical: landscape)
                 }
-                .frame(minWidth: 0, idealWidth: feedIdealWidth, maxWidth: .infinity)
-            } else {
-                urlField
-                FeedRow(spacing: 6) { addressTools }
-            }
-            if let error = feed.error {
-                Text(error).font(.callout).foregroundStyle(.red).lineLimit(3).textSelection(.enabled)
-            }
-            if feed.loadMoreFailed && feed.canLoadMore {
-                Button("Повторить загрузку", systemImage: "arrow.clockwise") {
-                    feed.scan(appState, more: true)
+                .buttonStyle(.plain)
+                .popover(isPresented: $showDetails) { details(card) }
+                if feed.scanning {
+                    compactStopButton
+                } else if feed.canLoadMore {
+                    moreButton
+                } else {
+                    sourcesMenu
                 }
-                .controlSize(.small)
+                operationsPill
             }
-            if let card = deck.current, let index = deck.index, !appState.isTogglingSfw {
-                if verticalSizeClass == .compact {
+        } else {
+            VStack(alignment: .leading, spacing: 5) {
+                if wide {
+                    HStack(spacing: 6) {
+                        urlField()
+                        sourcesMenu
+                        scanButton
+                        moreButton
+                        filterButton
+                        operationsPill
+                    }
+                } else {
+                    HStack(spacing: 4) {
+                        urlField()
+                        sourcesMenu
+                    }
+                    HStack(spacing: 6) {
+                        scanButton
+                        moreButton
+                        Spacer(minLength: 0)
+                        filterButton
+                        operationsPill
+                    }
+                }
+                if let error = feed.error {
+                    Text(error).font(.callout).foregroundStyle(HIGColor.destructiveText).lineLimit(3).textSelection(.enabled)
+                }
+                if let card = deck.current, let index = deck.index, !appState.isTogglingSfw {
                     FeedRow {
                         forecast(card)
                         metadata(card, position: index + 1, total: deck.cards.count)
                     }
-                } else {
-                    FeedRow { forecast(card) }
-                    FeedRow { metadata(card, position: index + 1, total: deck.cards.count) }
                 }
             }
+            .padding(.horizontal, compact ? 10 : 12)
+            .padding(.vertical, compact ? 4 : 6)
+            .frame(minWidth: 0, idealWidth: feedIdealWidth, maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, compact ? 8 : 12)
-        .padding(.vertical, compact ? 4 : 8)
-        .frame(minWidth: 0, idealWidth: feedIdealWidth, maxWidth: .infinity, alignment: .leading)
     }
 
-    private var urlField: some View {
+    private func urlField(inSheet: Bool = false) -> some View {
         @Bindable var session = feed
+        let prompt = Text(compact ? "Вставьте URL" : "URL Danbooru, Pixiv, Gelbooru…")
+            .foregroundStyle(HIGColor.detailText)
         return HStack(spacing: 4) {
-            TextField("URL Danbooru, Pixiv, Gelbooru…", text: $session.address)
+            let field = TextField("URL", text: $session.address, prompt: prompt)
+                .accessibilityLabel("Адрес поста, галереи или результатов поиска")
                 .textFieldStyle(.roundedBorder)
                 .frame(minWidth: 0, idealWidth: feedIdealWidth, maxWidth: .infinity)
-                .focused($urlFocused)
                 .autocorrectionDisabled()
                 #if os(iOS)
+                .controlSize(.large)
+                .frame(minHeight: 44)
                 .textInputAutocapitalization(.never)
                 .keyboardType(.URL)
                 .submitLabel(.search)
                 #endif
                 .onSubmit { scan() }
+            // Only the visible editor should own the focus binding.
+            if inSheet == showFilters {
+                field.focused($urlFocused)
+            } else {
+                field
+            }
             if !feed.address.isEmpty {
-                Button("Очистить URL", systemImage: "xmark.circle.fill") {
+                Button {
                     feed.address = ""
                     lastURL = ""
                     urlFocused = true
+                } label: {
+                    Label("Очистить URL", systemImage: "xmark.circle.fill")
+                        .labelStyle(.iconOnly)
+                        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+                        .frame(minWidth: iconButtonSize, minHeight: iconButtonSize)
+                        .contentShape(Rectangle())
                 }
-                .labelStyle(.iconOnly)
                 .buttonStyle(.borderless)
                 .foregroundStyle(.secondary)
                 .help("Очистить URL")
@@ -922,8 +893,8 @@ struct UrlFeedView: View {
         .frame(minWidth: 0, idealWidth: feedIdealWidth, maxWidth: .infinity)
     }
 
-    @ViewBuilder private var addressTools: some View {
-        Menu("Источники", systemImage: "globe") {
+    private var sourcesMenu: some View {
+        Menu {
             Section("Danbooru · General") {
                 preset("Популярное", tags: "order:score")
                 preset("Пейзажи", tags: "landscape")
@@ -933,60 +904,132 @@ struct UrlFeedView: View {
             if !feed.history.isEmpty {
                 Menu("Недавние URL", systemImage: "clock.arrow.circlepath") {
                     ForEach(feed.history, id: \.self) { url in
-                        Button { feed.address = url } label: { Text(verbatim: url).lineLimit(1) }
+                        Button {
+                            feed.address = url
+                            scan()
+                        } label: { Text(verbatim: url).lineLimit(1) }
                     }
                     Divider()
                     Button("Очистить историю", role: .destructive) { feed.clearHistory() }
                 }
             }
+        } label: {
+            Label("Источники и недавние URL", systemImage: "globe")
+                .labelStyle(.iconOnly)
+                .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+                .frame(minWidth: iconButtonSize, minHeight: iconButtonSize)
+                .contentShape(Rectangle())
         }
-        .labelStyle(.iconOnly)
         .menuIndicator(.hidden)
+        .fixedSize()
         .help("Источники и недавние URL")
+    }
 
+    private var compactStopButton: some View {
+        Button {
+            feed.stop()
+        } label: {
+            Group {
+                if landscape {
+                    VStack(spacing: 2) {
+                        ProgressView().controlSize(.small)
+                        Image(systemName: "stop.fill")
+                            .font(.caption)
+                            .foregroundStyle(HIGColor.destructiveText)
+                    }
+                } else {
+                    HStack(spacing: 4) {
+                        ProgressView().controlSize(.small)
+                        Image(systemName: "stop.fill")
+                            .foregroundStyle(HIGColor.destructiveText)
+                    }
+                }
+            }
+            .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+            .frame(minWidth: iconButtonSize, minHeight: iconButtonSize)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel("Остановить сканирование")
+        .help("Остановить сканирование")
+    }
+
+    private var scanButton: some View {
         Button {
             if feed.scanning { feed.stop() } else { scan() }
         } label: {
-            if feed.scanning {
-                HStack(spacing: 5) {
-                    ProgressView().controlSize(.small)
-                    Image(systemName: "stop.fill")
-                }.accessibilityLabel("Остановить сканирование")
-            } else {
-                Text("Сканировать").lineLimit(1)
+            Group {
+                if feed.scanning {
+                    HStack(spacing: 5) {
+                        ProgressView().controlSize(.small)
+                        Image(systemName: "stop.fill")
+                            .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+                    }
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        Text("Сканировать").fixedSize()
+                        Image(systemName: "magnifyingglass")
+                            .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+                    }
+                }
             }
+            .frame(minWidth: 44, minHeight: compact ? 32 : nil)
         }
-        .higGlassButton(prominent: true)
-        .tint(feed.scanning ? .red : .accentColor)
+        .higGlassButton(prominent: !feed.scanning)
+        .tint(feed.scanning ? .red : HIGColor.filledAction)
         .disabled(!feed.scanning && (feed.trimmedURL.isEmpty || !active))
+        .accessibilityLabel(feed.scanning ? "Остановить сканирование" : "Сканировать")
         .help(feed.scanning ? "Остановить сканирование" : "Сканировать")
+    }
 
+    @ViewBuilder private var moreButton: some View {
         if feed.canLoadMore {
             Button {
+                if showFilters { showFilters = false }
+                dismissedError = nil
                 feed.scan(appState, more: true)
             } label: {
-                Label("Ещё", systemImage: "plus")
-                    .lineLimit(1)
-            }
-            .higGlassButton()
-            .disabled(!active)
-            .help("Загрузить следующую страницу")
-        }
-
-        if compact {
-            Button { showFilters = true } label: {
-                Label("Фильтры", systemImage: "line.3.horizontal.decrease.circle")
+                Label(feed.loadMoreFailed ? "Повторить загрузку" : "Загрузить ещё",
+                      systemImage: feed.loadMoreFailed ? "arrow.clockwise" : "plus")
                     .labelStyle(.iconOnly)
-                    .frame(minWidth: 44, minHeight: 44)
-            }.buttonStyle(.borderless)
+                    .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+                    .frame(minWidth: iconButtonSize, minHeight: iconButtonSize)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .disabled(!active)
+            .help(feed.loadMoreFailed ? "Повторить загрузку" : "Загрузить следующую страницу")
+        }
+    }
+
+    @ViewBuilder private var filterButton: some View {
+        if compact {
+            let hasError = feed.error != nil
+            Button { showFilters = true } label: {
+                Group {
+                    if hasError {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .symbolRenderingMode(.palette)
+                            .foregroundStyle(.black, .orange)
+                    } else {
+                        Image(systemName: "line.3.horizontal.decrease.circle")
+                    }
+                }
+                .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel(hasError ? "Фильтры и адрес · ошибка" : "Фильтры и адрес")
+            .accessibilityValue(feed.error ?? "")
         } else {
             Menu("Фильтры", systemImage: "line.3.horizontal.decrease.circle") { filterFields }
                 .pickerStyle(.menu)
                 .labelStyle(.iconOnly)
                 .menuIndicator(.hidden)
+                .fixedSize()
                 .help("Фильтры и сортировка")
         }
-        operationsPill
     }
 
     private func preset(_ title: String, tags: String) -> some View {
@@ -1009,57 +1052,83 @@ struct UrlFeedView: View {
 
     private var compactFilters: some View {
         NavigationStack {
-            Form { filterFields }
-                .pickerStyle(.menu)
-                .navigationTitle("Фильтры")
-                .toolbar {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("Готово") { showFilters = false }
+            Form {
+                Section("Источник") {
+                    HStack(spacing: 4) {
+                        urlField(inSheet: true)
+                        sourcesMenu
+                            .buttonStyle(.borderless)
+                    }
+                    HStack {
+                        scanButton
+                        moreButton
+                    }
+                    if let error = feed.error {
+                        Text(error).foregroundStyle(HIGColor.destructiveText).textSelection(.enabled)
                     }
                 }
+                Section { filterFields }
+            }
+            .pickerStyle(.menu)
+            .navigationTitle("Фильтры")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Готово") { showFilters = false }
+                }
+            }
         }
         .presentationDetents([.medium, .large])
     }
 
-    @ViewBuilder private func forecast(_ card: UrlFeedItem) -> some View {
-        FeedScore(title: "Import", value: card.import_score, tint: card.tint,
-                  percent: card.score_mode == "classification", threshold: card.threshold)
-        FeedScore(title: "Rank", value: card.rank, tint: .indigo)
+    private func recommendationLabel(_ card: UrlFeedItem) -> String? {
         switch card.recommendation {
-        case "recommended": MetricPill("Рекомендую", tint: card.tint, monospaced: false)
-        case "uncertain": MetricPill("Сомнение", tint: card.tint, monospaced: false)
-        case "rejected": MetricPill("Пропустить", tint: card.tint, monospaced: false)
-        default: Image(systemName: "minus.circle").foregroundStyle(.secondary).accessibilityLabel("Нет прогноза")
+        case "recommended": "Рекомендую"
+        case "uncertain": "Сомнение"
+        case "rejected": "Пропустить"
+        default: nil
+        }
+    }
+
+    private func forecast(_ card: UrlFeedItem) -> FeedForecast {
+        FeedForecast(category: card.recommendation.flatMap { ReviewCategory(rawValue: $0) },
+                     score: card.import_score, rank: card.rank,
+                     percent: card.score_mode == "classification", threshold: card.threshold,
+                     recommendationLabel: recommendationLabel(card))
+    }
+
+    @ViewBuilder private func statusBadges(_ card: UrlFeedItem) -> some View {
+        if let rating = card.rating {
+            MetricPill(rating, tint: HIGScoreColor.forRating(rating), monospaced: false)
+        }
+        if !card.canImport {
+            MetricPill("Нет оригинала", tint: .orange, monospaced: false)
+        } else if let operation = feed.operations.first(where: { $0.id == card.id }) {
+            MetricPill(operation.error == nil ? "В очереди" : "Ошибка",
+                       tint: operation.error == nil ? .blue : .red, monospaced: false)
+        } else if let gallery = card.already_in_gallery {
+            MetricPill("В \(gallery)", tint: .blue, monospaced: false)
+        } else if let decision = card.already_decided {
+            MetricPill(decision == "import" ? "В default" : "В streaming", tint: .blue, monospaced: false)
         }
     }
 
     @ViewBuilder private func metadata(_ card: UrlFeedItem, position: Int, total: Int) -> some View {
         Group {
             Text(card.label).fontWeight(.medium).lineLimit(1)
-            if let rating = card.rating {
-                MetricPill(rating, tint: HIGScoreColor.forRating(rating), monospaced: false)
-            }
-            if !card.canImport {
-                MetricPill("Нет оригинала", tint: .orange, monospaced: false)
-            } else if let operation = feed.operations.first(where: { $0.id == card.id }) {
-                MetricPill(operation.error == nil ? "В очереди" : "Ошибка", tint: operation.error == nil ? .blue : .red)
-            } else if let gallery = card.already_in_gallery {
-                MetricPill("В \(gallery)", tint: .blue, monospaced: false)
-            } else if let decision = card.already_decided {
-                MetricPill(decision == "import" ? "В default" : "В streaming", tint: .blue, monospaced: false)
-            }
-            Button { showDetails = true } label: {
-                Label("Сведения об изображении", systemImage: "info.circle")
-                    .labelStyle(.iconOnly)
-                    .font(.body)
-                    .frame(minWidth: compact ? 44 : 22, minHeight: compact ? 44 : 20)
-            }
-            .buttonStyle(.borderless)
-            .help("Оценки, теги и источник")
-            .popover(isPresented: $showDetails) { details(card) }
+            statusBadges(card)
             HStack(spacing: 4) {
-                Text("\(position) / \(total)").foregroundStyle(.secondary)
+                Text("\(position) / \(total)").foregroundStyle(.primary.opacity(0.78))
                 if feed.scanning { ProgressView().controlSize(.small) }
+                Button { showDetails = true } label: {
+                    Label("Сведения об изображении", systemImage: "info.circle")
+                        .labelStyle(.iconOnly)
+                        .font(.body)
+                        .frame(minWidth: iconButtonSize, minHeight: iconButtonSize)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .help("Оценки, теги и источник")
+                .popover(isPresented: $showDetails) { details(card) }
             }
         }
         .font(.caption.monospacedDigit())
@@ -1071,20 +1140,24 @@ struct UrlFeedView: View {
         return ScrollView {
             VStack(alignment: .leading, spacing: 8) {
                 Text([card.source, card.label].compactMap { $0 }.joined(separator: " ")).font(.headline)
+                FeedRow { statusBadges(card) }
+                FeedRow { forecast(card) }
                 if let title = card.title { Text(title) }
                 if let width = card.width, let height = card.height {
                     Text(verbatim: "\(width) × \(height)").foregroundStyle(.secondary)
                 }
                 if let threshold = card.threshold {
-                    Text(percent ? String(format: "Порог %.2f%%", threshold * 100) : String(format: "Порог %+.2f", threshold))
+                    Text("Порог \(feedScoreText(threshold, percent: percent))")
                 }
                 if let std = card.import_std {
-                    Text(percent ? String(format: "Import ±%.2f%%", std * 100) : String(format: "Import ±%.2f", std))
+                    Text("Import \(feedScoreText(std, percent: percent, deviation: true))")
                 }
-                if let std = card.rank_std { Text(String(format: "Rank ±%.2f", std)) }
+                if let std = card.rank_std { Text("Rank \(feedScoreText(std, deviation: true))") }
                 if let page = card.page {
                     Button { appState.openExternalURL(page) } label: {
-                        Text(verbatim: page).multilineTextAlignment(.leading)
+                        Text(verbatim: page)
+                            .foregroundStyle(HIGColor.link(in: colorScheme))
+                            .multilineTextAlignment(.leading)
                     }.buttonStyle(.borderless)
                 }
                 if let artist = card.artist, groups["artist"] == nil {
@@ -1103,8 +1176,10 @@ struct UrlFeedView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding()
         }
-        .frame(idealWidth: 300, maxWidth: 340, idealHeight: 260, maxHeight: 380)
-        .presentationDetents([.medium, .large])
+        #if os(macOS)
+        .frame(idealWidth: 320, maxWidth: 360, idealHeight: 260, maxHeight: 400)
+        #endif
+        .modifier(FeedPanel(title: "Сведения"))
     }
 
     // MARK: - Background operations
@@ -1113,41 +1188,22 @@ struct UrlFeedView: View {
         let failed = feed.operations.filter { $0.error != nil }.count
         let pending = feed.operations.count - failed
         return Button { showOperations.toggle() } label: {
-            HStack(spacing: 5) {
-                Text("Очередь · \(pending)")
-                if failed > 0 {
-                    Text("\(failed)").foregroundStyle(.white)
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(.red, in: Capsule())
-                }
-            }
-            .lineLimit(1)
-            .font(.callout.monospacedDigit().weight(.medium))
+            FeedQueueLabel(pending: pending, failed: failed)
         }
+        #if os(iOS)
+        .buttonStyle(.borderless)
+        #else
         .buttonStyle(.bordered)
         .buttonBorderShape(.capsule)
-        .accessibilityLabel("В очереди \(pending), ошибок \(failed)")
+        #endif
         .help("Операции импорта")
         .popover(isPresented: $showOperations, arrowEdge: .bottom) {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("Операции импорта").font(.headline)
-                if feed.operations.isEmpty {
-                    Label("Очередь пуста", systemImage: "checkmark.circle").foregroundStyle(.secondary)
-                } else {
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 10) {
-                            ForEach(feed.operations) { operation in
-                                Divider()
-                                operationRow(operation)
-                            }
-                        }
-                    }.frame(maxHeight: 340)
+            FeedQueuePanel(isEmpty: feed.operations.isEmpty) {
+                ForEach(feed.operations) { operation in
+                    Divider()
+                    operationRow(operation)
                 }
             }
-            .padding()
-            .frame(minWidth: 0, idealWidth: feedIdealWidth, maxWidth: 350, alignment: .leading)
-            .buttonStyle(.automatic)
-            .presentationDetents([.medium, .large])
         }
     }
 
@@ -1159,7 +1215,7 @@ struct UrlFeedView: View {
                 .font(.callout.weight(.medium))
             if let error = operation.error {
                 if !hidden {
-                    Text(error).font(.callout).foregroundStyle(.red)
+                    Text(error).font(.callout).foregroundStyle(HIGColor.destructiveText)
                         .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                 }
                 FeedRow {
@@ -1178,38 +1234,36 @@ struct UrlFeedView: View {
             : appState.imageCache.cachedImage(path: card.preview_url, maxPixelSize: 1600)
         let enabled = active && !presenting && card.canImport && image != nil && !deck.busy.contains(card.id)
         let canSwipe = enabled && !urlFocused && !loupe
-        return VStack(spacing: 4) {
-            FeedSwipeStage(swipe: swipe, threshold: Self.swipeThreshold, reduceMotion: reduceMotion) {
-                if let image {
-                    ZoomableImageView(
-                        cgImage: image, loupe100: loupe,
-                        onClick: { urlFocused = false; viewerFocused = true },
-                        onSwipeChanged: canSwipe ? { swipeChanged($0, card: card) } : nil,
-                        onSwipeEnded: canSwipe ? { swipeEnded($0, card: card, deck: deck) } : nil
-                    )
-                    .id(card.preview_url)
-                    .accessibilityLabel("Изображение \(card.label)")
-                } else if let previewError {
-                    HIGEmptyState("Не удалось открыть карточку", symbol: "photo.badge.exclamationmark",
-                                  message: previewError, actionTitle: "Повторить") { retryRevision += 1 }
-                } else {
-                    ProgressView()
+        return FeedStack(vertical: !landscape) {
+            VStack(spacing: 0) {
+                if compact, let error = feed.error, dismissedError != error {
+                    compactErrorBanner(error)
+                }
+                FeedSwipeStage(swipe: swipe, threshold: Self.swipeThreshold, reduceMotion: reduceMotion) {
+                    if let image {
+                        ZoomableImageView(
+                            cgImage: image, loupe100: loupe,
+                            onClick: { urlFocused = false; viewerFocused = true },
+                            onSwipeChanged: canSwipe ? { swipeChanged($0, card: card) } : nil,
+                            onSwipeEnded: canSwipe ? { swipeEnded($0, card: card, deck: deck) } : nil
+                        )
+                        .id(card.preview_url)
+                        .accessibilityLabel("Изображение \(card.label)")
+                    } else if let previewError {
+                        HIGEmptyState("Не удалось открыть карточку", symbol: "photo.badge.exclamationmark",
+                                      message: previewError, actionTitle: "Повторить") { retryRevision += 1 }
+                    } else {
+                        ProgressView()
+                    }
                 }
             }
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .higContentCard()
-            .padding(.horizontal, compact ? 6 : 12)
-            .padding(.top, 6)
             .task(id: "\(appState.sfwNonce)|\(retryRevision)|\(card.preview_url)") { await prepare(card) }
             .onChange(of: canSwipe) { _, enabled in if !enabled { swipe.reset() } }
 
-            ViewThatFits(in: .horizontal) {
-                if !compact { decisionBar(card, deck: deck, enabled: enabled, small: false) }
-                decisionBar(card, deck: deck, enabled: enabled, small: true)
+            FeedDecisionLayout(vertical: landscape) { style in
+                decisionBar(card, deck: deck, enabled: enabled, style: style)
             }
-            .frame(minWidth: 0, idealWidth: feedIdealWidth, maxWidth: .infinity)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.bottom, compact ? 4 : 6)
+            .fixedSize(horizontal: landscape, vertical: !landscape)
         }
         .frame(minWidth: 0, idealWidth: feedIdealWidth, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
         .clipped()
@@ -1233,6 +1287,47 @@ struct UrlFeedView: View {
             default: return .ignored
             }
             return .handled
+        }
+    }
+
+    private func compactErrorBanner(_ error: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .symbolRenderingMode(.palette)
+                .foregroundStyle(.black, .orange)
+                .accessibilityHidden(true)
+            Text(error)
+                .font(.caption)
+                .foregroundStyle(HIGColor.destructiveText)
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if feed.canLoadMore {
+                Button("Повторить") {
+                    dismissedError = nil
+                    feed.scan(appState, more: true)
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(!active)
+            }
+            Button {
+                dismissedError = error
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(HIGColor.detailText)
+                    .frame(minWidth: iconButtonSize, minHeight: iconButtonSize)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Скрыть ошибку")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(HIGColor.controlBackground)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(HIGColor.separator).frame(height: 0.5)
         }
     }
 
@@ -1288,22 +1383,21 @@ struct UrlFeedView: View {
 
     // MARK: - Actions and filmstrip
 
-    private func decisionBar(_ card: UrlFeedItem, deck: FeedDeck, enabled: Bool, small: Bool) -> some View {
-        GlassActionGroup(spacing: 7) {
+    private func decisionBar(_ card: UrlFeedItem, deck: FeedDeck, enabled: Bool, style: FeedDecisionStyle) -> some View {
+        Group {
             Button(role: .destructive) {
                 advance(card, deck: deck, decision: .reject)
             } label: {
-                decisionLabel("Отклонить", symbol: "xmark", key: "←", small: small).foregroundStyle(.red)
+                FeedDecisionLabel(title: "Отклонить", symbol: "xmark", key: "←", style: style, canDecide: enabled)
             }
             .higGlassButton()
-            .tint(.red)
             .disabled(!enabled)
             .help("В streaming с meta:no_import и meta:manual_search (2 или ←)")
 
             Button {
                 advance(card, deck: deck)
             } label: {
-                decisionLabel("Пропустить", symbol: "forward.end", key: "Space", small: small)
+                FeedDecisionLabel(title: "Пропустить", symbol: "forward.end", key: "Space", style: style, canDecide: enabled)
             }
             .higGlassButton()
             .disabled(!active || presenting)
@@ -1312,10 +1406,14 @@ struct UrlFeedView: View {
             Button {
                 advance(card, deck: deck, decision: .accept)
             } label: {
-                decisionLabel("Импортировать", symbol: "checkmark", key: "→", small: small)
+                FeedDecisionLabel(title: "Импортировать", symbol: "checkmark", key: "→", style: style, canDecide: enabled)
             }
+            #if os(macOS)
+            .higGlassButton()
+            #else
             .higGlassButton(prominent: true)
             .tint(.green)
+            #endif
             .disabled(!enabled)
             .help("В default с meta:import и meta:manual_search (1 или →)")
 
@@ -1332,32 +1430,20 @@ struct UrlFeedView: View {
             .help(loupe ? "Вписать в окно (L)" : "Лупа 100% (L)")
             #endif
 
-            if small {
-                Menu("Ещё", systemImage: "ellipsis.circle") { cardActions(card) }
-                    .labelStyle(.iconOnly)
-                    .menuStyle(.button)
-                    .menuIndicator(.hidden)
-                    .higGlassButton()
-                    .frame(minHeight: compact ? 44 : 24)
+            if style != .shortcuts {
+                FeedMoreMenu { cardActions(card) }
             } else {
-                cardActions(card).labelStyle(.iconOnly).higGlassButton()
+                #if os(iOS)
+                Divider().frame(height: 20)
+                #endif
+                cardActions(card)
+                    .labelStyle(.iconOnly)
+                    .higGlassButton()
+                    #if os(iOS)
+                    .controlSize(.large)
+                    #endif
             }
         }
-        .controlSize(compact ? .large : .regular)
-        .padding(4)
-    }
-
-    private func decisionLabel(_ title: String, symbol: String, key: String, small: Bool) -> some View {
-        HStack(spacing: 5) {
-            Image(systemName: symbol)
-            if !small { Text(title).lineLimit(1) }
-            #if os(macOS)
-            if !small { ActionKeycap(key) }
-            #endif
-        }
-        .frame(minHeight: compact ? 44 : nil)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(title)
     }
 
     @ViewBuilder private func cardActions(_ card: UrlFeedItem) -> some View {
@@ -1371,69 +1457,37 @@ struct UrlFeedView: View {
         .help("Открыть на сайте")
     }
 
-    private func filmstrip(_ deck: FeedDeck) -> some View {
-        ScrollViewReader { reader in
-            ScrollView(.horizontal) {
-                LazyHStack(spacing: 7) {
-                    ForEach(deck.cards) { card in
-                        let selected = card.id == deck.current?.id
-                        Button {
-                            urlFocused = false
-                            feed.focusID = card.id
-                            viewerFocused = true
-                        } label: {
-                            RemoteImageView(path: card.preview_url, maxPixelSize: 160, contentMode: .fill)
-                                .id(card.preview_url)
-                                .frame(width: 64, height: 56)
-                                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                .overlay(alignment: .bottomTrailing) {
-                                    Circle().fill(card.tint)
-                                        .overlay(Circle().strokeBorder(.white, lineWidth: 1.5))
-                                        .frame(width: 12, height: 12).padding(4)
-                                }
-                                .padding(2)
-                                .higContentCard(selected: selected, cornerRadius: 9)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(card.label)
-                        .accessibilityAddTraits(selected ? .isSelected : [])
-                        .help(card.label)
-                    }
-                    if feed.canLoadMore {
-                        Button {
-                            feed.scan(appState, more: true)
-                        } label: {
-                            VStack(spacing: 3) {
-                                Image(systemName: "plus")
-                                    .font(.callout.weight(.semibold))
-                                Text("Ещё")
-                                    .font(.caption2.weight(.medium))
-                            }
-                            .foregroundStyle(.secondary)
-                            .frame(width: 64, height: 56)
-                            .padding(2)
-                            .higContentCard(cornerRadius: 9)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!active)
-                        .accessibilityLabel("Загрузить ещё страницу")
-                        .help("Загрузить следующую страницу")
-                    }
+    private func filmstrip(_ deck: FeedDeck, vertical: Bool) -> some View {
+        FeedFilmstrip(vertical: vertical, currentID: deck.current?.id, nearEnd: $stripNearEnd) {
+            ForEach(deck.cards) { card in
+                let selected = card.id == deck.current?.id
+                let category = card.recommendation.flatMap { ReviewCategory(rawValue: $0) }
+                Button {
+                    urlFocused = false
+                    feed.focusID = card.id
+                    viewerFocused = true
+                } label: {
+                    FeedThumbnail(path: card.preview_url, selected: selected, category: category)
                 }
-                .padding(.horizontal, 12)
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(card.label) · \(recommendationLabel(card) ?? "Нет прогноза")")
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .help("\(card.label) · \(recommendationLabel(card) ?? "Нет прогноза")")
             }
-            .scrollIndicators(.hidden)
-            .frame(minWidth: 0, idealWidth: feedIdealWidth, maxWidth: .infinity)
-            .frame(height: 78)
-            .onScrollGeometryChange(for: Bool.self) { geometry in
-                geometry.visibleRect.maxX >= geometry.contentSize.width - 140
-            } action: { _, nearEnd in
-                stripNearEnd = nearEnd
+            if feed.canLoadMore {
+                Button {
+                    feed.scan(appState, more: true)
+                } label: {
+                    Image(systemName: feed.loadMoreFailed ? "arrow.clockwise" : "plus")
+                        .frame(width: 56, height: 50)
+                        .padding(2)
+                        .higContentCard(cornerRadius: 9)
+                }
+                .buttonStyle(.plain)
+                .disabled(!active)
+                .accessibilityLabel(feed.loadMoreFailed ? "Повторить загрузку" : "Загрузить следующую страницу")
+                .help("Загрузить следующую страницу")
             }
-            .onChange(of: deck.current?.id, initial: true) { _, id in
-                if let id { reader.scrollTo(id) }
-            }
-            .onDisappear { stripNearEnd = false }
         }
     }
 }

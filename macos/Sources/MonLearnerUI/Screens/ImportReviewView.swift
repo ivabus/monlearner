@@ -84,7 +84,7 @@ private struct ReviewFilters: Hashable {
     }
 }
 
-private enum ReviewCategory: String, Codable, CaseIterable {
+enum ReviewCategory: String, Codable, CaseIterable {
     case recommended, uncertain, rejected
 
     var title: String {
@@ -105,11 +105,11 @@ private enum ReviewCategory: String, Codable, CaseIterable {
 
     var tint: Color { HIGScoreColor.forCategory(rawValue) }
 
-    var symbol: String {
+    var direction: String {
         switch self {
-        case .recommended: "checkmark.circle.fill"
-        case .uncertain: "questionmark.circle.fill"
-        case .rejected: "xmark.circle.fill"
+        case .recommended: "arrow.up"
+        case .uncertain: "minus"
+        case .rejected: "arrow.down"
         }
     }
 }
@@ -183,7 +183,7 @@ private struct ReviewPrediction: Decodable, Sendable {
 }
 
 // Measure each control at its natural width. Wrap whole controls before compressing text.
-private struct ReviewRow: Layout {
+struct FeedRow: Layout {
     var spacing: CGFloat = 6
 
     func makeCache(subviews: Subviews) -> [CGSize] {
@@ -232,32 +232,516 @@ private struct ReviewRow: Layout {
     }
 }
 
-private struct ReviewScore: View {
+func feedScoreText(_ value: Double, percent: Bool = false, deviation: Bool = false) -> String {
+    if percent {
+        return (deviation ? "±" : "") + value.formatted(.percent.precision(.fractionLength(2)))
+    }
+    if deviation { return "±" + value.formatted(.number.precision(.fractionLength(2))) }
+    return value.formatted(.number.sign(strategy: .always(includingZero: false)).precision(.fractionLength(2)))
+}
+
+private struct FeedScore: View {
     let title: String
-    let value: Double?
+    let value: Double
     let tint: Color
     var percent = false
     var threshold: Double? = nil
 
-    private func formatted(_ number: Double) -> String {
-        percent ? String(format: "%.2f%%", number * 100) : String(format: "%+.2f", number)
-    }
+    var formatted: String { feedScoreText(value, percent: percent) }
+    var line: String { "\(title) \(formatted)" }
 
     var body: some View {
-        let score = value.map { formatted($0) }
-        let spoken = (score ?? "Нет оценки") + (threshold.map { ", порог \(formatted($0))" } ?? "")
+        let spoken = line + (threshold.map { ", порог \(feedScoreText($0, percent: percent))" } ?? "")
         HStack(alignment: .firstTextBaseline, spacing: 4) {
-            Text(title).foregroundStyle(.secondary)
-            Text(score ?? "—").fontWeight(.semibold).monospacedDigit()
+            Text(title).foregroundStyle(.primary.opacity(0.84))
+            Text(formatted).fontWeight(.semibold).monospacedDigit()
         }
         .font(.caption)
+        // Wrap whole pills in FeedRow. A fractional digit must never move to a new line.
+        .lineLimit(1)
+        .fixedSize()
         .padding(.horizontal, 7)
         .padding(.vertical, 3)
         .background(tint.opacity(0.13), in: Capsule())
         .accessibilityElement(children: .ignore)
+        .accessibilityLabel(spoken)
+        .accessibilityAddTraits(.isStaticText)
+        .help(spoken)
+    }
+}
+
+// MARK: - Shared controls for the inbox and URL feed
+
+private let feedSideWidth: CGFloat = 74
+private let feedDividerThickness: CGFloat = 0.5
+
+// Keep the native image viewer mounted when rotating; only the layout axis changes.
+struct FeedStack<Content: View>: View {
+    let vertical: Bool
+    var spacing: CGFloat = 0
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        let layout = vertical ? AnyLayout(VStackLayout(spacing: spacing)) : AnyLayout(HStackLayout(spacing: spacing))
+        layout { content() }
+    }
+}
+
+struct FeedCompactHeader<Content: View>: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
+    let vertical: Bool
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        let tight = vertical && typeSize.isAccessibilitySize
+        FeedStack(vertical: vertical, spacing: vertical && !tight ? 8 : 4, content: content)
+            // Count the divider in the leading column so the photo stays centered.
+            .frame(width: vertical ? feedSideWidth - feedDividerThickness : nil)
+            .padding(vertical ? .vertical : .horizontal, tight ? 4 : 8)
+    }
+}
+
+struct FeedDivider: View {
+    let vertical: Bool
+
+    var body: some View {
+        Rectangle()
+            .fill(HIGColor.separator)
+            .frame(width: vertical ? feedDividerThickness : nil, height: vertical ? nil : feedDividerThickness)
+            .accessibilityHidden(true)
+    }
+}
+
+struct FeedPanel: ViewModifier {
+    let title: String
+
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        NavigationStack {
+            content
+                .navigationTitle(title)
+                .navigationBarTitleDisplayMode(.inline)
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        #else
+        content
+        #endif
+    }
+}
+
+struct FeedForecast: View {
+    let category: ReviewCategory?
+    let score: Double?
+    let rank: Double?
+    let percent: Bool
+    let threshold: Double?
+    var loading = false
+    var recommendationLabel: String? = nil
+
+    private var values: [FeedScore] {
+        var result: [FeedScore] = []
+        if let score {
+            result.append(FeedScore(title: "Import", value: score, tint: category?.tint ?? .secondary,
+                                    percent: percent, threshold: threshold))
+        }
+        if let rank { result.append(FeedScore(title: "Rank", value: rank, tint: .indigo)) }
+        return result
+    }
+
+    @ViewBuilder private var symbol: some View {
+        if let category {
+            Image(systemName: "\(category.direction).circle.fill")
+                .symbolRenderingMode(.palette)
+                .foregroundStyle(.black, category.tint)
+        } else if loading {
+            ProgressView().controlSize(.small)
+        } else {
+            Image(systemName: "minus.circle").foregroundStyle(.secondary)
+        }
+    }
+
+    private var status: String {
+        recommendationLabel ?? category?.title ?? (loading ? "Загружаю прогноз" : "Нет прогноза")
+    }
+
+    var body: some View { labels(compact: false) }
+
+    @ViewBuilder func labels(compact: Bool) -> some View {
+        let scores = values
+        ForEach(scores, id: \.title) { item in item }
+        HStack(spacing: 4) {
+            symbol
+            if !compact, let category {
+                Text(recommendationLabel ?? category.badge)
+            } else if scores.isEmpty {
+                Text(status)
+            }
+        }
+        .font(.caption.weight(.semibold))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(status)
+        .help(status)
+    }
+
+    private func verticalSummary(_ scores: [FeedScore], pointSize: CGFloat? = nil) -> some View {
+        let compactFont = pointSize.map { Font.system(size: $0) }
+        return VStack(spacing: pointSize == nil ? 4 : 1) {
+            symbol.font(compactFont ?? .body)
+            if scores.isEmpty {
+                Text(recommendationLabel ?? category?.badge ?? (loading ? "Загрузка" : "Нет\nпрогноза"))
+            }
+            ForEach(scores, id: \.title) { item in
+                Text(item.title).foregroundStyle(.primary.opacity(0.84))
+                Text(item.formatted).fontWeight(.semibold)
+            }
+        }
+        .font((compactFont ?? .caption).monospacedDigit())
+        .multilineTextAlignment(.center)
+        .fixedSize()
+    }
+
+    // The full values and metadata are available in the details sheet at every type size.
+    func summary(_ identity: String, vertical: Bool) -> some View {
+        let scores = values
+        let line = scores.isEmpty ? status : scores.map(\.line).joined(separator: "   ")
+        let spoken = [identity, status] + scores.map(\.line)
+        return ViewThatFits {
+            if vertical {
+                verticalSummary(scores)
+                // Four text lines and a symbol share 119 pt on a mini with the AX toolbar.
+                verticalSummary(scores, pointSize: 19)
+                verticalSummary(scores, pointSize: 17)
+                verticalSummary(scores).dynamicTypeSize(...DynamicTypeSize.large)
+            } else {
+                HStack(spacing: 7) {
+                    symbol.font(.body)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(identity).foregroundStyle(.primary.opacity(0.84))
+                        Text(line).fontWeight(.semibold)
+                    }
+                    Image(systemName: "chevron.down").foregroundStyle(.secondary)
+                }
+                .fixedSize()
+                if scores.count > 1 {
+                    HStack(spacing: 5) {
+                        symbol
+                        VStack(alignment: .leading, spacing: 1) {
+                            ForEach(scores, id: \.title) { item in Text(item.line) }
+                        }
+                        .fontWeight(.semibold)
+                        Image(systemName: "chevron.down").foregroundStyle(.secondary)
+                    }
+                    .fixedSize()
+                }
+                HStack(spacing: 5) {
+                    symbol
+                    Text(scores.first?.line ?? status).fontWeight(.semibold)
+                    Image(systemName: "chevron.down").foregroundStyle(.secondary)
+                }
+                .fixedSize()
+            }
+            Image(systemName: "info.circle").font(.body)
+        }
+        .font(.caption.monospacedDigit())
+        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+        .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Сведения об изображении")
+        .accessibilityValue(spoken.joined(separator: ". "))
+    }
+}
+
+struct FeedQueueLabel: View {
+    let pending: Int
+    let failed: Int
+    var unavailable = false
+
+    private var status: String {
+        if unavailable { return "Очередь недоступна" }
+        return "В очереди \(pending), ошибок \(failed)"
+    }
+
+    var body: some View {
+        let warning = failed > 0 || unavailable
+        HStack(spacing: 4) {
+            if warning {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .symbolRenderingMode(.palette)
+                    .foregroundStyle(.black, .orange)
+            } else {
+                Image(systemName: "tray.full").foregroundStyle(.primary)
+            }
+            if pending > 0 || failed > 0 {
+                Text("\(failed > 0 ? failed : pending)")
+                    .font(.caption.monospacedDigit().weight(.medium))
+                    .foregroundStyle(.primary)
+            }
+        }
+        .lineLimit(1)
+        #if os(iOS)
+        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+        .frame(minWidth: 44, minHeight: 44)
+        .contentShape(Rectangle())
+        #endif
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Операции импорта")
+        .accessibilityValue(status)
+    }
+}
+
+struct FeedQueuePanel<Rows: View>: View {
+    let isEmpty: Bool
+    var error: String? = nil
+    @ViewBuilder let rows: () -> Rows
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            #if os(macOS)
+            Text("Операции импорта").font(.headline)
+            #endif
+            if isEmpty && error == nil {
+                #if os(iOS)
+                HIGEmptyState("Очередь пуста", symbol: "checkmark.circle")
+                #else
+                Label("Очередь пуста", systemImage: "checkmark.circle")
+                    .foregroundStyle(HIGColor.detailText)
+                #endif
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        if let error {
+                            Label(error, systemImage: "exclamationmark.triangle")
+                                .font(.callout)
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        rows()
+                    }
+                }
+                #if os(macOS)
+                .frame(maxHeight: 340)
+                #endif
+            }
+        }
+        .padding(16)
+        #if os(macOS)
+        .frame(minWidth: 0, idealWidth: 350, maxWidth: 350, alignment: .leading)
+        #endif
+        .labelStyle(.titleAndIcon)
+        .buttonStyle(.automatic)
+        .modifier(FeedPanel(title: "Операции импорта"))
+    }
+}
+
+struct FeedMoreMenu<Content: View>: View {
+    var helpText: String = "Действия с карточкой"
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        Menu {
+            content()
+        } label: {
+            Label("Действия с карточкой", systemImage: "ellipsis.circle")
+                .labelStyle(.iconOnly)
+                #if os(iOS)
+                .font(.title3.weight(.semibold))
+                .foregroundStyle(.primary)
+                .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+                #endif
+        }
+        .menuIndicator(.hidden)
+        #if os(macOS)
+        .menuStyle(.button)
+        .higGlassButton()
+        #else
+        .buttonStyle(.borderless)
+        #endif
+        .fixedSize()
+        .accessibilityLabel("Действия с карточкой")
+        .help(helpText)
+    }
+}
+
+enum FeedDecisionStyle { case shortcuts, titles, icons }
+
+struct FeedDecisionLayout<Content: View>: View {
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
+    let vertical: Bool
+    @ViewBuilder let content: (FeedDecisionStyle) -> Content
+
+    var body: some View {
+        #if os(macOS)
+        ViewThatFits(in: .horizontal) {
+            bar(.shortcuts)
+            bar(.titles)
+            bar(.icons)
+        }
+        .controlSize(.large)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 7)
+        #else
+        let regular = horizontalSizeClass == .regular && !vertical
+        ViewThatFits(in: .horizontal) {
+            if regular { bar(.shortcuts) }
+            if !vertical { bar(.titles) }
+            // Glass button insets scale as well as the SF Symbols. Keep the
+            // entire icon row within the available width at accessibility sizes.
+            bar(.icons).dynamicTypeSize(...DynamicTypeSize.accessibility1)
+        }
+        .controlSize(.small)
+        .buttonBorderShape(.roundedRectangle(radius: 17))
+        .frame(maxWidth: vertical ? nil : (regular ? 720 : 510))
+        .padding(vertical ? .vertical : .horizontal, 10)
+        .padding(vertical ? .horizontal : .vertical, vertical ? 3 : 6)
+        .frame(width: vertical ? feedSideWidth : nil)
+        #endif
+    }
+
+    @ViewBuilder private func bar(_ style: FeedDecisionStyle) -> some View {
+        if #available(macOS 26, iOS 26, *) {
+            GlassEffectContainer(spacing: 8) { buttons(style) }
+        } else {
+            buttons(style)
+        }
+    }
+
+    private func buttons(_ style: FeedDecisionStyle) -> some View {
+        FeedStack(vertical: vertical, spacing: 8) { content(style) }
+    }
+}
+
+struct FeedDecisionLabel: View {
+    #if os(iOS)
+    @ScaledMetric(relativeTo: .title3) var symbolHeight: CGFloat = 22
+    #endif
+    let title: String
+    let symbol: String
+    let key: String
+    let style: FeedDecisionStyle
+    let canDecide: Bool
+
+    var body: some View {
+        let short = symbol == "checkmark" ? "Импорт" : title
+        return Group {
+            #if os(macOS)
+            HStack(spacing: 5) {
+                if (symbol == "xmark" || symbol == "checkmark") && canDecide {
+                    Image(systemName: "\(symbol).circle.fill")
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(.black, symbol == "checkmark" ? Color.green : Color.red)
+                } else {
+                    Image(systemName: symbol)
+                }
+                if style != .icons {
+                    Text(style == .shortcuts ? title : short)
+                        .foregroundStyle(symbol == "xmark" && canDecide ? HIGColor.destructiveText : Color.primary)
+                }
+                if style == .shortcuts { ActionKeycap(key) }
+            }
+            .fixedSize()
+            #else
+            VStack(spacing: 2) {
+                Group {
+                    if symbol == "xmark" && canDecide {
+                        Image(systemName: "xmark.circle.fill")
+                            .symbolRenderingMode(.palette)
+                            .foregroundStyle(.black, .red)
+                    } else {
+                        Image(systemName: symbol)
+                    }
+                }
+                .font(.title3.weight(.semibold))
+                .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+                // SF Symbols have different optical heights. Reserve one line above each caption.
+                .frame(height: style == .icons ? nil : symbolHeight)
+                if style != .icons {
+                    Text(short).font(.caption.weight(.medium)).fixedSize()
+                        .foregroundStyle(symbol == "checkmark" && canDecide ? Color.black : Color.primary)
+                }
+            }
+            .foregroundStyle(symbol == "checkmark" && canDecide ? Color.black : Color.primary)
+            .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44)
+            .contentShape(Rectangle())
+            #endif
+        }
+        .accessibilityElement(children: .ignore)
         .accessibilityLabel(title)
-        .accessibilityValue(spoken)
-        .help("\(title) \(spoken)")
+    }
+}
+
+struct FeedFilmstrip<Cells: View>: View {
+    let vertical: Bool
+    let currentID: String?
+    @Binding var nearEnd: Bool
+    @ViewBuilder let cells: () -> Cells
+
+    var body: some View {
+        ScrollViewReader { reader in
+            ScrollView(vertical ? .vertical : .horizontal) {
+                Group {
+                    if vertical {
+                        LazyVStack(spacing: 7) { cells() }
+                    } else {
+                        LazyHStack(spacing: 7) { cells() }
+                    }
+                }
+                .padding(vertical ? .vertical : .horizontal, 10)
+            }
+            .scrollIndicators(.hidden)
+            .frame(minWidth: 0, idealWidth: vertical ? 70 : reviewIdealWidth, maxWidth: vertical ? 70 : .infinity)
+            .frame(width: vertical ? 70 : nil, height: vertical ? nil : 66)
+            .onScrollGeometryChange(for: Bool.self) { [vertical] geometry in
+                vertical
+                    ? geometry.visibleRect.maxY >= geometry.contentSize.height - 140
+                    : geometry.visibleRect.maxX >= geometry.contentSize.width - 140
+            } action: { _, near in
+                nearEnd = near
+            }
+            .onChange(of: currentID, initial: true) { _, id in
+                if let id { reader.scrollTo(id) }
+            }
+            .onChange(of: vertical) { _, _ in
+                if let currentID { reader.scrollTo(currentID, anchor: .center) }
+            }
+            .onDisappear { nearEnd = false }
+        }
+    }
+}
+
+struct FeedThumbnail: View {
+    let path: String
+    let selected: Bool
+    let category: ReviewCategory?
+
+    var body: some View {
+        RemoteImageView(path: path, maxPixelSize: 160, contentMode: .fill)
+            .id(path)
+            .frame(width: 56, height: 50)
+            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay(alignment: .bottomTrailing) {
+                if let category {
+                    Image(systemName: category.direction)
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 14, height: 14)
+                        .background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 4))
+                        .padding(3)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(2)
+            .higContentCard(selected: selected, cornerRadius: 9)
+            // The cropped image can extend beyond the 60 × 54 pt cell.
+            // Keep both pointer and VoiceOver hit testing within its border.
+            .accessibilityElement(children: .ignore)
+            .contentShape([.interaction, .accessibility], Rectangle())
     }
 }
 
@@ -510,15 +994,26 @@ private struct ReviewSession: View {
         horizontalSizeClass == .compact
         #endif
     }
+    private var landscape: Bool { verticalSizeClass == .compact && current != nil }
     private var showFilmstrip: Bool { compactWidth ? compactFilmstrip : regularFilmstrip }
     private var current: ReviewCard? { cards.indices.contains(index) ? cards[index] : nil }
     private var needsPage: Bool {
         !ended && pageError == nil && ((showFilmstrip && stripNearEnd) || cards.count - index <= 5)
     }
     private var upcoming: ArraySlice<ReviewCard> { cards.dropFirst(index + 1).prefix(4) }
+    private var iconButtonSize: CGFloat {
+        #if os(iOS)
+        44
+        #else
+        28
+        #endif
+    }
     private var active: Bool { nonce == appState.sfwNonce && !appState.isTogglingSfw && client === appState.client }
+    private var visibleInApp: Bool {
+        active && appState.selectedSection == .importReview && !appState.showingMoreRoot
+    }
     private var readyToSubmit: Bool {
-        active && checkedOperations && currentImage != nil && expected != nil
+        visibleInApp && checkedOperations && currentImage != nil && expected != nil
             && !submitting && !confirmingDelete && !showOperations && !showDetails
     }
     private var canDecide: Bool { readyToSubmit && pendingDecision == nil }
@@ -526,19 +1021,14 @@ private struct ReviewSession: View {
     private static let swipeThreshold: CGFloat = 100
 
     var body: some View {
-        VStack(spacing: 0) {
+        FeedStack(vertical: !landscape) {
             header
-            Divider()
+            FeedDivider(vertical: landscape)
             if let card = current {
                 viewer(card)
                 if showFilmstrip {
-                    ViewThatFits(in: .vertical) {
-                        VStack(spacing: 0) {
-                            Divider()
-                            filmstrip
-                        }
-                        Color.clear.frame(height: 0)
-                    }
+                    FeedDivider(vertical: landscape)
+                    filmstrip
                 }
             } else if let pageError {
                 HIGEmptyState("Лента недоступна", symbol: "wifi.exclamationmark",
@@ -578,6 +1068,7 @@ private struct ReviewSession: View {
             if !enabled { swipe.reset() }
         }
         .onChange(of: appState.selectedSection) { _, _ in syncInspector() }
+        .onChange(of: appState.showingMoreRoot) { _, _ in syncInspector() }
         .onChange(of: appState.showInspector) { _, open in
             if open { syncInspector() }
         }
@@ -593,8 +1084,10 @@ private struct ReviewSession: View {
             draftFilters = filters
             showFilters = true
         } label: {
-            Label("Фильтры", systemImage: "line.3.horizontal.decrease.circle")
+            Label("Фильтры и сортировка", systemImage: "line.3.horizontal.decrease.circle")
+                .dynamicTypeSize(...DynamicTypeSize.accessibility1)
                 .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
         .disabled(submitting || pendingDecision != nil)
@@ -607,7 +1100,9 @@ private struct ReviewSession: View {
                 Image(systemName: "arrow.clockwise").opacity(busy ? 0 : 1)
                 if busy { ProgressView().controlSize(.small) }
             }
-            .frame(width: compactWidth ? 44 : 24, height: compactWidth ? 44 : 24)
+            .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+            .frame(minWidth: iconButtonSize, minHeight: iconButtonSize)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
         .accessibilityLabel(busy ? "Обработка карточки" : "Обновить ленту")
@@ -623,10 +1118,7 @@ private struct ReviewSession: View {
                     ratingFields($draftFilters)
                     sourceFields($draftFilters)
                 }
-                Toggle("Миниатюры", systemImage: "filmstrip", isOn: $compactFilmstrip)
-                if verticalSizeClass == .compact, let card = current {
-                    Section("Изображение") { metadata(card) }
-                }
+                Toggle("Миниатюры", systemImage: "rectangle.split.3x1", isOn: $compactFilmstrip)
             }
             .pickerStyle(.menu)
             .navigationTitle("Фильтры")
@@ -643,123 +1135,151 @@ private struct ReviewSession: View {
         .presentationDetents([.medium, .large])
     }
 
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            ReviewRow(spacing: compactWidth ? 4 : 8) {
-                sortControls
-                if compactWidth {
-                    filterButton.labelStyle(.iconOnly)
-                } else {
-                    Menu("Фильтры", systemImage: "line.3.horizontal.decrease.circle") {
-                        ratingFields($filters)
-                        sourceFields($filters)
+    @ViewBuilder private var header: some View {
+        if compactWidth {
+            FeedCompactHeader(vertical: landscape) {
+                filterButton.labelStyle(.iconOnly)
+                if let card = current {
+                    Button { showDetails = true } label: {
+                        let identity = ["#\(card.image_id)", card.rating, card.gallery].compactMap { $0 }
+                        forecast(card).summary(identity.joined(separator: " · "), vertical: landscape)
                     }
-                    .pickerStyle(.menu)
-                    .controlSize(.small)
-                    .disabled(submitting || pendingDecision != nil)
-                    Toggle("Миниатюры", systemImage: "filmstrip", isOn: $regularFilmstrip)
-                        .toggleStyle(.button)
-                        .labelStyle(.iconOnly)
-                        .frame(minHeight: 24)
-                        .help(showFilmstrip ? "Скрыть миниатюры" : "Показать миниатюры")
+                    .buttonStyle(.plain)
+                    .popover(isPresented: $showDetails) { details(card) }
+                } else {
+                    Spacer(minLength: 0)
                 }
                 operationsPill
                 refreshButton
-                if verticalSizeClass == .compact, let card = current { forecast(card) }
             }
-            if verticalSizeClass != .compact, let card = current {
-                ReviewRow { forecast(card) }
-                metadata(card)
-            }
-        }
-        .padding(.horizontal, compactWidth ? 8 : 12)
-        .padding(.vertical, compactWidth ? 4 : 8)
-        .frame(minWidth: 0, idealWidth: reviewIdealWidth, maxWidth: .infinity, alignment: .leading)
-    }
-
-    @ViewBuilder private func forecast(_ card: ReviewCard) -> some View {
-        let prediction = scores[card.id]
-        let category = prediction?.category ?? card.recommendation
-        let percent = (prediction?.mode ?? card.import_score_mode) == "classification"
-        ReviewScore(title: "Import", value: prediction?.value ?? card.import_score,
-                    tint: category?.tint ?? .secondary, percent: percent,
-                    threshold: prediction?.threshold ?? card.threshold)
-        ReviewScore(title: "Rank", value: prediction?.rank ?? card.rank, tint: .indigo)
-        if let category {
-            HStack(spacing: 4) {
-                Image(systemName: category.symbol).foregroundStyle(category.tint)
-                Text(category.badge)
-            }
-            .font(.caption.weight(.semibold))
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
-            .background(category.tint.opacity(0.12), in: Capsule())
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(category.title)
-            .help(category.title)
-        } else if pendingScoreIDs.contains(card.id) {
-            ProgressView().controlSize(.small).accessibilityLabel("Загружаю прогноз")
         } else {
-            Image(systemName: "minus.circle").foregroundStyle(.secondary)
-                .accessibilityLabel("Нет прогноза")
-                .help("Нет прогноза")
+            // Keep each functional group intact. In a narrow inspector split the
+            // complete image summary moves below the tools, never just the info icon.
+            ViewThatFits(in: .horizontal) {
+                headerLine(compact: false)
+                headerLine(compact: true)
+                VStack(alignment: .leading, spacing: 4) {
+                    desktopTools
+                    if let card = current {
+                        ViewThatFits(in: .horizontal) {
+                            metadata(card, compact: false)
+                            metadata(card, compact: true)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .frame(minWidth: 0, idealWidth: reviewIdealWidth, maxWidth: .infinity, alignment: .leading)
         }
     }
 
-    private func metadata(_ card: ReviewCard) -> some View {
+    private func headerLine(compact: Bool) -> some View {
+        HStack(spacing: 6) {
+            desktopTools
+            Spacer(minLength: 0)
+            if let card = current { metadata(card, compact: compact) }
+        }
+    }
+
+    private var desktopTools: some View {
+        HStack(spacing: 6) {
+            sortControls
+            Menu("Фильтры", systemImage: "line.3.horizontal.decrease.circle") {
+                ratingFields($filters)
+                sourceFields($filters)
+            }
+            .pickerStyle(.menu)
+            .labelStyle(.iconOnly)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("Фильтры ленты")
+            .disabled(submitting || pendingDecision != nil)
+            Toggle(isOn: $regularFilmstrip) {
+                Image(systemName: "rectangle.split.3x1")
+            }
+            .toggleStyle(.button)
+            .accessibilityLabel("Миниатюры")
+            .help(showFilmstrip ? "Скрыть миниатюры" : "Показать миниатюры")
+            operationsPill
+            refreshButton
+        }
+    }
+
+    private func forecast(_ card: ReviewCard) -> FeedForecast {
+        let prediction = scores[card.id]
+        return FeedForecast(category: prediction?.category ?? card.recommendation,
+                            score: prediction?.value ?? card.import_score, rank: prediction?.rank ?? card.rank,
+                            percent: (prediction?.mode ?? card.import_score_mode) == "classification",
+                            threshold: prediction?.threshold ?? card.threshold,
+                            loading: pendingScoreIDs.contains(card.id))
+    }
+
+    @ViewBuilder private func identity(_ card: ReviewCard) -> some View {
+        if let rating = card.rating {
+            MetricPill(rating, tint: HIGScoreColor.forRating(rating), monospaced: false)
+        }
+        Text(card.gallery).font(.caption).foregroundStyle(.primary.opacity(0.78))
+        if card.training_sample {
+            MetricPill("Для обучения", tint: .blue, monospaced: false)
+        }
+    }
+
+    private func arenaButton(_ card: ReviewCard) -> some View {
         let inArena = addedToArena.contains(card.id)
-        return ReviewRow {
-            Text("#\(card.image_id)").fontWeight(.medium)
-            if let rating = card.rating {
-                MetricPill(rating, tint: HIGScoreColor.forRating(rating), monospaced: false)
+        return Button(inArena ? "В Арене" : "В Арену", systemImage: inArena ? "checkmark" : "plus") {
+            ingest(card)
+        }
+        .disabled(!canDecide || inArena)
+        .help("Добавить изображение в Арену без решения об импорте")
+    }
+
+    private func metadata(_ card: ReviewCard, compact: Bool) -> some View {
+        HStack(spacing: 6) {
+            HStack(spacing: 6) {
+                forecast(card).labels(compact: compact)
             }
-            Text(card.gallery).foregroundStyle(.secondary)
-            if card.training_sample {
-                MetricPill("Для обучения", tint: .blue, monospaced: false)
-            }
-            Button(inArena ? "В Арене" : "В Арену", systemImage: inArena ? "checkmark" : "plus") {
-                ingest(card)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(!canDecide || inArena)
-            .help("Добавить изображение в Арену без решения об импорте")
+            .fixedSize(horizontal: true, vertical: false)
+            Text("#\(card.image_id)").font(.caption.monospacedDigit().weight(.medium)).lineLimit(1)
+            if !compact { identity(card) }
+            arenaButton(card).buttonStyle(.bordered)
             Button {
                 showDetails = true
             } label: {
                 Label("Сведения об изображении", systemImage: "info.circle")
                     .labelStyle(.iconOnly)
-                    .font(.body)
-                    .frame(minWidth: compactWidth ? 44 : 22, minHeight: compactWidth ? 44 : 20)
+                    .frame(minWidth: iconButtonSize, minHeight: iconButtonSize)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
             .help("Оценки и теги")
             .popover(isPresented: $showDetails) { details(card) }
         }
-        .font(.caption.monospacedDigit())
     }
 
     private func details(_ card: ReviewCard) -> some View {
         let prediction = scores[card.id]
-        let percent = (prediction?.mode ?? card.import_score_mode) == "classification"
+        let summary = forecast(card)
         let deviation = prediction?.import_std ?? prediction?.std ?? card.import_std ?? card.std
         return ScrollView {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Изображение №\(card.image_id)").font(.headline)
+                FeedRow { identity(card) }
+                FeedRow { summary }
                 if let point = card.point, point.x != nil || point.y != nil {
-                    HStack {
-                        if let x = point.x { Text(String(format: "X %+.2f", x)) }
-                        if let y = point.y { Text(String(format: "Y %+.2f", y)) }
+                    FeedRow {
+                        if let x = point.x { Text("X \(feedScoreText(x))").fixedSize() }
+                        if let y = point.y { Text("Y \(feedScoreText(y))").fixedSize() }
                     }
                 }
-                if let threshold = prediction?.threshold ?? card.threshold {
-                    Text(percent ? String(format: "Порог %.2f%%", threshold * 100) : String(format: "Порог %+.2f", threshold))
+                if let threshold = summary.threshold {
+                    Text("Порог \(feedScoreText(threshold, percent: summary.percent))")
                 }
                 if let deviation, deviation > 0 {
-                    Text(percent ? String(format: "Import ±%.2f%%", deviation * 100) : String(format: "Import ±%.2f", deviation))
+                    Text("Import \(feedScoreText(deviation, percent: summary.percent, deviation: true))")
                 }
                 if let rankDev = prediction?.rank_std ?? card.rank_std, rankDev > 0 {
-                    Text(String(format: "Rank ±%.2f", rankDev))
+                    Text("Rank \(feedScoreText(rankDev, deviation: true))")
                 }
                 ForEach(card.tags.indices, id: \.self) { position in
                     let tag = card.tags[position]
@@ -772,14 +1292,15 @@ private struct ReviewSession: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding()
         }
-        .frame(idealWidth: 300, maxWidth: 340, idealHeight: 220, maxHeight: 360)
-        .presentationDetents([.medium, .large])
+        #if os(macOS)
+        .frame(idealWidth: 320, maxWidth: 360, idealHeight: 260, maxHeight: 400)
+        #endif
+        .modifier(FeedPanel(title: "Сведения"))
     }
 
     private var sortControls: some View {
         HStack(spacing: 4) { sortFields($filters).labelStyle(.iconOnly) }
             .labelsHidden()
-            .controlSize(.small)
             .disabled(submitting || pendingDecision != nil)
     }
 
@@ -842,16 +1363,10 @@ private struct ReviewSession: View {
     }
 
     private func viewer(_ card: ReviewCard) -> some View {
-        VStack(spacing: 4) {
+        FeedStack(vertical: !landscape) {
             imageStage(card)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .higContentCard()
-                .padding(.horizontal, compactWidth ? 6 : 12)
-                .padding(.top, 6)
             decisionControls(card)
-                .frame(minWidth: 0, idealWidth: reviewIdealWidth, maxWidth: .infinity)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.bottom, compactWidth ? 4 : 6)
+                .fixedSize(horizontal: landscape, vertical: !landscape)
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
         .clipped()
@@ -937,51 +1452,96 @@ private struct ReviewSession: View {
     @ViewBuilder private func decisionControls(_ card: ReviewCard) -> some View {
         if let pendingDecision {
             pendingBar(pendingDecision, for: card)
-        } else if compactWidth {
-            decisionBar(card, compact: true)
         } else {
-            ViewThatFits(in: .horizontal) {
-                decisionBar(card, compact: false)
-                decisionBar(card, compact: true)
+            FeedDecisionLayout(vertical: landscape) { style in
+                decisionBar(card, style: style)
             }
         }
     }
 
-    private func pendingBar(_ request: QueuedDecision, for card: ReviewCard) -> some View {
-        ReviewRow(spacing: 8) {
-            if submitting {
-                ProgressView().controlSize(.small)
-                Text("Сохраняю решение…")
-            } else {
-                Text("Не подтверждено · \(request.decision.title)")
-                Button("Повторить") { submit(request.decision, for: card) }
+    @ViewBuilder private func pendingBar(_ request: QueuedDecision, for card: ReviewCard) -> some View {
+        if compactWidth {
+            FeedStack(vertical: landscape, spacing: 10) {
+                if submitting {
+                    ProgressView().accessibilityLabel("Сохраняю решение")
+                } else {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(.black, .orange)
+                        .accessibilityLabel("Не подтверждено · \(request.decision.title)")
+                    if !landscape {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Не подтверждено").font(.callout.weight(.medium))
+                            Text(request.decision.title).font(.caption)
+                        }
+                        .accessibilityHidden(true)
+                    }
+                    Button { submit(request.decision, for: card) } label: {
+                        Label("Повторить", systemImage: "arrow.clockwise")
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityHint(request.decision.title)
                     .disabled(!readyToSubmit)
-                Button("Обновить ленту", action: reload)
-                    .help("Сверить состояние с сервером без повторной отправки")
+                    Button(action: reload) {
+                        Label("Обновить ленту", systemImage: "arrow.triangle.2.circlepath")
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityHint("Сверить состояние с сервером без повторной отправки")
+                }
             }
+            .labelStyle(.iconOnly)
+            .padding(8)
+        } else {
+            FeedRow(spacing: 8) {
+                if submitting {
+                    ProgressView().controlSize(.small)
+                    Text("Сохраняю решение…")
+                } else {
+                    Text("Не подтверждено · \(request.decision.title)")
+                    Button("Повторить") { submit(request.decision, for: card) }.disabled(!readyToSubmit)
+                    Button("Обновить ленту", action: reload)
+                        .help("Сверить состояние с сервером без повторной отправки")
+                }
+            }
+            .padding(10)
         }
-        .padding(10)
-        .higContentCard(cornerRadius: 10)
     }
 
-    private func decisionBar(_ card: ReviewCard, compact: Bool) -> some View {
-        GlassActionGroup(spacing: 7) {
+    private func trainingActions(_ card: ReviewCard) -> some View {
+        Group {
+            Button(compactWidth ? "С импортом" : ReviewDecision.acceptTraining.title,
+                   systemImage: compactWidth ? "tray.and.arrow.down" : "checkmark") {
+                submit(.acceptTraining, for: card)
+            }
+            .accessibilityLabel(ReviewDecision.acceptTraining.title)
+            Button(compactWidth ? "С отказом" : ReviewDecision.rejectTraining.title,
+                   systemImage: "xmark", role: .destructive) {
+                submit(.rejectTraining, for: card)
+            }
+            .accessibilityLabel(ReviewDecision.rejectTraining.title)
+        }
+        .disabled(!canDecide)
+    }
+
+    private func decisionBar(_ card: ReviewCard, style: FeedDecisionStyle) -> some View {
+        let compact = style != .shortcuts
+        return Group {
             Button(role: .destructive) {
                 submit(.reject, for: card)
             } label: {
-                decisionLabel("Отклонить", symbol: "xmark", key: "←", compact: compact)
-                    .foregroundStyle(.red)
+                decisionLabel("Отклонить", symbol: "xmark", key: "←", style: style)
             }
             .keyboardShortcut("2", modifiers: [])
             .higGlassButton()
-            .tint(.red)
             .disabled(!canDecide)
             .help("Отклонить импорт (2 или ←)")
 
             Button {
                 skip(card)
             } label: {
-                decisionLabel("Пропустить", symbol: "forward.end", key: "Space", compact: compact)
+                decisionLabel("Пропустить", symbol: "forward.end", key: "Space", style: style)
             }
             .keyboardShortcut(.space, modifiers: [])
             .higGlassButton()
@@ -991,35 +1551,34 @@ private struct ReviewSession: View {
             Button {
                 submit(.accept, for: card)
             } label: {
-                decisionLabel("Импортировать", symbol: "checkmark", key: "→", compact: compact)
+                decisionLabel("Импортировать", symbol: "checkmark", key: "→", style: style)
             }
             .keyboardShortcut("1", modifiers: [])
+            #if os(macOS)
+            .higGlassButton()
+            #else
             .higGlassButton(prominent: true)
             .tint(.green)
+            #endif
             .disabled(!canDecide)
             .help("Импортировать (1 или →)")
 
-            Menu(compact ? "Ещё" : "Решения с обучением", systemImage: "ellipsis.circle") {
-                Group {
-                    Button(ReviewDecision.acceptTraining.title, systemImage: "checkmark") {
-                        submit(.acceptTraining, for: card)
-                    }
-                    Button(ReviewDecision.rejectTraining.title, systemImage: "xmark", role: .destructive) {
-                        submit(.rejectTraining, for: card)
-                    }
+            FeedMoreMenu(helpText: compact ? "Другие действия" : "Решения с обучением") {
+                if compactWidth {
+                    arenaButton(card)
+                    Section("Добавить в обучение") { trainingActions(card) }
+                } else {
+                    trainingActions(card)
                 }
-                .disabled(!canDecide)
                 if compact {
                     Divider()
                     cardActions(card)
                 }
             }
-            .labelStyle(.iconOnly)
-            .menuStyle(.button)
-            .menuIndicator(.hidden)
-            .higGlassButton()
+            #if os(iOS)
+            .menuOrder(compactWidth ? .fixed : .automatic)
+            #endif
             .disabled(!compact && !canDecide)
-            .help(compact ? "Другие действия" : "Решения с обучением")
 
             #if os(macOS)
             Divider().frame(height: 20)
@@ -1036,18 +1595,22 @@ private struct ReviewSession: View {
             #endif
 
             if !compact {
+                #if os(iOS)
+                Divider().frame(height: 20)
+                #endif
                 cardActions(card)
                     .labelStyle(.iconOnly)
                     .higGlassButton()
+                    #if os(iOS)
+                    .controlSize(.large)
+                    #endif
             }
         }
-        .controlSize(compactWidth ? .large : .regular)
-        .padding(4)
     }
 
     @ViewBuilder private func cardActions(_ card: ReviewCard) -> some View {
         Button("Инспектор", systemImage: "sidebar.trailing") {
-            guard active, appState.selectedSection == .importReview, current?.id == card.id else { return }
+            guard visibleInApp, current?.id == card.id else { return }
             appState.inspect(inspection(card))
         }
         .help("Показать в инспекторе")
@@ -1065,132 +1628,69 @@ private struct ReviewSession: View {
     }
 
     private func decisionLabel(
-        _ title: String, symbol: String, key: String, compact: Bool
+        _ title: String, symbol: String, key: String, style: FeedDecisionStyle
     ) -> some View {
-        HStack(spacing: 5) {
-            Image(systemName: symbol)
-            if !compact { Text(title).lineLimit(1) }
-            #if os(macOS)
-            if !compact { ActionKeycap(key) }
-            #endif
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(title)
+        FeedDecisionLabel(title: title, symbol: symbol, key: key, style: style, canDecide: canDecide)
     }
 
     private var filmstrip: some View {
-        ScrollViewReader { reader in
-            ScrollView(.horizontal) {
-                LazyHStack(spacing: 7) {
-                    ForEach(cards) { card in
-                        let selected = card.id == current?.id
-                        let category = scores[card.id]?.category ?? card.recommendation
-                        Button {
-                            if let position = cards.firstIndex(where: { $0.id == card.id }) {
-                                select(position)
-                            }
-                        } label: {
-                            RemoteImageView(path: card.thumbnail, maxPixelSize: 160, contentMode: .fill)
-                                .frame(width: 64, height: 56)
-                                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                .overlay(alignment: .bottomTrailing) {
-                                    if let category {
-                                        Image(systemName: category.symbol)
-                                            .font(.system(size: 15, weight: .semibold))
-                                            .symbolRenderingMode(.palette)
-                                            .foregroundStyle(.white, category.tint)
-                                            .background(.white, in: Circle())
-                                            .padding(4)
-                                    }
-                                }
-                                .padding(2)
-                                .higContentCard(selected: selected, cornerRadius: 9)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("#\(card.image_id) · \(category?.title ?? "Нет прогноза")")
-                        .accessibilityAddTraits(selected ? .isSelected : [])
-                        .help("#\(card.image_id) · \(category?.title ?? "Нет прогноза")")
+        FeedFilmstrip(vertical: landscape, currentID: current?.id, nearEnd: $stripNearEnd) {
+            ForEach(cards) { card in
+                let selected = card.id == current?.id
+                let category = scores[card.id]?.category ?? card.recommendation
+                Button {
+                    if let position = cards.firstIndex(where: { $0.id == card.id }) {
+                        select(position)
                     }
-                    if let pageError {
-                        Button("Повторить загрузку", systemImage: "arrow.clockwise") { self.pageError = nil }
-                            .help(pageError)
-                    }
+                } label: {
+                    FeedThumbnail(path: card.thumbnail, selected: selected, category: category)
                 }
-                .padding(.horizontal, 12)
+                .buttonStyle(.plain)
+                .accessibilityLabel("#\(card.image_id) · \(category?.title ?? "Нет прогноза")")
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .help("#\(card.image_id) · \(category?.title ?? "Нет прогноза")")
             }
-            .scrollIndicators(.hidden)
-            .frame(minWidth: 0, idealWidth: reviewIdealWidth, maxWidth: .infinity)
-            .frame(height: 78)
-            .disabled(submitting || confirmingDelete || pendingDecision != nil)
-            .onScrollGeometryChange(for: Bool.self) { geometry in
-                geometry.visibleRect.maxX >= geometry.contentSize.width - 140
-            } action: { _, nearEnd in
-                stripNearEnd = nearEnd
-            }
-            .overlay(alignment: .trailing) {
-                if needsPage {
-                    ProgressView().controlSize(.small).padding(6)
-                        .background(HIGColor.controlBackground, in: Circle())
-                        .padding(.trailing, 6)
-                        .allowsHitTesting(false)
+            if let pageError {
+                Button { self.pageError = nil } label: {
+                    Label("Повторить загрузку", systemImage: "arrow.clockwise")
+                        .labelStyle(.iconOnly)
+                        .frame(width: 44, height: 44)
                 }
+                .help(pageError)
             }
-            .onChange(of: current?.id, initial: true) { _, id in
-                if let id { reader.scrollTo(id) }
+        }
+        .disabled(submitting || confirmingDelete || pendingDecision != nil)
+        .overlay(alignment: landscape ? .bottom : .trailing) {
+            if needsPage {
+                ProgressView().controlSize(.small).padding(6)
+                    .background(HIGColor.controlBackground, in: Circle())
+                    .padding(6)
+                    .allowsHitTesting(false)
             }
-            .onDisappear { stripNearEnd = false }
         }
     }
 
     private var operationsPill: some View {
         let pending = operations.filter { $0.status == "pending" }.count
         let failed = operations.filter { $0.status == "failed" }.count
-        return Button {
-            showOperations.toggle()
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "tray.full")
-                Text("\(pending)")
-                if failed > 0 || operationsError != nil {
-                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                    Text("\(failed)").foregroundStyle(.orange)
-                }
-            }
-            .font(.callout.monospacedDigit().weight(.medium))
+        return Button { showOperations.toggle() } label: {
+            FeedQueueLabel(pending: pending, failed: failed, unavailable: operationsError != nil)
         }
+        #if os(iOS)
+        .buttonStyle(.borderless)
+        #else
         .buttonStyle(.bordered)
         .buttonBorderShape(.capsule)
-        .accessibilityLabel("В очереди \(pending), ошибок \(failed)")
+        #endif
         .help("Операции импорта")
         .popover(isPresented: $showOperations, arrowEdge: .bottom) {
-            operationsList
-                .labelStyle(.titleAndIcon)
-                .buttonStyle(.automatic)
-        }
-    }
-
-    private var operationsList: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Операции импорта").font(.headline)
-            if let operationsError {
-                Text(operationsError).font(.callout).foregroundStyle(.red)
-            }
-            if operations.isEmpty && operationsError == nil {
-                Label("Очередь пуста", systemImage: "checkmark.circle").foregroundStyle(.secondary)
-            } else if !operations.isEmpty {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
-                        ForEach(operations) { operation in
-                            Divider()
-                            operationRow(operation)
-                        }
-                    }
+            FeedQueuePanel(isEmpty: operations.isEmpty, error: operationsError) {
+                ForEach(operations) { operation in
+                    Divider()
+                    operationRow(operation)
                 }
-                .frame(maxHeight: 340)
             }
         }
-        .padding(16)
-        .frame(idealWidth: 350, maxWidth: 350, alignment: .leading)
     }
 
     private func operationRow(_ operation: ReviewOperation) -> some View {
@@ -1198,14 +1698,14 @@ private struct ReviewSession: View {
         return VStack(alignment: .leading, spacing: 5) {
             HStack {
                 Image(systemName: failed ? "exclamationmark.circle" : "clock")
-                    .foregroundStyle(failed ? Color.red : Color.secondary)
+                    .foregroundStyle(failed ? HIGColor.destructiveText : Color.secondary)
                 Text("#\(operation.image_id) · \(operation.decision.title)")
                     .font(.callout.weight(.medium))
                 Spacer()
                 if retrying.contains(operation.id) { ProgressView().controlSize(.mini) }
             }
             if let error = operation.error {
-                Text(error).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text(error).font(.callout).foregroundStyle(HIGColor.detailText).fixedSize(horizontal: false, vertical: true)
             }
             if let saved = operation.saved_decision {
                 Text("Ранее сохранено решение «\(saved.title)».").font(.caption)
@@ -1330,7 +1830,7 @@ private struct ReviewSession: View {
     }
 
     private func syncInspector() {
-        guard active, appState.selectedSection == .importReview else { return }
+        guard visibleInApp else { return }
         if let current {
             let item = inspection(current)
             if appState.inspectedImage != item { appState.inspect(item, openPanel: false) }

@@ -5,7 +5,10 @@ import SwiftUI
 
 public struct DashboardView: View {
     @Environment(AppState.self) private var appState
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @ScaledMetric(relativeTo: .footnote) private var minimumTileWidth: CGFloat = 142
+    @ScaledMetric(relativeTo: .subheadline) private var metricSymbolSize: CGFloat = 18
     @Environment(\.scenePhase) private var scenePhase
 
     @ViewState private var data: DashboardDTO?
@@ -30,17 +33,18 @@ public struct DashboardView: View {
         return "\(scope)|\(generation)|\(healthRevision)"
     }
 
-    private var isCompact: Bool {
-        #if os(iOS)
-        horizontalSizeClass == .compact
-        #else
-        false
-        #endif
+    public var body: some View {
+        GeometryReader { proxy in
+            let inset: CGFloat = proxy.size.width < 600 ? 16 : 20
+            let width = min(1120, max(0, proxy.size.width - 2 * inset))
+            let columns = metricColumns(for: width)
+            content(inset: inset, columns: columns)
+        }
     }
 
-    public var body: some View {
+    private func content(inset: CGFloat, columns: Int) -> some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 12) {
                 if !appState.isTogglingSfw, dataScope == scope {
                     if let data { header(data) }
                     if let errorText {
@@ -53,11 +57,21 @@ public struct DashboardView: View {
                         progress
                     }
                     if let data {
+                        kpiGrid(data, columns: columns)
                         alertsSection(data)
-                        kpiGrid(data)
                     }
                     if let healthError {
                         DashboardWarning(message: healthError, retry: { healthRevision += 1 })
+                    }
+                    if let health, !health.alerts.isEmpty {
+                        serverAlerts(health, sideBySide: columns == 4)
+                    }
+                    if let data {
+                        cardPair(sideBySide: columns == 4) {
+                            activityCard(data.activity_14d, hasXY: data.hasXY)
+                        } second: {
+                            arenaCard(data.arena)
+                        }
                     }
                     if let health {
                         ServerHealthCard(health: health, request: healthRequest) {
@@ -65,12 +79,20 @@ public struct DashboardView: View {
                         }
                         .id(scope)
                     }
-                    if let data { details(data) }
+                    if let data { details(data, sideBySide: columns == 4) }
                 } else {
                     progress
                 }
             }
-            .padding(isCompact ? 12 : 18)
+            .frame(minWidth: 0, maxWidth: 1120, alignment: .leading)
+            .padding(.horizontal, inset)
+            #if os(macOS)
+            .padding(.top, 16)
+            #else
+            .padding(.top, 4)
+            #endif
+            .padding(.bottom, inset)
+            .frame(maxWidth: .infinity)
         }
         .refreshable { await refresh() }
         .background(HIGColor.windowBackground)
@@ -106,37 +128,51 @@ public struct DashboardView: View {
             .frame(maxWidth: .infinity)
     }
 
+    // Measure the detail pane, which can be narrow even in a regular size class.
+    private func metricColumns(for width: CGFloat) -> Int {
+        if width >= max(640, 4 * minimumTileWidth + 36) { return 4 }
+        if width >= 2 * minimumTileWidth + 12 { return 2 }
+        return 1
+    }
+
     @ViewBuilder
-    private func details(_ dash: DashboardDTO) -> some View {
-        let annotations = dash.hasXY ? dash.annotations : nil
-        let axes = dash.axes ?? Axes()
-        if isCompact {
-            VStack(spacing: 14) {
-                modelsCard(dash)
-                arenaCard(dash.arena)
-                activityCard(dash.activity_14d, hasXY: dash.hasXY)
-                breakdownCard(dash.arena)
-                if let annotations { annotationsCard(annotations, axes: axes) }
-                servicesCard(dash.services, review: dash.review)
+    private func cardPair<First: View, Second: View>(
+        sideBySide: Bool,
+        @ViewBuilder first: () -> First,
+        @ViewBuilder second: () -> Second
+    ) -> some View {
+        if sideBySide {
+            Grid(horizontalSpacing: 12) {
+                GridRow {
+                    first()
+                    second()
+                }
             }
         } else {
+            first()
+            second()
+        }
+    }
+
+    @ViewBuilder
+    private func details(_ dash: DashboardDTO, sideBySide: Bool) -> some View {
+        let annotations = dash.hasXY ? dash.annotations : nil
+        let axes = dash.axes ?? Axes()
+        cardPair(sideBySide: sideBySide) {
+            graphCard(dash.arena)
+        } second: {
+            breakdownCard(dash.arena)
+        }
+        cardPair(sideBySide: sideBySide) {
+            modelsCard(dash)
+        } second: {
             if let annotations {
-                Grid(horizontalSpacing: 14) {
-                    GridRow {
-                        modelsCard(dash)
-                        annotationsCard(annotations, axes: axes)
-                    }
-                }
+                annotationsCard(annotations, axes: axes)
             } else {
-                modelsCard(dash)
+                servicesCard(dash.services, review: dash.review)
             }
-            arenaCard(dash.arena)
-            Grid(horizontalSpacing: 14, verticalSpacing: 14) {
-                GridRow {
-                    activityCard(dash.activity_14d, hasXY: dash.hasXY)
-                    breakdownCard(dash.arena)
-                }
-            }
+        }
+        if annotations != nil {
             servicesCard(dash.services, review: dash.review)
         }
     }
@@ -144,31 +180,39 @@ public struct DashboardView: View {
     // MARK: - Header
 
     private func header(_ dash: DashboardDTO) -> some View {
-        HStack(alignment: .center, spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Обзор системы")
-                    .font(.title2.weight(.bold))
-                HStack(spacing: 6) {
-                    Text("Обновлено \(Self.formatTimestamp(dash.generated_at))")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                    if dash.sfw {
-                        MetricPill("Только SFW", tint: .green)
-                    }
+        HStack(spacing: 8) {
+            let metadata = Group {
+                Text("Обновлено \(Self.formatTimestamp(dash.generated_at))")
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(Color.dashboardDetail)
+                if dash.sfw {
+                    MetricPill("Только SFW", tint: .green)
                 }
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { metadata }
+                VStack(alignment: .leading, spacing: 4) { metadata }
             }
             Spacer(minLength: 0)
             Button {
                 Task { await refresh() }
             } label: {
-                if loading {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Label("Обновить", systemImage: "arrow.clockwise")
-                }
+                Label("Обновить", systemImage: "arrow.clockwise")
+                    #if os(iOS)
+                    .labelStyle(.iconOnly)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+                    #endif
+                    .opacity(loading ? 0 : 1)
+                    .overlay { if loading { ProgressView().controlSize(.small) } }
             }
+            #if os(iOS)
+            .buttonStyle(.borderless)
+            .tint(HIGColor.link(in: colorScheme))
+            #else
             .buttonStyle(.bordered)
-            .controlSize(.small)
+            #endif
+            .accessibilityLabel(loading ? "Обновление обзора" : "Обновить обзор")
             .disabled(loading)
         }
     }
@@ -202,18 +246,20 @@ public struct DashboardView: View {
                 case "ok": "checkmark.circle.fill"
                 default: "info.circle.fill"
                 }
-                HStack(spacing: 10) {
-                    Image(systemName: symbol)
-                        .foregroundStyle(tint)
-                        .font(.body)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(rankCandidate ? "Готов кандидат Rank / Import" : alert.title)
-                            .font(.subheadline.weight(.semibold))
-                        Text(alert.detail)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                let content = Group {
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        Image(systemName: symbol)
+                            .foregroundStyle(tint.dashboardTint(in: colorScheme))
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(rankCandidate ? "Готов кандидат Rank / Import" : alert.title)
+                                .font(.subheadline.weight(.semibold))
+                            Text(alert.detail)
+                                .font(.footnote)
+                                .foregroundStyle(Color.dashboardDetail)
+                        }
                     }
-                    Spacer(minLength: 0)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     if let label = alert.action_label, let section = alert.action_section,
                        hasXY || (section != "annotation" && section != "outliers") {
                         Button(label) {
@@ -221,8 +267,15 @@ public struct DashboardView: View {
                             appState.openDashboardAction(section)
                         }
                         .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        #if os(iOS)
+                        .controlSize(.large)
+                        #endif
+                        .dashboardTarget()
                     }
+                }
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) { content }
+                    VStack(alignment: .leading, spacing: 8) { content }
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
@@ -235,9 +288,38 @@ public struct DashboardView: View {
         }
     }
 
+    private func serverAlerts(_ health: ServerHealth, sideBySide: Bool) -> some View {
+        let rows = ForEach(health.alerts, id: \.key) { alert in
+            if alert.key != health.alerts.first?.key { Divider() }
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+                    .foregroundStyle((alert.severity == "critical" ? Color.red : Color.orange).dashboardTint(in: colorScheme))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(alert.title).font(.subheadline.weight(.semibold))
+                    Text(alert.detail).font(.footnote).foregroundStyle(Color.dashboardDetail)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .combine)
+        }
+        return Group {
+            if sideBySide && (2...3).contains(health.alerts.count) {
+                HStack(alignment: .top, spacing: 14) { rows }
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                VStack(alignment: .leading, spacing: 10) { rows }
+            }
+        }
+        .dashboardCard()
+    }
+
     // MARK: - Hero KPIs
 
-    private func kpiGrid(_ dash: DashboardDTO) -> some View {
+    private func kpiGrid(_ dash: DashboardDTO, columns: Int) -> some View {
+        let inline = columns == 1
         let arena = dash.arena
         let imp = dash.models.import_model
         let goalPct = arena.daily_goal > 0
@@ -245,18 +327,21 @@ public struct DashboardView: View {
             : 0
 
         let coverageTile = kpiTile(
+            symbol: "chart.pie", inline: inline,
             title: "Покрытие Арены",
             value: String(format: "%.1f%%", arena.compared_pct),
             subtitle: "\(arena.compared.formatted()) / \(arena.pool.formatted()) · пружины \(String(format: "%.1f%%", arena.effective_pct))",
             tint: arena.compared_pct >= 50 ? .green : .accentColor
         )
         let battlesTile = kpiTile(
+            symbol: "trophy", inline: inline,
             title: "Бои сегодня",
             value: "\(arena.today_matches.formatted()) / \(arena.daily_goal.formatted())",
             subtitle: "\(goalPct)% цели · всего \(arena.active_matches.formatted())",
             tint: arena.today_matches >= arena.daily_goal ? .green : .blue
         )
         let importTile = kpiTile(
+            symbol: "tray.and.arrow.down", inline: inline,
             title: "Import",
             value: imp.validation_auc.map { String(format: "AUC %.3f", $0) } ?? (imp.loaded ? "Активен" : "Нет модели"),
             subtitle: imp.loaded
@@ -265,36 +350,38 @@ public struct DashboardView: View {
             tint: (imp.validation_auc ?? 0) >= 0.9 ? .green : .secondary
         )
 
-        return Group {
-            if isCompact {
-                Grid(horizontalSpacing: 10, verticalSpacing: 10) {
-                    GridRow {
-                        importTile
-                        companionModelTile(dash)
-                    }
-                    GridRow {
-                        coverageTile
-                        battlesTile
-                    }
+        return Grid(alignment: .topLeading, horizontalSpacing: 12, verticalSpacing: 12) {
+            if inline {
+                GridRow { battlesTile }
+                GridRow { coverageTile }
+                GridRow { importTile }
+                GridRow { companionModelTile(dash, inline: inline) }
+            } else if columns == 2 {
+                GridRow {
+                    battlesTile
+                    coverageTile
+                }
+                GridRow {
+                    importTile
+                    companionModelTile(dash, inline: inline)
                 }
             } else {
-                Grid(horizontalSpacing: 12, verticalSpacing: 12) {
-                    GridRow {
-                        importTile
-                        companionModelTile(dash)
-                        coverageTile
-                        battlesTile
-                    }
+                GridRow {
+                    battlesTile
+                    coverageTile
+                    importTile
+                    companionModelTile(dash, inline: inline)
                 }
             }
         }
     }
 
     @ViewBuilder
-    private func companionModelTile(_ dash: DashboardDTO) -> some View {
+    private func companionModelTile(_ dash: DashboardDTO, inline: Bool) -> some View {
         let imp = dash.models.import_model
         if dash.hasRank || !dash.hasXY {
             kpiTile(
+                symbol: "list.number", inline: inline,
                 title: "Rank",
                 value: dash.hasRank
                     ? imp.validation_spearman.map { String(format: "ρ %.3f", $0) } ?? "Активен"
@@ -304,6 +391,7 @@ public struct DashboardView: View {
             )
         } else if let annotations = dash.annotations {
             kpiTile(
+                symbol: "square.and.pencil", inline: inline,
                 title: "Разметка X/Y",
                 value: annotations.total.formatted(),
                 subtitle: "pHash \(String(format: "%.0f%%", annotations.phash_pct)) · Лента за 24 ч \(dash.review.saved_24h.formatted())",
@@ -312,32 +400,56 @@ public struct DashboardView: View {
         }
     }
 
-    private func kpiTile(title: String, value: String, subtitle: String, tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(tint)
-                    .frame(width: 7, height: 7)
-                Text(title)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            Text(value)
-                .font(.title2.weight(.bold).monospacedDigit())
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-            Text(subtitle)
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
+    private func kpiTile(
+        symbol: String, inline: Bool, title: String, value: String, subtitle: String, tint: Color
+    ) -> some View {
+        let icon = Image(systemName: symbol)
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(tint.dashboardTint(in: colorScheme))
+            .frame(width: metricSymbolSize, height: metricSymbolSize)
+            .accessibilityHidden(true)
+        let label = Text(title).font(.subheadline.weight(.medium))
+        let heading = HStack(spacing: 6) {
+            icon
+            label
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .padding(13)
-        .higContentCard(cornerRadius: 12)
+        let number = Text(value).font(.title2.weight(.semibold).monospacedDigit())
+        return VStack(alignment: .leading, spacing: 4) {
+            if inline {
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        heading.fixedSize()
+                        Spacer(minLength: 0)
+                        number.fixedSize()
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            icon
+                            label.fixedSize(horizontal: false, vertical: true)
+                        }
+                        number
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                }
+            } else {
+                HStack(spacing: 6) {
+                    icon
+                    label
+                        .lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
+                        .minimumScaleFactor(0.85)
+                }
+                number
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            Text(subtitle)
+                .font(.footnote.monospacedDigit())
+                .foregroundStyle(Color.dashboardDetail)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityElement(children: .combine)
+        .dashboardCard(inset: 14)
     }
 
     // MARK: - Arena Coverage & Graph Card
@@ -348,110 +460,124 @@ public struct DashboardView: View {
         let springFrac = Double(arena.spring_linked) / pool
 
         return VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("Покрытие Арены и граф боёв")
-                    .font(.headline)
-                Spacer()
+            cardHeading("Покрытие Арены") {
                 Button("В Арену") {
                     HIGHaptics.selection()
                     appState.openDashboardAction("arena")
                 }
-                .buttonStyle(.borderless)
-                .foregroundStyle(Color.accentColor)
-                .font(.caption.weight(.semibold))
             }
 
             // Segmented Coverage Bar
             GeometryReader { geo in
                 let w = max(1, geo.size.width)
                 HStack(spacing: 0) {
-                    Rectangle().fill(Color.green.opacity(0.85))
+                    Rectangle().fill(Color.green.dashboardTint(in: colorScheme))
                         .frame(width: w * playedFrac)
-                    Rectangle().fill(Color.blue.opacity(0.75))
+                    Rectangle().fill(Color.blue.dashboardTint(in: colorScheme))
                         .frame(width: w * springFrac)
                     Rectangle().fill(.primary.opacity(0.08))
                 }
                 .clipShape(Capsule())
             }
-            .frame(height: 11)
+            .frame(height: 8)
 
-            let legendContent = Group {
+            adaptiveLegend {
                 legendDot(.green, "Сыграно \(arena.compared.formatted()) (\(String(format: "%.1f%%", arena.compared_pct)))")
                 legendDot(.blue, "Пружиной +\(arena.spring_linked.formatted())")
-                legendDot(.secondary.opacity(0.45), "Без боёв \(arena.unplayed.formatted())")
+                legendDot(.secondary, "Без боёв \(arena.unplayed.formatted())")
             }
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 12) { legendContent }
-                VStack(alignment: .leading, spacing: 4) { legendContent }
-            }
-            .font(.caption2.monospacedDigit())
-            .foregroundStyle(.secondary)
 
             // Match Depth Histogram — pixel-aligned native bars (zero label overlap, zero clipping)
             Text("Глубина покрытия (боёв на картинку)")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
+                .font(.subheadline.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
 
             let maxBucket = max(1, arena.match_depth.map(\.count).max() ?? 1)
-            VStack(spacing: 8) {
-                ForEach(arena.match_depth) { row in
-                    let share = arena.pool > 0 ? Double(row.count) / Double(arena.pool) * 100.0 : 0
-                    let barFrac = Double(row.count) / Double(maxBucket)
-                    HStack(spacing: 10) {
-                        Text(row.bucket)
-                            .font(.caption.weight(.medium).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .frame(width: 30, alignment: .trailing)
-
-                        GeometryReader { geo in
-                            let fillW = row.count > 0 ? max(4, geo.size.width * barFrac) : 0
-                            ZStack(alignment: .leading) {
-                                Capsule().fill(.primary.opacity(0.08))
-                                if fillW > 0 {
-                                    Capsule()
-                                        .fill(row.bucket == "0" ? Color.secondary.opacity(0.45) : Color.accentColor)
-                                        .frame(width: fillW)
+            Group {
+                if typeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(arena.match_depth) { row in
+                            let share = arena.pool > 0 ? Double(row.count) / Double(arena.pool) * 100.0 : 0
+                            let barFrac = Double(row.count) / Double(maxBucket)
+                            VStack(alignment: .leading, spacing: 4) {
+                                ViewThatFits(in: .horizontal) {
+                                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                        Text(row.bucket).fontWeight(.medium)
+                                        Spacer(minLength: 0)
+                                        Text("\(row.count.formatted()) · \(String(format: "%.1f%%", share))")
+                                            .foregroundStyle(Color.dashboardDetail)
+                                    }
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(row.bucket).fontWeight(.medium)
+                                        Text("\(row.count.formatted()) · \(String(format: "%.1f%%", share))")
+                                            .foregroundStyle(Color.dashboardDetail)
+                                    }
                                 }
+                                GeometryReader { geo in
+                                    let fillW = row.count > 0 ? max(4, geo.size.width * barFrac) : 0
+                                    ZStack(alignment: .leading) {
+                                        Capsule().fill(.primary.opacity(0.08))
+                                        if fillW > 0 {
+                                            Capsule()
+                                                .fill((row.bucket == "0" ? Color.secondary : Color.accentColor).dashboardTint(in: colorScheme))
+                                                .frame(width: fillW)
+                                        }
+                                    }
+                                }
+                                .frame(height: 8)
+                                .accessibilityHidden(true)
+                            }
+                            .accessibilityElement(children: .combine)
+                        }
+                    }
+                } else {
+                    Grid(alignment: .trailing, horizontalSpacing: 10, verticalSpacing: 8) {
+                        ForEach(arena.match_depth) { row in
+                            let share = arena.pool > 0 ? Double(row.count) / Double(arena.pool) * 100.0 : 0
+                            let barFrac = Double(row.count) / Double(maxBucket)
+                            GridRow {
+                                Text(row.bucket)
+                                    .gridCellAnchor(.leading)
+                                GeometryReader { geo in
+                                    let fillW = row.count > 0 ? max(4, geo.size.width * barFrac) : 0
+                                    ZStack(alignment: .leading) {
+                                        Capsule().fill(.primary.opacity(0.08))
+                                        if fillW > 0 {
+                                            Capsule()
+                                                .fill((row.bucket == "0" ? Color.secondary : Color.accentColor).dashboardTint(in: colorScheme))
+                                                .frame(width: fillW)
+                                        }
+                                    }
+                                }
+                                .frame(height: 8)
+                                .frame(minWidth: 32, idealWidth: 64, maxWidth: .infinity)
+                                .accessibilityHidden(true)
+                                Text(row.count.formatted()).foregroundStyle(Color.dashboardDetail)
+                                Text(String(format: "%.1f%%", share)).fontWeight(.medium)
                             }
                         }
-                        .frame(height: 8)
-
-                        Text("\(row.count.formatted()) · \(String(format: "%.1f%%", share))")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .frame(width: isCompact ? 86 : 98, alignment: .trailing)
-                            .lineLimit(1)
                     }
                 }
             }
-
-            Divider()
-
-            // Graph & Variants metrics
-            let statColumns = isCompact
-                ? [
-                    GridItem(.flexible(), spacing: 12, alignment: .leading),
-                    GridItem(.flexible(), spacing: 12, alignment: .leading),
-                ]
-                : [
-                    GridItem(.flexible(), spacing: 12, alignment: .leading),
-                    GridItem(.flexible(), spacing: 12, alignment: .leading),
-                    GridItem(.flexible(), spacing: 12, alignment: .leading),
-                ]
-            LazyVGrid(columns: statColumns, spacing: 10) {
-                miniStat("Гигантская цепь", "\(arena.graph.giant_size.formatted()) (\(String(format: "%.0f%%", arena.graph.giant_pct)))")
-                miniStat("Компонент / пар", "\(arena.graph.components) · пар \(arena.graph.isolated_pairs)")
-                miniStat("Циклы", "\(arena.graph.cycles) (цепей \(arena.graph.chains_with_cycles))")
-                miniStat("Группы вариантов", "\(arena.variants.confirmed_groups) (\(arena.variants.grouped_items))")
-                miniStat("Кандидаты вар.", "\(arena.variants.pending_candidates)")
-                miniStat(
-                    "Elo мед. / макс",
-                    "\(arena.elo_median.map { String(Int(round($0))) } ?? "—") / \(arena.elo_max.map { String(Int(round($0))) } ?? "—")"
-                )
-            }
+            .font(.footnote.monospacedDigit())
         }
-        .padding(14)
-        .higContentCard(cornerRadius: 12)
+        .dashboardCard()
+    }
+
+    private func graphCard(_ arena: DashboardDTO.ArenaOverview) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            cardHeading("Граф боёв")
+            kvRow("Гигантская цепь", "\(arena.graph.giant_size.formatted()) (\(String(format: "%.0f%%", arena.graph.giant_pct)))")
+            kvRow("Компонент / пар", "\(arena.graph.components) · пар \(arena.graph.isolated_pairs)")
+            kvRow("Циклы", "\(arena.graph.cycles) (цепей \(arena.graph.chains_with_cycles))")
+            kvRow("Группы вариантов", "\(arena.variants.confirmed_groups) (\(arena.variants.grouped_items))")
+            kvRow("Кандидаты вар.", "\(arena.variants.pending_candidates)")
+            kvRow(
+                "Elo мед. / макс",
+                "\(arena.elo_median.map { String(Int(round($0))) } ?? "—") / \(arena.elo_max.map { String(Int(round($0))) } ?? "—")"
+            )
+        }
+        .dashboardCard()
     }
 
     // MARK: - 14-Day Activity Chart (Swift Charts)
@@ -480,8 +606,12 @@ public struct DashboardView: View {
         }
 
         return VStack(alignment: .leading, spacing: 10) {
-            Text("Активность за 14 дней")
-                .font(.headline)
+            cardHeading("Активность за 14 дней")
+            adaptiveLegend {
+                legendDot(.green, "Бои \(totalArena.formatted())")
+                if hasXY { legendDot(.blue, "X/Y \(totalRatings.formatted())") }
+                legendDot(.orange, "Лента \(totalReviews.formatted())")
+            }
 
             Chart(points) { p in
                 BarMark(
@@ -492,15 +622,16 @@ public struct DashboardView: View {
                 .cornerRadius(2)
             }
             .chartForegroundStyleScale([
-                "Бои": Color.green.opacity(0.85),
-                "X/Y": Color.blue.opacity(0.85),
-                "Лента": Color.orange.opacity(0.85),
+                "Бои": Color.green.dashboardTint(in: colorScheme),
+                "X/Y": Color.blue.dashboardTint(in: colorScheme),
+                "Лента": Color.orange.dashboardTint(in: colorScheme),
             ])
             .chartLegend(.hidden)
             .chartXAxis {
                 AxisMarks(values: .automatic) { _ in
                     AxisValueLabel()
-                        .font(.caption2.monospacedDigit())
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(Color.dashboardDetail)
                 }
             }
             .chartYAxis {
@@ -508,61 +639,78 @@ public struct DashboardView: View {
                     AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
                         .foregroundStyle(.secondary.opacity(0.2))
                     AxisValueLabel()
-                        .font(.caption2.monospacedDigit())
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(Color.dashboardDetail)
                 }
             }
-            .frame(height: 150)
-
-            HStack(spacing: 12) {
-                legendDot(.green, "Бои \(totalArena.formatted())")
-                if hasXY { legendDot(.blue, "X/Y \(totalRatings.formatted())") }
-                legendDot(.orange, "Лента \(totalReviews.formatted())")
-            }
-            .font(.caption2.monospacedDigit())
-            .foregroundStyle(.secondary)
-            Spacer(minLength: 0)
+            .frame(minHeight: 138, idealHeight: 160, maxHeight: .infinity)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .padding(14)
-        .higContentCard(cornerRadius: 12)
+        .dashboardCard()
     }
 
     // MARK: - Coverage by Rating & Source
 
     private func breakdownCard(_ arena: DashboardDTO.ArenaOverview) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Покрытие по рейтингам")
-                .font(.headline)
+            cardHeading("Покрытие по рейтингам")
 
-            VStack(spacing: 7) {
-                ForEach(arena.by_rating) { row in
-                    HStack(spacing: 8) {
-                        Circle()
-                            .fill(HIGScoreColor.forRating(row.rating))
-                            .frame(width: 7, height: 7)
-                        Text(row.rating)
-                            .font(.caption.weight(.medium))
-                            .frame(width: isCompact ? 74 : 82, alignment: .leading)
-                            .lineLimit(1)
-                        GeometryReader { geo in
-                            ZStack(alignment: .leading) {
-                                Capsule().fill(.primary.opacity(0.08))
-                                Capsule().fill(HIGScoreColor.forRating(row.rating).opacity(0.8))
-                                    .frame(width: max(row.compared > 0 ? 3 : 0, geo.size.width * min(1, row.pct / 100.0)))
+            Group {
+                if typeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(arena.by_rating) { row in
+                            VStack(alignment: .leading, spacing: 4) {
+                                ViewThatFits(in: .horizontal) {
+                                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                        Text(row.rating).fontWeight(.medium)
+                                        Spacer(minLength: 0)
+                                        Text("\(row.compared.formatted())/\(row.total.formatted()) · \(String(format: "%.0f%%", row.pct))")
+                                            .foregroundStyle(Color.dashboardDetail)
+                                    }
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(row.rating).fontWeight(.medium)
+                                        Text("\(row.compared.formatted())/\(row.total.formatted()) · \(String(format: "%.0f%%", row.pct))")
+                                            .foregroundStyle(Color.dashboardDetail)
+                                    }
+                                }
+                                GeometryReader { geo in
+                                    ZStack(alignment: .leading) {
+                                        Capsule().fill(.primary.opacity(0.08))
+                                        Capsule().fill(HIGScoreColor.forRating(row.rating).dashboardTint(in: colorScheme))
+                                            .frame(width: max(row.compared > 0 ? 3 : 0, geo.size.width * min(1, row.pct / 100.0)))
+                                    }
+                                }
+                                .frame(height: 8)
+                                .accessibilityHidden(true)
+                            }
+                            .accessibilityElement(children: .combine)
+                        }
+                    }
+                } else {
+                    Grid(alignment: .trailing, horizontalSpacing: 8, verticalSpacing: 8) {
+                        ForEach(arena.by_rating) { row in
+                            GridRow {
+                                Text(row.rating)
+                                    .gridCellAnchor(.leading)
+                                GeometryReader { geo in
+                                    ZStack(alignment: .leading) {
+                                        Capsule().fill(.primary.opacity(0.08))
+                                        Capsule().fill(HIGScoreColor.forRating(row.rating).dashboardTint(in: colorScheme))
+                                            .frame(width: max(row.compared > 0 ? 3 : 0, geo.size.width * min(1, row.pct / 100.0)))
+                                    }
+                                }
+                                .frame(height: 8)
+                                .frame(minWidth: 32, idealWidth: 64, maxWidth: .infinity)
+                                .accessibilityHidden(true)
+                                Text("\(row.compared.formatted())/\(row.total.formatted())")
+                                    .foregroundStyle(Color.dashboardDetail)
+                                Text(String(format: "%.0f%%", row.pct))
+                                    .fontWeight(.medium)
                             }
                         }
-                        .frame(height: 6)
-                        Text("\(row.compared.formatted())/\(row.total.formatted())")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .frame(width: isCompact ? 68 : 78, alignment: .trailing)
-                            .lineLimit(1)
-                        Text(String(format: "%.0f%%", row.pct))
-                            .font(.caption2.weight(.semibold).monospacedDigit())
-                            .frame(width: 34, alignment: .trailing)
                     }
                 }
             }
+            .font(.footnote.monospacedDigit())
 
             Divider()
 
@@ -574,11 +722,8 @@ public struct DashboardView: View {
                 }
             }
             .scrollIndicators(.hidden)
-            Spacer(minLength: 0)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .padding(14)
-        .higContentCard(cornerRadius: 12)
+        .dashboardCard()
     }
 
     // MARK: - Models & Quality
@@ -587,33 +732,15 @@ public struct DashboardView: View {
         let imp = dash.models.import_model
 
         return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(dash.hasRank || !dash.hasXY ? "Модель Rank / Import" : "Модели и качество")
-                    .font(.headline)
-                Spacer()
+            cardHeading(dash.hasRank || !dash.hasXY ? "Модель Rank / Import" : "Модели и качество") {
                 Button("Модели") {
                     HIGHaptics.selection()
                     appState.openDashboardAction("training")
                 }
-                .buttonStyle(.borderless)
-                .foregroundStyle(Color.accentColor)
-                .font(.caption.weight(.semibold))
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    Text("Import")
-                        .font(.subheadline.weight(.semibold))
-                    if imp.candidate_ready {
-                        MetricPill("Кандидат", tint: .orange)
-                    }
-                    Spacer()
-                    if let rev = imp.revision {
-                        Text(String(rev.prefix(8)))
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.secondary)
-                    }
-                }
+                modelTitle("Import", candidate: imp.candidate_ready, detail: imp.revision.map { String($0.prefix(8)) })
                 if imp.loaded {
                     kvRow("Val ROC-AUC / BalAcc", "\(Self.fmt(imp.validation_auc, 3)) / \(Self.fmt(imp.validation_bal_acc, 3))")
                     kvRow("Val Auto-Prec / P@50", "\(Self.pct(imp.validation_auto_prec)) / \(Self.pct(imp.validation_p50))")
@@ -632,8 +759,8 @@ public struct DashboardView: View {
                     }
                 } else {
                     Text("Модель импорта не загружена")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.subheadline)
+                        .foregroundStyle(Color.dashboardDetail)
                 }
             }
 
@@ -651,35 +778,21 @@ public struct DashboardView: View {
                 Divider()
                 xyModelSummary(xy, axes: dash.axes ?? Axes())
             }
-            Spacer(minLength: 0)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .padding(14)
-        .higContentCard(cornerRadius: 12)
+        .dashboardCard()
     }
 
     private func xyModelSummary(_ xy: DashboardDTO.XYModelOverview, axes: Axes) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Text("Голова X/Y")
-                    .font(.subheadline.weight(.semibold))
-                if xy.candidate_ready {
-                    MetricPill("Кандидат", tint: .orange)
-                }
-                Spacer()
-                if let enc = xy.encoder_name {
-                    Text("\(enc) · \(xy.image_size ?? 0)px")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-            }
+            modelTitle("Голова X/Y", candidate: xy.candidate_ready,
+                       detail: xy.encoder_name.map { "\($0) · \(xy.image_size ?? 0)px" })
             if xy.loaded {
                 kvRow("OOF MAE (\(axes.x) / \(axes.y))", "\(Self.fmt(xy.oof_mae_x, 3)) / \(Self.fmt(xy.oof_mae_y, 3))")
                 kvRow("Train MAE (\(axes.x) / \(axes.y))", "\(Self.fmt(xy.train_mae_x, 3)) / \(Self.fmt(xy.train_mae_y, 3))")
             } else {
                 Text("Голова X/Y не загружена")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.subheadline)
+                    .foregroundStyle(Color.dashboardDetail)
             }
         }
     }
@@ -688,17 +801,11 @@ public struct DashboardView: View {
 
     private func annotationsCard(_ ann: DashboardDTO.AnnotationsOverview, axes: Axes) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("Разметка X/Y и калибровка")
-                    .font(.headline)
-                Spacer()
+            cardHeading("Разметка X/Y и калибровка") {
                 Button("Разметка") {
                     HIGHaptics.selection()
                     appState.openDashboardAction("annotation")
                 }
-                .buttonStyle(.borderless)
-                .foregroundStyle(Color.accentColor)
-                .font(.caption.weight(.semibold))
             }
 
             kvRow("Всего оценок", "\(ann.total.formatted()) (pHash \(String(format: "%.1f%%", ann.phash_pct)))")
@@ -718,28 +825,19 @@ public struct DashboardView: View {
                 kvRow("Аудит MAE (X / Y)", "\(Self.fmt(ann.audit.mae_x, 2)) / \(Self.fmt(ann.audit.mae_y, 2))")
                 kvRow("Дрейф (X / Y)", "\(Self.signed(ann.audit.drift_x)) / \(Self.signed(ann.audit.drift_y))")
             }
-            Spacer(minLength: 0)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .padding(14)
-        .higContentCard(cornerRadius: 12)
+        .dashboardCard()
     }
 
     // MARK: - Services & Review Queue
 
     private func servicesCard(_ srv: DashboardDTO.ServicesOverview, review: DashboardDTO.ReviewOverview) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("Сервисы и очередь Ленты")
-                    .font(.headline)
-                Spacer()
+            cardHeading("Сервисы и очередь Ленты") {
                 Button("Лента") {
                     HIGHaptics.selection()
                     appState.openDashboardAction("import-review")
                 }
-                .buttonStyle(.borderless)
-                .foregroundStyle(Color.accentColor)
-                .font(.caption.weight(.semibold))
             }
 
             let mb = srv.monbooru
@@ -770,43 +868,105 @@ public struct DashboardView: View {
                 "\(review.saved_total.formatted()) (принято \(review.accepted_total.formatted()) / отклонено \(review.rejected_total.formatted()))"
             )
         }
-        .padding(14)
-        .higContentCard(cornerRadius: 12)
+        .dashboardCard()
     }
 
     // MARK: - Helpers
 
+    private func cardHeading(_ title: String) -> some View {
+        Text(title)
+            .font(.headline)
+            .accessibilityAddTraits(.isHeader)
+            #if os(iOS)
+            .frame(minHeight: 44, alignment: .leading)
+            #endif
+    }
+
+    private func cardHeading<Action: View>(_ title: String, @ViewBuilder action: () -> Action) -> some View {
+        let heading = Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+        let button = action()
+            .buttonStyle(.borderless)
+            .foregroundStyle(HIGColor.link(in: colorScheme))
+            .font(.subheadline.weight(.medium))
+            .dashboardTarget()
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                heading.fixedSize()
+                Spacer(minLength: 0)
+                button.fixedSize()
+            }
+            #if os(iOS)
+            .frame(minHeight: 44)
+            #endif
+            VStack(alignment: .leading, spacing: 4) {
+                heading
+                button
+            }
+        }
+    }
+
+    private func modelTitle(_ title: String, candidate: Bool, detail: String?) -> some View {
+        let labels = Group {
+            Text(title).font(.subheadline.weight(.semibold))
+            if candidate { MetricPill("Кандидат", tint: .orange) }
+        }
+        let metadata = Group {
+            if let detail {
+                Text(detail).font(.footnote.monospaced()).foregroundStyle(Color.dashboardDetail)
+            }
+        }
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                labels
+                Spacer(minLength: 0)
+                metadata
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                labels
+                metadata
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func adaptiveLegend<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) { content() }
+            VStack(alignment: .leading, spacing: 6) { content() }
+        }
+        .font(.footnote.monospacedDigit())
+    }
+
     private func legendDot(_ color: Color, _ text: String) -> some View {
         HStack(spacing: 5) {
-            Circle().fill(color).frame(width: 7, height: 7)
+            Circle()
+                .fill(color.dashboardTint(in: colorScheme))
+                .frame(width: 8, height: 8)
+                .accessibilityHidden(true)
             Text(text)
         }
     }
 
-    private func miniStat(_ label: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            Text(value)
-                .font(.caption.weight(.semibold).monospacedDigit())
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-        }
-    }
-
     private func kvRow(_ key: String, _ value: String, tint: Color = .primary) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(key)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Spacer(minLength: 8)
-            Text(value)
-                .font(.caption.weight(.medium).monospacedDigit())
-                .foregroundStyle(tint)
-                .multilineTextAlignment(.trailing)
+        let name = Text(key).foregroundStyle(Color.dashboardDetail)
+        let number = Text(value)
+            .fontWeight(.medium).monospacedDigit()
+            .foregroundStyle(tint.dashboardTint(in: colorScheme))
+        return ViewThatFits(in: .horizontal) {
+            HStack(alignment: .firstTextBaseline, spacing: 0) {
+                name
+                Spacer(minLength: 12)
+                number
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                name
+                number
+            }
         }
+        .font(.subheadline)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityElement(children: .combine)
     }
 
     private func refresh() async {
@@ -859,6 +1019,32 @@ public struct DashboardView: View {
     }
 }
 
+private extension Color {
+    // At small text sizes the system secondary label is too faint on a white card.
+    static var dashboardDetail: Color { HIGColor.detailText }
+
+    func dashboardTint(in scheme: ColorScheme) -> Color {
+        scheme == .light ? mix(with: .primary, by: 0.35) : self
+    }
+}
+
+private extension View {
+    func dashboardCard(inset: CGFloat = 16) -> some View {
+        self
+            .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .padding(inset)
+            .higContentCard(cornerRadius: 16)
+    }
+
+    func dashboardTarget() -> some View {
+        self
+            #if os(iOS)
+            .frame(minWidth: 44, minHeight: 44)
+            #endif
+            .contentShape(Rectangle())
+    }
+}
+
 private extension AppState {
     func handleDashboardAuthorization(_ error: Error) -> Bool {
         guard let status = (error as? APIError)?.status, status == 401 || status == 403 else { return false }
@@ -881,23 +1067,36 @@ private struct DashboardWarning: View {
     var dismiss: (() -> Void)?
 
     var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
-            Text(message)
-                .font(.callout)
-                .frame(maxWidth: .infinity, alignment: .leading)
+        let description = Label(message, systemImage: "exclamationmark.triangle.fill")
+            .font(.callout)
+            .fixedSize(horizontal: false, vertical: true)
+        let actions = HStack(spacing: 8) {
             Button("Повторить", action: retry)
                 .buttonStyle(.bordered)
+                #if os(iOS)
+                .controlSize(.large)
+                #endif
             if let dismiss {
                 Button("Скрыть предупреждение", systemImage: "xmark", action: dismiss)
                     .labelStyle(.iconOnly)
                     .buttonStyle(.borderless)
+                    .dashboardTarget()
             }
         }
-        .controlSize(.small)
-        .padding(10)
-        .background(.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                description
+                Spacer(minLength: 0)
+                actions
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                description
+                actions
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
     }
 }
 
@@ -971,6 +1170,8 @@ private struct SLASnapshot: Decodable, Sendable {
 
 private struct ServerHealthCard: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var typeSize
     @ViewState private var expanded = false
     @ViewState private var snapshot: SLASnapshot?
     @ViewState private var detailsUnavailable = false
@@ -988,32 +1189,32 @@ private struct ServerHealthCard: View {
     ]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Состояние сервера, SLA и резервные копии")
-                .font(.headline)
-            ForEach(health.alerts, id: \.key) { alert in
-                let color = tint(alert.severity)
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(color)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(alert.title).font(.subheadline.weight(.semibold))
-                        Text(alert.detail).font(.caption).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 12) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    heading
+                    Spacer(minLength: 0)
+                    resources
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) { heading }
+                        VStack(alignment: .leading, spacing: 6) { heading }
+                    }
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) { resources }
+                        VStack(alignment: .leading, spacing: 6) { resources }
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(10)
-                .background(color.opacity(0.09), in: RoundedRectangle(cornerRadius: 9))
             }
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) { statusPills }
-                VStack(alignment: .leading, spacing: 6) { statusPills }
-            }
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 102), alignment: .leading)], spacing: 8) {
-                ForEach(Self.serviceNames, id: \.0) { key, name in
-                    if let service = health.services[key] {
-                        serviceLabel(name, service)
+            if typeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 12) { services(inline: false) }
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    Grid(alignment: .leading, horizontalSpacing: 12) {
+                        GridRow { services(inline: false) }
                     }
+                    VStack(alignment: .leading, spacing: 8) { services(inline: true) }
                 }
             }
             Divider()
@@ -1031,9 +1232,54 @@ private struct ServerHealthCard: View {
                 }
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .higContentCard(cornerRadius: 12)
+        .dashboardCard()
+    }
+
+    @ViewBuilder
+    private var heading: some View {
+        let status = switch health.status {
+        case "ok": "Норма"
+        case "critical": "Критично"
+        default: "Внимание"
+        }
+        Text("Сервер")
+            .font(.headline)
+            .accessibilityAddTraits(.isHeader)
+
+        MetricPill(status, tint: tint(health.status))
+        Label(uptime, systemImage: "clock")
+            .font(.footnote.monospacedDigit())
+            .foregroundStyle(Color.dashboardDetail)
+            .accessibilityLabel("Время работы \(uptime)")
+    }
+
+    @ViewBuilder
+    private var resources: some View {
+        let memory = health.memory
+        if memory.pressure != "unknown", let free = memory.system_free_mb {
+            MetricPill("Свободно \(String(format: "%.1f", free / 1024)) ГБ", tint: tint(memory.pressure))
+        } else {
+            MetricPill("ОЗУ: нет доступа", tint: .secondary)
+        }
+        let backup = health.backup
+        let age = backup.age_hours.map { $0 < 1 ? "Бэкап < 1 ч назад" : "Бэкап \($0.rounded(.down).formatted()) ч назад" }
+        let backupTint: Color = if backup.verify_ok == false || (!backup.ok && backup.age_hours != nil) {
+            .red
+        } else if backup.stale {
+            .orange
+        } else {
+            age == nil ? .secondary : .green
+        }
+        MetricPill(age ?? "Нет бэкапа", tint: backupTint)
+    }
+
+    private func services(inline: Bool) -> some View {
+        ForEach(Self.serviceNames, id: \.0) { key, name in
+            if let service = health.services[key] {
+                serviceLabel(name, service, inline: inline)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
     }
 
     private var summaryLabel: some View {
@@ -1041,6 +1287,8 @@ private struct ServerHealthCard: View {
             HStack(spacing: 10) { slaSummary }
             VStack(alignment: .leading, spacing: 4) { slaSummary }
         }
+        .dashboardTarget()
+        .accessibilityElement(children: .combine)
     }
 
     private func loadSLA() async {
@@ -1078,38 +1326,6 @@ private struct ServerHealthCard: View {
         }
     }
 
-    @ViewBuilder
-    private var statusPills: some View {
-        let status = switch health.status {
-        case "ok": "Норма"
-        case "critical": "Сбой"
-        default: "Внимание"
-        }
-        HStack(spacing: 6) {
-            MetricPill(status, tint: tint(health.status))
-            Label(uptime, systemImage: "clock")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .accessibilityLabel("Время работы \(uptime)")
-        }
-        let memory = health.memory
-        if memory.pressure != "unknown", let free = memory.system_free_mb {
-            MetricPill("Свободно \(String(format: "%.1f", free / 1024)) ГБ", tint: tint(memory.pressure))
-        } else {
-            MetricPill("ОЗУ: нет доступа", tint: .secondary)
-        }
-        let backup = health.backup
-        let age = backup.age_hours.map { $0 < 1 ? "Бэкап < 1 ч назад" : "Бэкап \($0.rounded(.down).formatted()) ч назад" }
-        let backupTint: Color = if backup.verify_ok == false || (!backup.ok && backup.age_hours != nil) {
-            .red
-        } else if backup.stale {
-            .orange
-        } else {
-            age == nil ? .secondary : .green
-        }
-        MetricPill(age ?? "Нет бэкапа", tint: backupTint)
-    }
-
     private var uptime: String {
         let minutes = health.uptime_seconds / 60
         if minutes >= 1440 { return "\(minutes / 1440) д \(minutes / 60 % 24) ч" }
@@ -1117,17 +1333,42 @@ private struct ServerHealthCard: View {
         return minutes > 0 ? "\(minutes) мин" : "\(health.uptime_seconds) с"
     }
 
-    private func serviceLabel(_ name: String, _ service: ServerHealth.Service) -> some View {
+    private func serviceLabel(_ name: String, _ service: ServerHealth.Service, inline: Bool) -> some View {
         let skipped = service.detail == "not configured"
         let latency = milliseconds(service.latency_ms)
         let subtitle = skipped ? "Не настроен" : service.ok ? latency : "Сбой · \(latency)"
-        return HStack(alignment: .firstTextBaseline, spacing: 5) {
-            Image(systemName: "circle.fill")
-                .font(.system(size: 7))
-                .foregroundStyle(skipped ? Color.secondary : service.ok ? .green : .red)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(name).font(.caption.weight(.medium))
-                Text(subtitle).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+        let symbol = skipped ? "minus.circle" : service.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+        let color: Color = skipped ? .secondary : service.ok ? .green : .red
+        let indicator = Image(systemName: symbol)
+            .font(.footnote)
+            .foregroundStyle(color.dashboardTint(in: colorScheme))
+            .accessibilityHidden(true)
+        let label = Text(name).font(.subheadline.weight(.medium))
+        let detail = Text(subtitle).font(.footnote.monospacedDigit()).foregroundStyle(Color.dashboardDetail)
+        return Group {
+            if typeSize >= .accessibility4 {
+                // Give service names the full line, keeping the symbol next to the status.
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(name).font(.subheadline.weight(.medium))
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        indicator
+                        detail
+                    }
+                }
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    indicator
+                    if inline {
+                        label.layoutPriority(1)
+                        Spacer(minLength: 0)
+                        detail.multilineTextAlignment(.trailing)
+                    } else {
+                        VStack(alignment: .leading, spacing: 3) {
+                            label
+                            detail
+                        }
+                    }
+                }
             }
         }
         .accessibilityElement(children: .combine)
@@ -1139,11 +1380,11 @@ private struct ServerHealthCard: View {
         let sla = health.sla
         let latency = sla.worst_class.map { "\($0) · p95 \(milliseconds(sla.worst_p95_ms))" }
         Text("SLA · \(latency ?? "нет запросов")")
-            .font(.caption.weight(.semibold).monospacedDigit())
-            .foregroundStyle(sla.status == "ok" ? Color.primary : tint(sla.status))
+            .font(.subheadline.weight(.semibold).monospacedDigit())
+            .foregroundStyle(sla.status == "ok" ? Color.primary : tint(sla.status).dashboardTint(in: colorScheme))
         Text("Превышений \(sla.breaches) · 5xx \(sla.errors_5xx)")
-            .font(.caption.monospacedDigit())
-            .foregroundStyle(.secondary)
+            .font(.footnote.monospacedDigit())
+            .foregroundStyle(Color.dashboardDetail)
     }
 
     @ViewBuilder
@@ -1158,25 +1399,41 @@ private struct ServerHealthCard: View {
                     ScrollView(.horizontal) { classTable(snapshot) }
                 }
                 if snapshot.slow_requests.isEmpty {
-                    Text("Медленных запросов нет").foregroundStyle(.secondary)
+                    Text("Медленных запросов нет").foregroundStyle(Color.dashboardDetail)
                 } else {
                     Text("Последние медленные запросы").fontWeight(.semibold)
                     ForEach(snapshot.slow_requests.prefix(5)) { request in
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text(DashboardView.formatTimestamp(request.timestamp))
-                                .foregroundStyle(.secondary)
-                            Text(request.route)
-                                .lineLimit(2)
-                                .truncationMode(.middle)
-                            Spacer(minLength: 0)
-                            Text("\(request.status) · \(milliseconds(request.duration_ms))")
-                                .fixedSize()
-                                .foregroundStyle(request.status >= 500 ? Color.red : .secondary)
+                        let statusColor: Color = request.status >= 500 ? HIGColor.destructiveText : .dashboardDetail
+                        if typeSize.isAccessibilitySize {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(request.route)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                HStack(spacing: 8) {
+                                    Text(DashboardView.formatTimestamp(request.timestamp))
+                                        .foregroundStyle(Color.dashboardDetail)
+                                    Text("\(request.status) · \(milliseconds(request.duration_ms))")
+                                        .foregroundStyle(statusColor)
+                                }
+                            }
+                            .accessibilityElement(children: .combine)
+                        } else {
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Text(DashboardView.formatTimestamp(request.timestamp))
+                                    .foregroundStyle(Color.dashboardDetail)
+                                Text(request.route)
+                                    .lineLimit(2)
+                                    .truncationMode(.middle)
+                                Spacer(minLength: 0)
+                                Text("\(request.status) · \(milliseconds(request.duration_ms))")
+                                    .fixedSize()
+                                    .foregroundStyle(statusColor)
+                            }
+                            .accessibilityElement(children: .combine)
                         }
                     }
                 }
             }
-            .font(.caption.monospacedDigit())
+            .font(.footnote.monospacedDigit())
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.top, 8)
         } else if detailsError == nil {
@@ -1184,7 +1441,9 @@ private struct ServerHealthCard: View {
         }
         Button("Сбросить SLA", role: .destructive) { confirmingReset = true }
             .buttonStyle(.bordered)
-            .controlSize(.small)
+            #if os(iOS)
+            .controlSize(.large)
+            #endif
             .disabled(request == nil || resetting)
             .confirmationDialog("Сбросить статистику SLA?", isPresented: $confirmingReset, titleVisibility: .visible) {
                 Button("Сбросить SLA", role: .destructive) { Task { await resetSLA() } }
@@ -1203,13 +1462,13 @@ private struct ServerHealthCard: View {
                 Text("Сверх SLA").accessibilityLabel("Превышения SLA")
                 Text("5xx")
             }
-            .foregroundStyle(.secondary)
+            .foregroundStyle(Color.dashboardDetail)
             ForEach(snapshot.classes.keys.sorted(), id: \.self) { name in
                 if let metrics = snapshot.classes[name] {
                     GridRow {
                         Text(name)
                         Text(metrics.count > 0 ? durationNumber(metrics.p95_ms) : "—")
-                            .foregroundStyle(metrics.count > 0 ? tint(metrics.status) : Color.secondary)
+                            .foregroundStyle(metrics.count > 0 ? tint(metrics.status).dashboardTint(in: colorScheme) : Color.dashboardDetail)
                         Text(durationNumber(metrics.target_p95_ms))
                         Text(metrics.breaches.formatted())
                         Text(metrics.errors_5xx.formatted())
