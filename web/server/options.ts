@@ -48,7 +48,12 @@ export function options(args: string[]) {
   ]);
   for (let i = 0; i < args.length;) {
     const name = args[i];
-    if (name === "--no-monembeddb" || name === "--lan") {
+    if (
+      name === "--no-monembeddb" ||
+      name === "--lan" ||
+      name === "--disable-text-search" ||
+      name === "--disable-similarity"
+    ) {
       if (flags.has(name)) throw new Error(`Аргумент ${name} указан несколько раз.`);
       flags.add(name);
       i += 1;
@@ -82,6 +87,10 @@ export function options(args: string[]) {
     throw new Error("Укажите непустое имя каждой галереи.");
   }
   const lan = flags.has("--lan") || /^(?:1|true)$/i.test(env("MONLEARNER_LAN") ?? "");
+  const disableTextSearch = flags.has("--disable-text-search") ||
+    /^(?:1|true|yes)$/i.test(env("MONLEARNER_DISABLE_TEXT_SEARCH") ?? "");
+  const disableSimilarity = flags.has("--disable-similarity") ||
+    /^(?:1|true|yes)$/i.test(env("MONLEARNER_DISABLE_SIMILARITY") ?? "");
   const host = values.get("--host") ?? (lan ? "0.0.0.0" : "127.0.0.1");
   const cwd = env("INIT_CWD") ?? Deno.cwd();
   if (values.has("--api-token") && values.has("--api-token-file")) {
@@ -156,6 +165,8 @@ export function options(args: string[]) {
     monembeddbUrl: values.get("--monembeddb-url"),
     monembeddbSsh: values.get("--monembeddb-ssh"),
     noMonembeddb,
+    disableTextSearch,
+    disableSimilarity,
   };
 }
 export type Options = ReturnType<typeof options>;

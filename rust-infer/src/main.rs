@@ -2,6 +2,7 @@ mod assets;
 mod batch;
 mod embedding_store;
 mod head;
+mod heatmap;
 mod http;
 mod image_input;
 mod vision;

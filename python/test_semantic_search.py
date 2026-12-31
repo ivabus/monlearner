@@ -185,6 +185,41 @@ class SemanticSearchTest(unittest.TestCase):
         pooled = tokens[:, -1] + torch.nn.functional.layer_norm(tokens, (4,), eps=1e-6).mean(1)
         torch.testing.assert_close(actual, torch.nn.functional.layer_norm(pooled, (4,), eps=1e-6))
 
+    def test_inference_disable_flags_short_circuit_text_and_similarity(self):
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+        import inference
+
+        with TemporaryDirectory() as tmp:
+            worker = inference.Inference(SimpleNamespace(
+                checkpoint=None,
+                import_checkpoint=None,
+                arena_bootstrap=None,
+                cache=Path(tmp),
+                no_cache=False,
+                disable_text_search=True,
+                disable_similarity=True,
+                weights=None,
+                device="cpu",
+                monembeddb_url=None,
+                monembeddb_ssh=None,
+            ))
+            try:
+                sem = worker.execute({"op": "semantic_search", "query": "sky"})
+                self.assertFalse(sem["available"])
+                self.assertEqual(sem["coverage"], 0)
+                taste = worker.execute({"op": "taste_vocabulary"})
+                self.assertFalse(taste["available"])
+                self.assertEqual(taste["concepts"], [])
+                nbrs = worker.execute({"op": "neighbors", "md5": "a" * 32})
+                self.assertFalse(nbrs["available"])
+                self.assertEqual(nbrs["results"], [])
+                axis = worker.execute({"op": "search_concept_axis", "axis_id": "x:0:1", "direction": 1})
+                self.assertFalse(axis["available"])
+                self.assertEqual(axis["results"], [])
+            finally:
+                worker.close()
+
 
 if __name__ == "__main__":
     unittest.main()

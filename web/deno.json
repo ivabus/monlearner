@@ -4,7 +4,7 @@
     "build": "npm run build",
     "watch": "node build.mjs --watch",
     "check": "deno check server/*.ts && npm run check",
-    "serve": "deno run --no-prompt --allow-env=MONBOORU_TOKEN,INIT_CWD,MONEMBEDDB_URL,MONLEARNER_SCORER_URL,MONLEARNER_SCORER_TOKEN_FILE --allow-read --allow-write --allow-net --allow-run --allow-sys=systemMemoryInfo server/main.ts",
+    "serve": "deno run --no-prompt --allow-env=MONBOORU_TOKEN,INIT_CWD,MONEMBEDDB_URL,MONLEARNER_SCORER_URL,MONLEARNER_SCORER_TOKEN_FILE,MONLEARNER_DISABLE_TEXT_SEARCH,MONLEARNER_DISABLE_SIMILARITY --allow-read --allow-write --allow-net --allow-run --allow-sys=systemMemoryInfo server/main.ts",
     "test": "deno test --allow-read --allow-write server/"
   },
   "fmt": {

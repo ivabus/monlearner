@@ -26,7 +26,7 @@ MONEMBEDDB_URL=http://127.0.0.1:18458 \
 MONEMBEDDB_RUNTIME_TOKEN_FILE=/path/to/scorer.token cargo run --release --locked
 ```
 
-`MONEMBEDDB_DIR` по умолчанию равен `./data`. `MONEMBEDDB_BIND` используется для локального адреса, по умолчанию `127.0.0.1:18458`. `MONEMBEDDB_RUNTIME_URL` по умолчанию равен `http://127.0.0.1:18457`.
+`MONEMBEDDB_DIR` по умолчанию равен `./data`. `MONEMBEDDB_BIND` используется для локального адреса, по умолчанию `127.0.0.1:18458`. `MONEMBEDDB_RUNTIME_URL` по умолчанию равен `http://127.0.0.1:18457`. `MONEMBEDDB_DISABLE_SIMILAR=1` отключает `POST /v1/search/similar` (возвращает 503) и не строит in-memory индекс сходства в ОЗУ.
 
 `MONEMBEDDB_MAP_MIB` задаёт базовый размер отображения LMDB в МиБ. При значении по умолчанию `16384` для метаданных отводится 4 ГиБ виртуального адресного пространства, для DINOv3 — 16 ГиБ, для SigLIP 2 — 32 ГиБ. Файлы на диске растут по мере записи.
 

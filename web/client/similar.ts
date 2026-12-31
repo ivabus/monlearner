@@ -1,4 +1,4 @@
-import type { Axes, Axis, ImageKey, ImageSize, Point, Rating, RatingCount, ReviewAxis, SimilarData, SimilarDistance, SimilarPair, SimilarRating, SimilarRecommendation, SimilarRecommendationData } from "./contracts.js";
+import type { Axes, Axis, ImageKey, ImageSize, ModelConfig, Point, Rating, RatingCount, ReviewAxis, SimilarData, SimilarDistance, SimilarPair, SimilarRating, SimilarRecommendation, SimilarRecommendationData } from "./contracts.js";
 import { get, errorMessage } from "./dom.js";
 import { HttpError, json, request } from "./api.js";
 import { guardDraft, onSfwChange, setActionLabel } from "./ui.js";
@@ -661,4 +661,13 @@ get("similar-discard", "button").addEventListener("click", () => {
 });
 renderUndo();
 updateFilters();
+void json<ModelConfig>("/api/config").then(model => {
+  if (model.similarity_enabled !== false) return;
+  const option = metric.querySelector<HTMLOptionElement>('option[value="embedding"]');
+  if (option) option.hidden = option.disabled = true;
+  if (metric.value === "embedding") {
+    metric.value = "phash";
+    updateFilters();
+  }
+}).catch(() => {});
 search();

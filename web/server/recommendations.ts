@@ -428,6 +428,7 @@ export class Recommendations {
     private readonly isSfw: () => boolean = () => false,
     private readonly ratings?: Ratings,
     private readonly arena?: ArenaStore,
+    private readonly features: { disableSimilarity?: boolean } = {},
   ) {}
 
   private async arenaModel() {
@@ -1397,7 +1398,10 @@ export class Recommendations {
       (!gallery || row.gallery === gallery) && (!id || String(row.id) === id));
     assertSfwAllowed(!!target, sfw);
     if (!target && (id || gallery)) throw new HttpError(404, "Изображение не найдено в галерее.");
-    const result = await worker.neighbors(md5, { top_k: sfw ? 32 : 8, exclude_md5s: [md5] }, { signal });
+    const similarityDisabled = this.features.disableSimilarity === true;
+    const result = similarityDisabled
+      ? { available: true, problem: null, results: [] as { md5: string; sha256?: string | null; similarity: number }[] }
+      : await worker.neighbors(md5, { top_k: sfw ? 32 : 8, exclude_md5s: [md5] }, { signal });
     const hits = result.results.filter(row => row.md5 !== md5 && !hidden?.has(row.md5));
     const rows = await lookup(hits.map(hit => checksum(hit.md5)));
     const byHash = new Map<string, ImageRow>();
@@ -1567,6 +1571,7 @@ export class Recommendations {
       neighbors,
       default_neighbors: neighbors.filter(row => row.label === 1),
       rejected_neighbors: neighbors.filter(row => row.label === 0),
+      ...(similarityDisabled ? { similarity_disabled: true } : {}),
       artist_stats,
     };
     return explanation;

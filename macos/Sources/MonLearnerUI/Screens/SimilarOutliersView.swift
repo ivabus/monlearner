@@ -1170,17 +1170,24 @@ public struct SimilarView: View {
         }
     }
 
+    private var embeddingEnabled: Bool {
+        appState.config?.similarityEnabled ?? true
+    }
+
     private var method: some View {
         Picker("Метрика", selection: $metric) {
             Text("pHash").tag(SimilarMetric.phash)
-            Text("Эмбеддинги").tag(SimilarMetric.embedding)
+            Text("Эмбеддинги").tag(SimilarMetric.embedding).disabled(!embeddingEnabled)
         }
         #if os(macOS)
         .higSegmentedPicker().labelsHidden().fixedSize()
-        .help("Метрика сходства изображений")
+        .help(embeddingEnabled ? "Метрика сходства изображений" : "Поиск по эмбеддингам отключён на сервере")
         #else
         .reviewMenu("Метрика", value: metric == .phash ? "pHash" : "Эмбеддинги")
         #endif
+        .onChange(of: embeddingEnabled) { _, enabled in
+            if !enabled && metric == .embedding { metric = .phash }
+        }
     }
 
     @ViewBuilder private var threshold: some View {

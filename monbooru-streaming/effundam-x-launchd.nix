@@ -21,11 +21,13 @@ in
       "${release}/launch-scorer.sh"
       "--device"
       "metal"
+      "--dtype"
+      "fp16"
       "--embedding-batch"
-      "2"
+      "1"
       "--http"
       "127.0.0.1:18457"
-      "4"
+      "2"
       tokenFile
     ];
     WorkingDirectory = recommendation;
@@ -45,6 +47,7 @@ in
       HOME = home;
       MONEMBEDDB_BIND = "127.0.0.1:18458";
       MONEMBEDDB_DIR = "${db}/data";
+      MONEMBEDDB_DISABLE_SIMILAR = "1";
       MONEMBEDDB_RUNTIME_TOKEN_FILE = tokenFile;
       MONEMBEDDB_RUNTIME_URL = "http://127.0.0.1:18457";
     };

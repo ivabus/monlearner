@@ -28,6 +28,7 @@ let explainMd5: string | null = null;
 let explainRequest: AbortController | null = null;
 const inspect = setupInspector();
 let hasXY = true;
+let similarityEnabled = true;
 const config = json<ModelConfig>("/api/config").catch(() => null);
 
 function selectGraph(hasX: boolean, hasY: boolean, hasRank: boolean) {
@@ -42,6 +43,8 @@ function selectGraph(hasX: boolean, hasY: boolean, hasRank: boolean) {
 }
 
 void config.then(model => {
+  similarityEnabled = model?.similarity_enabled !== false;
+  if (!similarityEnabled) explanation.hidden = true;
   if (preview.hasAttribute("src")) return;
   hasXY = (model?.has_xy ?? model?.active_import?.has_xy) !== false;
   setXYNavigation(hasXY);
@@ -288,7 +291,7 @@ function resetExplanation(md5: string | null) {
   explainRequest = null;
   explainMd5 = md5;
   explanation.open = false;
-  explanation.hidden = !md5;
+  explanation.hidden = !md5 || !similarityEnabled;
   neighbors.replaceChildren();
   explanationStatus.textContent = "";
 }
@@ -310,7 +313,9 @@ explanation.addEventListener("toggle", async () => {
     if (controller.signal.aborted || !explanation.open) return;
     if (data.md5 !== explainMd5) throw new Error("Сервер вернул результаты для другого изображения.");
     if (!data.available || !data.neighbors.length) {
-      explanationStatus.textContent = data.problem || "Похожих изображений в доступной базе нет.";
+      explanationStatus.textContent = data.similarity_disabled
+        ? "Поиск похожих отключён на сервере."
+        : data.problem || "Похожих изображений в доступной базе нет.";
       return;
     }
     explanationStatus.textContent = data.problem ?? "";

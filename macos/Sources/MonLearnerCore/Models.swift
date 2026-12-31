@@ -33,9 +33,13 @@ public struct ModelConfig: Codable, Sendable, Equatable {
     public let axes: Axes?
     private let has_xy: Bool?
     private let has_rank: Bool?
+    private let text_search_enabled: Bool?
+    private let similarity_enabled: Bool?
     // Older servers only sent the axis names. An explicit false takes precedence.
     public var hasXY: Bool { has_xy ?? (axes != nil) }
     public var hasRank: Bool { has_rank ?? (active_import?.hasRank == true) }
+    public var textSearchEnabled: Bool { text_search_enabled ?? true }
+    public var similarityEnabled: Bool { similarity_enabled ?? true }
     public let monbooru: Bool
     public let sfw: Bool?
     public let sfw_version: Int?
@@ -349,6 +353,7 @@ public struct ExplainResultDTO: Codable, Sendable, Equatable {
     public let neighbors: [ExplainNeighborDTO]
     public let default_neighbors: [ExplainNeighborDTO]?
     public let rejected_neighbors: [ExplainNeighborDTO]?
+    public let similarity_disabled: Bool?
     public let artist_stats: [ArtistStatDTO]?
 }
 

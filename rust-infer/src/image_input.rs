@@ -360,6 +360,51 @@ fn resize(image: &RgbImage, width: u32, height: u32) -> RgbImage {
     })
 }
 
+pub fn content_box(width: u32, height: u32, side: usize) -> Option<[f64; 4]> {
+    let min_dim = u64::from(width.min(height));
+    let max_dim = u64::from(width.max(height));
+    if max_dim == 0 || min_dim * (side as u64) < max_dim {
+        return None;
+    }
+    let side_f64 = side as f64;
+    let scaled_width = (f64::from(width) / max_dim as f64 * side_f64).round_ties_even();
+    let scaled_height = (f64::from(height) / max_dim as f64 * side_f64).round_ties_even();
+    let left = ((side_f64 - scaled_width) / 2.0).round_ties_even();
+    let top = ((side_f64 - scaled_height) / 2.0).round_ties_even();
+    let x0 = left / side_f64;
+    let y0 = top / side_f64;
+    let x1 = (left + scaled_width) / side_f64;
+    let y1 = (top + scaled_height) / side_f64;
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some([x0, y0, x1, y1])
+}
+
+pub fn shift_chw(tensor: &Tensor, dy: isize, dx: isize) -> Result<Tensor> {
+    if dy == 0 && dx == 0 {
+        return Ok(tensor.clone());
+    }
+    let (channels, height, width) = tensor.dims3()?;
+    let data = tensor.flatten_all()?.to_vec1::<f32>()?;
+    let mut out = vec![0f32; channels * height * width];
+    let h_max = height as isize - 1;
+    let w_max = width as isize - 1;
+    for c in 0..channels {
+        let base = c * height * width;
+        for y in 0..height {
+            let sy = (y as isize + dy).clamp(0, h_max) as usize;
+            let dst_row = base + y * width;
+            let src_row = base + sy * width;
+            for x in 0..width {
+                let sx = (x as isize + dx).clamp(0, w_max) as usize;
+                out[dst_row + x] = data[src_row + sx];
+            }
+        }
+    }
+    Ok(Tensor::from_vec(out, (channels, height, width), tensor.device())?)
+}
+
 pub fn inputs(image: &RgbImage, size: usize, device: &Device) -> Result<(Tensor, Tensor)> {
     let (width, height) = image.dimensions();
     let side = size as u32;

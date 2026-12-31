@@ -254,6 +254,8 @@ export function createApp(settings: Options) {
     "--device",
     settings.device,
     ...(settings.weights ? ["--weights", settings.weights] : []),
+    ...(settings.disableTextSearch ? ["--disable-text-search"] : []),
+    ...(settings.disableSimilarity ? ["--disable-similarity"] : []),
     ...(initialMonEmbedDB.url ? ["--monembeddb-url", initialMonEmbedDB.url] : []),
     ...(initialMonEmbedDB.ssh ? ["--monembeddb-ssh", initialMonEmbedDB.ssh] : []),
   ], settings);
@@ -294,6 +296,7 @@ export function createApp(settings: Options) {
     isSfw,
     store,
     arenaStore,
+    { disableSimilarity: settings.disableSimilarity },
   );
   recommendations.startOperations();
   const tracker = new SlaTracker();
@@ -348,8 +351,13 @@ export function createApp(settings: Options) {
     importDataset: settings.importDataset,
     isSfw,
   });
-  registerMaps(router, annotation, recommendations, predictions, isSfw);
-  registerSimilar(router, annotation, recommendations, worker, isSfw);
+  registerMaps(router, annotation, recommendations, predictions, isSfw, undefined, {
+    disableTextSearch: settings.disableTextSearch,
+    disableSimilarity: settings.disableSimilarity,
+  });
+  registerSimilar(router, annotation, recommendations, worker, isSfw, undefined, {
+    disableSimilarity: settings.disableSimilarity,
+  });
   registerUrlFeed(router, {
     getMonbooru, sfw, worker, scorerUrl: settings.scorerUrl, scorerTokenFile: settings.scorerTokenFile,
   });
@@ -371,6 +379,9 @@ export function createApp(settings: Options) {
   registerModels(router, worker, getMonbooru, () => annotation.source(), sfw, {
     xy: trainingOutput(settings.checkpoint),
     import: importCandidate,
+  }, {
+    disableTextSearch: settings.disableTextSearch,
+    disableSimilarity: settings.disableSimilarity,
   });
   const stopRuntime = registerRuntime(router, settings, store, worker, source, envMonEmbedDB, heavyJob);
   for (const page of PAGES) {
@@ -496,7 +507,7 @@ export function createApp(settings: Options) {
 if (import.meta.main) {
   if (Deno.args.includes("--help")) {
     console.log(
-      "deno task serve [--lan] [--host HOST] [--port 8766] [--api-token TOKEN] [--checkpoint PATH] [--device auto|cpu|mps|cuda] [--monbooru-config PATH] [--monbooru-url URL --monbooru-forward-port PORT] [--import-dataset PATH] [--arena-dir PATH] [--scorer-url URL] [--scorer-token-file PATH]",
+      "deno task serve [--lan] [--host HOST] [--port 8766] [--api-token TOKEN] [--checkpoint PATH] [--device auto|cpu|mps|cuda] [--monbooru-config PATH] [--monbooru-url URL --monbooru-forward-port PORT] [--import-dataset PATH] [--arena-dir PATH] [--scorer-url URL] [--scorer-token-file PATH] [--disable-text-search] [--disable-similarity]",
     );
   } else {
     const settings = options(Deno.args);

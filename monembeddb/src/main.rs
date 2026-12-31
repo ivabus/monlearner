@@ -14,7 +14,8 @@ MONEMBEDDB_DIR (default: ./data)
 MONEMBEDDB_MAP_MIB (default: 16384)
 MONEMBEDDB_BIND (default: 127.0.0.1:18458)
 MONEMBEDDB_RUNTIME_URL (default: http://127.0.0.1:18457)
-MONEMBEDDB_RUNTIME_TOKEN_FILE (required for inference)";
+MONEMBEDDB_RUNTIME_TOKEN_FILE (required for inference)
+MONEMBEDDB_DISABLE_SIMILAR (set 1/true to disable /v1/search/similar and in-memory index)";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -61,7 +62,14 @@ async fn main() -> Result<()> {
                 bind.ip().is_loopback(),
                 "bind to loopback or use a reverse proxy"
             );
-            let app = http::app(Store::open(&dir, size)?, http::Runtime::from_env()?);
+            let disable_similar = env::var("MONEMBEDDB_DISABLE_SIMILAR")
+                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+                .unwrap_or(false);
+            let app = http::app_with_options(
+                Store::open(&dir, size)?,
+                http::Runtime::from_env()?,
+                !disable_similar,
+            );
             let listener = tokio::net::TcpListener::bind(bind).await?;
             eprintln!("monembeddb listening on {}", listener.local_addr()?);
             axum::serve(listener, app)

@@ -13,6 +13,11 @@ if [ "$#" -lt 2 ] || [ "$1" != --device ]; then
 fi
 device="$2"
 shift 2
+dtype=""
+if [ "$#" -ge 2 ] && [ "$1" = --dtype ]; then
+    dtype="$2"
+    shift 2
+fi
 head="$release/head.safetensors"
 # The scorer only parses --architecture before --device. Its build default can differ from the head.
 architecture=$(python3 -I -B - "$head" <<'PY'
@@ -30,7 +35,11 @@ with open(sys.argv[1], "rb") as stream:
 PY
 )
 export MONLEARNER_WEIGHTS_DIR="$root/encoders"
-set -- --device "$device" --head "$head" "$@"
+if [ -n "$dtype" ]; then
+    set -- --device "$device" --dtype "$dtype" --head "$head" "$@"
+else
+    set -- --device "$device" --head "$head" "$@"
+fi
 # Keep the binary default for bootstrap releases without architecture metadata.
 if [ -n "$architecture" ]; then
     set -- --architecture "$architecture" "$@"

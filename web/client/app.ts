@@ -669,6 +669,7 @@ function applyModelConfig() {
   const enabled = hasXY();
   setXYNavigation(enabled);
   map.setHasXY(enabled);
+  get("map-semantic-form", "form").hidden = config?.text_search_enabled === false;
   get("saved-count").hidden = get("download").hidden = !enabled || galleryCount === null;
   get("map-settings").hidden = enabled || !state;
   syncView();

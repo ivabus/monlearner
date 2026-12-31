@@ -62,6 +62,8 @@ export interface ActiveImport extends ActiveCheckpoint {
 export interface ModelConfig extends ModelCapabilities {
   axes: Axes | null;
   monbooru: boolean;
+  text_search_enabled?: boolean;
+  similarity_enabled?: boolean;
   sfw?: boolean;
   sfw_version?: number;
   sfw_epoch?: string;
@@ -506,6 +508,7 @@ export interface ExplainResult extends PredictionPoint, ModelCapabilities {
   neighbors: ExplainNeighbor[];
   default_neighbors?: ExplainNeighbor[];
   rejected_neighbors?: ExplainNeighbor[];
+  similarity_disabled?: boolean;
   artist_stats?: { artist: string; imported: number; rejected: number; rate: number }[];
 }
 

@@ -1,8 +1,10 @@
 use crate::{
     ImageTooLarge,
     embedding_store::{CACHE_TIMEOUT, Cached, ImageDigest, Store, Vectors, WriteItem},
+    heatmap::{self, HeatmapRequest},
     http::{ComputeWatchdog, HeadSnapshot},
-    image_input, load_image, parse_digest, vision,
+    image_input, load_image, parse_digest,
+    vision::{self, CpuAttentionPool},
 };
 use anyhow::{Context, Result, ensure};
 use candle_core::{Device, Tensor};
@@ -74,6 +76,7 @@ impl ScoreRequest {
 pub enum Job {
     Score(ScoreRequest),
     Embedding(Vec<u8>),
+    Heatmap(HeatmapRequest),
 }
 
 pub struct Work {
@@ -104,7 +107,7 @@ impl Work {
     fn needs_input(&self) -> bool {
         match &self.job {
             Job::Score(request) => request.file.is_some(),
-            Job::Embedding(_) => true,
+            Job::Embedding(_) | Job::Heatmap(_) => true,
         }
     }
 
@@ -119,7 +122,7 @@ impl Work {
     fn error_with_code(self, code: &str, message: impl std::fmt::Display) {
         let file = match &self.job {
             Job::Score(request) => request.file.as_deref(),
-            Job::Embedding(_) => None,
+            Job::Embedding(_) | Job::Heatmap(_) => None,
         };
         let _ = self
             .reply
@@ -155,6 +158,7 @@ impl Original {
         let result = (|| -> Result<_> {
             match &mut work.job {
                 Job::Embedding(bytes) => Ok((std::mem::take(bytes), None, false)),
+                Job::Heatmap(_) => unreachable!("heatmaps bypass Original::read"),
                 Job::Score(request) => {
                     let file = request.file.as_ref().unwrap();
                     let open_path = if allowed_dirs.is_empty() {
@@ -254,7 +258,13 @@ type PendingWrite = (Vec<[u8; 16]>, Receiver<()>);
 
 pub trait Encoder: Sync {
     fn image_size(&self) -> usize;
+    fn is_fusion_v03(&self) -> bool;
     fn embeddings(&self, dino: &Tensor, siglip: &Tensor) -> candle_core::Result<Tensor>;
+    fn patch_tokens(
+        &self,
+        dino: &Tensor,
+        siglip: &Tensor,
+    ) -> candle_core::Result<(Tensor, Tensor, CpuAttentionPool)>;
 }
 
 impl Encoder for vision::Model {
@@ -262,8 +272,20 @@ impl Encoder for vision::Model {
         self.image_size()
     }
 
+    fn is_fusion_v03(&self) -> bool {
+        self.is_fusion_v03()
+    }
+
     fn embeddings(&self, dino: &Tensor, siglip: &Tensor) -> candle_core::Result<Tensor> {
         self.embeddings(dino, siglip)
+    }
+
+    fn patch_tokens(
+        &self,
+        dino: &Tensor,
+        siglip: &Tensor,
+    ) -> candle_core::Result<(Tensor, Tensor, CpuAttentionPool)> {
+        self.patch_tokens(dino, siglip)
     }
 }
 
@@ -381,6 +403,7 @@ impl Scorer<'_> {
         let mut encode_inputs = Vec::new();
         for work in work {
             match &work.job {
+                Job::Heatmap(_) => unreachable!("heatmaps are handled before resolve_cached"),
                 Job::Embedding(_) => encode_inputs.push(ScoreInput {
                     work,
                     md5: None,
@@ -453,9 +476,18 @@ impl Scorer<'_> {
     }
 
     fn process(&self, head: &HeadSnapshot, work: Vec<Work>, yield_to_cache: &mut dyn FnMut()) {
+        let mut heatmaps = Vec::new();
+        let mut rest = Vec::with_capacity(work.len());
+        for item in work {
+            if matches!(item.job, Job::Heatmap(_)) {
+                heatmaps.push(item);
+            } else {
+                rest.push(item);
+            }
+        }
         let mut originals = Vec::new();
         let mut bytes = 0;
-        for ScoreInput { work, md5, sha256 } in self.resolve_cached(head, work) {
+        for ScoreInput { work, md5, sha256 } in self.resolve_cached(head, rest) {
             if let Some(item) = Original::read(work, md5, sha256, self.allowed_dirs) {
                 bytes += item.data.len();
                 originals.push(item);
@@ -468,6 +500,15 @@ impl Scorer<'_> {
         }
         if !originals.is_empty() {
             self.process_originals(head, originals, yield_to_cache);
+        }
+        for item in heatmaps {
+            let Work { job, reply } = item;
+            let Job::Heatmap(request) = job else {
+                unreachable!()
+            };
+            let result = heatmap::compute(self.model, head, &request, self.device, self.encoder_batch);
+            let _ = reply.send(result);
+            yield_to_cache();
         }
     }
 
@@ -667,7 +708,7 @@ impl Scorer<'_> {
                 .iter()
                 .map(|hit| match &hit.work.job {
                     Job::Score(request) => request.rating.as_deref(),
-                    Job::Embedding(_) => unreachable!(),
+                    Job::Embedding(_) | Job::Heatmap(_) => unreachable!(),
                 })
                 .collect();
             Ok((head.scoring.scores(&features, &ratings)?, import))
@@ -766,11 +807,23 @@ mod tests {
                 16
             }
 
+            fn is_fusion_v03(&self) -> bool {
+                false
+            }
+
             fn embeddings(&self, dino: &Tensor, siglip: &Tensor) -> candle_core::Result<Tensor> {
                 let rows = dino.dim(0)?;
                 assert_eq!(dino.dims(), &[rows, 3, 16, 16]);
                 assert_eq!(siglip.dims(), dino.dims());
                 Tensor::zeros((rows, 1792), candle_core::DType::F32, &Device::Cpu)
+            }
+
+            fn patch_tokens(
+                &self,
+                _dino: &Tensor,
+                _siglip: &Tensor,
+            ) -> candle_core::Result<(Tensor, Tensor, CpuAttentionPool)> {
+                candle_core::bail!("unused in test")
             }
         }
 

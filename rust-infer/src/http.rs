@@ -1,6 +1,8 @@
 use crate::{
     batch::{self, Job, PendingBatch, ScoreRequest, Work},
-    embedding_store, head, image_input, vision,
+    embedding_store, head,
+    heatmap::{HeatmapHead, HeatmapRequest},
+    image_input, vision,
 };
 use anyhow::{Context, Result, ensure};
 use candle_core::Device;
@@ -245,6 +247,39 @@ fn reply(request: Request, status: u16, body: &Value) {
     let _ = request.respond(response);
 }
 
+fn parse_heatmap_query(url: &str) -> Result<(HeatmapHead, usize, Option<String>)> {
+    let query = url.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let mut head_value: Option<&str> = None;
+    let mut subpixel = 2usize;
+    let mut rating: Option<String> = None;
+    for pair in query.split('&').filter(|part| !part.is_empty()) {
+        let (key, value) = pair
+            .split_once('=')
+            .with_context(|| format!("invalid query parameter: {pair}"))?;
+        match key {
+            "head" => head_value = Some(value),
+            "subpixel" => {
+                subpixel = value.parse().context("invalid subpixel parameter")?;
+                ensure!(subpixel == 1 || subpixel == 2, "subpixel must be 1 or 2");
+            }
+            "rating" if !value.is_empty() => {
+                ensure!(
+                    matches!(
+                        value,
+                        "general" | "sensitive" | "questionable" | "explicit" | "unknown"
+                    ),
+                    "invalid rating parameter"
+                );
+                rating = Some(value.to_owned());
+            }
+            "rating" => {}
+            _ => anyhow::bail!("unknown heatmap query parameter: {key}"),
+        }
+    }
+    let head = HeatmapHead::parse(head_value.context("missing head parameter")?)?;
+    Ok((head, subpixel, rating))
+}
+
 fn dispatch<'a>(
     request: Request,
     fixed_health: &Value,
@@ -255,7 +290,8 @@ fn dispatch<'a>(
     watchdog: &ComputeWatchdog,
 ) {
     use mpsc::TrySendError::{Disconnected, Full};
-    match (request.method(), request.url()) {
+    let path = request.url().split('?').next().unwrap_or(request.url());
+    match (request.method(), path) {
         (&Method::Get, "/health") => {
             if watchdog.unhealthy() {
                 reply(
@@ -281,10 +317,13 @@ fn dispatch<'a>(
                 );
             }
         }
-        (&Method::Post, "/score" | "/score-batch" | "/score-idle-batch" | "/v1/embeddings") => {
+        (
+            &Method::Post,
+            "/score" | "/score-batch" | "/score-idle-batch" | "/v1/embeddings" | "/v1/heatmap",
+        ) => {
             // Only this acceptor admits work. Count queued requests too so idle
             // batches never wait behind a foreground request, even with one worker.
-            if request.url() == "/score-idle-batch" && active.load(Ordering::Acquire) != 0 {
+            if path == "/score-idle-batch" && active.load(Ordering::Acquire) != 0 {
                 reply(request, 429, &json!({"error":"scorer busy"}));
                 return;
             }
@@ -334,6 +373,7 @@ pub fn serve(
         "jobs": jobs, "encoder_batch": encoder_batch, "batch_limit": batch::FILE_REQUEST_LIMIT,
         "cache_batch_limit": batch::CACHE_REQUEST_LIMIT,
         "embeddings": architecture.uses_fusion_v03(),
+        "heatmap": architecture.uses_fusion_v03(),
         "embedded_encoders": false, "embedding_store": store.is_some(),
     });
     let (queue, receiver) = mpsc::sync_channel::<PendingBatch>(jobs);
@@ -400,7 +440,66 @@ pub fn serve(
                         let next = requests.lock().unwrap().recv();
                         let Ok((mut request, _active)) = next else { break };
                         let head = current(&live);
-                        match (request.method(), request.url()) {
+                        let path = request.url().split('?').next().unwrap_or(request.url());
+                        match (request.method(), path) {
+                            (&Method::Post, "/v1/heatmap") if architecture.uses_fusion_v03() => {
+                                let params = parse_heatmap_query(request.url());
+                                match params {
+                                    Err(error) => {
+                                        reply(request, 400, &json!({"error":format!("{error:#}")}));
+                                    }
+                                    Ok((target_head, subpixel, rating)) => {
+                                        let mut bytes = Vec::new();
+                                        let read = request
+                                            .as_reader()
+                                            .take((image_input::MAX_FILE_BYTES + 1) as u64)
+                                            .read_to_end(&mut bytes);
+                                        if bytes.len() > image_input::MAX_FILE_BYTES {
+                                            reply(
+                                                request,
+                                                413,
+                                                &json!({"error":"image exceeds 64 MiB"}),
+                                            );
+                                        } else if read.is_err() || bytes.is_empty() {
+                                            reply(
+                                                request,
+                                                400,
+                                                &json!({"error":"expected image bytes"}),
+                                            );
+                                        } else {
+                                            let job = Job::Heatmap(HeatmapRequest {
+                                                bytes,
+                                                head: target_head,
+                                                subpixel,
+                                                rating,
+                                            });
+                                            match score(&queue, &head, vec![job], false) {
+                                                Ok(Some(result)) => {
+                                                    let item = &result[0];
+                                                    let status = if item.get("error").is_some() {
+                                                        if item.get("code").and_then(Value::as_str)
+                                                            == Some("invalid_image")
+                                                        {
+                                                            422
+                                                        } else {
+                                                            500
+                                                        }
+                                                    } else {
+                                                        200
+                                                    };
+                                                    reply(request, status, item);
+                                                }
+                                                Ok(None) => unreachable!(
+                                                    "foreground requests are always admitted"
+                                                ),
+                                                Err((status, error)) => {
+                                                    reply(request, status, &json!({"error":error}))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             (&Method::Post, "/v1/embeddings") if architecture.uses_fusion_v03() => {
                                 let mut bytes = Vec::new();
                                 let read = request
@@ -730,6 +829,27 @@ mod tests {
         assert_eq!(pending.try_recv()?.0.url(), "/score");
         assert_eq!(active.load(Ordering::Acquire), 0);
         Ok(())
+    }
+
+    #[test]
+    fn parse_heatmap_query_validates_parameters() {
+        assert_eq!(
+            parse_heatmap_query("/v1/heatmap?head=import&subpixel=2").unwrap(),
+            (HeatmapHead::Import, 2, None)
+        );
+        assert_eq!(
+            parse_heatmap_query("/v1/heatmap?head=rank&subpixel=1&rating=general").unwrap(),
+            (HeatmapHead::Rank, 1, Some("general".into()))
+        );
+        for bad in [
+            "/v1/heatmap",
+            "/v1/heatmap?head=bad",
+            "/v1/heatmap?head=x&subpixel=3",
+            "/v1/heatmap?head=x&rating=nsfw",
+            "/v1/heatmap?head=x&extra=1",
+        ] {
+            assert!(parse_heatmap_query(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

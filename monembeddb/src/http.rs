@@ -119,13 +119,21 @@ async fn inference_permit(permits: &Semaphore, wait: Duration) -> ApiResult<Sema
 struct App {
     store: Store,
     runtime: Runtime,
+    similar_enabled: bool,
 }
 
+#[allow(dead_code)]
 pub fn app(store: Store, runtime: Runtime) -> Router {
+    app_with_options(store, runtime, true)
+}
+
+pub fn app_with_options(store: Store, runtime: Runtime, similar_enabled: bool) -> Router {
     Router::new()
         .route(
             "/health",
-            get(|| async { Json(serde_json::json!({"status": "ok"})) }),
+            get(move || async move {
+                Json(serde_json::json!({"status": "ok", "similar": similar_enabled}))
+            }),
         )
         .route("/v1/embeddings/{hash}", get(embedding_hash))
         .route("/v1/metadata/{hash}", get(metadata_hash))
@@ -140,7 +148,11 @@ pub fn app(store: Store, runtime: Runtime) -> Router {
             post(metadata_batch).put(write_metadata),
         )
         .layer(DefaultBodyLimit::max(MAX_BODY))
-        .with_state(App { store, runtime })
+        .with_state(App {
+            store,
+            runtime,
+            similar_enabled,
+        })
 }
 
 type ApiResult<T> = Result<T, Failure>;
@@ -238,6 +250,12 @@ fn search_keys(values: Vec<String>) -> ApiResult<Vec<Key>> {
 }
 
 async fn search_similar(State(app): State<App>, body: Bytes) -> ApiResult<Json<SearchResults>> {
+    if !app.similar_enabled {
+        return Err(Failure::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "similarity search is disabled",
+        ));
+    }
     blocking(move || {
         let request: SimilarRequest = json_body(&body)?;
         let query = match (request.md5, request.vector) {
@@ -924,5 +942,37 @@ mod tests {
         let response = failure.into_response();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(response.headers()[header::RETRY_AFTER], "5");
+    }
+
+    #[tokio::test]
+    async fn disabled_similar_returns_503_and_advertises_health() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), 16 * 1024 * 1024).unwrap();
+        let runtime = Runtime::from_env().unwrap();
+        let router = app_with_options(store, runtime, false);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let health: serde_json::Value = client
+            .get(format!("http://{addr}/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(health["status"], "ok");
+        assert_eq!(health["similar"], false);
+        let similar = client
+            .post(format!("http://{addr}/v1/search/similar"))
+            .json(&serde_json::json!({"md5": "0".repeat(32)}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(similar.status(), StatusCode::SERVICE_UNAVAILABLE);
+        server.abort();
     }
 }

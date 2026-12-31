@@ -278,6 +278,7 @@ export function registerSimilar(
   worker: Inference,
   isSfw: () => boolean = () => routerSfw.get(router)?.enabled() ?? false,
   sfwVersion: () => number = () => routerSfw.get(router)?.version() ?? 0,
+  features: { disableSimilarity?: boolean } = {},
 ) {
   const guard = guardSfwRoutes(isSfw, sfwVersion);
   const phashPageWindow = pairWindows<Labelled>(), embeddingPage = pairWindows<Labelled>();
@@ -352,6 +353,9 @@ export function registerSimilar(
       !(minGap >= 0 && minGap <= 29) || !Number.isSafeInteger(page) || page < 1
     ) {
       throw new HttpError(400, "Проверьте ось, пороги и номер страницы.");
+    }
+    if (metric === "embedding" && features.disableSimilarity) {
+      throw new HttpError(503, "Поиск похожих по эмбеддингам отключён на сервере.");
     }
     // A window computed without filtering cannot be exposed after a live toggle.
     const hiddenPage = () => json({

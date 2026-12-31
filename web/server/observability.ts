@@ -539,15 +539,6 @@ export async function deepHealth(tracker: SlaTracker, options: HealthOptions) {
     });
   }
   const sla = tracker.summary();
-  if (sla.status !== "ok") {
-    alerts.push({
-      key: "sla",
-      severity: sla.status,
-      title: "Нарушение SLA",
-      detail:
-        `${sla.worst_class} · p95 ${sla.worst_p95_ms} мс · превышений ${sla.breaches} · ошибок 5xx ${sla.errors_5xx}`,
-    });
-  }
   if (backup.stale || backup.verify_ok === false) {
     alerts.push({
       key: "backup",

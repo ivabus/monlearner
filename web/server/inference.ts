@@ -92,6 +92,7 @@ interface ScorerHealth {
   python_checkpoint_sha256?: string;
   import_score_mode?: ImportMode;
   has_rank?: boolean;
+  heatmap?: boolean;
   cache_batch_limit?: number;
   embedding_store?: boolean;
 }
@@ -559,11 +560,110 @@ export class Inference {
       { op: "search_concept_axis", top_k: 24, ...params }, options,
     );
   }
-  patchHeatmap(
-    params: { head: PatchHeatmapResult["head"]; data: string; expected_revision?: string; subpixel?: 1 | 2 },
+  async patchHeatmap(
+    params: {
+      head: PatchHeatmapResult["head"];
+      data?: string;
+      bytes?: Uint8Array;
+      expected_revision?: string;
+      subpixel?: 1 | 2;
+      rating?: string;
+    },
     options?: WorkOptions,
-  ) {
-    return this.call<PatchHeatmapResult>({ op: "patch_heatmap", ...params }, options);
+  ): Promise<PatchHeatmapResult> {
+    if (this.scorer.scorerUrl && !this.closed) {
+      const fromScorer = await this.scorerHeatmap(params, options?.signal);
+      if (fromScorer) return fromScorer;
+    }
+    const { bytes, ...rest } = params;
+    const data = rest.data ?? (bytes ? base64(bytes) : "");
+    return this.call<PatchHeatmapResult>({ op: "patch_heatmap", ...rest, data }, options);
+  }
+
+  private async scorerHeatmap(
+    params: {
+      head: PatchHeatmapResult["head"];
+      data?: string;
+      bytes?: Uint8Array;
+      expected_revision?: string;
+      subpixel?: 1 | 2;
+      rating?: string;
+    },
+    signal?: AbortSignal,
+  ): Promise<PatchHeatmapResult | undefined> {
+    const { scorerUrl, scorerTokenFile } = this.scorer;
+    if (!scorerUrl || this.closed) return;
+    const kind: ModelKind = params.head === "import" || params.head === "rank" ? "import" : "xy";
+    const model = (await this.info())[kind];
+    if (!model) return;
+    if (params.expected_revision !== undefined && params.expected_revision !== model.revision) {
+      return {
+        available: false,
+        problem: "Модель обновилась — пересчитайте оценку изображения",
+        head: params.head,
+        model_revision: model.revision,
+        grid_rows: 0,
+        grid_cols: 0,
+        combined: [],
+        dino_share: 0,
+        siglip_share: 0,
+        content_box: [0, 0, 1, 1],
+      };
+    }
+    const token = scorerTokenFile ? (await Deno.readTextFile(scorerTokenFile)).trim() : undefined;
+    const headers = new Headers();
+    if (token) headers.set("Authorization", `Bearer ${token}`);
+    let health: ScorerHealth;
+    try {
+      const timeout = AbortSignal.timeout(2_000);
+      const response = await fetch(scorerUrl + "/health", {
+        method: "GET",
+        headers,
+        redirect: "error",
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      });
+      if (!response.ok) {
+        await response.body?.cancel();
+        return;
+      }
+      health = await response.json();
+    } catch {
+      signal?.throwIfAborted();
+      return;
+    }
+    if (health.status !== "ok" || health.heatmap !== true || !health.revision) return;
+    if (!await this.compatible(kind, model, health)) return;
+
+    const bytes = params.bytes ?? (params.data ? Uint8Array.fromBase64(params.data) : new Uint8Array());
+    const query = new URLSearchParams({
+      head: params.head,
+      subpixel: String(params.subpixel ?? 2),
+    });
+    if (params.rating) query.set("rating", params.rating);
+    const postHeaders = new Headers(headers);
+    postHeaders.set("Content-Type", "application/octet-stream");
+    const timeout = AbortSignal.timeout(120_000);
+    const response = await fetch(`${scorerUrl}/v1/heatmap?${query}`, {
+      method: "POST",
+      headers: postHeaders,
+      body: bytes as Uint8Array<ArrayBuffer>,
+      redirect: "error",
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+    if (response.status === 422) {
+      const err = await response.json().catch(() => ({ error: "Некорректное изображение." }));
+      throw new HttpError(422, typeof err?.error === "string" ? err.error : "Некорректное изображение.");
+    }
+    if (!response.ok) {
+      const err = await response.json().catch(() => null);
+      throw new HttpError(
+        response.status === 503 || response.status === 504 ? response.status : 502,
+        typeof err?.error === "string" ? err.error : `Скорер вернул HTTP ${response.status}.`,
+      );
+    }
+    const result = await response.json() as PatchHeatmapResult & { revision?: string };
+    const { revision: _, ...clean } = result;
+    return { ...clean, model_revision: model.revision };
   }
   predictXY(rows: ModelInput[], revision: string, options?: WorkOptions) {
     return this.predict("xy", rows, revision, options);

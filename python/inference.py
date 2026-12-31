@@ -533,6 +533,10 @@ def _checkpoint_path(value):
     return Path(value) if value is not None else None
 
 
+def _env_flag(name):
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes")
+
+
 class Inference:
     def __init__(self, args):
         self.paths = {
@@ -547,6 +551,12 @@ class Inference:
         self.arena_bootstrap = None
         self.cache = args.cache
         self.no_cache = getattr(args, "no_cache", False)
+        self.disable_text_search = bool(
+            getattr(args, "disable_text_search", False) or _env_flag("MONLEARNER_DISABLE_TEXT_SEARCH")
+        )
+        self.disable_similarity = bool(
+            getattr(args, "disable_similarity", False) or _env_flag("MONLEARNER_DISABLE_SIMILARITY")
+        )
         self.weights = args.weights
         self.device = pick_device(args.device)
         self.monembeddb = MonEmbedDBClient(
@@ -816,6 +826,8 @@ class Inference:
         return vectors
 
     def neighbors(self, request):
+        if getattr(self, "disable_similarity", False):
+            return {"available": False, "problem": "Поиск похожих отключён на сервере.", "results": []}
         query = request["md5"]
         validate_rows([request])
         model = request.get("model", "fusion")
@@ -1125,6 +1137,9 @@ class Inference:
         direction = request.get("direction", 1)
         if type(direction) is not int or direction not in (-1, 1):
             raise ValueError("Направление поиска должно быть 1 или -1.")
+        if getattr(self, "disable_similarity", False):
+            return {"axis_id": axis_id, "direction": direction, "available": False,
+                    "problem": "Поиск похожих отключён на сервере.", "results": []}
         candidates = _md5s(request.get("candidate_md5s"))
         top_k = max(1, min(100, int(request.get("top_k", 24))))
         result = {"axis_id": axis_id, "direction": direction, "available": True, "problem": None, "results": []}
@@ -1182,6 +1197,8 @@ class Inference:
         result = {"concepts": []} if taste else {
             "query": query, "negative_query": negative, "scores": {}, "ranked": [], "coverage": 0,
         }
+        if getattr(self, "disable_text_search", False):
+            return {**result, "available": False, "problem": "Текстовый поиск отключён на сервере."}
         try:
             import semantic_search
 
@@ -1482,6 +1499,8 @@ class Inference:
                 for axis, layers in recorded.items()
             }}
         if operation == "similarity":
+            if getattr(self, "disable_similarity", False):
+                raise ValueError("Поиск похожих по эмбеддингам отключён на сервере.")
             self.initialize(model)
             monembeddb = getattr(self, "monembeddb", None)
             memory = getattr(self, "embeddings", None)
@@ -1519,6 +1538,8 @@ def main():
     parser.add_argument("--arena-bootstrap", type=Path)
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--no-cache", action="store_true", help="Bypass embedding and prediction caches when scoring.")
+    parser.add_argument("--disable-text-search", action="store_true", help="Disable SigLIP 2 text search and taste vocabulary.")
+    parser.add_argument("--disable-similarity", action="store_true", help="Disable vector similarity and neighbor search.")
     parser.add_argument("--device", choices=("auto", "cpu", "cuda", "mps"), default="auto")
     parser.add_argument("--weights", type=Path)
     external = parser.add_mutually_exclusive_group()

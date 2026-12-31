@@ -68,6 +68,7 @@ export function registerModels(
   annotationSource: () => Monbooru,
   sfw?: SfwState,
   candidates?: Record<ModelKind, string>,
+  features: { disableTextSearch?: boolean; disableSimilarity?: boolean } = {},
 ) {
   if (sfw) routerSfw.set(router, sfw);
   const guardFor = (getSource: () => Monbooru) =>
@@ -199,6 +200,8 @@ export function registerModels(
       axes: xy?.axes ?? (has_xy === false ? IMPORT_RANK_AXES : XY_AXES),
       has_xy,
       has_rank: recommender?.has_rank === true,
+      text_search_enabled: !features.disableTextSearch,
+      similarity_enabled: !features.disableSimilarity,
       sfw: sfw?.enabled() ?? monbooru.sfw,
       sfw_version: sfw?.version() ?? 0,
       sfw_epoch: sfw?.epoch() ?? "",
@@ -339,7 +342,7 @@ export function registerModels(
     }
     const { signal } = request;
     const monbooru = source();
-    const heatmap = async (data: string) => {
+    const heatmap = async (payload: { data?: string; bytes?: Uint8Array }) => {
       let selectedHead: HeatmapHead = head ?? "x";
       if (selectedHead === "x" || selectedHead === "y") {
         const models = await model.info();
@@ -349,7 +352,7 @@ export function registerModels(
           selectedHead = "import";
         }
       }
-      return json(await model.patchHeatmap({ head: selectedHead, data, expected_revision, subpixel }, { signal }));
+      return json(await model.patchHeatmap({ head: selectedHead, ...payload, expected_revision, subpixel }, { signal }));
     };
     if (data !== undefined) {
       if (gallery !== undefined || image_id !== undefined || md5 !== undefined ||
@@ -361,11 +364,13 @@ export function registerModels(
         throw new HttpError(413, "Файл изображения превышает допустимый размер.");
       }
       // Verify the actual upload, never a caller-provided rating or hash.
+      let decoded: Uint8Array | undefined;
       if (startedSfw) {
-        await verifyGeneralUpload(monbooru, imageDigests(Uint8Array.fromBase64(data)), signal);
+        decoded = Uint8Array.fromBase64(data);
+        await verifyGeneralUpload(monbooru, imageDigests(decoded), signal);
         checkSfw();
       }
-      return heatmap(data);
+      return heatmap(decoded ? { data, bytes: decoded } : { data });
     }
 
     const hash = checksum(md5);
@@ -389,7 +394,7 @@ export function registerModels(
     verifyGalleryOriginal(file.bytes, file.row, hash);
     const general = !file.row.is_missing && isGeneralRating(file.row) && !!(file.row.md5 || file.row.sha256);
     assertSfwAllowed(general, startedSfw);
-    return heatmap(base64(file.bytes));
+    return heatmap({ bytes: file.bytes });
   }));
   router.get("/api/inference/weights", async ({ request }) => {
     const models = await model.info();

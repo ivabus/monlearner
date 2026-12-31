@@ -619,7 +619,7 @@ Deno.test("Backup status falls back to the default state directory only for a mi
   }
 });
 
-Deno.test("Deep health evaluates backup freshness, failure, verification, malformed data and SLA alerts", {
+Deno.test("Deep health evaluates backup freshness, failure, verification, malformed data and omits SLA alerts", {
   permissions: { sys: false, read: "inherit", write: "inherit" },
 }, async () => {
   const arenaDir = await Deno.makeTempDir();
@@ -648,12 +648,13 @@ Deno.test("Deep health evaluates backup freshness, failure, verification, malfor
     const slow = await check(1);
     assert.equal(slow.sla.worst_class, "interactive");
     assert.equal(slow.sla.worst_p95_ms, 151);
-    assert.equal(slow.alerts[0].severity, "warn");
-    assert.equal(slow.alerts[0].key, "sla");
+    assert.equal(slow.alerts.some((a) => a.key === "sla"), false);
+    assert.equal(slow.status, "ok");
     tracker.record({ ...sample, status: 500 });
     const critical = await check(1);
     assert.equal(critical.sla.errors_5xx, 1);
-    assert.equal(critical.status, "critical");
+    assert.equal(critical.alerts.some((a) => a.key === "sla"), false);
+    assert.equal(critical.status, "ok");
   } finally {
     await Deno.remove(arenaDir, { recursive: true });
   }

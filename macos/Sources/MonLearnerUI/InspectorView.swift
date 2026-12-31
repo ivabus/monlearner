@@ -782,6 +782,8 @@ public struct ImageInspectorView: View {
     private func neighborsSection(_ item: InspectedImage, wide: Bool) -> some View {
         if item.hideScores {
             EmptyView()
+        } else if appState.config?.similarityEnabled == false || appState.explainResult?.similarity_disabled == true {
+            EmptyView()
         } else {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {

@@ -252,15 +252,17 @@ impl Dino {
         })
     }
 
-    fn encode(&self, input: &Tensor) -> Result<Tensor> {
+    fn patch_tokens(&self, input: &Tensor) -> Result<Tensor> {
         let prefix = self
             .prefix
             .broadcast_as((input.dim(0)?, DINO_PREFIX, self.vit.shape.dim))?;
         let tokens = Tensor::cat(&[&prefix, &self.vit.patches(input)?], 1)?;
         let output = self.vit.features(tokens, Some(&self.rope))?;
-        output
-            .narrow(1, DINO_PREFIX, self.vit.shape.patches())?
-            .mean(1)
+        output.narrow(1, DINO_PREFIX, self.vit.shape.patches())
+    }
+
+    fn encode(&self, input: &Tensor) -> Result<Tensor> {
+        self.patch_tokens(input)?.mean(1)
     }
 }
 
@@ -327,9 +329,13 @@ impl Siglip {
         })
     }
 
-    fn encode(&self, input: &Tensor) -> Result<Tensor> {
+    fn patch_tokens(&self, input: &Tensor) -> Result<Tensor> {
         let tokens = self.vit.patches(input)?.broadcast_add(&self.positions)?;
-        self.pool.forward(&self.vit.features(tokens, None)?)
+        self.vit.features(tokens, None)
+    }
+
+    fn encode(&self, input: &Tensor) -> Result<Tensor> {
+        self.pool.forward(&self.patch_tokens(input)?)
     }
 }
 
@@ -609,25 +615,43 @@ impl Model {
         self.embeddings(&dino.unsqueeze(0)?, &siglip.unsqueeze(0)?)
     }
 
+    fn loaded_encoders(&self) -> Result<Arc<Encoders>> {
+        let mut guard = self
+            .encoders
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(loaded) = guard.as_ref() {
+            Ok(Arc::clone(loaded))
+        } else {
+            let loaded = Arc::new(self.load_encoders()?);
+            *guard = Some(Arc::clone(&loaded));
+            Ok(loaded)
+        }
+    }
+
     pub fn embeddings(&self, dino: &Tensor, siglip: &Tensor) -> Result<Tensor> {
-        let encoders = {
-            let mut guard = self
-                .encoders
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(loaded) = guard.as_ref() {
-                Arc::clone(loaded)
-            } else {
-                let loaded = Arc::new(self.load_encoders()?);
-                *guard = Some(Arc::clone(&loaded));
-                loaded
-            }
-        };
+        let encoders = self.loaded_encoders()?;
         let dino = encoders.dino_norm.forward(&encoders.dino.encode(dino)?)?;
         let siglip = encoders
             .siglip_norm
             .forward(&encoders.siglip.encode(siglip)?)?;
         Tensor::cat(&[dino, siglip], 1)
+    }
+
+    pub(crate) fn is_fusion_v03(&self) -> bool {
+        self.v03 && self.side == 384
+    }
+
+    pub(crate) fn patch_tokens(
+        &self,
+        dino: &Tensor,
+        siglip: &Tensor,
+    ) -> Result<(Tensor, Tensor, CpuAttentionPool)> {
+        let encoders = self.loaded_encoders()?;
+        let dino_tokens = encoders.dino.patch_tokens(dino)?;
+        let siglip_tokens = encoders.siglip.patch_tokens(siglip)?;
+        let pool = encoders.siglip.pool.to_cpu_f32()?;
+        Ok((dino_tokens, siglip_tokens, pool))
     }
 }
 
@@ -1203,6 +1227,370 @@ impl ImportHead {
                 rank_std: None,
             })
             .collect())
+    }
+}
+
+pub(crate) fn diff_layer_norm(
+    x: &Tensor,
+    weight: Option<&Tensor>,
+    bias: Option<&Tensor>,
+    eps: f64,
+) -> Result<Tensor> {
+    let mean = x.mean_keepdim(candle_core::D::Minus1)?;
+    let centered = x.broadcast_sub(&mean)?;
+    let var = centered.sqr()?.mean_keepdim(candle_core::D::Minus1)?;
+    let denom = (var + eps)?.sqrt()?;
+    let norm = centered.broadcast_div(&denom)?;
+    match (weight, bias) {
+        (Some(w), Some(b)) => norm.broadcast_mul(w)?.broadcast_add(b),
+        (Some(w), None) => norm.broadcast_mul(w),
+        (None, Some(b)) => norm.broadcast_add(b),
+        (None, None) => Ok(norm),
+    }
+}
+
+fn diff_softmax_last_dim(x: &Tensor) -> Result<Tensor> {
+    let max = x.max_keepdim(candle_core::D::Minus1)?.detach();
+    let shifted = x.broadcast_sub(&max)?;
+    let exp = shifted.exp()?;
+    let sum = exp.sum_keepdim(candle_core::D::Minus1)?;
+    exp.broadcast_div(&sum)
+}
+
+fn diff_sigmoid(x: &Tensor) -> Result<Tensor> {
+    (x.neg()?.exp()? + 1.0)?.recip()
+}
+
+fn cpu_f32(t: &Tensor) -> Result<Tensor> {
+    t.to_device(&Device::Cpu)?.to_dtype(DType::F32)
+}
+
+fn cpu_linear(layer: &Linear) -> Result<Linear> {
+    let weight = cpu_f32(layer.weight())?;
+    let bias = layer.bias().map(cpu_f32).transpose()?;
+    Ok(Linear::new(weight, bias))
+}
+
+fn cpu_linears(layers: &[Linear]) -> Result<Vec<Linear>> {
+    layers.iter().map(cpu_linear).collect()
+}
+
+pub(crate) struct CpuAttentionPool {
+    shape: VitShape,
+    query: Tensor,
+    kv: Linear,
+    projection: Linear,
+    norm_weight: Tensor,
+    norm_bias: Option<Tensor>,
+    mlp_up: Linear,
+    mlp_down: Linear,
+}
+
+impl AttentionPool {
+    fn to_cpu_f32(&self) -> Result<CpuAttentionPool> {
+        Ok(CpuAttentionPool {
+            shape: self.shape,
+            query: cpu_f32(&self.query)?,
+            kv: cpu_linear(&self.kv)?,
+            projection: cpu_linear(&self.projection)?,
+            norm_weight: cpu_f32(self.norm.weight())?,
+            norm_bias: self.norm.bias().map(cpu_f32).transpose()?,
+            mlp_up: cpu_linear(&self.mlp.up)?,
+            mlp_down: cpu_linear(&self.mlp.down)?,
+        })
+    }
+}
+
+impl CpuAttentionPool {
+    #[cfg(test)]
+    pub(crate) fn synthetic_for_test() -> Result<Self> {
+        let cpu = &Device::Cpu;
+        let shape = VitShape {
+            side: 384,
+            dim: 1024,
+            heads: 16,
+            depth: 1,
+        };
+        let fill = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| (((i * 17 + seed) % 97) as f32 / 48.5 - 1.0) * 0.05)
+                .collect()
+        };
+        Ok(Self {
+            shape,
+            query: Tensor::from_vec(fill(16 * 64, 3), (1, 16, 1, 64), cpu)?,
+            kv: Linear::new(
+                Tensor::from_vec(fill(2048 * 1024, 7), (2048, 1024), cpu)?,
+                Some(Tensor::zeros(2048, DType::F32, cpu)?),
+            ),
+            projection: Linear::new(
+                Tensor::from_vec(fill(1024 * 1024, 11), (1024, 1024), cpu)?,
+                Some(Tensor::zeros(1024, DType::F32, cpu)?),
+            ),
+            norm_weight: Tensor::ones(1024, DType::F32, cpu)?,
+            norm_bias: Some(Tensor::zeros(1024, DType::F32, cpu)?),
+            mlp_up: Linear::new(
+                Tensor::from_vec(fill(4096 * 1024, 19), (4096, 1024), cpu)?,
+                Some(Tensor::zeros(4096, DType::F32, cpu)?),
+            ),
+            mlp_down: Linear::new(
+                Tensor::from_vec(fill(1024 * 4096, 23), (1024, 4096), cpu)?,
+                Some(Tensor::zeros(1024, DType::F32, cpu)?),
+            ),
+        })
+    }
+
+    pub(crate) fn forward_diff(&self, features: &Tensor) -> Result<Tensor> {
+        let batch = features.dim(0)?;
+        let dim = self.shape.dim;
+        let patches = self.shape.patches();
+        let kv = self.kv.forward(features)?;
+        let k = self.shape.split_heads(&kv.narrow(2, 0, dim)?, patches)?;
+        let v = self.shape.split_heads(&kv.narrow(2, dim, dim)?, patches)?;
+        let query = self.query.broadcast_as((
+            batch,
+            self.shape.heads,
+            1,
+            self.shape.head_dim(),
+        ))?;
+        let scale = 1.0 / (self.shape.head_dim() as f64).sqrt();
+        let logits = query
+            .affine(scale, 0.0)?
+            .matmul(&k.transpose(2, 3)?.contiguous()?)?;
+        let weights = diff_softmax_last_dim(&logits)?;
+        let attended = weights
+            .matmul(&v)?
+            .transpose(1, 2)?
+            .reshape((batch, 1, dim))?;
+        let pooled = self.projection.forward(&attended)?;
+        let normed = diff_layer_norm(
+            &pooled,
+            Some(&self.norm_weight),
+            self.norm_bias.as_ref(),
+            1e-6,
+        )?;
+        let hidden = self.mlp_up.forward(&normed)?.gelu_erf()?;
+        let mlp_out = self.mlp_down.forward(&hidden)?;
+        (mlp_out + pooled)?.squeeze(1)
+    }
+}
+
+fn diff_axis_head(axis: &AxisHead, features: &Tensor) -> Result<Tensor> {
+    let first = cpu_linear(&axis.first)?;
+    let second = cpu_linear(&axis.second)?;
+    let output = cpu_linear(&axis.output)?;
+    let hidden = first.forward(features)?.gelu_erf()?;
+    let hidden = second.forward(&hidden)?.gelu_erf()?;
+    diff_sigmoid(&output.forward(&hidden)?)
+}
+
+fn diff_xy_normalized(xy: &XyHeads, features: &Tensor) -> Result<Tensor> {
+    let normed = diff_layer_norm(features, None, None, 1e-5)?;
+    match &xy.head {
+        Head::Linear(linear) => cpu_linear(linear)?.forward(&normed)?.clamp(0.0, 1.0),
+        Head::Separate(axes) => Tensor::cat(
+            &[
+                diff_axis_head(&axes[0], &normed)?,
+                diff_axis_head(&axes[1], &normed)?,
+            ],
+            1,
+        ),
+    }
+}
+
+impl ScoringHead {
+    pub(crate) fn uses_image_rating(&self) -> bool {
+        self.import
+            .as_ref()
+            .is_some_and(ImportHead::uses_image_rating)
+    }
+
+    pub(crate) fn predict_rating_code(&self, embedding: &Tensor) -> Result<Option<u32>> {
+        let Some(import) = self.import.as_ref() else {
+            return Ok(None);
+        };
+        if !import.uses_image_rating() {
+            return Ok(None);
+        }
+        let codes = import.rating_indices(embedding, &[None])?;
+        Ok(codes.first().copied())
+    }
+
+    pub(crate) fn diff_target_cpu(
+        &self,
+        features: &Tensor,
+        head: crate::heatmap::HeatmapHead,
+        fixed_rating: Option<u32>,
+    ) -> Result<Tensor> {
+        use crate::heatmap::HeatmapHead;
+        match head {
+            HeatmapHead::X | HeatmapHead::Y => {
+                let xy_heads = self.xy_heads.as_ref().context("X/Y head is unavailable")?;
+                let outputs = diff_xy_normalized(xy_heads, features)?.affine(20.0, -10.0)?;
+                let col = usize::from(matches!(head, HeatmapHead::Y));
+                outputs.narrow(1, col, 1)?.squeeze(1)
+            }
+            HeatmapHead::Import | HeatmapHead::Rank => {
+                let import = self.import.as_ref().context("import head is unavailable")?;
+                let rows = features.dim(0)?;
+                let xy_scaled = match &self.xy_heads {
+                    Some(xy_heads) => Some(diff_xy_normalized(xy_heads, features)?.affine(2.0, -1.0)?),
+                    None => None,
+                };
+                if !import.rating {
+                    if matches!(head, HeatmapHead::Rank) {
+                        candle_core::bail!("active import head does not support rank");
+                    }
+                    let xy = xy_scaled.context("classifier requires X/Y")?;
+                    let layers = cpu_linears(&import.layers)?;
+                    let logits = dense_logits(&layers, Tensor::cat(&[features, &xy], 1)?)?;
+                    return diff_sigmoid(&logits)?.squeeze(1);
+                }
+                let rating_indices: Vec<u32> = if let Some(code) = fixed_rating {
+                    vec![code; rows]
+                } else if let Some(classifier) = &import.image_rating {
+                    let layers = cpu_linears(classifier)?;
+                    dense_logits(&layers, features.detach())?
+                        .argmax(1)?
+                        .to_vec1::<u32>()?
+                } else {
+                    vec![4; rows]
+                };
+                let mut codes = vec![0f32; rows * 5];
+                for (row, &col) in rating_indices.iter().enumerate() {
+                    codes[row * 5 + col as usize] = 1.0;
+                }
+                let codes = Tensor::from_vec(codes, (rows, 5), &Device::Cpu)?;
+                if let Some(regressor) = &import.regressor {
+                    let idx = Tensor::from_vec(rating_indices, rows, &Device::Cpu)?;
+                    return match &regressor.kind {
+                        RegressorKind::SingleHead(members) => {
+                            if matches!(head, HeatmapHead::Rank) {
+                                candle_core::bail!("active import head does not support rank");
+                            }
+                            let xy = xy_scaled.context("single-head import requires X/Y")?;
+                            let mut scores = Vec::with_capacity(members.len());
+                            for member in members {
+                                let rating = cpu_f32(&member.rating_embed)?.embedding(&idx)?.detach();
+                                let z = Tensor::cat(&[features, &xy, &codes, &rating], 1)?;
+                                let norm = diff_layer_norm(&z, None, None, 1e-5)?;
+                                let layers = cpu_linears(&member.layers)?;
+                                scores.push(diff_sigmoid(&dense_logits(&layers, norm)?)?);
+                            }
+                            Tensor::stack(&scores, 0)?
+                                .mean(0)?
+                                .affine(20.0, -10.0)?
+                                .squeeze(1)
+                        }
+                        RegressorKind::TwoHead { members, .. } => {
+                            let mut scores = Vec::with_capacity(members.len());
+                            for member in members {
+                                let rating = cpu_f32(&member.rating_embed)?.embedding(&idx)?.detach();
+                                let z = match &xy_scaled {
+                                    Some(xy) => Tensor::cat(&[features, xy, &codes, &rating], 1)?,
+                                    None => Tensor::cat(&[features, &codes, &rating], 1)?,
+                                };
+                                let mut h = diff_layer_norm(&z, None, None, 1e-5)?;
+                                for layer in &member.trunk {
+                                    h = cpu_linear(layer)?.forward(&h)?.gelu_erf()?;
+                                }
+                                let rank_logit = cpu_linear(&member.rank_head)?.forward(&h)?;
+                                let logit = if matches!(head, HeatmapHead::Rank) {
+                                    rank_logit
+                                } else {
+                                    let meta_in = match &xy_scaled {
+                                        Some(xy) => Tensor::cat(&[xy, &rank_logit, &codes], 1)?,
+                                        None => Tensor::cat(&[&rank_logit, &codes], 1)?,
+                                    };
+                                    let meta_normed = diff_layer_norm(&meta_in, None, None, 1e-5)?;
+                                    let meta_head = cpu_linears(&member.meta_head)?;
+                                    let residual = cpu_linear(&member.import_residual)?;
+                                    (dense_logits(&meta_head, meta_normed)? + residual.forward(&h)?)?
+                                };
+                                scores.push(diff_sigmoid(&logit)?);
+                            }
+                            Tensor::stack(&scores, 0)?
+                                .mean(0)?
+                                .affine(20.0, -10.0)?
+                                .squeeze(1)
+                        }
+                    };
+                }
+                if matches!(head, HeatmapHead::Rank) {
+                    candle_core::bail!("active import head does not support rank");
+                }
+                let xy = xy_scaled.context("classifier requires X/Y")?;
+                if let Some(kernel) = &import.kernel {
+                    let k = &kernel.spec;
+                    let normalize = |part: Tensor| -> Result<Tensor> {
+                        let norm = (part.sqr()?.sum_keepdim(1)? + 1e-24)?.sqrt()?;
+                        part.broadcast_div(&norm)
+                    };
+                    let dino = normalize(features.narrow(1, 0, k.dino_dim)?)?;
+                    let siglip = normalize(
+                        features.narrow(1, k.dino_dim, features.dim(1)? - k.dino_dim)?,
+                    )?;
+                    let queries = Tensor::cat(
+                        &[
+                            dino,
+                            siglip,
+                            xy.affine(k.xy_scale, 0.0)?,
+                            codes.affine(k.rating_scale, 0.0)?,
+                        ],
+                        1,
+                    )?;
+                    let support_t = cpu_f32(&kernel.support_t)?;
+                    let support_norms = cpu_f32(&kernel.support_norms)?;
+                    let alpha = cpu_f32(&kernel.alpha)?;
+                    let distance = queries
+                        .matmul(&support_t)?
+                        .affine(-2.0, 0.0)?
+                        .broadcast_add(&queries.sqr()?.sum_keepdim(1)?)?
+                        .broadcast_add(&support_norms)?
+                        .clamp(0.0, f32::MAX)?;
+                    let raw = distance.affine(-k.gamma, 0.0)?.exp()?.matmul(&alpha)?;
+                    let logits = raw.affine(k.slope, k.prior * k.slope + k.bias)?;
+                    return diff_sigmoid(&logits)?.squeeze(1);
+                }
+                let layers = cpu_linears(&import.layers)?;
+                let logits = dense_logits(&layers, Tensor::cat(&[features, &xy, &codes], 1)?)?;
+                let logits = if let Some(moe) = &import.moe {
+                    let center = cpu_f32(&moe.center)?;
+                    let centroids = cpu_f32(&moe.centroids)?;
+                    let centered = features.broadcast_sub(&center)?;
+                    let norm = (centered.sqr()?.sum_keepdim(1)? + 1e-24)?.sqrt()?;
+                    let similarities = centered.broadcast_div(&norm)?.matmul(&centroids)?;
+                    let nearest = similarities
+                        .detach()
+                        .arg_sort_last_dim(false)?
+                        .narrow(1, 0, 2)?
+                        .contiguous()?;
+                    let selected = logits.gather(&nearest, 1)?;
+                    match &moe.output {
+                        ImportMoeOutput::Stacked { temperature, stack } => {
+                            let weights = diff_softmax_last_dim(
+                                &similarities
+                                    .gather(&nearest, 1)?
+                                    .affine(1.0 / temperature, 0.0)?,
+                            )?;
+                            let logit = selected.mul(&weights)?.sum_keepdim(1)?;
+                            let mixture = diff_sigmoid(&logit)?.affine(2.0, -1.0)?;
+                            let stack_layers = cpu_linears(stack)?;
+                            dense_logits(
+                                &stack_layers,
+                                Tensor::cat(&[&mixture, features, &codes], 1)?,
+                            )?
+                        }
+                        ImportMoeOutput::Calibrated { slope, bias } => {
+                            selected.sum_keepdim(1)?.affine(slope / 2.0, *bias)?
+                        }
+                    }
+                } else {
+                    logits
+                };
+                diff_sigmoid(&logits)?.squeeze(1)
+            }
+        }
     }
 }
 

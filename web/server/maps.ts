@@ -199,6 +199,7 @@ export function registerMaps(
   predictions: Predictions,
   isSfw: () => boolean = () => routerSfw.get(router)?.enabled() ?? false,
   sfwVersion: () => number = () => routerSfw.get(router)?.version() ?? 0,
+  features: { disableTextSearch?: boolean; disableSimilarity?: boolean } = {},
 ) {
   const worker = predictions.worker;
   const guard = guardSfwRoutes(isSfw, sfwVersion);
@@ -281,6 +282,9 @@ export function registerMaps(
   router.post("/api/concepts/search-axis", guard(async ({ request }, sfw, checkSfw) => {
     const { axis_id, direction = 1, gallery = "streaming", top_k = 24 } = await readJson(request);
     checkSfw();
+    if (features.disableSimilarity) {
+      return json({ error: "Поиск похожих отключён на сервере." }, 503);
+    }
     const id = boundedText(axis_id, 256, "Идентификатор оси");
     if (!id || (direction !== 1 && direction !== -1) ||
       typeof top_k !== "number" || !Number.isSafeInteger(top_k) || top_k < 1) {
@@ -299,6 +303,9 @@ export function registerMaps(
   }));
 
   router.get("/api/search/taste-vocabulary", guard(async ({ request }, sfw) => {
+    if (features.disableTextSearch) {
+      return json({ available: false, problem: "Текстовый поиск отключён на сервере.", coverage: 0, concepts: [] });
+    }
     const { signal } = request;
     const candidates = sfw ? await generalCandidates(recommendations.source(), signal) : undefined;
     if (candidates?.length === 0) {
@@ -332,6 +339,17 @@ export function registerMaps(
       typeof top_k !== "number" || !Number.isSafeInteger(top_k) || top_k < 1 ||
       (body.candidate_md5s !== undefined && !Array.isArray(body.candidate_md5s))) {
       throw new HttpError(400, "Проверьте запрос, вес исключения и параметры поиска.");
+    }
+    if (features.disableTextSearch) {
+      return json({
+        available: false,
+        problem: "Текстовый поиск отключён на сервере.",
+        query,
+        negative_query,
+        scores: {},
+        ranked: [],
+        coverage: 0,
+      });
     }
     const { signal } = request;
     let candidates = body.candidate_md5s?.map(checksum);
