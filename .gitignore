@@ -42,6 +42,18 @@ DerivedData/
 xcuserdata/
 *.xcuserstate
 
+# Android
+android/.gradle/
+android/.kotlin/
+android/.idea/
+android/build/
+android/app/build/
+android/local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+
 # OS / editor junk
 .DS_Store
 ._*

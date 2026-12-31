@@ -1,0 +1,57 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="1024"
+    android:viewportHeight="1024">
+    <!-- Adaptive icon safe zone: scale 0.66 centered at (512, 512) -->
+    <group
+        android:pivotX="512"
+        android:pivotY="512"
+        android:scaleX="0.66"
+        android:scaleY="0.66">
+        <!-- Tilted back card -->
+        <group
+            android:pivotX="476.5"
+            android:pivotY="460.5"
+            android:rotation="-12">
+            <path
+                android:fillAlpha="0.38"
+                android:fillColor="#FFFFFFFF"
+                android:pathData="M304.5,203 L648.5,203 C701.15,203 727.48,203 748.24,211.6 A113,113 0 0 1 809.4,272.76 C818,293.52 818,319.85 818,372.5 L818,548.5 C818,601.15 818,627.48 809.4,648.24 A113,113 0 0 1 748.24,709.4 C727.48,718 701.15,718 648.5,718 L304.5,718 C251.85,718 225.52,718 204.76,709.4 A113,113 0 0 1 143.6,648.24 C135,627.48 135,601.15 135,548.5 L135,372.5 C135,319.85 135,293.52 143.6,272.76 A113,113 0 0 1 204.76,211.6 C225.52,203 251.85,203 304.5,203 Z" />
+        </group>
+        <!-- Front photo frame -->
+        <path
+            android:fillAlpha="0.94"
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M364,295 L720,295 C774.05,295 801.07,295 822.39,303.83 A116,116 0 0 1 885.17,366.61 C894,387.93 894,414.95 894,469 L894,659 C894,713.05 894,740.07 885.17,761.39 A116,116 0 0 1 822.39,824.17 C801.07,833 774.05,833 720,833 L364,833 C309.95,833 282.93,833 261.61,824.17 A116,116 0 0 1 198.83,761.39 C190,740.07 190,713.05 190,659 L190,469 C190,414.95 190,387.93 198.83,366.61 A116,116 0 0 1 261.61,303.83 C282.93,295 309.95,295 364,295 Z" />
+        <!-- Sun -->
+        <path android:pathData="M348,368 A74,74 0 1,0 348,516 A74,74 0 1,0 348,368 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:endX="360"
+                    android:endY="516"
+                    android:startX="336"
+                    android:startY="368"
+                    android:type="linear">
+                    <item android:color="#FFFFBF16" android:offset="0" />
+                    <item android:color="#FFFF7518" android:offset="1" />
+                </gradient>
+            </aapt:attr>
+        </path>
+        <!-- Mountain ridge -->
+        <path android:pathData="M279.77,673.77 L409.69,543.84 A57,57 0 0 1 490.31,543.84 L530.94,584.47 A11,11 0 0 0 547.38,583.47 L640.52,464.57 A57,57 0 0 1 728.45,462.37 L805.51,551.2 A47,47 0 0 1 734.49,612.8 L695.59,567.94 A11,11 0 0 0 678.62,568.36 L587.96,684.1 A57,57 0 0 1 502.78,689.25 L457.78,644.25 A11,11 0 0 0 442.22,644.25 L346.23,740.23 A47,47 0 0 1 279.77,673.77 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:endX="640"
+                    android:endY="750"
+                    android:startX="420"
+                    android:startY="450"
+                    android:type="linear">
+                    <item android:color="#FF1E64F0" android:offset="0" />
+                    <item android:color="#FF4A33D8" android:offset="1" />
+                </gradient>
+            </aapt:attr>
+        </path>
+    </group>
+</vector>

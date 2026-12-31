@@ -4,7 +4,7 @@
 
 > Проект целиком и полностью навайбкожен с помощью **GPT-6.2-Astra**, **GPT-6.3-Astra** и **Gemini Neon**.
 
-Персональный ML-стек для оценки, ранжирования и отбора изображений поверх [Monbooru](https://github.com/monbooru/monbooru): обучение на Apple Silicon (PyTorch MPS), нативный Rust/Metal-инференс, LMDB-хранилище эмбеддингов, Deno API-сервер, веб-интерфейс, Telegram-бот и нативные клиенты под **macOS 27** и **iOS/iPadOS 27** (Swift 6 + Liquid Glass).
+Персональный ML-стек для оценки, ранжирования и отбора изображений поверх [Monbooru](https://github.com/monbooru/monbooru): обучение на Apple Silicon (PyTorch MPS), нативный Rust/Metal-инференс, LMDB-хранилище эмбеддингов, Deno API-сервер, веб-интерфейс, Telegram-бот и нативные клиенты под **macOS 27**, **iOS/iPadOS 27** (Swift 6 + Liquid Glass) и **Android** (Kotlin + Jetpack Compose + Material 3).
 
 ## Архитектура
 
@@ -23,6 +23,7 @@ flowchart LR
 
     SRV <--> MAC["MonLearner macOS 27 (Swift 6 / Liquid Glass)"]
     SRV <--> IOS["MonLearner iOS / iPadOS 27 (LAN / Tailscale)"]
+    SRV <--> AND["MonLearner Android (Kotlin / Jetpack Compose)"]
     SRV <--> WEB["Web UI (React + Gravity UI)"]
 ```
 
@@ -60,6 +61,7 @@ flowchart LR
 | --- | --- | --- | --- |
 | `macos/` | Swift 6, SwiftUI, AppKit, SceneKit | Нативное приложение macOS 27 (Liquid Glass) + общие модули `MonLearnerCore` и `MonLearnerUI` | — |
 | `ios/` | Swift 6, SwiftUI, UIKit | Универсальное приложение для iPhone и iPad (iOS/iPadOS 27) | [ios/README.md](ios/README.md) |
+| `android/` | Kotlin, Jetpack Compose, Material 3 | Нативное приложение для телефонов и планшетов Android (API 28+, Share-интенты, Keystore) | [android/README.md](android/README.md) |
 | `web/` | Deno, TypeScript, React, Gravity UI | Локальный HTTP API-сервер, SQLite-журнал решений, браузерный UI | [web/bench/README.md](web/bench/README.md) |
 | `python/` | Python 3.12, PyTorch, timm | Обучение X/Y и регрессора, Арена BT-MAP, 48×48 хитмапы, семантический поиск SigLIP 2, ONNX-экспорт | — |
 | `rust-infer/` | Rust, Candle, Metal / Accelerate | Нативный CLI/HTTP-скорер для macOS Apple Silicon (`v0.3` / `v0.5` / `v0.6`) и экспорт голов | [rust-infer/README.md](rust-infer/README.md) |
@@ -68,12 +70,13 @@ flowchart LR
 | `monbot/` | Deno, grammY | Telegram-бот для разбора входящих из `streaming` | [monbot/README.md](monbot/README.md) |
 | `monbooru/` | Submodule (Go) | Форк [ivabus/monbooru](https://github.com/ivabus/monbooru) (ветка `numeric-model-tags`) | [monbooru/README.md](monbooru/README.md) |
 
-## Разделы клиента (macOS / iOS / Web)
+## Разделы клиента (macOS / iOS / Android / Web)
 
 | Раздел | Возможности |
 | --- | --- |
-| **Арена** | **Бой** (`mixed`, `smart`, `bridge`, `top`, `balanced`, `random`, слепой турнир моделей `challenger`, фильтр по запросу Monbooru на одну/обе стороны), **Рейтинг**, **Цепи** (компоненты и циклы графа боёв), **Варианты** (разбор дубликатов/вариаций и кластеры) |
-| **Лента рекомендаций** | Быстрый разбор входящих `streaming` свайпами и хоткеями, батч-прогнозы, безопасный перенос в `default`, фильтры по статусу и рейтингу |
+| **Обзор (Dashboard)** | Сводные KPI, 14-дневный график активности, алерты Deep Health, SLA и диагностика сервисов |
+| **Арена** | **Бой** (`mixed`, `smart`, `bridge`, `top`, `balanced`, `random`, `placement`, `gauntlet`, слепой `challenger` и расширенные фильтры), **Рейтинг**, **Цепи** (компоненты и циклы графа боёв), **Варианты** (разбор дубликатов/вариаций и кластеры) |
+| **Лента рекомендаций и По URL** | Быстрый разбор входящих `streaming` и внешних ссылок (Danbooru / `gallery-dl`, в т.ч. через системное «Поделиться» на Android) свайпами, батч-прогнозы, безопасный перенос в `default`, фильтры по статусу и рейтингу |
 | **Просмотр** | Лента и слайд-шоу с поиском по тегам Monbooru, автоподсказками и фильтрацией вариантов |
 | **Разметка** | 2D-плоскость X/Y, очередь случайной разметки, слепой аудит и контрольные перепроверки |
 | **Карта оценок и Вид оси** | Интерактивная 2D- и 3D-карта (SceneKit/Metal), семантический поиск текста через SigLIP 2, массовый сдвиг оценок вдоль оси |
@@ -94,17 +97,22 @@ deno task --config web/deno.json build
 deno task --config web/deno.json serve --monbooru-config ../monscorer/config.json
 ```
 
-Для подключения iPhone/iPad по Wi-Fi или Tailscale добавьте `--lan` (или `--host <ip>`) и `--api-token "$MONLEARNER_API_TOKEN"`.
+Для подключения iPhone/iPad/Android по Wi-Fi или Tailscale добавьте `--lan` (или `--host <ip>`) и `--api-token "$MONLEARNER_API_TOKEN"`.
 
-### 2. Нативное приложение (macOS / iOS)
+### 2. Нативные приложения (macOS / iOS / Android)
 
 ```sh
 # macOS release bundle
 ./macos/scripts/bundle-app.sh release
 open macos/build/MonLearner.app
+
+# Android (JDK 21 + Android SDK 36)
+cd android
+./gradlew :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Для iPhone/iPad откройте `ios/MonLearnerIOS.xcodeproj` в Xcode, выберите свой Team в **Signing & Capabilities** и запустите схему `MonLearnerIOS` (подробнее в [ios/README.md](ios/README.md)).
+Для iPhone/iPad откройте `ios/MonLearnerIOS.xcodeproj` в Xcode, выберите свой Team в **Signing & Capabilities** и запустите схему `MonLearnerIOS` (подробнее в [ios/README.md](ios/README.md)). Подробности сборки и подписи Android — в [android/README.md](android/README.md).
 
 ### 3. Обучение моделей
 
@@ -137,7 +145,7 @@ deno task --config web/deno.json serve --monbooru-url http://monbooru-host.local
 
 ## Тесты и CI
 
-Workflow [.github/workflows/ci.yml](.github/workflows/ci.yml) гоняет все 6 контуров на каждый push и PR:
+Workflow [.github/workflows/ci.yml](.github/workflows/ci.yml) гоняет все 7 контуров на каждый push и PR:
 
 - **`web`** (`ubuntu-latest`): `deno task check`, `deno lint`, `deno task test`, `npm run build`
 - **`monbot`** (`ubuntu-latest`): `deno task check`, `deno test --frozen`
@@ -145,6 +153,7 @@ Workflow [.github/workflows/ci.yml](.github/workflows/ci.yml) гоняет вс�
 - **`monembeddb`** (`ubuntu-latest`): `cargo clippy -D warnings`, `cargo test`
 - **`rust-infer`** (`macos-latest`): `cargo clippy --all-features -D warnings`, `cargo test --all-features`, release check `v06,metal`
 - **`apple-apps`** (`macos-latest`): `swift test`, release-сборка `MonLearner.app`, сборка `MonLearnerIOS.xcodeproj`
+- **`android-app`** (`ubuntu-latest`): `./gradlew :app:assembleDebug :app:assembleRelease :app:testDebugUnitTest :app:lintDebug`
 
 Локальный прогон всего набора одной командой:
 
